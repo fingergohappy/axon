@@ -1,0 +1,16 @@
+[package]
+name = "axon-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "axon"
+path = "src/main.rs"
+
+[dependencies]
+axon-proto = { path = "../axon-proto" }
+axon-mux = { path = "../axon-mux" }
+axon-providers = { path = "../axon-providers" }
+axon-dispatch = { path = "../axon-dispatch" }
+axon-mesh = { path = "../axon-mesh" }

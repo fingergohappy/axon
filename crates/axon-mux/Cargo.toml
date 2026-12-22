@@ -1,0 +1,5 @@
+[package]
+name = "axon-mux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
