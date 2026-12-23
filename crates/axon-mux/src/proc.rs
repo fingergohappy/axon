@@ -1,0 +1,358 @@
+//! Process discovery for pane inspection. Never use a ps row as an identity
+//! when sending a signal. Its PID can already refer to a different process.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    io,
+    process::Command,
+    sync::OnceLock,
+};
+
+/// Cached per process. An empty value means the boot could not be identified.
+pub fn boot_id() -> String {
+    static BOOT: OnceLock<String> = OnceLock::new();
+    BOOT.get_or_init(|| platform_boot_id().unwrap_or_default())
+        .clone()
+}
+
+#[cfg(target_os = "linux")]
+fn platform_boot_id() -> Option<String> {
+    Some(
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .to_owned(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn platform_boot_id() -> Option<String> {
+    // Unlike kern.boottime, the session UUID survives wall-clock adjustments.
+    let mut bytes = [0u8; 37]; // hyphenated UUID plus NUL
+    let mut len = bytes.len();
+    // SAFETY: bytes is writable for len bytes and no new value is supplied.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0
+        && let Some(id) = bytes.get(..len).and_then(parse_boot_session)
+    {
+        return Some(id);
+    }
+
+    let mut boot = std::mem::MaybeUninit::<libc::timeval>::uninit();
+    let size = size_of::<libc::timeval>();
+    let mut len = size;
+    // SAFETY: kern.boottime returns a timeval. Check the entire output size.
+    unsafe {
+        if libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            boot.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+            || len != size
+        {
+            return None;
+        }
+        Some(format!("darwin-{}", boot.assume_init().tv_sec))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_boot_session(bytes: &[u8]) -> Option<String> {
+    let id = std::ffi::CStr::from_bytes_with_nul(bytes).ok()?;
+    Some(uuid::Uuid::try_parse_ascii(id.to_bytes()).ok()?.to_string())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Identity {
+    pub start: u64,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub zombie: bool,
+}
+
+/// Start stamp for one boot. Linux reports clock ticks, Darwin microseconds.
+pub fn read_start_time(pid: u32) -> Option<u64> {
+    identity(pid).map(|info| info.start)
+}
+
+pub(crate) fn identity(pid: u32) -> Option<Identity> {
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return None;
+    }
+    platform_identity(pid).filter(|info| info.start != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_identity(pid: u32) -> Option<Identity> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_stat(stat: &[u8]) -> Option<Identity> {
+    // Field 2 (comm) may contain spaces, ')' and non-UTF-8 bytes.
+    let end = stat.iter().rposition(|&b| b == b')')?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    let zombie = fields.next()? == "Z"; // 3
+    let ppid = fields.next()?.parse().ok()?; // 4
+    let pgid = fields.next()?.parse().ok()?; // 5
+    let start = fields.nth(16)?.parse().ok()?; // 22
+    Some(Identity {
+        start,
+        ppid,
+        pgid,
+        zombie,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn platform_identity(pid: u32) -> Option<Identity> {
+    // The BSD process record retains microseconds lost in ps -o lstart.
+    let mut buf = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: only read the matching full-size struct after a successful call.
+    let info = unsafe {
+        if libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            buf.as_mut_ptr().cast(),
+            size,
+        ) != size
+        {
+            return None;
+        }
+        buf.assume_init()
+    };
+    (info.pbi_pid == pid).then_some(Identity {
+        start: info
+            .pbi_start_tvsec
+            .checked_mul(1_000_000)?
+            .checked_add(info.pbi_start_tvusec)?,
+        ppid: info.pbi_ppid,
+        pgid: info.pbi_pgid,
+        zombie: info.pbi_status == libc::SZOMB,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub stat: String,
+    pub tty: String,
+    pub comm: String,
+    pub args: String,
+}
+
+#[derive(Debug, Default)]
+pub struct ProcessSnapshot {
+    by_pid: BTreeMap<u32, ProcessInfo>,
+    children: BTreeMap<u32, Vec<u32>>,
+}
+
+impl ProcessSnapshot {
+    pub fn capture() -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let args = ["-eww", "-o", "pid=,ppid=,pgid=,stat=,tty=,comm=,args="];
+        #[cfg(target_os = "macos")]
+        let args = ["-axww", "-o", "pid=,ppid=,pgid=,stat=,tty=,ucomm=,args="];
+        let output = Command::new("/bin/ps")
+            .args(args)
+            .env_clear()
+            .env("LC_ALL", "C")
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "ps failed with {}",
+                output.status
+            )));
+        }
+        Self::parse(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    fn parse(raw: &str) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ps output");
+        let mut snapshot = Self::default();
+        for mut line in raw.lines().filter(|line| !line.trim().is_empty()) {
+            let mut field = || {
+                line = line.trim_start();
+                let (word, rest) =
+                    line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
+                line = rest;
+                word
+            };
+            let pid = field().parse().map_err(|_| invalid())?;
+            let ppid = field().parse().map_err(|_| invalid())?;
+            let pgid = field().parse().map_err(|_| invalid())?;
+            let stat = field().to_owned();
+            let tty = field().to_owned();
+            let comm = field().rsplit('/').next().unwrap_or_default().to_owned();
+            let args = line.trim_start().to_owned();
+            let info = ProcessInfo {
+                pid,
+                ppid,
+                pgid,
+                stat,
+                tty,
+                comm,
+                args,
+            };
+            if info.tty.is_empty() || snapshot.by_pid.insert(pid, info).is_some() {
+                return Err(invalid());
+            }
+            snapshot.children.entry(ppid).or_default().push(pid);
+        }
+        Ok(snapshot)
+    }
+
+    pub fn get(&self, pid: u32) -> Option<&ProcessInfo> {
+        self.by_pid.get(&pid)
+    }
+
+    /// Breadth-first, root included. Cycle-safe even across a racy ps scan.
+    pub fn subtree(&self, root_pid: u32) -> Vec<&ProcessInfo> {
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::from([root_pid]);
+        let mut tree = Vec::new();
+        while let Some(pid) = queue.pop_front() {
+            if seen.insert(pid)
+                && let Some(row) = self.get(pid)
+            {
+                tree.push(row);
+                if let Some(children) = self.children.get(&pid) {
+                    queue.extend(children);
+                }
+            }
+        }
+        tree
+    }
+
+    /// Includes the starting PID and the last known parent.
+    pub fn ancestors(&self, mut pid: u32) -> Vec<u32> {
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        while pid != 0 && seen.insert(pid) {
+            path.push(pid);
+            let Some(row) = self.get(pid) else { break };
+            pid = row.ppid;
+        }
+        path
+    }
+
+    /// A terminal alone never establishes pane ownership. Only extend a rooted
+    /// tree with reparented processes in the pane's own private session.
+    pub(crate) fn pane(&self, root_pid: u32, tty: &str) -> Vec<&ProcessInfo> {
+        let mut rows = self.subtree(root_pid);
+        if let Some(root) = rows.first()
+            && in_session(root_pid, root_pid)
+        {
+            let name = tty_name(tty).or_else(|| tty_name(&root.tty));
+            let members: HashSet<_> = rows.iter().map(|p| p.pid).collect();
+            rows.extend(self.by_pid.values().filter(|p| {
+                !members.contains(&p.pid)
+                    && (p.pgid == root_pid
+                        || tty_name(&p.tty) == name
+                        || tty_name(&p.tty).is_none())
+                    && in_session(p.pid, root_pid)
+            }));
+        }
+        rows
+    }
+}
+
+fn tty_name(tty: &str) -> Option<&str> {
+    let name = tty.trim().trim_start_matches("/dev/");
+    (!matches!(name, "" | "?" | "??" | "-")).then_some(name)
+}
+
+pub fn inspect_pane_processes(root_pid: u32, tty: &str) -> io::Result<Vec<ProcessInfo>> {
+    let snapshot = ProcessSnapshot::capture()?;
+    let rows = snapshot.pane(root_pid, tty);
+    Ok(rows.into_iter().cloned().collect())
+}
+
+pub(crate) fn in_session(pid: u32, sid: u32) -> bool {
+    // SAFETY: only query positive pid_t values. getsid returns -1 on error.
+    (2..=i32::MAX as u32).contains(&pid)
+        && (2..=i32::MAX as u32).contains(&sid)
+        && unsafe { libc::getsid(pid as i32) } == sid as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_session_requires_a_complete_uuid() {
+        let id = b"5F05B251-0141-411D-BD2C-9FE73B180EE9\0";
+        assert_eq!(
+            parse_boot_session(id).as_deref(),
+            Some("5f05b251-0141-411d-bd2c-9fe73b180ee9")
+        );
+        assert!(parse_boot_session(&id[..35]).is_none());
+        assert!(parse_boot_session(b"\0").is_none());
+        assert!(parse_boot_session(b"invalid\0").is_none());
+    }
+
+    #[test]
+    fn boot_and_process_stamps_are_stable() {
+        let pid = std::process::id();
+        assert!(!boot_id().is_empty());
+        assert_eq!(boot_id(), boot_id());
+        assert_eq!(read_start_time(pid).unwrap(), read_start_time(pid).unwrap());
+        for invalid in [0, 1, u32::MAX] {
+            assert!(read_start_time(invalid).is_none());
+        }
+        let rows = inspect_pane_processes(pid, "??").unwrap();
+        assert_eq!(rows[0].pid, pid);
+        assert_eq!(rows[0].ppid, identity(pid).unwrap().ppid);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_preserves_field_22_even_for_unusual_comm() {
+        let info =
+            parse_stat(b"9 (e) \xff )) Z 2 3 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 812 23")
+                .unwrap();
+        assert_eq!(
+            (info.start, info.ppid, info.pgid, info.zombie),
+            (812, 2, 3, true)
+        );
+        assert!(parse_stat(b"9 (bad) R 1").is_none());
+    }
+
+    #[test]
+    fn process_tree_and_ancestors_terminate_on_cycles() {
+        let raw = " 2 4 2 Ss pts/1 /bin/sh sh -c echo  ok\n3 2 2 S+ pts/1 a a\n4 2 2 S ? b b\n5 3 2 T ? c c";
+        let snapshot = ProcessSnapshot::parse(raw).unwrap();
+        let rows = snapshot.subtree(2);
+        assert_eq!(rows.iter().map(|p| p.pid).collect::<Vec<_>>(), [2, 3, 4, 5]);
+        assert_eq!(
+            serde_json::to_value(rows[0]).unwrap(),
+            serde_json::json!({
+                "pid": 2, "ppid": 4, "pgid": 2, "stat": "Ss", "tty": "pts/1",
+                "comm": "sh", "args": "sh -c echo  ok"
+            })
+        );
+        assert_eq!(snapshot.ancestors(5), [5, 3, 2, 4]);
+        assert!(ProcessSnapshot::parse("2 3").is_err());
+        assert_eq!(tty_name("/dev/pts/1"), Some("pts/1"));
+        assert_eq!(tty_name("??"), None);
+    }
+}

@@ -1,0 +1,371 @@
+mod launch;
+mod stream;
+pub use stream::{StreamFrame, StreamWriter, Subscription};
+
+use crate::{
+    DispatchWriteOutcome, GateObserver, InterruptKind, Mux, MuxError, ProcessInfo, ReapReport,
+    Reconciliation, Result, ShimConfig, SpawnRequest, wire::*,
+};
+use async_trait::async_trait;
+use axon_proto::{
+    address::{InstanceId, validate_id, validate_node_name},
+    term_frame::Subscribe,
+    v2::{GateObservation, GateState, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake},
+};
+use serde::de::DeserializeOwned;
+use std::{
+    collections::HashMap,
+    fs,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
+use tokio::{net::UnixStream, time::timeout};
+use uuid::Uuid;
+
+/// Explicit shutdown makes lease revocation independent of the last close.
+/// A concurrently forked process can transiently hold a CLOEXEC duplicate.
+struct Connection(UnixStream);
+impl Drop for Connection {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the socket remains owned until this destructor returns.
+        unsafe {
+            libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR);
+        }
+    }
+}
+
+pub struct NativePtyBackend {
+    dir: PathBuf,
+    node: String,
+    sock: PathBuf,
+    program: PathBuf,
+    pub ring_bytes: usize,
+    controls: Mutex<HashMap<String, (Endpoint, Connection)>>,
+}
+
+#[derive(Clone)]
+struct Endpoint {
+    path: PathBuf,
+    hello: ShimHandshake,
+    token: Uuid,
+}
+
+async fn connect(path: &Path) -> Result<(UnixStream, ShimHandshake)> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket()
+        || meta.mode() & 0o7777 != 0o600
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
+        return reject("unsafe shim socket");
+    }
+    let mut s = UnixStream::connect(path).await?;
+    check_peer(&s)?;
+    let h = receive::<ShimHandshake>(&mut s).await?;
+    if !compatible(&h) || h.child_pid <= 1 || h.child_start_time == 0 {
+        return reject("incompatible or unknown shim");
+    }
+    Ok((s, h))
+}
+
+impl Endpoint {
+    async fn open(&self, action: Action) -> Result<UnixStream> {
+        let (mut s, h) = connect(&self.path).await?;
+        if h.instance_id != self.hello.instance_id
+            || h.control_gen != self.hello.control_gen
+            || h.pane_id != self.hello.pane_id
+        {
+            return reject("stale shim control");
+        }
+        send(&mut s, &Request::Call(self.token, action)).await?;
+        Ok(s)
+    }
+    async fn rpc<T: DeserializeOwned>(&self, action: Action) -> Result<T> {
+        let budget = match &action {
+            Action::Kill(_, grace) => grace.saturating_add(TIMEOUT),
+            _ => TIMEOUT,
+        };
+        timeout(budget, async {
+            let mut s = self.open(action).await?;
+            receive(&mut s).await
+        })
+        .await?
+    }
+}
+
+impl NativePtyBackend {
+    /// program is an executable taking `shim` with a ShimConfig on stdin.
+    pub fn new(
+        node: impl Into<String>,
+        dir: impl Into<PathBuf>,
+        sock: impl Into<PathBuf>,
+        program: impl Into<PathBuf>,
+    ) -> Result<Self> {
+        let node = node.into();
+        validate_node_name(&node)?;
+        let dir = dir.into();
+        private_dir(&dir)?;
+        Ok(Self {
+            node,
+            dir,
+            sock: sock.into(),
+            program: program.into(),
+            ring_bytes: 2 * 1024 * 1024,
+            controls: Mutex::default(),
+        })
+    }
+    fn endpoint(&self, pane: &str) -> Result<Endpoint> {
+        validate_id(pane)?;
+        self.controls
+            .lock()
+            .unwrap()
+            .get(pane)
+            .map(|(ep, _)| ep.clone())
+            .ok_or_else(|| MuxError::Rejected("no controller for pane".into()))
+    }
+
+    async fn probe_or_attach(
+        &self,
+        pane: &str,
+        expected: Option<&InstanceId>,
+    ) -> Result<ShimHandshake> {
+        let path = socket_path(&self.dir, pane)?;
+        let (mut s, mut h) = connect(&path).await?;
+        if h.pane_id != pane
+            || expected.is_some_and(|id| id != &h.instance_id)
+            || !crate::proc::identity(h.child_pid).is_some_and(|info| {
+                info.start == h.child_start_time
+                    && info.pgid == h.child_pid
+                    && s.peer_cred()
+                        .ok()
+                        .and_then(|p| p.pid())
+                        .is_some_and(|peer| peer as u32 == info.ppid)
+            })
+        {
+            return reject("unknown shim identity");
+        }
+        // The greeting alone gives us a fresh output watermark. Sending
+        // Control on a healthy connection would revoke all its clients.
+        if let Some((ep, control)) = self.controls.lock().unwrap().get_mut(pane)
+            && ep.hello.instance_id == h.instance_id
+            && ep.hello.control_gen == h.control_gen
+            && connected(&control.0)
+        {
+            if ep.hello.child_pid != h.child_pid || ep.hello.child_start_time != h.child_start_time
+            {
+                return reject("changed child identity");
+            }
+            ep.hello.output_offset = h.output_offset;
+            return Ok(h);
+        }
+        h.control_gen = h
+            .control_gen
+            .checked_add(1)
+            .ok_or_else(|| MuxError::Rejected("generation exhausted".into()))?;
+        h.min_protocol_version = SHIM_PROTOCOL_VERSION;
+        h.max_protocol_version = SHIM_PROTOCOL_VERSION;
+        send(&mut s, &Request::Control(h.clone())).await?;
+        let token = receive(&mut s).await?;
+        let ep = Endpoint {
+            path,
+            hello: h.clone(),
+            token,
+        };
+        let mut controls = self.controls.lock().unwrap();
+        if controls.get(pane).is_some_and(|(old, _)| {
+            old.hello.instance_id == h.instance_id && old.hello.control_gen >= h.control_gen
+        }) {
+            return reject("stale handshake");
+        }
+        controls.insert(pane.to_owned(), (ep, Connection(s)));
+        Ok(h)
+    }
+
+    fn exit(&self, path: &Path) -> Result<ShimExitRecord> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() > MAX_CONTROL as u64 {
+            return reject("invalid exit record");
+        }
+        let record: ShimExitRecord = serde_json::from_slice(&fs::read(path)?)?;
+        if exit_path(&self.dir, &record.pane_id, &record.instance_id)? != path {
+            return reject("exit identity mismatch");
+        }
+        Ok(record)
+    }
+}
+
+#[async_trait]
+impl Mux for NativePtyBackend {
+    async fn spawn_pane(&self, request: SpawnRequest) -> Result<ShimHandshake> {
+        socket_path(&self.dir, &request.pane_id)?;
+        crate::layout::size(request.cols, request.rows)?;
+        let config = ShimConfig {
+            runtime_dir: self.dir.clone(),
+            node_id: self.node.clone(),
+            axon_sock: self.sock.clone(),
+            request: request.clone(),
+            ring_bytes: self.ring_bytes,
+        };
+        let h = timeout(TIMEOUT, launch::launch(&self.program, config)).await??;
+        if h.pane_id != request.pane_id || h.instance_id != request.instance_id || !compatible(&h) {
+            return reject("invalid startup handshake");
+        }
+        match timeout(
+            TIMEOUT,
+            self.probe_or_attach(&h.pane_id, Some(&h.instance_id)),
+        )
+        .await?
+        {
+            Ok(hello) => Ok(hello),
+            Err(err) => {
+                // A short-lived command may exit between stdout and accept.
+                let path = exit_path(&self.dir, &h.pane_id, &h.instance_id)?;
+                for _ in 0..100 {
+                    if self.exit(&path).is_ok() {
+                        return Ok(h);
+                    }
+                    if crate::proc::identity(h.child_pid)
+                        .is_some_and(|p| !p.zombie && p.start == h.child_start_time)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn reconcile_shims(&self) -> Result<Reconciliation> {
+        private_dir(&self.dir)?;
+        let mut report = Reconciliation::default();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let result = match path.file_name().and_then(|s| s.to_str()) {
+                Some(name) if name.ends_with(".sock") => {
+                    let pane = name.strip_suffix(".sock").unwrap();
+                    timeout(TIMEOUT, self.probe_or_attach(pane, None))
+                        .await
+                        .map_err(MuxError::from)
+                        .and_then(|r| r)
+                        .map(|h| report.live.push(h))
+                }
+                Some(name) if name.ends_with(".exit") => {
+                    self.exit(&path).map(|r| report.exits.push(r))
+                }
+                _ => reject("unknown runtime entry"),
+            };
+            if let Err(e) = result {
+                report.isolated.push((path, e.to_string()));
+            }
+        }
+        // Check the actual path, not just the directory iteration: a new
+        // spawn may have inserted a controller while probes were in flight.
+        self.controls
+            .lock()
+            .unwrap()
+            .retain(|_, (ep, _)| match fs::symlink_metadata(&ep.path) {
+                Ok(meta) => meta.file_type().is_socket(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            });
+        Ok(report)
+    }
+
+    async fn ack_exit_record(&self, pane: &str, id: &InstanceId) -> Result<()> {
+        let path = exit_path(&self.dir, pane, id)?;
+        self.exit(&path)?;
+        fs::remove_file(path)?;
+        self.controls
+            .lock()
+            .unwrap()
+            .retain(|key, (ep, _)| key != pane || &ep.hello.instance_id != id);
+        Ok(())
+    }
+    async fn kill_pane_tree(
+        &self,
+        pane: &str,
+        id: &InstanceId,
+        grace: Duration,
+    ) -> Result<ReapReport> {
+        let ep = self.endpoint(pane)?;
+        if id != &ep.hello.instance_id {
+            return reject("stale kill");
+        }
+        ep.rpc(Action::Kill(id.clone(), grace)).await
+    }
+    async fn inspect_pane_processes(&self, pane: &str) -> Result<Vec<ProcessInfo>> {
+        self.endpoint(pane)?.rpc(Action::Inspect).await
+    }
+    async fn subscribe_stream(&self, stream_id: u32, request: Subscribe) -> Result<Subscription> {
+        let ep = self.endpoint(request.pane_key.pane_id())?;
+        timeout(TIMEOUT, Subscription::open(ep, stream_id, request)).await?
+    }
+    async fn send_interrupt(&self, pane: &str, kind: InterruptKind) -> Result<()> {
+        self.endpoint(pane)?.rpc(Action::Interrupt(kind)).await
+    }
+    async fn peek_capture(&self, pane: &str, lines: usize, ansi: bool) -> Result<String> {
+        self.endpoint(pane)?.rpc(Action::Capture(lines, ansi)).await
+    }
+    async fn observe_gate(&self, pane: &str) -> Result<GateObservation> {
+        let ep = self.endpoint(pane)?;
+        Ok(GateObservation {
+            instance_id: ep.hello.instance_id,
+            state: GateState::Unknown,
+            run_id: None,
+            source: "pty".into(),
+            observed_at: chrono::Utc::now(),
+        })
+    }
+
+    async fn inject_dispatch(
+        &self,
+        pane: &str,
+        id: &InstanceId,
+        pointer: &str,
+        delay: Duration,
+        observer: &mut dyn GateObserver,
+    ) -> Result<DispatchWriteOutcome> {
+        let ep = self.endpoint(pane)?;
+        let mut gate = self.observe_gate(pane).await?;
+        let mut submitted = false;
+        let exchange = async {
+            let mut s = ep
+                .open(Action::Dispatch(id.clone(), pointer.into(), delay))
+                .await?;
+            loop {
+                let event: std::result::Result<DispatchWriteOutcome, Barrier> =
+                    receive(&mut s).await?;
+                match event {
+                    Ok(outcome) => return Ok::<_, MuxError>(outcome),
+                    Err(barrier) => {
+                        if matches!(barrier, Barrier::Paste) == submitted {
+                            return reject("unexpected write barrier");
+                        }
+                        gate = timeout(TIMEOUT, observer.observe()).await?;
+                        // After granting permission, a lost reply cannot prove zero bytes.
+                        submitted = true;
+                        send(&mut s, &gate).await?;
+                    }
+                }
+            }
+        };
+        // Include connect, both barriers and the receipt. Preserve the
+        // uncertainty boundary even when the outer deadline wins.
+        let result = timeout(delay.saturating_add(3 * TIMEOUT), exchange)
+            .await
+            .unwrap_or_else(|e| Err(e.into()));
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(err) if submitted => Ok(DispatchWriteOutcome::UnknownPartialWrite {
+                reason: err.to_string(),
+                gate,
+            }),
+            Err(err) => Ok(DispatchWriteOutcome::ZeroWritten {
+                reason: err.to_string(),
+                gate,
+            }),
+        }
+    }
+}
