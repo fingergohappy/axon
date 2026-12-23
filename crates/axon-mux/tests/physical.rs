@@ -228,40 +228,124 @@ async fn lease_is_bound_to_subscription_and_generation() {
     let b = t.backend();
     t.start(&b, TEE).await;
     let mut a = attach(&b, true, 90).await;
-    let mut other = attach(&b, true, 60).await;
     let old = a.lease().unwrap();
-    assert!(other.lease().is_none());
+    let first = next(&mut a).await;
+    let mut other = attach(&b, true, 60).await;
+    let lease = other.lease().unwrap();
+    assert!(lease.lease_gen > old.lease_gen);
     // Both clients use numeric stream 1. Even a copied lease must fail.
     assert!(other.input(&old, b"bad").await.is_err());
     assert!(other.resize_with_lease(&old, 61, 25).await.is_err());
-    let f = next(&mut other).await;
-    assert!(matches!(
-        f.frame.payload,
-        Payload::HydrateSnapshot { cols: 90, .. }
-    ));
-    a.pause().await.unwrap();
-    assert!(other.resume().await.unwrap().lease_granted.unwrap());
-    let lease = other.lease().unwrap();
-    assert!(lease.lease_gen > old.lease_gen);
-    assert!(other.input(&old, b"stale").await.is_err());
-    assert!(other.resize_with_lease(&old, 50, 10).await.is_err());
-    assert!(a.input(&old, b"stale").await.is_err());
-    other.resize_with_lease(&lease, 99, 25).await.unwrap();
+    assert!(a.input(&lease, b"bad").await.is_err());
     let mut viewer = attach(&b, false, 44).await;
-    let last = next(&mut viewer).await;
-    assert!(matches!(
-        last.frame.payload,
-        Payload::HydrateSnapshot {
-            cols: 99,
-            rows: 25,
-            ..
-        }
-    ));
-    assert_eq!(last.geometry_rev, f.geometry_rev + 1);
-    drop(other);
-    a.resume().await.unwrap();
-    a.input(&a.lease().unwrap(), b"ok").await.unwrap();
+    assert_eq!(viewer.ack.lease_granted, Some(false));
+    assert_eq!(viewer.ack.lease_gen, None);
+    assert!(viewer.input(&old, b"bad").await.is_err());
+    assert!(viewer.resize_with_lease(&lease, 44, 24).await.is_err());
+    viewer.pause().await.unwrap();
+    assert_eq!(viewer.resume().await.unwrap().lease_granted, Some(false));
+
+    // Subscribe and an automatic viewport echo leave both grid and revision intact.
+    let rev = first.geometry_rev;
+    assert_grid(next(&mut other).await, 90, 24, rev);
+    other.resize_with_lease(&lease, 60, 24).await.unwrap();
+    assert_grid(snapshot(&b).await, 90, 24, rev);
+    // A genuine drag transfers ownership. The former owner's echo cannot undo it.
+    other.resize_with_lease(&lease, 99, 25).await.unwrap();
+    assert_grid(next(&mut a).await, 99, 25, rev + 1);
+    a.resize_with_lease(&old, 90, 24).await.unwrap();
+    assert_grid(snapshot(&b).await, 99, 25, rev + 1);
+
+    assert_eq!(other.pause().await.unwrap().lease_gen, None);
+    assert!(other.input(&lease, b"stale").await.is_err());
+    assert!(other.resize_with_lease(&lease, 50, 10).await.is_err());
+    // Handoff itself does not resize. A repeated request by the new owner now applies.
+    assert_grid(snapshot(&b).await, 99, 25, rev + 1);
+    a.resize_with_lease(&old, 90, 24).await.unwrap();
+    assert_grid(next(&mut a).await, 90, 24, rev + 2);
+    other.resume().await.unwrap();
+    let fresh = other.lease().unwrap();
+    assert!(fresh.lease_gen > lease.lease_gen);
+    assert!(other.input(&lease, b"stale").await.is_err());
+    assert!(other.resize_with_lease(&lease, 50, 10).await.is_err());
+    assert_grid(next(&mut other).await, 90, 24, rev + 2);
+    other.resize_with_lease(&fresh, 99, 25).await.unwrap();
+    assert_grid(snapshot(&b).await, 90, 24, rev + 2);
+    drop(a);
+    other.resize_with_lease(&fresh, 99, 25).await.unwrap();
+    assert_grid(next(&mut other).await, 99, 25, rev + 3);
+    other.input(&fresh, b"ok").await.unwrap();
     t.input(b"ok").await;
+}
+
+async fn snapshot(b: &NativePtyBackend) -> StreamFrame {
+    let mut viewer = attach(b, false, 44).await;
+    next(&mut viewer).await
+}
+
+fn assert_grid(frame: StreamFrame, cols: u16, rows: u16, rev: u64) {
+    let Payload::HydrateSnapshot {
+        cols: w, rows: h, ..
+    } = frame.frame.payload
+    else {
+        panic!("expected snapshot");
+    };
+    assert_eq!((w, h, frame.geometry_rev), (cols, rows, rev));
+}
+
+#[tokio::test]
+async fn concurrent_interactive_writes_keep_whole_frames() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    t.start(&b, "stty raw -echo; printf READY; exec cat >input")
+        .await;
+    let a = attach(&b, true, 110).await;
+    let other = attach(&b, true, 60).await;
+    let (one, two) = (a.lease().unwrap(), other.lease().unwrap());
+    // Both frames exceed the PTY queue, forcing partial writes.
+    let x = vec![b'x'; 64 * 1024];
+    let y = vec![b'y'; 64 * 1024];
+    let (left, right) = tokio::join!(a.input(&one, &x), other.input(&two, &y));
+    left.unwrap();
+    right.unwrap();
+    let path = t.path().join("input");
+    timeout(WAIT, async {
+        while fs::metadata(&path).map_or(0, |m| m.len()) < (x.len() + y.len()) as u64 {
+            sleep(SHORT).await;
+        }
+    })
+    .await
+    .unwrap();
+    let actual = fs::read(path).unwrap();
+    assert!(actual == [&x[..], &y[..]].concat() || actual == [y, x].concat());
+}
+
+#[tokio::test]
+async fn only_duplicate_terminal_answers_are_suppressed() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    t.start(&b, TEE).await;
+    let mut a = attach(&b, true, 90).await;
+    let other = attach(&b, true, 60).await;
+    let (one, two) = (a.lease().unwrap(), other.lease().unwrap());
+    let offset = next(&mut a).await.end_offset;
+    let queries = b"\x1b[6n\x1b[?6n\x1b[c\x1b[5n\x1b[?u\x1b]11;?\x1b\\";
+    let answers = b"\x1b[7;2R\x1b[?7;2R\x1b[?1;2c\x1b[0n\x1b[?3u\x1b]11;rgb:aa/bb/cc\x07";
+    a.input(&one, queries).await.unwrap();
+    output(&mut a, queries, offset).await;
+    a.input(&one, answers).await.unwrap();
+    other.input(&two, answers).await.unwrap();
+    other.input(&two, b"\x1b[?1;2c").await.unwrap();
+    other.input(&two, b"\x1b[1;2R").await.unwrap();
+    let keys = "\x1b[A\x03\x1b[200~中文\x1b[201~".as_bytes();
+    other.input(&two, keys).await.unwrap();
+    let mixed = b"\x1b[7;2Rx";
+    other.input(&two, mixed).await.unwrap();
+    sleep(Duration::from_millis(550)).await;
+    let shift_f3 = b"\x1b[1;2R";
+    other.input(&two, shift_f3).await.unwrap();
+    t.input(&[&queries[..], answers, keys, mixed, shift_f3].concat())
+        .await;
 }
 
 #[tokio::test]
@@ -289,7 +373,7 @@ async fn control_input_keeps_the_interactive_lease_and_pty_size() {
     );
 
     let mut other = attach(&b, true, 51).await;
-    assert!(other.lease().is_none());
+    assert!(other.lease().unwrap().lease_gen > lease.lease_gen);
     let after = next(&mut other).await;
     assert_eq!(after.geometry_rev, before.geometry_rev);
     assert!(matches!(

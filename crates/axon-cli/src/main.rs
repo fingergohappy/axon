@@ -5,6 +5,7 @@ mod hook;
 mod service;
 mod setup;
 mod target;
+mod wrap;
 
 use anyhow::{Context, Result, ensure};
 use axon_proto::{
@@ -52,6 +53,9 @@ pub(crate) struct Create {
     pub(crate) window: Option<String>,
     #[arg(long)]
     pub(crate) cwd: Option<String>,
+    /// Pane display name.
+    #[arg(long)]
+    pub(crate) name: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -112,6 +116,8 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+    /// Create and attach to a pane, inferring names from tmux or the working directory.
+    Wrap(wrap::Wrap),
     /// Split an existing pane horizontally or vertically.
     Split {
         /// Target pane (exact key, unique prefix, or [host:]session/window).
@@ -127,6 +133,9 @@ enum Command {
     Attach {
         /// Target pane (exact key, unique prefix, or [host:]session/window).
         target: String,
+        /// Observe output without sending input or resizing the pane.
+        #[arg(long)]
+        read_only: bool,
         /// Detach key sequence (e.g. ctrl-], ctrl-\, ctrl-q, none). Default: Ctrl+].
         #[arg(long, default_value = "ctrl-]")]
         detach_key: String,
@@ -322,6 +331,9 @@ async fn run(cli: Cli) -> Result<()> {
         .await;
     }
 
+    if let Wrap(options) = &cli.command {
+        options.check_nested(env::var_os("AXON_PANE_ID").as_deref())?;
+    }
     let endpoint = resolve_endpoint(
         cli.url.as_deref(),
         cli.token.as_deref(),
@@ -401,8 +413,9 @@ async fn run(cli: Cli) -> Result<()> {
             let detach = attach::parse_detach_key(&detach_key)?;
             let key = api.create(&node, create, None, Some(cmd)).await?;
             eprintln!("{key}");
-            attach::attach(&api.attach_endpoint(), key, detach).await?;
+            attach::attach(&api.attach_endpoint(), key, detach, false).await?;
         }
+        Wrap(options) => options.run(&api, &node).await?,
         Split {
             pane,
             axis,
@@ -421,10 +434,14 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?;
             println!("{}", field(&data, "paneKey"));
         }
-        Attach { target, detach_key } => {
+        Attach {
+            target,
+            detach_key,
+            read_only,
+        } => {
             let detach = attach::parse_detach_key(&detach_key)?;
             let key = resolve_target(&api, &node, &target).await?;
-            attach::attach(&api.attach_endpoint(), key, detach).await?;
+            attach::attach(&api.attach_endpoint(), key, detach, read_only).await?;
         }
         Kill { target } => {
             let key = resolve_target(&api, &node, &target).await?;

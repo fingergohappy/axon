@@ -75,68 +75,109 @@ struct Client {
     peer: super::Peer,
     stream: u32,
     wants_lease: bool,
+    lease_gen: Option<u64>,
+    last_size: (u16, u16),
     paused: watch::Sender<(bool, u64)>,
 }
 #[derive(Default)]
 pub(super) struct Clients {
     clients: HashMap<Uuid, Client>,
-    owner: Option<Uuid>,
+    resize_owner: Option<Uuid>,
     generation: u64,
 }
 impl Clients {
     pub fn reset(&mut self) {
         self.clients.clear();
-        self.owner = None;
+        self.resize_owner = None;
     }
     pub fn unattended(&self) -> bool {
-        self.owner.is_none()
+        !self
+            .clients
+            .values()
+            .any(|c| c.lease_gen.is_some() && c.peer.connected())
     }
     pub fn valid(&self, id: Uuid, lease: &Lease) -> bool {
-        self.owner == Some(id)
-            && self.generation == lease.lease_gen
-            && self
+        self.clients.get(&id).is_some_and(|c| {
+            c.lease_gen == Some(lease.lease_gen)
+                && c.stream == lease.stream_id
+                && c.peer.connected()
+        })
+    }
+    // EOF can precede Membership::drop. Hand off to the oldest live writer
+    // without changing the PTY until an explicit resize arrives.
+    fn prune_dead(&mut self) {
+        self.clients.retain(|_, c| c.peer.connected());
+        if self
+            .resize_owner
+            .and_then(|id| self.clients.get(&id)?.lease_gen)
+            .is_none()
+        {
+            self.resize_owner = self
                 .clients
-                .get(&id)
-                .is_some_and(|c| c.stream == lease.stream_id && c.peer.connected())
+                .iter()
+                .filter_map(|(&id, c)| Some((c.lease_gen?, id)))
+                .min()
+                .map(|(_, id)| id);
+        }
     }
     fn remove(&mut self, id: Uuid) {
         self.clients.remove(&id);
-        if self.owner == Some(id) {
-            self.owner = None;
+        if self.resize_owner == Some(id) {
+            self.prune_dead();
         }
+    }
+
+    fn set_paused(&mut self, id: Uuid, paused: bool) -> Result<(Option<u64>, u64)> {
+        self.prune_dead();
+        let Some(client) = self.clients.get_mut(&id) else {
+            return reject("unknown subscription");
+        };
+        let revision = client.paused.borrow().1 + 1;
+        client.paused.send_replace((paused, revision));
+        let lease_gen = (!paused && client.wants_lease).then(|| {
+            self.generation += 1;
+            self.generation
+        });
+        client.lease_gen = lease_gen;
+        if lease_gen.is_some() {
+            self.resize_owner.get_or_insert(id);
+        } else if self.resize_owner == Some(id) {
+            self.prune_dead();
+        }
+        Ok((lease_gen, revision))
+    }
+
+    pub fn should_apply_resize(&mut self, id: Uuid, cols: u16, rows: u16) -> bool {
+        self.prune_dead();
+        let Some(client) = self.clients.get_mut(&id) else {
+            return false;
+        };
+        // Nekox echoes its own unchanged viewport after every snapshot.
+        if self.resize_owner.is_some_and(|owner| owner != id) && client.last_size == (cols, rows) {
+            return false;
+        }
+        self.resize_owner = Some(id);
+        client.last_size = (cols, rows);
+        true
+    }
+
+    pub fn secondary_writer(&mut self, id: Uuid) -> bool {
+        self.prune_dead();
+        self.resize_owner.is_some_and(|owner| owner != id)
+            && self.clients.get(&id).is_some_and(|c| c.lease_gen.is_some())
     }
 }
 
 impl Pane {
     pub(super) fn pause(&self, id: Uuid, paused: bool) -> Result<(StreamState, u64)> {
-        let mut book = self.clients.borrow_mut();
-        // EOF may be visible before the previous Membership is dropped.
-        if let Some(owner) = book.owner
-            && !book.clients.get(&owner).is_some_and(|c| c.peer.connected())
-        {
-            book.remove(owner);
-        }
-        let Some(client) = book.clients.get(&id) else {
-            return reject("unknown subscription");
-        };
-        let revision = client.paused.borrow().1 + 1;
-        client.paused.send_replace((paused, revision));
-        let wants = client.wants_lease;
-        if paused && book.owner == Some(id) {
-            book.owner = None;
-        }
-        if !paused && wants && book.owner.is_none() {
-            book.owner = Some(id);
-            book.generation += 1;
-        }
-        let granted = book.owner == Some(id);
+        let (lease_gen, revision) = self.clients.borrow_mut().set_paused(id, paused)?;
         Ok((
             StreamState {
                 state: StreamStatus::Connected,
                 pane_key: Some(self.key.clone()),
                 instance_id: Some(self.hello.instance_id.clone()),
-                lease_granted: Some(granted),
-                lease_gen: granted.then_some(book.generation),
+                lease_granted: Some(lease_gen.is_some()),
+                lease_gen,
                 reason: None,
             },
             revision,
@@ -166,6 +207,8 @@ impl Pane {
                 peer: super::Peer::watch(&s)?,
                 stream,
                 wants_lease: is_owner,
+                lease_gen: None,
+                last_size: (cols, rows),
                 paused,
             },
         );
@@ -178,6 +221,9 @@ impl Pane {
         let _membership = Membership(self, id);
         let exit = self.exit.subscribe();
         let (ack, _) = self.pause(id, false)?;
+        let initial_resize = ack
+            .lease_gen
+            .filter(|_| self.clients.borrow().resize_owner == Some(id));
         send(&mut s, &id).await?;
         let (mut reader, mut out) = s.into_split();
         let mut byte = [0];
@@ -185,7 +231,7 @@ impl Pane {
             biased;
             _=tokio::io::AsyncReadExt::read(&mut reader,&mut byte)=>Ok(()),
             r=async {
-                if let Some(lease_gen)=ack.lease_gen {
+                if let Some(lease_gen)=initial_resize {
                     let lease=Lease{stream_id:stream,instance_id:self.hello.instance_id.clone(),lease_gen};
                     self.interactive(token,id,&lease,Payload::Resize{cols,rows}).await?;
                 }
@@ -354,6 +400,49 @@ async fn write_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pause_and_eof_hand_off_only_to_live_writers() {
+        let mut clients = Clients::default();
+        let mut add = |wants_lease| {
+            let (stream, remote) = UnixStream::pair().unwrap();
+            let id = Uuid::new_v4();
+            clients.clients.insert(
+                id,
+                Client {
+                    peer: super::super::Peer::watch(&stream).unwrap(),
+                    stream: 1,
+                    wants_lease,
+                    lease_gen: None,
+                    last_size: (80, 24),
+                    paused: watch::channel((false, 0)).0,
+                },
+            );
+            let (lease, _) = clients.set_paused(id, false).unwrap();
+            assert_eq!(lease.is_some(), wants_lease);
+            (id, remote)
+        };
+        let (observer, _watching) = add(false);
+        let (a, first) = add(true);
+        let (b, second) = add(true);
+        assert_eq!(clients.resize_owner, Some(a));
+        assert!(!clients.should_apply_resize(b, 80, 24));
+        assert!(clients.should_apply_resize(b, 90, 24));
+        assert!(clients.secondary_writer(a));
+        clients.set_paused(b, true).unwrap();
+        assert_eq!(clients.resize_owner, Some(a));
+        clients.set_paused(b, false).unwrap();
+        assert!(!clients.should_apply_resize(b, 90, 24));
+        drop(first);
+        assert!(!clients.secondary_writer(b));
+        assert_eq!(clients.resize_owner, Some(b));
+        assert!(!clients.clients.contains_key(&a));
+        drop(second);
+        assert!(clients.unattended());
+        assert_eq!(clients.set_paused(observer, false).unwrap().0, None);
+        assert_eq!(clients.resize_owner, None);
+    }
+
     #[test]
     fn ring_wrap_and_release() {
         let mut ring = Ring::new(5);

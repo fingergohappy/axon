@@ -22,6 +22,58 @@ fn sanitize(pointer: &str) -> String {
         .collect()
 }
 
+// Match complete reply frames only. A partial sequence or any accompanying
+// keystroke makes the entire input opaque and it must pass through unchanged.
+fn only_query_replies(mut bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    while !bytes.is_empty() {
+        let rest = match bytes {
+            [0x1b, b'[', csi @ ..] => strip_csi_reply(csi),
+            [0x1b, b']', b'1', b'0'..=b'2', b';', osc @ ..] => strip_color_reply(osc),
+            _ => None,
+        };
+        let Some(rest) = rest else { return false };
+        bytes = rest;
+    }
+    true
+}
+
+fn strip_csi_reply(csi: &[u8]) -> Option<&[u8]> {
+    let private = csi.starts_with(b"?");
+    let body = csi.strip_prefix(b"?").unwrap_or(csi);
+    let end = body
+        .iter()
+        .position(|b| !b.is_ascii_digit() && *b != b';')?;
+    let (params, tail) = body.split_at(end);
+    let (&command, rest) = tail.split_first()?;
+    let mut count = 0;
+    for param in params.split(|b| *b == b';') {
+        if param.is_empty() {
+            return None;
+        }
+        count += 1;
+    }
+    match command {
+        b'R' if count == 2 || (private && count == 3) => Some(rest),
+        b'c' if private => Some(rest),
+        b'n' if !private && params == b"0" => Some(rest),
+        b'u' if private && count == 1 => Some(rest),
+        _ => None,
+    }
+}
+
+fn strip_color_reply(osc: &[u8]) -> Option<&[u8]> {
+    let end = osc.iter().position(|b| !b.is_ascii_graphic())?;
+    if end == 0 || &osc[..end] == b"?" {
+        return None;
+    }
+    let tail = &osc[end..];
+    tail.strip_prefix(b"\x07")
+        .or_else(|| tail.strip_prefix(b"\x1b\\"))
+}
+
 impl Pane {
     /// The predicate is checked again after *every* suspension, including
     /// partial writes. A takeover cannot interleave with the syscall.
@@ -59,6 +111,18 @@ impl Pane {
         if !valid() {
             return reject("invalid lease");
         }
+        // Test at arrival, before a queued write can move the query window.
+        // Outside it, CSI 1;2R can be an ordinary Shift+F3 keystroke.
+        if let Payload::Input(bytes) = &payload
+            && self
+                .last_query_at
+                .get()
+                .is_some_and(|at| at.elapsed() <= Duration::from_millis(500))
+            && only_query_replies(bytes)
+            && self.clients.borrow_mut().secondary_writer(id)
+        {
+            return Ok(());
+        }
         let _guard = self.writer.lock().await;
         if !valid() {
             return reject("expired lease");
@@ -67,6 +131,13 @@ impl Pane {
             Payload::Input(bytes) => self.write(&bytes, valid).await,
             Payload::Resize { cols, rows } => {
                 let size = crate::layout::size(cols, rows)?;
+                if !self
+                    .clients
+                    .borrow_mut()
+                    .should_apply_resize(id, cols, rows)
+                {
+                    return Ok(());
+                }
                 let old = self.master.get_size()?;
                 if (old.cols, old.rows) != (cols, rows) {
                     self.master.resize(size)?;
@@ -173,6 +244,45 @@ async fn observe(s: &mut UnixStream, stage: Barrier) -> Result<GateObservation> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_complete_unmixed_terminal_replies_are_filtered() {
+        for reply in [
+            "\x1b[1;2R",
+            "\x1b[?12;34R",
+            "\x1b[?12;34;1R",
+            "\x1b[?1;2c",
+            "\x1b[0n",
+            "\x1b[?31u",
+            "\x1b]10;rgb:aaaa/bbbb/cccc\x07",
+            "\x1b]11;rgb:00/00/00\x1b\\",
+            "\x1b]12;#eeeeee\x07",
+            "\x1b[?62;22c\x1b]10;rgb:aa/bb/cc\x1b\\\x1b[1;3R\x1b[?1u",
+        ] {
+            assert!(super::only_query_replies(reply.as_bytes()), "{reply:?}");
+        }
+        for input in [
+            "",
+            "\x1b[A",
+            "\x1b[1;2D",
+            "\x1b[97;5u",
+            "\x03",
+            "中文",
+            "\x1b[200~\x1b[1;2R\x1b[201~",
+            "\x1b[1;2R\x03",
+            "a\x1b[0n",
+            "\x1b[?1;2c中文",
+            "\x1b[6n",
+            "\x1b[?u",
+            "\x1b[1;R",
+            "\x1b[1;2",
+            "\x1b]10;?\x07",
+            "\x1b]12;rgb:aa/bb/cc\x1b",
+            "\x1b]11;rgb:aa/bb/cc\x1b[A\x07",
+        ] {
+            assert!(!super::only_query_replies(input.as_bytes()), "{input:?}");
+        }
+    }
+
     #[test]
     fn pointer_never_breaks_out_of_paste() {
         assert_eq!(super::sanitize("a\n\r\x1b[201~\x03b\u{9b}\u{2028}"), "ab");

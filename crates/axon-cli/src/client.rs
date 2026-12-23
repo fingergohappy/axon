@@ -148,6 +148,16 @@ pub(crate) fn resolve_endpoint(
     )
 }
 
+/// The creation succeeded, so the caller can still identify the pane.
+#[derive(Debug)]
+pub(crate) struct NamePatchFailed(pub PaneKey);
+
+impl fmt::Display for NamePatchFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "created {} but could not set its display name", self.0)
+    }
+}
+
 pub(crate) struct ApiClient {
     http: Client,
     endpoint: Endpoint,
@@ -360,12 +370,25 @@ impl ApiClient {
             } else {
                 Some(local_cwd(c.cwd)?)
             };
-            let request = json!({
+            let mut request = json!({
                 "session": c.session, "window": c.window, "cwd": dir,
                 "command": cmd, "argv": argv
             });
+            if let Some(name) = c.name {
+                request["name"] = json!(name);
+            }
             let pane = self.post("/v1/panes", request).await?;
             return Ok(serde_json::from_value(pane["paneKey"].clone())?);
+        }
+        // A remote name is patched separately. Reject invalid input before
+        // starting a process that the caller would then have to clean up.
+        let name = c
+            .name
+            .as_deref()
+            .map(|raw| trimmed_remote_name(raw, "--name"))
+            .transpose()?;
+        if let Some(name) = name {
+            ensure!(name.chars().count() <= 128, "invalid --name");
         }
         let command = match (cmd, argv) {
             (Some(c), None) => Some(c),
@@ -385,7 +408,17 @@ impl ApiClient {
         let pane = self
             .control_request(Method::POST, &plan.sub_path, plan.body)
             .await?;
-        Ok(serde_json::from_value(pane["paneKey"].clone())?)
+        let key: PaneKey = serde_json::from_value(pane["paneKey"].clone())?;
+        if let Some(name) = name {
+            self.control_request(
+                Method::PATCH,
+                &format!("/panes/{key}"),
+                json!({"displayName": name}),
+            )
+            .await
+            .with_context(|| NamePatchFailed(key.clone()))?;
+        }
+        Ok(key)
     }
 }
 
@@ -456,6 +489,15 @@ pub(crate) struct RemoteCreatePlan {
     pub(crate) body: Value,
 }
 
+fn trimmed_remote_name<'a>(raw: &'a str, flag: &str) -> Result<&'a str> {
+    let name = raw.trim();
+    ensure!(
+        !name.is_empty() && !raw.chars().any(char::is_control),
+        "invalid {flag}"
+    );
+    Ok(name)
+}
+
 pub(crate) fn plan_remote_create(
     topo: &TopologyResponse,
     target_host: &str,
@@ -464,7 +506,11 @@ pub(crate) fn plan_remote_create(
     command: Option<String>,
     cwd: Option<String>,
 ) -> Result<RemoteCreatePlan> {
-    let desired = session.unwrap_or("default");
+    let desired = trimmed_remote_name(session.unwrap_or("default"), "--session")?;
+    let window = window
+        .as_deref()
+        .map(|raw| trimmed_remote_name(raw, "--window"))
+        .transpose()?;
     let host_sessions: Vec<_> = topo
         .sessions
         .iter()
@@ -473,11 +519,14 @@ pub(crate) fn plan_remote_create(
     let existing = if let Some(exact) = host_sessions.iter().find(|s| s.session_id == desired) {
         Some(*exact)
     } else {
-        let by_name: Vec<_> = host_sessions
+        let mut by_name: Vec<_> = host_sessions
             .iter()
             .copied()
             .filter(|s| s.name == desired)
             .collect();
+        if by_name.iter().any(|s| s.window_count > 0) {
+            by_name.retain(|s| s.window_count > 0);
+        }
         match by_name.len() {
             0 => None,
             1 => Some(by_name[0]),
@@ -639,8 +688,8 @@ mod tests {
         let reuse = plan_remote_create(
             &topo,
             "ffl",
-            Some("demo"),
-            Some("hi".into()),
+            Some(" demo "),
+            Some(" hi ".into()),
             Some("exec 'agy'".into()),
             Some("~/proj".into()),
         )
@@ -651,11 +700,17 @@ mod tests {
             json!({"name":"hi","command":"exec 'agy'","cwd":"~/proj"})
         );
 
-        let fresh =
-            plan_remote_create(&topo, "ffl", Some("other"), Some("main".into()), None, None)
-                .unwrap();
+        let fresh = plan_remote_create(
+            &topo,
+            "ffl",
+            Some(" 新 项目 "),
+            Some("　前端.v2　".into()),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(fresh.sub_path, "/machines/ffl/sessions");
-        assert_eq!(fresh.body, json!({"name":"other","windowName":"main"}));
+        assert_eq!(fresh.body, json!({"name":"新 项目","windowName":"前端.v2"}));
 
         topo.sessions.push(SessionSummary {
             host_id: "ffl".into(),
@@ -667,6 +722,55 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("s-1") && err.contains("s-2"), "{err}");
+    }
+
+    #[test]
+    fn remote_create_prefers_exact_id_then_active_then_empty_session() {
+        let mut topo = TopologyResponse::default();
+        let session = |id: &str, name: &str, window_count| SessionSummary {
+            host_id: "ffl".into(),
+            session_id: id.into(),
+            name: name.into(),
+            window_count,
+        };
+        let plan = |topo: &TopologyResponse, name| {
+            plan_remote_create(topo, "ffl", Some(name), None, None, None)
+        };
+        topo.sessions.push(session("old", "demo", 0));
+        assert_eq!(
+            plan(&topo, "demo").unwrap().sub_path,
+            "/machines/ffl/sessions/old/windows"
+        );
+        topo.sessions.push(session("other", "demo", 0));
+        assert!(
+            plan(&topo, "demo")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous session")
+        );
+
+        topo.sessions.push(session("active", "demo", 1));
+        assert_eq!(
+            plan(&topo, " demo ").unwrap().sub_path,
+            "/machines/ffl/sessions/active/windows"
+        );
+        topo.sessions.push(session("demo", "renamed", 0));
+        assert_eq!(
+            plan(&topo, " demo ").unwrap().sub_path,
+            "/machines/ffl/sessions/demo/windows"
+        );
+    }
+
+    #[test]
+    fn remote_create_rejects_blank_and_control_characters_before_trimming() {
+        let topo = TopologyResponse::default();
+        for raw in ["", " 　", "\tdev", "dev\n", "de\0v"] {
+            let err = plan_remote_create(&topo, "ffl", Some(raw), None, None, None).unwrap_err();
+            assert_eq!(err.to_string(), "invalid --session", "{raw:?}");
+            let err =
+                plan_remote_create(&topo, "ffl", None, Some(raw.into()), None, None).unwrap_err();
+            assert_eq!(err.to_string(), "invalid --window", "{raw:?}");
+        }
     }
 
     #[test]

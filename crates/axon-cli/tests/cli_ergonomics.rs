@@ -1,6 +1,6 @@
 //! End-to-end tests for the 6 axon CLI ergonomics & remote-creation improvements.
 //! Runs on isolated temp directories, ephemeral loopback ports, and self-signed TLS.
-use axon_proto::address::PaneKey;
+use axon_proto::{address::PaneKey, topology::TopologyResponse};
 use rcgen::generate_simple_self_signed;
 use serde_json::Value;
 use std::{
@@ -9,7 +9,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::DirBuilderExt,
+        unix::fs::{DirBuilderExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -195,6 +195,221 @@ fn expect_pty(master: &mut fs::File, needle: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
+struct Attached {
+    child: Child,
+    master: fs::File,
+    err: fs::File,
+}
+
+impl Attached {
+    fn start(cmd: &mut Command) -> Self {
+        let (master, slave) = open_pty();
+        let (err, err_slave) = open_pty();
+        let child = cmd
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave)
+            .stderr(err_slave)
+            .spawn()
+            .unwrap();
+        Self { child, master, err }
+    }
+    fn remaining_stderr(&mut self) -> String {
+        let mut tail = Vec::new();
+        // The PTY master returns EIO after its slave closes on Linux.
+        let _ = self.err.read_to_end(&mut tail);
+        String::from_utf8_lossy(&tail).into_owned()
+    }
+
+    fn wait(&mut self) {
+        eventually("CLI clean exit", || {
+            self.child.try_wait().unwrap().is_some()
+        });
+        assert!(
+            self.child.wait().unwrap().success(),
+            "{}",
+            self.remaining_stderr()
+        );
+    }
+    fn detach(&mut self) {
+        self.master.write_all(b"\x1d").unwrap();
+        self.wait();
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn wrap_and_shared_attach() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cert = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert_path = root.join("cert.pem");
+    let key_path = root.join("key.pem");
+    fs::write(&cert_path, cert.cert.pem()).unwrap();
+    fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+    let a = Daemon::start_node(root, "a", free_tcp(), None, "", (&cert_path, &key_path));
+    let nested = a
+        .cmd()
+        .env("AXON_PANE_ID", "a:p-123")
+        .arg("wrap")
+        .output()
+        .unwrap();
+    assert!(!nested.status.success());
+    assert!(
+        String::from_utf8_lossy(&nested.stderr).contains("--force"),
+        "{nested:?}"
+    );
+
+    for (flag, value) in [
+        ("--window", "  "),
+        ("--session", "bad\nname"),
+        ("--name", &"中".repeat(129)),
+    ] {
+        let invalid = a
+            .cmd()
+            .args(["new", flag, value, "--cmd", "exit"])
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success());
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains("400"),
+            "{invalid:?}"
+        );
+    }
+
+    let first = a.cli(&[
+        "new",
+        "--session",
+        "产品 dev.v2",
+        "--window",
+        "前端.1",
+        "--name",
+        "  接口 预览  ",
+        "--cmd",
+        "exec cat",
+    ]);
+    let first: PaneKey = first.trim().parse().unwrap();
+    // Stand-in is the only executable on the probe PATH. Never query a real tmux server.
+    let probe = root.join("tmux");
+    fs::write(
+        &probe,
+        r#"#!/bin/sh
+[ "$1 $2 $3 $4" = "display-message -p -t %12" ] || exit 1
+printf '产品 dev.v2\t后端 api\t5\t2\t3\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+    let record = r#"stty raw -echo
+printf WRAP_READY
+while IFS= read -r line; do
+    echo "$line" >> keys
+    echo "seen-$line"
+    stty size
+done"#;
+    let mut wrapped = Attached::start(
+        a.cmd()
+            .env("TMUX", "isolated")
+            .env("TMUX_PANE", "%12")
+            .env("PATH", root)
+            .current_dir(&a.dir)
+            .args(["wrap", "/bin/sh", "-c", record]),
+    );
+    expect_pty(&mut wrapped.master, "WRAP_READY");
+    let topo: TopologyResponse = serde_json::from_str(&a.cli(&["tree", "--json"])).unwrap();
+    assert_eq!(topo.sessions.len(), 1, "{topo:?}");
+    let session = &topo.sessions[0];
+    assert_eq!(session.name, "产品 dev.v2");
+    assert!(session.session_id.is_ascii());
+    assert_eq!(session.window_count, 2);
+    assert!(
+        topo.windows
+            .iter()
+            .all(|w| w.session_id == session.session_id)
+    );
+    let p = topo.panes.iter().find(|p| p.key == first).unwrap();
+    assert_eq!(p.window_name, "前端.1");
+    assert_eq!(p.display_name, "接口 预览");
+    let pane = topo.panes.iter().find(|p| p.key != first).unwrap();
+    assert_eq!(pane.window_name, "后端 api.2");
+    assert_eq!(pane.display_name, pane.window_name);
+    let key = pane.key.to_string();
+    let tree = a.cli(&["tree"]);
+    assert!(
+        tree.contains(&format!("{} (接口 预览)", first.pane_id())),
+        "{tree}"
+    );
+    assert!(!tree.contains("(后端 api.2)"), "{tree}");
+
+    let mut second = Attached::start(a.cmd().args(["attach", &key]));
+    expect_pty(&mut second.master, "WRAP_READY");
+    let mut viewer = Attached::start(a.cmd().args(["attach", "--read-only", &key]));
+    expect_pty(&mut viewer.err, "(read-only, detach: Ctrl+])");
+    expect_pty(&mut viewer.master, "WRAP_READY");
+    let size = libc::winsize {
+        ws_col: 109,
+        ws_row: 35,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: only this test's PTY and child are targeted.
+    unsafe {
+        assert_eq!(
+            libc::ioctl(viewer.master.as_raw_fd(), libc::TIOCSWINSZ, &size),
+            0
+        );
+        assert_eq!(libc::kill(viewer.child.id() as i32, libc::SIGWINCH), 0);
+    }
+    viewer.master.write_all(b"forbidden\n").unwrap();
+    wrapped.master.write_all(b"first\n").unwrap();
+    expect_pty(&mut second.master, "seen-first");
+    second.master.write_all(b"second\n").unwrap();
+    expect_pty(&mut wrapped.master, "seen-second");
+    let seen = expect_pty(&mut viewer.master, "seen-second");
+    assert!(
+        seen.contains("24 80") && !seen.contains("forbidden"),
+        "{seen}"
+    );
+    viewer.detach();
+    wrapped.detach();
+    let hint = expect_pty(&mut wrapped.err, "Detached from");
+    assert!(
+        hint.contains(&format!("Detached from {key} (reattach: axon attach ")),
+        "{hint}"
+    );
+    second.master.write_all(b"after\n").unwrap();
+    expect_pty(&mut second.master, "seen-after");
+    second.detach();
+    assert_eq!(
+        fs::read_to_string(a.dir.join("keys")).unwrap(),
+        "first\nsecond\nafter\n"
+    );
+    a.cli(&["kill", &first.to_string()]);
+    a.cli(&["kill", &key]);
+
+    // No trailing command uses the caller's shell. Natural exit must not print a reattach hint.
+    let shell_path = root.join("my-shell");
+    fs::write(&shell_path, "#!/bin/sh\necho SHELL_READY\nexec /bin/sh\n").unwrap();
+    fs::set_permissions(&shell_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut shell = Attached::start(a.cmd().env("SHELL", shell_path).args(["wrap", "--no-name"]));
+    expect_pty(&mut shell.master, "SHELL_READY");
+    let topo: TopologyResponse = serde_json::from_str(&a.cli(&["tree", "--json"])).unwrap();
+    assert_eq!(topo.panes.len(), 1);
+    assert!(topo.panes[0].display_name.is_empty());
+    shell.master.write_all(b"exit\n").unwrap();
+    shell.wait();
+    assert!(!shell.remaining_stderr().contains("Detached from"));
+
+    let mut short = Attached::start(a.cmd().args(["wrap", "/bin/true"]));
+    short.wait();
+    assert!(!short.remaining_stderr().contains("Detached from"));
+}
+
 #[test]
 fn cli_six_ergonomics_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
@@ -266,6 +481,8 @@ fn cli_six_ergonomics_end_to_end() {
             "demo",
             "--window",
             "two",
+            "--name",
+            "远程窗口",
             "--cmd",
             "printf 'WINDOW_TWO_READY\\n'; exec /bin/cat",
         ])
@@ -273,6 +490,12 @@ fn cli_six_ergonomics_end_to_end() {
         .to_owned();
     let key2: PaneKey = key2_str.parse().unwrap();
     assert_eq!(key2.node_id(), "b");
+    let topo: TopologyResponse = serde_json::from_str(&b.cli(&["tree", "--json"])).unwrap();
+    assert!(
+        topo.panes
+            .iter()
+            .any(|p| p.key == key2 && p.display_name == "远程窗口")
+    );
 
     // 2. `axon panes` human-readable table + `--json` backward compatibility.
     let table = a.cli(&["panes"]);
@@ -509,6 +732,10 @@ fn cli_six_ergonomics_end_to_end() {
         !rej_err.contains(bad_tok),
         "token leaked in stderr: {rej_err}"
     );
+
+    let mut short = Attached::start(a.cmd().args(["wrap", "--host", "b", "/bin/true"]));
+    short.wait();
+    assert!(!short.remaining_stderr().contains("Detached from"));
 
     // Cleanup panes via short target before stopping daemons.
     a.cli(&["kill", "b:demo-v2/renamed-hi"]);

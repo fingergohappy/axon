@@ -108,21 +108,37 @@ pub(crate) fn ws_term_url(base_url: &str) -> Result<String> {
     }
 }
 
+pub(crate) enum AttachEnd {
+    Detached,
+    Closed,
+}
+
+/// A wrapped command may exit before subscription or before Exited arrives.
+#[derive(Debug)]
+pub(crate) struct PaneUnavailable(&'static str);
+
+impl fmt::Display for PaneUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 pub(crate) async fn attach(
     endpoint: &AttachEndpoint,
     key: PaneKey,
     detach_key: Option<DetachKey>,
-) -> Result<()> {
+    read_only: bool,
+) -> Result<AttachEnd> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut quit = signal(SignalKind::quit())?;
     tokio::select! {
-        result = session(endpoint, key, detach_key) => result,
-        _ = interrupt.recv() => Ok(()),
-        _ = terminate.recv() => Ok(()),
-        _ = hangup.recv() => Ok(()),
-        _ = quit.recv() => Ok(()),
+        result = session(endpoint, key, detach_key, read_only) => result,
+        _ = interrupt.recv() => Ok(AttachEnd::Closed),
+        _ = terminate.recv() => Ok(AttachEnd::Closed),
+        _ = hangup.recv() => Ok(AttachEnd::Closed),
+        _ = quit.recv() => Ok(AttachEnd::Closed),
     }
 }
 
@@ -240,7 +256,8 @@ async fn session(
     endpoint: &AttachEndpoint,
     key: PaneKey,
     detach_key: Option<DetachKey>,
-) -> Result<()> {
+    read_only: bool,
+) -> Result<AttachEnd> {
     let mut resize = signal(SignalKind::window_change())?;
     let _raw = RawTerminal::enter().context("attach requires a terminal on stdin")?;
     let fd = io::stdin().as_fd().try_clone_to_owned()?;
@@ -253,13 +270,19 @@ async fn session(
             pane_key: key.clone(),
             cols,
             rows,
-            is_owner: true,
+            is_owner: !read_only,
         },
     )
     .await?;
 
     let ack = timeout(Duration::from_secs(10), transport.recv()).await??;
     match ack {
+        Payload::StreamState(state) if state.state == StreamStatus::Reconnecting => {
+            bail!(PaneUnavailable("terminal connection lost"));
+        }
+        Payload::Error(e) if e.code == "pane_not_found" => {
+            bail!(PaneUnavailable("pane not found"));
+        }
         Payload::StreamState(state) => {
             ensure!(
                 state.state == StreamStatus::Connected,
@@ -270,7 +293,7 @@ async fn session(
                 "unexpected terminal identity"
             );
             ensure!(
-                state.lease_granted == Some(true) && state.lease_gen.is_some(),
+                read_only || (state.lease_granted == Some(true) && state.lease_gen.is_some()),
                 "another client owns the interactive lease"
             );
         }
@@ -278,11 +301,12 @@ async fn session(
         _ => bail!("expected terminal subscription acknowledgement"),
     }
 
-    if io::stderr().is_terminal() {
+    if read_only || io::stderr().is_terminal() {
         let mut err = io::stderr().lock();
+        let mode = if read_only { "read-only, " } else { "" };
         let hint = match &detach_key {
-            Some(dk) => format!("Attached to {key} (detach: {})\r\n", dk.label),
-            None => format!("Attached to {key} (detach key disabled)\r\n"),
+            Some(dk) => format!("Attached to {key} ({mode}detach: {})\r\n", dk.label),
+            None => format!("Attached to {key} ({mode}detach key disabled)\r\n"),
         };
         let _ = err.write_all(hint.as_bytes());
         let _ = err.flush();
@@ -300,16 +324,16 @@ async fn session(
                         out.flush()?;
                     }
                     Payload::StreamState(state) => match state.state {
-                        StreamStatus::Exited => return Ok(()),
-                        StreamStatus::Reconnecting => bail!("terminal connection lost"),
-                        StreamStatus::Connected if state.lease_granted != Some(true) => return Ok(()),
+                        StreamStatus::Exited => return Ok(AttachEnd::Closed),
+                        StreamStatus::Reconnecting => bail!(PaneUnavailable("terminal connection lost")),
+                        StreamStatus::Connected if !read_only && state.lease_granted != Some(true) => return Ok(AttachEnd::Closed),
                         StreamStatus::Connected => {}
                     },
                     Payload::Error(e) => bail!("{}", e.message),
                     _ => bail!("unexpected terminal frame"),
                 }
             }
-            _ = resize.recv() => {
+            _ = resize.recv(), if !read_only => {
                 let (cols, rows) = dimensions()?;
                 transport.send(Payload::Resize {cols, rows}).await?;
             }
@@ -319,7 +343,7 @@ async fn session(
                     Some(b) => bytes.iter().position(|&c| c == b).unwrap_or(bytes.len()),
                     None => bytes.len(),
                 };
-                if end != 0 {
+                if !read_only && end != 0 {
                     transport.send(Payload::Input(bytes[..end].to_vec())).await?;
                 }
                 if bytes.is_empty() || end < bytes.len() {
@@ -342,7 +366,11 @@ async fn session(
                     })
                     .await;
                     let _ = transport.send(Payload::Unsubscribe).await;
-                    return Ok(());
+                    return Ok(if bytes.is_empty() {
+                        AttachEnd::Closed
+                    } else {
+                        AttachEnd::Detached
+                    });
                 }
             }
         }

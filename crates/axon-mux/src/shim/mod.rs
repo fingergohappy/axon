@@ -33,7 +33,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     sync::{Mutex, mpsc, watch},
     task::{LocalSet, spawn_blocking, spawn_local},
-    time::{interval, timeout},
+    time::{Instant, interval, timeout},
 };
 use uuid::Uuid;
 
@@ -61,6 +61,7 @@ struct Pane {
     term: RefCell<Terminal>,
     ring: RefCell<Ring>,
     geometry: Cell<u64>,
+    last_query_at: Cell<Option<Instant>>,
     clients: RefCell<Clients>,
     controller: RefCell<Option<Peer>>,
     control: watch::Sender<Option<Uuid>>,
@@ -169,6 +170,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
         term: RefCell::new(Terminal::new(req.cols, req.rows)),
         ring: RefCell::new(Ring::new(cfg.ring_bytes)),
         geometry: Cell::new(0),
+        last_query_at: Cell::new(None),
         clients: RefCell::default(),
         controller: RefCell::default(),
         control: watch::channel(None).0,
@@ -344,9 +346,12 @@ impl Pane {
     }
 
     fn output(&self, bytes: &[u8]) -> Vec<u8> {
-        let replies = self.term.borrow_mut().process(bytes);
+        let parsed = self.term.borrow_mut().process(bytes);
+        if parsed.queried {
+            self.last_query_at.set(Some(Instant::now()));
+        }
         self.ring.borrow_mut().push(bytes, self.geometry.get());
-        replies
+        parsed.replies
     }
     fn current(&self, token: Uuid) -> bool {
         !self.closing.get()

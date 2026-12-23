@@ -313,10 +313,10 @@ struct Terminal(WebSocket<TcpStream>);
 
 impl Terminal {
     fn open(gateway: &Node, key: &PaneKey) -> (Self, String) {
-        Self::subscribe(gateway, key, true)
+        Self::subscribe(gateway, key, true, 160)
     }
 
-    fn subscribe(gateway: &Node, key: &PaneKey, expect_lease: bool) -> (Self, String) {
+    fn subscribe(gateway: &Node, key: &PaneKey, is_owner: bool, cols: u16) -> (Self, String) {
         let tcp = TcpStream::connect_timeout(&gateway.addr, WAIT).unwrap();
         tcp.set_read_timeout(Some(WAIT)).unwrap();
         tcp.set_write_timeout(Some(WAIT)).unwrap();
@@ -324,20 +324,27 @@ impl Terminal {
         let mut term = Self(client(url.as_str(), tcp).unwrap().0);
         term.send(Payload::Subscribe(Subscribe {
             pane_key: key.clone(),
-            cols: 160,
+            cols,
             rows: 24,
-            is_owner: true,
+            is_owner,
         }));
         let Payload::StreamState(ack) = term.read() else {
             panic!("missing lease ACK")
         };
         assert_eq!(ack.state, StreamStatus::Connected);
         assert_eq!(ack.pane_key.as_ref(), Some(key));
-        assert_eq!(ack.lease_granted, Some(expect_lease));
-        assert_eq!(ack.lease_gen.is_some(), expect_lease);
-        let Payload::HydrateSnapshot { raw_bytes, .. } = term.read() else {
+        assert_eq!(ack.lease_granted, Some(is_owner));
+        assert_eq!(ack.lease_gen.is_some(), is_owner);
+        let Payload::HydrateSnapshot {
+            raw_bytes,
+            cols,
+            rows,
+            ..
+        } = term.read()
+        else {
             panic!("missing hydration")
         };
+        assert_eq!((cols, rows), (160, 24));
         (term, String::from_utf8(raw_bytes).unwrap())
     }
 
@@ -1117,12 +1124,19 @@ fn three_node_mesh() {
     );
     let (mut local, _) = Terminal::open(&a, &sender);
     let (mut remote, _) = Terminal::open(&a, &target);
-    let (mut other, _) = Terminal::subscribe(&a, &target, false);
+    let (mut other, _) = Terminal::subscribe(&a, &target, false, 60);
     other.assert_denied(Payload::Input(b"forbidden-input\r".to_vec()));
     other.assert_denied(Payload::Resize { cols: 60, rows: 10 });
     drop(other);
+    // Same pane via two gateways. The second viewport must not reset the first.
+    let (mut second, _) = Terminal::subscribe(&b, &target, true, 72);
+    second.send(Payload::Resize { cols: 72, rows: 24 });
+    second.send(Payload::Input(b"second-input\r".to_vec()));
+    remote.expect("second-input");
     remote.send(Payload::Input(b"owner-input\r".to_vec()));
     assert!(!remote.expect("owner-input").contains("forbidden-input"));
+    second.expect("owner-input");
+    drop(second);
     b.stop(true);
     remote.reconnecting(&target);
     remote.assert_denied(Payload::Input(b"disconnected-input\r".to_vec()));

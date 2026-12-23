@@ -11,10 +11,16 @@ use vt100::{Parser, Screen};
 const MAX_CONTROL: usize = 512;
 const SCROLLBACK: usize = 128;
 
+#[derive(Default)]
+pub(super) struct Parsed {
+    pub replies: Vec<u8>,
+    pub queried: bool,
+}
+
 pub(super) struct Terminal {
     vt: Parser,
-    // Only incomplete UTF-8, ESC or CSI is buffered. String payloads (notably
-    // OSC 52 and Kitty graphics) never enter the screen parser or its heap.
+    // Buffer incomplete UTF-8, ESC, CSI or a short OSC query prefix. String
+    // payloads never enter the screen parser or its heap.
     pending: Vec<u8>,
     string: Option<u8>,
     alt_saved_cursor: bool,
@@ -41,8 +47,12 @@ impl Terminal {
         self.string = None;
     }
 
-    pub(super) fn process(&mut self, mut bytes: &[u8]) -> Vec<u8> {
-        let mut replies = Vec::new();
+    fn color_query(&self) -> bool {
+        self.string == Some(b']') && matches!(self.pending.as_slice(), b"10;?" | b"11;?" | b"12;?")
+    }
+
+    pub(super) fn process(&mut self, mut bytes: &[u8]) -> Parsed {
+        let mut parsed = Parsed::default();
         while let Some((&byte, rest)) = bytes.split_first() {
             if self.safe() && byte.is_ascii() && byte != 0x1b {
                 let n = rest
@@ -60,15 +70,27 @@ impl Terminal {
                 continue;
             }
             bytes = rest;
+            // ESC can start a new command or finish OSC with ST, even when
+            // the two bytes of ST arrive in different PTY reads.
+            if self.string == Some(b']') && self.pending.last() == Some(&0x1b) {
+                parsed.queried |= byte == b'\\';
+                self.degrade();
+                self.pending.push(0x1b);
+            }
             match byte {
+                0x1b if self.color_query() => self.pending.push(byte),
                 0x1b => {
                     self.degrade();
                     self.pending.push(byte);
                 }
                 0x18 | 0x1a => self.degrade(), // CAN / SUB
-                7 if self.string == Some(b']') => self.degrade(),
+                7 if self.string == Some(b']') => {
+                    parsed.queried |= self.color_query();
+                    self.degrade();
+                }
+                _ if self.string == Some(b']') && self.pending.len() < 5 => self.pending.push(byte),
                 _ if self.string.is_some() => continue,
-                _ if self.pending.first() == Some(&0x1b) => self.escape(byte, &mut replies),
+                _ if self.pending.first() == Some(&0x1b) => self.escape(byte, &mut parsed),
                 _ => {
                     if !matches!(byte, 0x80..=0xbf) {
                         self.pending.clear();
@@ -85,7 +107,8 @@ impl Terminal {
                 }
             }
         }
-        replies
+        parsed.queried |= !parsed.replies.is_empty();
+        parsed
     }
 
     fn character(&mut self, c: char) {
@@ -104,7 +127,7 @@ impl Terminal {
         self.vt.process(c.encode_utf8(&mut [0; 4]).as_bytes());
     }
 
-    fn escape(&mut self, byte: u8, replies: &mut Vec<u8>) {
+    fn escape(&mut self, byte: u8, parsed: &mut Parsed) {
         if byte < 0x20 {
             self.vt.process(&[byte]);
             return;
@@ -144,7 +167,9 @@ impl Terminal {
                     }
                 }
             }
+            let replies = &mut parsed.replies;
             match self.pending.as_slice() {
+                b"\x1b[?u" => parsed.queried = true,
                 b"\x1b[c" | b"\x1b[0c" => replies.extend_from_slice(b"\x1b[?1;2c"),
                 b"\x1b[5n" => replies.extend_from_slice(b"\x1b[0n"),
                 b"\x1b[6n" | b"\x1b[?6n" => {
@@ -492,19 +517,62 @@ mod tests {
     }
 
     #[test]
+    fn query_detection_survives_every_read_boundary() {
+        for query in [
+            "\x1b[6n",
+            "\x1b[?6n",
+            "\x1b[5n",
+            "\x1b[c",
+            "\x1b[0c",
+            "\x1b[?u",
+            "\x1b]10;?\x07",
+            "\x1b]11;?\x1b\\",
+            "\x1b]12;?\x07",
+        ] {
+            for i in 1..query.len() {
+                let mut term = Terminal::new(8, 2);
+                let (head, tail) = query.as_bytes().split_at(i);
+                assert!(!term.process(head).queried);
+                let parsed = term.process(tail);
+                assert!(parsed.queried, "{query:?} at {i}");
+                assert_eq!(
+                    parsed.replies.is_empty(),
+                    query.starts_with("\x1b]") || query.ends_with('u')
+                );
+                assert!(term.safe());
+                assert!(!term.process(b"ok").queried);
+            }
+        }
+        let mut term = Terminal::new(8, 2);
+        for other in [
+            "\x1b]10;?x\x07",
+            "\x1b]11;?\x18",
+            "\x1b]12;?\x1b[2J",
+            "\x1b]52;c;?\x07",
+            "\x1b[?1u",
+            "\x1b[0n",
+            "\x1b[?1;2c",
+        ] {
+            assert!(!term.process(other.as_bytes()).queried, "{other:?}");
+            assert!(term.safe());
+        }
+    }
+
+    #[test]
     fn replies_follow_the_query_position_even_inside_one_read() {
         let mut term = Terminal::new(4, 2);
-        assert!(term.process(b"a\x1b[").is_empty());
+        assert!(term.process(b"a\x1b[").replies.is_empty());
         assert_eq!(
-            term.process(b"6nbcd\x1b[6nX\x1b[?6n"),
+            term.process(b"6nbcd\x1b[6nX\x1b[?6n").replies,
             b"\x1b[1;2R\x1b[1;4R\x1b[?2;2R"
         );
         assert_eq!(
-            term.process(b"\x1b[c\x1b[0c\x1b[5n"),
+            term.process(b"\x1b[c\x1b[0c\x1b[5n").replies,
             b"\x1b[?1;2c\x1b[?1;2c\x1b[0n"
         );
         assert!(
             term.process(b"\x1b[?1;2c\x1b[0n\x1b[6;1R\x1b]52;c;?\x07")
+                .replies
                 .is_empty()
         );
     }

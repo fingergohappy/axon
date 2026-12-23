@@ -199,10 +199,13 @@ pub(crate) fn filter_topology_host(
 }
 
 fn format_tree_pane(p: &PaneSummary, is_active: bool, home: Option<&str>) -> String {
-    let pane_id = match p.backend {
+    let mut pane_id = match p.backend {
         PaneBackend::Native => p.pane_id.clone(),
         PaneBackend::Local => format!("local:{}", p.pane_id),
     };
+    if !p.display_name.is_empty() && p.display_name != p.window_name {
+        pane_id.push_str(&format!(" ({})", p.display_name));
+    }
     let mut line = format!(
         "{pane_id}  {}  {}  {}",
         p.provider.as_str(),

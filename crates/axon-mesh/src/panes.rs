@@ -2,14 +2,14 @@ use crate::{Api, Mesh, auth::Sender};
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
     Error, ReadStateService, WorkspaceTreeService,
-    read_state::PaneMeta,
+    read_state::{Change, MetaPatch, PaneMeta},
     tree::{PaneInstance, WindowRecord},
 };
 use axon_mux::{Mux, SpawnRequest};
 use axon_proto::{
     address::{PaneKey, validate_id, validate_node_name},
     layout::SplitAxis,
-    topology::{KillPaneRequest, PaneBackend, SplitPaneRequest},
+    topology::{KillPaneRequest, PaneBackend, SessionSummary, SplitPaneRequest},
     v2::{PaneLifecycleState as Life, ShimExitRecord},
 };
 use axum::{
@@ -27,6 +27,8 @@ use uuid::Uuid;
 pub(super) struct Create {
     session: Option<String>,
     window: Option<String>,
+    #[serde(alias = "displayName", alias = "customName")]
+    name: Option<String>,
     cwd: Option<String>,
     #[serde(alias = "cmd")]
     command: Option<String>,
@@ -42,6 +44,15 @@ pub(super) enum Destination {
 }
 
 impl Create {
+    fn display_name(&self) -> Result<Option<String>> {
+        let Some(raw) = self.name.as_deref() else {
+            return Ok(None);
+        };
+        let name = trimmed_name(raw)?;
+        ensure!(name.chars().count() <= 128, "display name too long");
+        Ok(Some(name.to_owned()))
+    }
+
     pub(super) fn window(
         window: Option<String>,
         command: Option<String>,
@@ -54,6 +65,41 @@ impl Create {
             ..Self::default()
         }
     }
+}
+
+fn trimmed_name(raw: &str) -> Result<&str> {
+    // Check the original input so trimming cannot hide a tab or newline.
+    let name = raw.trim();
+    ensure!(
+        !name.is_empty() && !raw.chars().any(char::is_control),
+        "invalid workspace name"
+    );
+    Ok(name)
+}
+
+fn legacy_session(
+    sessions: &[SessionSummary],
+    raw: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let name = trimmed_name(raw.unwrap_or("default"))?;
+    if let Some(existing) = sessions
+        .iter()
+        .find(|s| s.session_id == name)
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|s| s.name == name && s.window_count > 0)
+        })
+        .or_else(|| sessions.iter().find(|s| s.name == name))
+    {
+        return Ok((existing.session_id.clone(), None));
+    }
+    let id = if validate_id(name).is_ok() {
+        name.to_owned()
+    } else {
+        Uuid::new_v4().to_string()
+    };
+    Ok((id, Some(name.to_owned())))
 }
 
 pub(super) fn meta(p: &PaneMeta) -> Value {
@@ -106,6 +152,7 @@ impl Mesh {
             .context("missing window")
     }
     pub(super) async fn spawn(&self, req: Create, destination: Destination) -> Result<Value> {
+        let display_name = req.display_name()?;
         let argv = match (req.argv, req.command) {
             (Some(args), None) if !args.is_empty() => args,
             (None, Some(cmd)) => vec!["/bin/sh".into(), "-c".into(), cmd],
@@ -141,7 +188,7 @@ impl Mesh {
                     )?;
                     (intent, w.summary.session_id)
                 } else {
-                    let window = req.window.unwrap_or_else(|| launch.pane_id.clone());
+                    let mut window = req.window.as_deref().unwrap_or(&launch.pane_id);
                     let (session, name) = match destination {
                         Destination::Session(name) => (Uuid::new_v4().to_string(), Some(name)),
                         Destination::Window(id) => (id, None),
@@ -161,13 +208,8 @@ impl Mesh {
                             }
                         }
                         Destination::Legacy => {
-                            let id = req.session.unwrap_or_else(|| "default".into());
-                            validate_id(&id)?;
-                            validate_id(&window)?;
-                            let exists =
-                                tree.snapshot()?.sessions.iter().any(|s| s.session_id == id);
-                            let name = (!exists).then(|| id.clone());
-                            (id, name)
+                            window = trimmed_name(window)?;
+                            legacy_session(&tree.snapshot()?.sessions, req.session.as_deref())?
                         }
                         Destination::Split(..) => unreachable!(),
                     };
@@ -175,7 +217,7 @@ impl Mesh {
                         &session,
                         name.as_deref(),
                         &Uuid::new_v4().to_string(),
-                        &window,
+                        window,
                         &launch.pane_id,
                         (launch.cols, launch.rows),
                     )?;
@@ -227,24 +269,34 @@ impl Mesh {
                 }
             }
         };
-        match self
-            .db(move |m| Ok(WorkspaceTreeService::new(m.store.clone()).mark_live(&hello)?))
-            .await
-        {
-            Ok(p) if p.lifecycle_state == Life::Live => {
+        let result = self
+            .db(move |m| {
+                let p = WorkspaceTreeService::new(m.store.clone()).mark_live(&hello)?;
+                ensure!(p.lifecycle_state == Life::Live, "pane already closing");
                 let mut value = json!(p);
                 value["sessionId"] = json!(session_id);
+                if let Some(name) = display_name {
+                    let metadata = ReadStateService::new(m.store.clone());
+                    let patch = MetaPatch {
+                        pinned: None,
+                        custom_name: Some(Change {
+                            expected_version: metadata.get(&p.pane_key)?.name_version,
+                            value: Some(name),
+                        }),
+                    };
+                    let updated = metadata.patch_with_window(&p.pane_key, patch, None)?;
+                    value["displayName"] = json!(updated.custom_name);
+                }
                 Ok(value)
-            }
-            other => {
-                let _ = self
-                    .mux
-                    .kill_pane_tree(pane, id, Duration::from_millis(300))
-                    .await;
-                other?;
-                anyhow::bail!("pane already closing")
-            }
+            })
+            .await;
+        if result.is_err() {
+            let _ = self
+                .mux
+                .kill_pane_tree(pane, id, Duration::from_millis(300))
+                .await;
         }
+        result
     }
     async fn record_exit(&self, exit: ShimExitRecord) -> Result<()> {
         self.db(move |m| {
@@ -465,6 +517,51 @@ fn match_caller_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_session_prefers_id_then_active_then_empty_session() {
+        let session = |id: &str, name: &str, window_count| SessionSummary {
+            host_id: "ffl".into(),
+            session_id: id.into(),
+            name: name.into(),
+            window_count,
+        };
+        let sessions = [
+            session("old", "dev", 0),
+            session("active", "dev", 2),
+            session("dev", "renamed", 0),
+        ];
+        for (count, expected) in [(3, "dev"), (2, "active"), (1, "old")] {
+            assert_eq!(
+                legacy_session(&sessions[..count], Some(" dev ")).unwrap(),
+                (expected.into(), None)
+            );
+        }
+        assert_eq!(
+            legacy_session(&[], None).unwrap(),
+            ("default".into(), Some("default".into()))
+        );
+        let (id, name) = legacy_session(&[], Some(" 前端 api.v2 ")).unwrap();
+        assert!(validate_id(&id).is_ok());
+        assert_eq!(name.as_deref(), Some("前端 api.v2"));
+        assert!(legacy_session(&[], Some("  ")).is_err());
+        assert!(legacy_session(&[], Some("\tfoo")).is_err());
+    }
+
+    #[test]
+    fn create_display_name_aliases_and_unicode_limit() {
+        assert_eq!(Create::default().display_name().unwrap(), None);
+        let name = "前端".repeat(64);
+        for field in ["name", "displayName", "customName"] {
+            let req: Create =
+                serde_json::from_value(json!({(field): format!(" {name} ")})).unwrap();
+            assert_eq!(req.display_name().unwrap().as_deref(), Some(name.as_str()));
+        }
+        for invalid in ["   ", "foo\n", "a\0b", &format!("{name}字")] {
+            let req: Create = serde_json::from_value(json!({"name": invalid})).unwrap();
+            assert!(req.display_name().is_err());
+        }
+    }
 
     fn sample_instance(
         pane_id: &str,
