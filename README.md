@@ -4,7 +4,7 @@
 
 `axon` 是一个**零单点、单二进制（daemon + CLI）**的常驻节点服务。每台机器运行完全对等的 `axon` 实例——不再区分中心 `hub` 与边缘 `node`。谁跑的会话，谁就是真相源；任何一台机器关机，其余机器之间仍可毫秒级直连派单、托管通道文档、监控会话并响应 **SiliGo (iOS)** 与 **Nekox (macOS)** 客户端。
 
-> **现状**：当前处于 **Phase 0（架构冻结 & 文档完成）**，仓库仅含可编译的 Cargo Workspace 骨架与完整设计/计划文档，尚未写入生产业务代码，方便按 Milestone 分批派发给多个 Agent 并行推进。
+> **现状**：当前处于 **Phase 1（M1 + M1.1 共享契约与设计评审收口中）**，`crates/axon-proto` 已完成核心协议模型与单测，即将按 Milestone 逐步推进 M2–M8。
 
 ---
 
@@ -12,7 +12,7 @@
 
 - **Owner-Authoritative 零单点 P2P Mesh**
   - 废除 Hub-and-Spoke 架构，不引入 Raft / 分布式共识，零脑裂风险。
-  - 任意在线节点均可直连目标节点完成派单/回信，或作为 **SiliGo (iOS)** / **Nekox (macOS)** 的无状态聚合网关（多入口 failover）。
+  - 任意在线节点均可直连目标节点完成派单/回信，或作为 **SiliGo (iOS)** / **Nekox (macOS)** 的 Owner 路由聚合网关（多入口 failover：v2 用向量游标，旧 v1 切入口重新 `bootstrap`）。
 - **纯原生 `axon-mux`（`NativePtyBackend` / `axon-shim`），不碰用户 `tmux`**
   - **明确边界**：`axon` **只管理自己拉起的 `axon-shim` 原生会话，绝不自动发现或接管用户在 `tmux` 里自己启动的会话**（完全隔离）。
   - 基于极薄单会话保活进程 **`axon-shim`** + 原生 POSIX PTY / Windows ConPTY（`portable-pty`）+ 有界环形字节缓冲 + 轻量无头 `vt100` 快照。主 daemon 重启/热升级绝不杀死正在运行的 Agent；原生直通 Kitty 图片与原始终端流给 **Nekox.app (`libghostty`)**，彻底告别双层 VT 模拟、`tmux -C` 八进制转义、查询应答过滤与内存滞留。
@@ -30,7 +30,7 @@
 - **传输无关数据面（Unix Socket / WS Binary + 可选 Phase 3 QUIC）**
   - 本机直连 Unix Domain Socket，远端默认走 HTTPS/WSS 二进制帧（预留 `ZSTD_COMPRESSED` 压缩位）；Phase 3 支持直接走 **QUIC over Tailscale UDP**（`quinn` ↔ Apple `NWProtocolQUIC`，每 Tab 独立 Stream 零队头阻塞），不通自动回退 WSS。
 - **极轻常驻**
-  - Rust 单静态二进制（`lto` + `strip`），目标常驻内存 **~3–6 MB RSS**，零 GC，CLI 冷启动 **~1–2 ms**。
+  - Rust 单静态二进制（`lto` + `strip`），空载 daemon 目标常驻内存 **~3–6 MB RSS**（每个活跃 `axon-shim` 另占可配置有界 2–4 MB 环形缓冲，退出即释放），零 GC，CLI 冷启动 **~1–2 ms**。
 
 ---
 
@@ -48,7 +48,7 @@
                     [Nekox.app]    [claude / codex / agy / pi / opencode]
                   (libghostty 薄客)  (与用户自有 tmux 会话完全隔离)
 
-  [SiliGo iOS] ── HTTPS/WSS ──> 任意在线节点（无状态聚合 + Owner 路由，多入口 failover）
+  [SiliGo iOS] ── HTTPS/WSS ──> 任意在线节点（Owner 路由聚合，多入口 failover 重 bootstrap）
 ```
 
 ---
@@ -68,7 +68,7 @@ axon kill <target>                                         # 干净回收进程�
 
 # 底层跨机派单与回信（Phase 1，直接替代 tmux-dispatch / remote-dispatch）
 axon dispatch <node:pane_id> <doc_path> [headline] [--mode safe|auto|queue|cut_in|interrupt] [--stall-timeout 300] [--timeout 0]
-axon reply <target> <doc_path> "<DONE:|BLOCKED:|QUESTION: ...>"
+axon reply <target> <channel_id|doc_path> "<DONE:|BLOCKED:|QUESTION: ...>"
 axon channel read <channel_id>
 axon channel append <channel_id> --kind report --file <path>
 

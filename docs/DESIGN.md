@@ -1,6 +1,6 @@
 # axon 架构与协议设计文档
 
-> **状态**：v2 设计草案（Phase 0 冻结，已纳入 Nekox 6 大后端下沉需求与 `NativePtyBackend` / `axon-shim` 主力架构）  
+> **状态**：v2.1 设计冻结（已完成架构评审收口，纳入跨节点游标、shim 生存隔离、幂等/离线 outbox、安全默认边界与 M1.1 共享契约）  
 > **参考基线**：
 > - `ffl:/home/finger/code/mycode/siligod`（Go 1.26.5，commit `23816e6`，共 **27,905 LOC** 生产代码）
 > - `mini:/Users/finger/code/mycode/macos/Nekox`（Swift 6 / AppKit / `libghostty`，commit `21c8117`，104/104 单测全绿）
@@ -57,7 +57,7 @@
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
 │ Client Plane (SiliGo v1 /v1/* + /v1/ws + Nekox /v1/topology,/ws/term)│
-│  任意在线节点作为无状态聚合网关：并行汇总在线 peers + 按 owner 转发请求 │
+│  任意在线节点作为 Owner 路由聚合网关（v2 向量游标；v1 切入口重 bootstrap）│
 ├──────────────────────────────────────────────────────────────────────┤
 │ Dispatch & Channel Plane (/v1/dispatch, /v1/channels/*)              │
 │  保留 docs/tmux-channel/ 协议；发起节点托管文档；目标节点状态感知投递   │
@@ -75,46 +75,52 @@
 
 #### 平面 A：Peer Mesh 平面（`/peer/v1/*`）
 - 节点清单来自共享的 `~/.config/axon/peers.toml`（Tailscale DNS/IP + 端口 + `cluster_secret` HMAC）。
-- **心跳与 `boot_id`**：节点周期性探测（默认 15s）并缓存各 peer 的在线状态、RTT、OS `boot_id`、版本号；发现远端 `boot_id` 变化时自动清理对应陈旧会话缓存。
-- **Owner 路由**：`GET /v1/bootstrap` 与 `GET /v1/topology` 并行聚合所有在线 peer（单节点超时快返，绝不被离线机器拖慢）；写操作根据 `hostId` / `sessionId` / `channelId` 的 Owner 字段直接定向转发。
-- **命名与引用兼容**：延续 `siligod` 的 `SanitizeNodeName` 规范（小写 `[a-z0-9_-]`，最长 24 字符）。
+- **心跳与 `boot_id`**：节点周期性探测（默认 15s）并缓存各 peer 的在线状态、RTT、OS `boot_id`、版本号；发现远端 `boot_id` 变化时自动对账清理对应陈旧会话缓存。
+- **Owner 事件日志与跨节点游标**：每个 Owner 节点在本地 SQLite 同事务提交状态与单调事件 `(owner_node, log_epoch, seq)`（数据库重建时递增 `log_epoch`，独立于 OS `boot_id`）。Peer 只提供本地视图快照与增量拉取（`/peer/v1/snapshot`、`/peer/v1/events?after_seq=...&epoch=...`，**禁止递归扇出**）。
+  - **新客户端（Nekox / v2）**：使用按节点向量游标 `cursors: Map<hostId, { logEpoch, seq }>`，消除跨节点取 `max(seq)` 导致的静默漏事件。
+  - **旧版 SiliGo v1（单整数 `seq`）**：每个接入网关维护本入口的连续投影序号供 `/v1/bootstrap`、`/v1/events`、`/v1/ws` 共用；客户端切换入口时必须重新执行 `GET /v1/bootstrap` 并重订阅（不承诺跨入口复用同一整数 `seq`）。
+- **Owner 路由**：`GET /v1/bootstrap` 与 `GET /v1/topology` 并行聚合所有在线 peer（单节点超时快返，绝不被离线机器拖慢；聚合部分失败时保留该节点旧视图并标陈旧，绝不误发 `removedPaneKeys`）；写操作根据 `hostId` / `sessionId` / `channelId` 的 Owner 字段直接定向转发。
+- **命名与引用规范**：延续 `SanitizeNodeName` 规范（小写 `[a-z0-9_-]`，连续 `-` 折叠、截断至 24 字符后再去尾 `-`，空则回退 `"node"`）；**禁用保留节点名 `local` 与 `native`**，启动时校验本机 `node_id` 与 `peers.toml` 无别名冲突。
 
 #### 平面 B：Dispatch & Channel 总线平面（`/v1/dispatch`、`/v1/channels/*`）
 保留 `docs/tmux-channel/` 已经证明极好用的**文档契约**（文档即消息、append-only、`## Task` / `## Report` / `## Follow-up` 标题校验、`DONE:` / `BLOCKED:` / `QUESTION:` 单行状态头），只将**传输与投递层**彻底下沉：
 
-1. **发起节点托管权威文档**：
-   - `POST /v1/channels` 创建（或登记已有本地 `docs/tmux-channel/*.md`）channel 文档，返回全局唯一 `channelId`（格式：`<ownerNode>/<slug-or-uuid>`）。
-   - `GET /peer/v1/channels/{id}` 读取全文；`POST /peer/v1/channels/{id}/append` 追加 `## Report` / `## Follow-up`（强制校验标题规范，服务端同步落盘到发起机 `docs/tmux-channel/*.md` 并记录 SQLite）。
-   - 远端 Agent 通过本地 CLI `axon channel read` / `axon reply` 操作，**零 SSH、零转义坑、单副本不漂移**。
-2. **目标节点底层注入与防误触门禁**：
-   - **安全门禁（投递前必检）**：
-     - 校验目标会话/pane 存活且不等于发送方自身（防自发自收）。
-     - 读取 Hook 状态（原生 hook 状态机）：是否处于 `waiting`（权限确认框或 `Enter to select` 交互菜单）。
-     - 投递决策 `deliveryMode`：`safe`（默认，`waiting` 拒绝敲 Enter 返回 `blocked`）/ `auto` / `queue` / `cut_in` / `interrupt`。
+1. **发起节点托管权威文档与离线 Outbox**：
+   - `POST /v1/channels` 仅允许在本机授权工作区根目录下创建/登记 `docs/tmux-channel/*.md`（逐段打开校验，拒绝路径穿越、符号链接与非普通文件），返回结构化 **`ChannelId`（`ownerNodeId` + 不可复用 `channelUuid`）**。
+   - Peer 路由统一采用显式双段路径：`GET /peer/v1/channels/{owner}/{id}` 读取全文，`POST /peer/v1/channels/{owner}/{id}/append` 追加 `## Report` / `## Follow-up`（**绝不向远端传递或解释本机绝对 `docPath`**）。Owner 按 `(channelId, dispatchId, round, sectionId)` 幂等去重，以 SQLite 追加日志为事实源原子物化 Markdown 文件。
+   - **发起节点离线兜底**：若目标方跑完调用 `axon reply` 时发起节点离线，目标机将 Report 正文与通知意图持久化到本地 SQLite `reply_outbox` 并立即返回 `pending_owner`，后台重试投递直至发起机落盘确认 ACK，彻底杜绝丢报告。
+2. **目标节点幂等投递、统一写队列与防误触门禁**：
+   - **调用方预分配 `dispatchId`（UUID）与部分写入恢复表**：目标机持久化 `(dispatchId, requestHash, targetInstanceId, status)`；同 ID 同参重试直接返回缓存回执，同 ID 异参拒绝。执行前 M3 先原子落库 `queued → applying`（严禁跨 PTY 持 SQLite 事务）；M2 将 bracketed paste + 提交合为单个串行队列项——**确认零写入**才可回队或报 `blocked_waiting`，完整提交才记 `delivered`，**粘贴已写后发 `\r` 前中止**或**重启遗留 `applying`** 一律转 `unknown`（查证前严格禁止自动重投）。审批/提问同样采用 `(agentSessionId, runId, permId/askId)` 原子抢占 `pending → applying` 后再串行注键。
+   - **统一单写队列 & 门禁二次复核**：同一 pane 的交互输入、v1 prompt、v2 dispatch 与审批全部进入**唯一串行写队列**。门禁观察值 `GateObservation { instanceId, runId, state, source, observedAt }` 显式包含 **`unknown`** 态（与 4 态 UI `AgentState` 分离）。自动注入在「粘贴前」与「发 `\r` 前」二次复核门禁与 `instanceId`，一旦切到 `waiting`/退回 shell/实例变更则立即中止自动提交；生成的指针文本强制剔除换行、控制字符与 `\x1b[201~`。
+   - **v1 与 v2 投递模式分离**：SiliGo v1 `prompt` 保持原 4 种模式（`auto` 默认 / `queue` / `cut_in` / `interrupt`）；axon v2 `dispatch` 默认 **`safe`**（`safe` / `auto` / `queue` / `cut_in` / `interrupt`），避免污染旧端排队语义。
    - **底层注入**：直接向 `axon-shim` 持有的 PTY `master_fd` 写入 bracketed paste（`\x1b[200~<pointer>\x1b[201~`）+ 延迟 `\r`，**无 997 字节限制、无 `copy-mode`、零 paste-buffer 污染**。
-   - **回执**：返回真实状态（`delivered` / `queued` / `blocked_waiting` / `pane_not_found` / `peer_offline`）+ `dispatchId` + 目标状态快照。
+   - **回执**：返回真实状态（`delivered` / `queued` / `pending_owner` / `blocked_waiting` / `pane_not_found` / `peer_offline` / `rejected_self` / `unknown`）+ `dispatchId` + `targetInstanceId` + 目标门禁快照。
 3. **无双向 SSH 依赖的对称回信**：
-   - `axon reply <target> <channelId|doc_path> "DONE: ..."` 先校验文档末尾是否为 `## Report` / `## 回报`，再经目标节点 Peer API 直投回发起方，无需 `--reply-host`。
+   - `axon reply <target> <channelId|doc_path> "DONE: ..."` 先校验 `## Report` / `## 回报` 与状态头，经双段 Peer API 直投发起机（离线则入 `reply_outbox` 自动补送），无需 `--reply-host`。
 4. **Dispatch Watchdog（防卡死傻等监督器）**：
-   - 发起方依然 **0 轮询、0 token 浪费**；由两端常驻 `axon` 联合监测 5 类异常并自动回敲 `BLOCKED: [watchdog] ...`（附带 `peekCapture` 最后 20 行现场）：
-     1. **进程崩溃 / OOM / 退回裸 shell**：`axon-shim` 毫秒级上报退出码（或进程识别退回 `shell`）→ 立即唤醒发起方。
-     2. **干完忘调 `reply`**：状态由 `running` 回到 `idle` 超过宽限期（默认 `--idle-grace 30` 秒）且 channel 文档末尾仍无 `## Report` → 自动唤醒发起方 `BLOCKED: [watchdog] target idle without report`（可选先发轻量催办）。
+   - 发起方依然 **0 轮询、0 token 浪费**；由两端常驻 `axon` 联合监测 5 类异常并自动回敲 `BLOCKED: [watchdog] ...`（附带限长脱敏的最后 20 行现场）：
+     1. **进程崩溃 / OOM / 退回裸 shell**：`axon-shim` 退出即写入退出记录，目标机通过**主动 Push Watchdog 告警 RPC** 秒报发起方（不依赖 15s 心跳轮询）；退回裸 shell 做持续复核防短时子 shell 误报。
+     2. **干完忘调 `reply`**：状态由 `running` 回到 `idle`/`done` 超过宽限期（默认 `--idle-grace 30` 秒）且本轮仍无已确认的 `## Report` 或通知未达 → 主动 Push 唤醒发起方。
      3. **卡在权限确认框 / 提问弹窗**：停留 `waiting` 超过阈值（默认 3 分钟）→ 推送 SiliGo iOS / Nekox 提醒人工确认，并通知发起方正在等待审批。
-     4. **API 假死 / 死循环无响应**：PTY 零字节输出且 transcript 零写入超过 `--stall-timeout`（默认 5 分钟），或超过总时长 `--timeout` → 自动唤醒并附最后 20 行现场。
-     5. **远端离线 / 重启**：发起方本机 `axon` 通过 Peer 心跳超时或 `boot_id` 变更直接判定并唤醒发起方（不依赖已挂掉的对端）。
-   - **防误报与去重铁律**：只要 PTY 或 transcript 仍有活动即持续续期，不误报慢思考任务；每条 `dispatch_id` 同一异常状态严格只唤醒一次（`watchdog_notified_state` 落库），绝不触发互叫死循环。
+     4. **API 假死 / 死循环无响应**：投递后起算，PTY 零字节输出且 transcript 零写入超过 `--stall-timeout`（默认 5 分钟），或超过总时长 `--timeout`（总期限不被输出续期）→ 自动唤醒并附最后 20 行现场。
+     5. **远端离线 / 重启**：发起方本机 `axon` 通过 Peer 心跳超时先标 `peer_unreachable`，待重连或 `boot_id` 变化对账确认后再触发告警。
+   - **防误报、去重与发起方保护**：按 `(dispatch_id, kind)` 持久化去重并单独跟踪送达 ACK（取代单一 `watchdog_notified_state`）；若发起方 pane 当时处于 `waiting` 或离线，告警先暂存发起方 inbox 待安全后投递，严禁递归派单死循环。
 
 #### 平面 C：SiliGo v1 兼容客户端平面（`/v1/*` + `/v1/ws`）
 - 严格遵守 `SiliGo/PROTOCOL.md` v1：
-  - 所有 JSON 字段严格 `camelCase`，空数组返回 `[]`（不得为 `null` 或省略）。
-  - 所有 Swift `Codable` 非可选字段始终显式输出。
+  - 所有 JSON 字段严格 `camelCase`，空数组返回 `[]`（不得为 `null` 或省略），所有 Swift `Codable` 非可选字段始终显式输出。
+  - `GET /v1/events?after_seq=<seq>` 返回 `{ events, latestSeq, minRetainedSeq, hasMore, resyncRequired }`；WS 补发遵循「先订 live → 启动 writer → 分页追赶至固定水位 → 去重切实时，溢出显式下发 `seq=0` 的 `resync.required`」。
+  - `agentSessionId` 与 `mediaId` 均编码 Owner 节点前缀（如 `<owner>:<uuid>`），确保任意入口都能精确定位与转发；远端媒体保存失败绝不回退写网关本地路径。
+  - 保留旧版 `/v1/ws` JSON 终端帧（`terminal.*`）与 `/v1/machines/{id}/tmux/**` 兼容路由，但**仅映射到 `axon` 托管的原生对象，绝不发现或接管用户自有 `tmux`**。
   - 保留 `siligo://pair?url=...&token=...&name=...` 配对 URI。
-- **多入口 failover**：客户端可配置 2–3 个在线 peer 地址作为入口；当前入口宕机时自动切到另一在线节点。
-- **独立推送**：`devices`（APNs token 与偏好）通过 Peer 轻量同步至各在线节点；每个节点配置同一套 APNs `.p8` / Push Relay / Bark 凭据，**谁的会话触发 `waiting` / `done`，谁直接推送**，并自动清理 `DeviceTokenNotForTopic` 失效 token。
+- **多入口 failover**：客户端可配置 2–3 个在线 peer 地址作为入口；当前入口宕机时切换入口并执行重新 `bootstrap` + 重订阅。
+- **跨端状态与独立推送**：
+  - `unreadDone` 由 Owner 维护单调 `done_rev` 与 `read_through` 比较派生，命名/置顶按字段版本补丁合并，防止离线重连吞掉新未读。
+  - `devices` 按字段版本化 + 撤销墓碑跨 peer 同步；每个节点配置同一套 APNs `.p8` / Push Relay / Bark 凭据，仅权威状态迁移按 `(agentSessionId, eventKey, deviceId)` 去重触发推送，并同步带短 TTL 的设备前台租约避免重复打扰，自动清理 `DeviceTokenNotForTopic` 失效 token。
 
-#### 可选适配器：Nekox 本地原生 Tab 桥接（`/internal/adapter` over Unix Socket）
+#### 可选适配器：Nekox 本地原生 Tab 桥接（`/internal/adapter` 仅限私有 Unix Socket）
 - 后台 `axon daemon` 无法直接持有 `Nekox.app` 进程里 `⌘T` 纯本地临时 Tab（不经 `axon-shim`）的私有 PTY master fd。
-- `Nekox.app` 启动后连接本机 Unix Socket，注册回调与当前存活的 `local:<surface_id>` 列表；GUI 退出自动注销，不影响无头集群运行。
+- `/internal/adapter` **仅监听私有 Unix Domain Socket**（目录 `0700`、socket `0600`，校验对端 UID），直接复用该已认证双工连接做双向控制（**取消任意路径 `callbackSocket`**）；注册携带连接代次 `leaseGen` 与每 surface 能力声明（`canInput`/`canPeek`/`canResize`，不支持 native 杀树），GUI 断开即自动撤销全部关联 surface。
 
 ### 2.3 `axon-mux` 纯原生架构（`NativePtyBackend` / `axon-shim`，与用户 `tmux` 完全隔离）
 
@@ -129,23 +135,24 @@
 
 为了在 macOS `Nekox.app` 与日常命令行中保持与 `tmux` 完全一致的组织心智，同时不让 `axon-shim` 变重，采用**逻辑树与物理 PTY 解耦**设计：
 
-- **`Host`**：一台运行 `axon daemon` 的机器。
-- **`Session`**：逻辑工作区/项目分组（对应 `Nekox` 侧边栏分组树与 `N` 新建 Session / `r` 重命名）。
-- **`Window`**：逻辑标签页容器，持有一棵原生 `SplitTree`（对应 `Nekox` 顶栏 Tab 与 `n` 新建 Window / `⌘D` `⌘⇧D` 分屏）。
-- **`Pane`**：原子执行单元，**严格 `1 Pane = 1 axon-shim + 1 PTY`**。
+- **`Host`**：一台运行 `axon daemon` 的机器（`node_id`，禁用 `local`/`native`）。
+- **`Session`**：逻辑工作区/项目分组（`workspace_session_id`，对应 `Nekox` 侧边栏分组树）。
+- **`Window`**：逻辑标签页容器（`window_id` + 乐观锁 `revision`），持有一棵原生 `SplitTree`。
+- **`Pane`**：原子执行单元（`pane_id`），每次拉起绑定唯一不可复用的 **`instance_id`（UUID）**，严格 **`1 Live Pane = 1 axon-shim + 1 PTY`**（独立于 `agent_session_id` 与 `provider_run_id`，重命名/跨窗移动不改变身份）。
 
-`Session` 与 `Window`（含 `SplitTree`）全部以轻量元数据持久化在 `axon daemon` 的 SQLite 中；`axon-shim` 始终只管自己那一个 PTY（保持 ~400–600 行零业务逻辑）。额外红利：以后甚至可以零成本把一个活着的 `Pane` 挪到另一个 `Window` 或 `Session` 下（只改 SQLite 父引用，进程纹丝不动）。
+`Session`、`Window`（含 `SplitTree` 与 `revision`）及 `pane_instances`（`creating → live → closing → exited` + `operation_id`）全部持久化在 `axon daemon` 的 SQLite 中；先持久化意图再执行外部 spawn/kill，启动时与 shim 运行目录双向对账，关闭最后一个叶节点显式走关窗操作。`axon-shim` 始终只管自己那一个 PTY（保持 ~400–600 行零业务逻辑）。
 
 1. **`NativePtyBackend`（唯一主力后端）**：
-   - 采用工业界成熟的 **`axon-shim` 单会话保活模式**（类似 `containerd-shim` / `shpool`）：
-     - 每个会话对应一个极薄（零业务逻辑、极少变更）的 `axon-shim` 子进程，独自持有 POSIX PTY / Windows ConPTY（`portable-pty`）的 `master_fd`。
-     - **主 `axon daemon` 升级、重启甚至崩溃拉起，所有正在工作的 Agent 毫秒级无感重连，绝不死亡。**
-     - 内部维护**有界环形字节缓冲**（如上限 2–4 MB，会话退出立即归零释放，彻底杜绝外部复用器 300–400 MB 内存滞留）+ **轻量无头 `vt100` 屏幕快照**（仅几十 KB，随时产出干净普通屏/备选屏原子水合帧与 `peekCapture` 纯文本尾部）。
-     - **原生优势**：直接掌握 `spawn` 的 PID、进程组（`killpg` 干净回收）、退出码、CWD、注入 `AXON_SESSION_ID`/`AXON_SOCK`；**原生直通 Kitty 图片与全部现代终端序列**；零八进制/hex 转义损耗。
+   - 采用 **`axon-shim` 单会话保活模式**（类似 `containerd-shim` / `shpool`）：
+     - 每个会话对应一个极薄（零业务逻辑）的 `axon-shim` 子进程，自行 `setsid` 脱离控制终端与继承 FD，独自持有 POSIX PTY / Windows ConPTY（`portable-pty`）的 `master_fd`。
+     - **服务重启生存保证**：Linux `systemd --user` 单元必须显式配置 **`KillMode=process`**（禁止默认 `control-group` 团灭同组 shim）；启动子进程前**强制清理外层 `TMUX`/`TMUX_PANE`/`SILIGOD_*` 环境变量**防止串台旧系统，并注入 `AXON_PANE_ID`/`AXON_INSTANCE_ID`/`AXON_SOCK`。
+     - **私有运行目录与单控制代次握手**：shim 监听 `~/.local/state/axon/shims/`（`0700` 目录、`0600` socket），连接校验对端 UID（`SO_PEERCRED`/`getpeereid`）+ 凭据；握手交换 `(protocol_range, boot_id, pane_id, instance_id, child_pid, child_start_time, output_offset, control_gen)`。shim 只接受最新 `control_gen` 控制写入，旧连接自动淘汰；进程退出时持久化退出记录（含退出码与末水位）直至 daemon 确认 ACK。
+     - 内部维护**有界环形字节缓冲**（默认 2–4 MB 上限，退出立即释放）+ **轻量无头 `vt100` 屏幕快照**。明确能力边界：**实时流原样透传 Kitty 图片、OSC 8/133 与全部现代终端序列；断线重连 `HydrateSnapshot` 负责恢复双屏文本、光标与终端模式，Kitty 图片重连降级且绝不重放带副作用的 OSC 52 剪贴板写入**。
+     - **进程树安全回收**：Linux 结合进程组 + `/proc/<pid>/stat` 启动时间防 PID 复用，macOS 通过 `sysctl`/`ps` 获取进程启动时间复核，绝不凭陈旧数字 PID 盲杀。
      - **三个关键实现不变量（~400–600 行纯 Rust，零业务逻辑）**：
-       1. **重连首屏模式还原**：从 `vt100` 导出 DEC 2026 原子帧与光标位置时，同时还原终端模式（alternate screen、bracketed paste、mouse tracking、application cursor）。
-       2. **慢客户端背压防卡死**：采用有界 `broadcast` 通道；订阅者出现 `Lagged` 时绝不阻塞 PTY 读循环，而是向该客户端补发一帧最新 `HydrateSnapshot` 追平。
-       3. **多客户端尺寸仲裁**：仅显式携带 `isOwner=true`（或当前活跃交互 owner）的客户端允许触发 `TIOCSWINSZ`，后台预览与手机观看端绝不抢占 PTY 尺寸。
+       1. **原子快照切点与模式还原**：shim 在单一串行循环中处理 PTY 读、`vt100` 更新与 resize，在完整 UTF-8 / CSI 解析边界同时取出 `(instance_id, geometry_rev, end_offset, screen)` 并挂接订阅者，仅放行 `offset >= end_offset` 的后继字节；导出 DEC 2026 原子帧时同步还原终端模式（alternate screen、bracketed paste、mouse tracking、application cursor）。
+       2. **慢客户端背压防卡死**：采用有界通道；订阅者出现 `Lagged` 或环覆盖时绝不阻塞 PTY 读循环，而是置位 `needs_rehydrate` 并在排空后自动补发一帧最新 `HydrateSnapshot`（与用户主动 `Pause`/`Resume` 语义完全分离）。
+       3. **Owner 统一尺寸、交互写与查询仲裁**：`isOwner` 只是客户端申请，由 Owner 节点统一仲裁单一交互租约 `(lease_gen, granted_owner)`——**交互 `Input`、终端查询应答与 `Resize` 均绑定 `(conn, streamId, instanceId, leaseGen)` 并在入队前与执行前二次校验**，`leaseGranted=false` 或失效 `leaseGen` 一律拒绝（零字节落盘 PTY）；**任何非 owner 客户端（含单屏旁观者）绝不触发 `TIOCSWINSZ`**；仅当前交互 owner 回送终端查询应答，无交互端时由 shim 保守代答，暂停或断线即释放租约。
      - **为何不直接修改 `tmux` C 源码**：小改（如改 `%output` 为二进制）仍甩不掉 `tmux` 内部的 `PTY → input_parse() → VT 状态机 → 再合成` 双层 VT 模拟及查询应答拦截；且会背上长期维护私有 C fork、每台机器手动编译分发自定义 `tmux` 的运维债。
 2. **为什么不实现 `TmuxBackend` / 不耦合 `rmux-sdk 0.11.x`**：
    - 砍掉 `tmux -C`、DCS Kitty 解包、`TerminalQueryResponseFilter`、`TmuxLayoutParser`、`copy-mode` 门禁后，M2 复杂度骤降，彻底远离双层 VT 模拟与独立 `Esc` 被吞等历史坑。
@@ -210,6 +217,7 @@ tls_cert = ""                        # 可选：启用原生 HTTPS/WSS + 热重�
 tls_key = ""
 public_url = ""                      # 可选：用于 siligo://pair 二维码
 question_answer_mode = "native"      # native | escape
+allowed_workspaces = []              # 授权本地 POST /v1/channels 的工作区根目录（默认空 = fail-closed）
 ```
 
 ```toml
@@ -227,22 +235,26 @@ id = "mbp"
 url = "http://100.z.z.z:7420"
 ```
 
-### 4.2 统一寻址语法
+### 4.2 统一寻址语法（CLI 相对解析 → 线协议绝对 `PaneKey`）
 
-| 格式 | 含义 | 示例 |
-| :--- | :--- | :--- |
-| `<id>` / `native:<id>` | 本机 `axon-shim` 原生会话 | `s-01hf...`、`native:s-01hf...` |
-| `<node>:<id>` / `<node>:native:<id>` | 指定节点 `axon-shim` 原生会话 | `ffl:s-01hf...`、`mini:native:auth` |
-| `local:<surface_id>` / `<node>:local:<surface_id>` | Nekox 纯本地 `⌘T` Tab（经 adapter） | `local:8f1c...` |
+- **保留节点名**：`local` 与 `native` 禁止作为 `node_id` 或 `PeerEntry.id`。
+- **边界规则**：省略节点名的相对语法**仅用于 CLI 输入**，解析后必须立刻结合本机 `node_id` 展开为绝对 `PaneKey`；所有 HTTP/WS/Peer 线协议、SQLite 持久化与自发自收判定**一律只接受绝对 `PaneKey`**。
 
-### 4.3 四类鉴权边界
+| 语法层级 | 格式 | 含义 | 示例 |
+| :--- | :--- | :--- | :--- |
+| CLI 相对输入 | `<id>` / `native:<id>` | 本机 `axon-shim` 原生会话（展开为 `<self>:<id>`） | `s-01hf...`、`native:s-01hf...` |
+| CLI 相对输入 | `local:<surface_id>` | 本机 Nekox 临时 Tab（展开为 `<self>:local:<surface_id>`） | `local:8f1c...` |
+| **线协议绝对 `PaneKey`** | `<node>:<id>` | 指定节点 `axon-shim` 原生会话 | `ffl:s-01hf...` |
+| **线协议绝对 `PaneKey`** | `<node>:local:<surface_id>` | 指定节点 Nekox 纯本地 `⌘T` Tab（经 adapter） | `mini:local:8f1c...` |
+
+### 4.3 四类鉴权与默认安全边界
 
 | 路由范围 | 鉴权方式 | 说明 |
 | :--- | :--- | :--- |
 | `GET /v1/health` | 公开 | 连通性与 RTT 探测，不泄露会话数据 |
-| `/v1/*`（含 `/v1/ws`、`/v1/ws/term`、`/v1/topology`、`/v1/dispatch`、`/v1/channels/*`） | `Authorization: Bearer <auth_token>` | 常量时间比对（`/v1/media/{id}` 与 WS 兼容 `?token=` 兜底） |
-| `/peer/v1/*` | Peer HMAC-SHA256 | Header：`X-Axon-Node-ID`、`X-Axon-Timestamp`、`X-Axon-Signature: sha256=<hex>`，±5 分钟防重放 |
-| `/internal/hook`、`/internal/send`、`/internal/session`、`/internal/adapter` | 仅限 Loopback / Unix Socket + HMAC | 签名原文带时间戳防重放 |
+| `/v1/*`（含 `/v1/ws`、`/v1/ws/term`、`/v1/topology`、`/v1/dispatch`、`/v1/channels/*`） | `Authorization: Bearer <auth_token>` | 常量时间比对（`/v1/media/{id}` 与 WS 兼容 `?token=` 兜底并在日志脱敏）；**`NodeConfig::validate()` 强制非 loopback 监听必须配置非空 `auth_token`**，空令牌仅允许本机回环 / UDS 开发模式 |
+| `/peer/v1/*` | Peer 规范化 HMAC-SHA256 | Header：`X-Axon-Node-ID`、`X-Axon-Timestamp`、`X-Axon-Nonce`、`X-Axon-Signature: sha256=<hex>`；签名原文对 9 字段（`version`、`purpose`、`sender`、`target`、`method`、`path_query`、`body_sha256`、`ts`、`nonce`）逐项按 `<utf8_byte_len>:<val>` 长度前缀拼接（消除分隔符歧义），±5 分钟防重放 + 接收端轻量 TTL Nonce 去重表（Tailscale 个人集群沿用共享 `cluster_secret`） |
+| `/internal/hook`、`/internal/send`、`/internal/session`、`/internal/adapter` | 私有 Unix Socket（`0700`/`0600` + UID 校验）或 Loopback HMAC | `/internal/adapter` 仅限私有 UDS 双工连接，不暴露 TCP |
 
 ---
 
@@ -296,13 +308,13 @@ url = "http://100.z.z.z:7420"
 在保留现有 `SiliGo Protocol v1` 全部端点不变的基础上，新增面向 Nekox 与统一后端的扩展端点（全部 `camelCase` JSON，空数组返回 `[]`）：
 
 #### 拓扑、事件与跨端状态
-- `GET /v1/topology`：返回 `{ latestSeq, hosts: [HostSummary], sessions: [SessionSummary], windows: [WindowSummary], panes: [PaneSummary] }`。
-  - `HostSummary`: `id`, `label`, `os`, `online`, `rttMs`, `error`, `bootId`, `updatedAt`
-  - `PaneSummary`: `key`（规范 `<hostId>:<paneId>`）, `backend`（`native | local`，区分 `axon-shim` 原生会话与 Nekox `/internal/adapter` 本地临时 Tab）, `paneId`, `session`, `windowId`, `windowIndex`, `windowName`, `paneIndex`, `windowPaneCount`, `panePid`, `paneTty`, `fgCommand`, `cwd`, `title`, `provider`, `state`（`waiting|running|done|idle`）, `unreadDone`, `hookMsg`, `displayName`, `dirName`, `summary`, `ctxPct`, `modelId`, `modelLabel`, `quotaText`, `quotaPct`, `pinned`, `attached`
-- `GET /v1/events?after_seq=<seq>`：增量事件补拉；若 `after_seq > latestSeq` 或超出保留窗口则返回 `{ resync: true, latestSeq }`。
+- `GET /v1/topology`：返回 `{ latestSeq, cursors: Map<hostId, { logEpoch, seq }>, hosts: [HostSummary], sessions: [SessionSummary], windows: [WindowSummary], panes: [PaneSummary] }`。
+  - `HostSummary`: `id`, `label`, `os`, `online`, `snapshotComplete`, `snapshotRev`, `logEpoch`, `latestSeq`, `rttMs`, `error`, `bootId`, `updatedAt`
+  - `PaneSummary`: `key`（绝对 `PaneKey`：`<hostId>:<paneId>` 或 `<hostId>:local:<paneId>`）, `backend`（`native | local`）, `paneId`, `instanceId?`, `session`, `windowId`, `windowIndex`, `windowName`, `paneIndex`, `windowPaneCount`, `panePid`, `paneTty`, `fgCommand`, `cwd`, `title`, `provider`, `state`（`waiting|running|done|idle`）, `unreadDone`, `doneRev`, `readThrough`, `hookMsg`, `displayName`, `dirName`, `summary`, `ctxPct`, `modelId`, `modelLabel`, `quotaText`, `quotaPct`, `pinned`, `attached`
+- `GET /v1/events?after_seq=<seq>`：增量事件补拉，返回 `{ events, latestSeq, minRetainedSeq, hasMore, resyncRequired }`（严格对齐 SiliGo v1，空数组为 `[]`）。
 - `/v1/ws` 新增事件类型（兼容忽略未知类型的旧版 iOS 客户端）：
-  - `host.status`（`online`, `rttMs`, `error`, `bootId`）
-  - `topology.delta`（`upsertedPanes`, `removedPaneKeys`, `reason: "pane_closed" | "host_rebooted"`；**绝不对离线主机下发 `removedPaneKeys`**）
+  - `host.status`（`online`, `snapshotComplete`, `rttMs`, `error`, `bootId`）
+  - `topology.delta`（`upsertedPanes`, `removedPaneKeys`, `reason: "pane_closed" | "host_rebooted"`；**绝不对离线或快照不完整主机下发 `removedPaneKeys`**）
   - `pane.state`（`paneKey`, `provider`, `state`, `unreadDone`, `hookMsg`, `updatedAt`）
   - `pane.layout`（`hostId`, `windowId`, `splitTree`, `paneRects`, `activePaneId`, `windowWidth`, `windowHeight`）
   - `pane.exited`（`paneKey`, `exitCode`, `reason`）
@@ -337,30 +349,30 @@ url = "http://100.z.z.z:7420"
 └───────┴───────────┴───────────┴───────────┴───────────┴──────────────────┘
 ```
 
-#### Client → Server 帧
+#### Client → Server 帧（`streamId` 由客户端分配非零单调值且连接内不复用）
 | `frameType` | 名称 | Payload | 说明 |
 | :---: | :--- | :--- | :--- |
-| `0x01` | `Subscribe` | JSON `{ paneKey, cols, rows, isOwner }` | 订阅某个 pane；后端分配/复用 `streamId` |
+| `0x01` | `Subscribe` | JSON `{ paneKey, cols, rows, isOwner }` | 订阅绝对 `paneKey`；`cols`/`rows` 限 `1..=512`；`isOwner` 为租约申请 |
 | `0x02` | `Unsubscribe` | 空 | 取消订阅（不杀远端进程） |
-| `0x03` | `Pause` | 空 | 后台隐藏 Tab 暂停下行推送，节省流量与解码开销 |
-| `0x04` | `Resume` | 空 | 切回前台恢复推送（必要时下发最新 `HydrateSnapshot`） |
-| `0x05` | `Resize` | `cols(u16) \| rows(u16)` | 通知后端防抖调整 PTY / 窗口尺寸 |
-| `0x06` | `Input` | 原始按键 UTF-8 / VT 字节 | 原始透明直写 `axon-shim` 的 PTY `master_fd`（含独立 `Esc`，无需过滤） |
+| `0x03` | `Pause` | 空 | 后台隐藏 Tab 主动暂停下行推送（独立于慢流 `Lagged`） |
+| `0x04` | `Resume` | 空 | 切回前台恢复推送并补发一次最新 `HydrateSnapshot` |
+| `0x05` | `Resize` | `cols(u16) \| rows(u16)` | `1..=512`；仅持有有效交互租约时生效，否则拒绝/忽略 |
+| `0x06` | `Input` | 原始按键 UTF-8 / VT 字节 | 必须已获 `StreamState(connected, leaseGranted=true)` 且未过期；入队前与执行前均校验 `(streamId, instanceId, leaseGen)`，`leaseGranted=false` 或 `exited` 后零字节写入；原样直写 `master_fd`（含独立 `Esc`） |
 
 #### Server → Client 帧
 | `frameType` | 名称 | Payload | 说明 |
 | :---: | :--- | :--- | :--- |
-| `0x10` | `HydrateSnapshot` | `cursorX(u16) \| cursorY(u16) \| cols(u16) \| rows(u16) \| rawBytes` | `flags`: `0x01 SYNC_FRAME`、`0x02 ALT_SCREEN`、`0x04 CURSOR_VISIBLE`、`0x08 ZSTD_COMPRESSED`（预留压缩位）；`rawBytes` 必以 `\x1b[?2026h`…`\x1b[?2026l` 原子包裹 |
-| `0x11` | `Output` | 原始终端字节（原生透传 Kitty 图片等全部序列） | 直接喂给 `libghostty` `InMemoryTerminalSession.receive` |
-| `0x12` | `StreamState` | JSON `{ state: "connected"\|"reconnecting"\|"exited", reason? }` | 明确区分瞬断重连与会话真退出 |
+| `0x10` | `HydrateSnapshot` | `cursorX(u16) \| cursorY(u16) \| cols(u16) \| rows(u16) \| rawBytes` | `flags` 必含 `0x01 SYNC_FRAME`，可选 `0x02 ALT_SCREEN`、`0x04 CURSOR_VISIBLE`（`0x08 ZSTD_COMPRESSED` 预留）；校验 `cols/rows ∈ 1..=512`、光标不越界且 `rawBytes` 仅含单一 `\x1b[?2026h`…`\x1b[?2026l` 原子同步区 |
+| `0x11` | `Output` | 原始终端字节（原生透传 Kitty 图片等全部序列） | `flags` 必须为 0（启用压缩前）；直接喂给 `libghostty` `InMemoryTerminalSession.receive` |
+| `0x12` | `StreamState` | JSON `{ state: "connected"\|"reconnecting"\|"exited", paneKey?, instanceId?, leaseGranted?, leaseGen?, reason? }` | 作为 `Subscribe` ACK 及状态切换通知，明确区分瞬断重连与实例确认退出 |
 | `0x13` | `Error` | JSON `{ code, message }` | 单流错误（如 `pane_not_found`），不打断同连接其他流 |
 
-#### 零闪屏原子水合不变量（必守）
-1. **单屏/owner 预 resize**：仅当 `windowPaneCount <= 1` 或 `isOwner == true` 时，才在采集初始快照前对齐尺寸；多屏窗口非 owner 跳过预 resize，避免双重闪烁。
-2. **禁止重复回放**：发出 `HydrateSnapshot` 之前，从 `vt100` 网格 + 当前写游标原子切出快照并清空该订阅者快照前的积压缓冲，**绝不在快照后重放快照前的历史 chunk**。
+#### 零闪屏原子水合与流控不变量（必守）
+1. **Owner 独占尺寸权**：`isOwner` 仅作申请；仅获授有效 `leaseGen` 的交互客户端可触发 `TIOCSWINSZ`，**任何非 owner 客户端（含单屏旁观者）一律禁止预 resize 或改尺寸**。
+2. **原子切点、禁止重放旧字节**：shim 在串行循环内的安全 UTF-8/CSI 解析边界原子取 `(instanceId, endOffset, screen)` 并挂接订阅者，仅放行 `offset >= endOffset` 的后继字节，**绝不在快照后重放快照前的历史 chunk**。
 3. **全透明输入直通**：`NativePtyBackend` 下无需 `TerminalQueryResponseFilter`，所有按键（含独立 `Esc 0x1B`）与现代终端序列 100% 原始直通。
-4. **背压保护**：单流在 `Pause` 或慢消费超过阈值时，暂停下发并在 `Resume` 时补发一次最新 `HydrateSnapshot`，绝不堵死同连接上的其他活跃 Tab。
-5. **预留压缩位**：`flags` 的 `0x08 ZSTD_COMPRESSED` 用于大块 `HydrateSnapshot` 或高吞吐日志帧按需压缩，降低弱网跨机流量。
+4. **背压与分帧隔离**：WS 一消息一帧；UDS 与 QUIC 字节流按「先读 12 字节头再限长读体」分帧。慢流只置 `needs_rehydrate` 并在排空后自动补发新快照（不与用户 `Pause` 混用），绝不堵死同连接上的其他活跃 Tab；跨机代理断链立即停写并发 `reconnecting`。
+5. **预留压缩位与安全边界**：解码即校验单帧上限（4 MiB）、每帧合法 flags、正尺寸与总格数上限（`512×512`）；`0x08 ZSTD_COMPRESSED` 启用前 fail-closed 拒绝。
 
 ### 7.4 传输层演进（Unix Socket / WS Binary → Phase 3 可选 QUIC over Tailscale）
 
@@ -373,5 +385,5 @@ url = "http://100.z.z.z:7420"
 - **Phase 3 可选涡轮增压（QUIC over Tailscale UDP）**：
   - **服务端**：Rust `quinn` + `rustls` 直接监听 Tailscale IP / MagicDNS UDP 端口（如 `:7421`，**不经过 `tailscale serve`**——后者仅反代 TCP/HTTP）。
   - **证书与 MTU**：直接加载 `tailscale cert` 签发的 `<host>.<tailnet>.ts.net` 受信任证书；显式将 `max_udp_payload_size` 锁在 `<= 1200` 字节以契合 WireGuard 默认 `1280` MTU。
-  - **核心收益**：虽然 Tailscale WireGuard 已提供 L3 IP 漫游，QUIC 在上层叠加了**每 Tab 独立 QUIC Stream（零队头阻塞）**与 0-RTT 重连——后台 Tab 狂刷日志遇到 DERP 中继或 Wi-Fi 丢包时绝不卡住前台打字。
+  - **核心收益**：虽然 Tailscale WireGuard 已提供 L3 IP 漫游，QUIC 在上层叠加了**每订阅独立双向 QUIC Stream（零队头阻塞）**与快速重连——后台 Tab 狂刷日志遇到 DERP 中继或 Wi-Fi 丢包时绝不卡住前台打字（**严禁在 0-RTT 上执行写操作或回退重放**）。
   - **无缝回退**：客户端（Apple `NWProtocolQUIC`）优先直连 QUIC，UDP 被拦截或不通时自动无感回退 WSS，上层 12 字节帧格式一行不改。

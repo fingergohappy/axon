@@ -1,5 +1,15 @@
 //! Shared protocol models for SiliGo v1 and axon v2 peer/dispatch messages.
 
+pub mod address;
+pub mod auth;
+pub mod config;
+pub mod layout;
+mod rfc3339_secs;
+pub mod term_frame;
+pub mod topology;
+pub mod v1;
+pub mod v2;
+
 /// Returns the crate identifier for smoke testing the workspace scaffold.
 pub fn crate_name() -> &'static str {
     "axon-proto"
