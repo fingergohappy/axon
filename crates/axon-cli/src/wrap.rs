@@ -1,15 +1,24 @@
 //! Start an attached pane using the surrounding tmux workspace for naming.
 use crate::{
-    Create, attach,
-    client::{ApiClient, NamePatchFailed},
+    Create,
+    attach::{self, AttachEnd},
+    client::{ApiClient, NamePatchFailed, NotFound, target_host},
 };
 use anyhow::{Result, ensure};
-use axon_proto::address::PaneKey;
+use axon_proto::{
+    address::{PaneBackend, PaneKey},
+    layout::SplitAxis,
+};
 use clap::Args;
+use reqwest::Method;
+use serde_json::json;
 use std::{
+    cmp::Reverse,
+    collections::HashSet,
     env,
     ffi::OsStr,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
+    ops::Range,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -66,26 +75,155 @@ impl Tmux {
         })
     }
 
-    async fn probe() -> Option<Self> {
+    async fn probe(pane: Option<&str>) -> Option<Self> {
         env::var_os("TMUX").filter(|s| !s.is_empty())?;
-        let mut tmux = Command::new("tmux");
-        tmux.args(["display-message", "-p"]);
-        if let Some(pane) = env::var_os("TMUX_PANE").filter(|s| !s.is_empty()) {
-            tmux.arg("-t").arg(pane);
-        }
-        tmux.arg("#S\t#W\t#I\t#P\t#{window_panes}")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let output = timeout(Duration::from_secs(1), tmux.output())
-            .await
-            .ok()?
-            .ok()?;
-        if !output.status.success() {
+        let format = "#S\t#W\t#I\t#P\t#{window_panes}";
+        let output = match pane {
+            Some(id) => tmux(&["display-message", "-p", "-t", id, format]).await?,
+            None => tmux(&["display-message", "-p", format]).await?,
+        };
+        Self::parse(&output)
+    }
+}
+
+async fn tmux(args: &[&str]) -> Option<String> {
+    let mut child = Command::new("tmux");
+    child
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(Duration::from_secs(1), child.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+fn valid_pane_id(id: &str) -> bool {
+    id.strip_prefix('%')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[derive(Debug)]
+struct TmuxPane<'a> {
+    id: &'a str,
+    x: Range<u32>,
+    y: Range<u32>,
+    key: Option<PaneKey>,
+}
+
+impl<'a> TmuxPane<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let mut fields = line.split('\t');
+        let id = fields.next()?;
+        // Widen before adding lengths and computing doubled centers.
+        let mut number = || fields.next()?.parse::<u16>().ok().map(u32::from);
+        let (left, top, width, height) = (number()?, number()?, number()?, number()?);
+        let raw = fields.next()?;
+        if fields.next().is_some() || !valid_pane_id(id) || width == 0 || height == 0 {
             return None;
         }
-        Self::parse(std::str::from_utf8(&output.stdout).ok()?)
+        // The current pane's geometry is useful even with a stale option.
+        Some(Self {
+            id,
+            x: left..left + width,
+            y: top..top + height,
+            key: raw.parse().ok(),
+        })
     }
+}
+
+// Derived ordering is the selection order, highest rank wins.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Distant(Reverse<u64>),
+    Adjacent {
+        full: bool,
+        second: bool,
+        overlap: u32,
+    },
+}
+
+fn rank(me: &TmuxPane, s: &TmuxPane) -> (Rank, SplitAxis) {
+    use SplitAxis::{Horizontal, Vertical};
+    for (axis, a, b, edge, other) in [
+        (Horizontal, &me.x, &s.x, &me.y, &s.y),
+        (Vertical, &me.y, &s.y, &me.x, &s.x),
+    ] {
+        let second = a.start == b.end + 1;
+        let overlap = edge
+            .end
+            .min(other.end)
+            .saturating_sub(edge.start.max(other.start));
+        if (second || b.start == a.end + 1) && overlap > 0 {
+            return (
+                Rank::Adjacent {
+                    full: edge == other,
+                    second,
+                    overlap,
+                },
+                axis,
+            );
+        }
+    }
+    let center_delta =
+        |a: &Range<u32>, b: &Range<u32>| u64::from((a.start + a.end).abs_diff(b.start + b.end));
+    let dx = center_delta(&me.x, &s.x);
+    let dy = center_delta(&me.y, &s.y);
+    (
+        Rank::Distant(Reverse(dx * dx + dy * dy)),
+        if dx >= dy { Horizontal } else { Vertical },
+    )
+}
+
+fn find_split_target(
+    me: &TmuxPane,
+    siblings: &[TmuxPane],
+    live_panes: &HashSet<PaneKey>,
+    target_host: &str,
+) -> Option<(PaneKey, SplitAxis)> {
+    siblings
+        .iter()
+        .filter_map(|s| {
+            let key = s.key.as_ref()?;
+            if s.id == me.id
+                || key.node_id() != target_host
+                || key.backend() != PaneBackend::Native
+                || !live_panes.contains(key)
+            {
+                return None;
+            }
+            let (rank, axis) = rank(me, s);
+            Some(((rank, Reverse(s.id)), key, axis))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, key, axis)| (key.clone(), axis))
+}
+
+async fn split_target(api: &ApiClient, pane: &str, host: &str) -> Option<(PaneKey, SplitAxis)> {
+    let output = tmux(&[
+        "list-panes",
+        "-t",
+        pane,
+        "-F",
+        "#{pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{@axon_pane}",
+    ])
+    .await?;
+    let panes: Vec<_> = output.lines().filter_map(TmuxPane::parse).collect();
+    let me = panes.iter().find(|p| p.id == pane)?;
+    if !panes.iter().any(|p| p.id != pane && p.key.is_some()) {
+        return None;
+    }
+    let topo = api.topology().await.ok()?;
+    // An unrelated pane may be starting or closing. Only proving absence
+    // in already_exited requires a complete snapshot.
+    topo.hosts.iter().find(|h| h.id == host && h.online)?;
+    let live = topo.panes.into_iter().map(|p| p.key).collect();
+    find_split_target(me, &panes, &live, host)
 }
 
 fn basename(path: &Path) -> Option<&str> {
@@ -142,34 +280,35 @@ impl Wrap {
                 .or_else(|| cwd.and_then(basename))
                 .or_else(|| self.cmd.first().and_then(|cmd| basename(Path::new(cmd))))
                 .unwrap_or("work");
-            match tmux {
-                Some(t) if t.panes > 1 => format!("{base}.{}", t.pane),
-                _ => base.into(),
-            }
+            base.into()
         });
         if self.no_name {
             self.create.name = None;
         } else if self.create.name.is_none() {
-            let auto: String = window.trim().chars().take(128).collect();
+            let base = window.trim();
+            let display = match tmux {
+                Some(t) if t.panes > 1 && !base.is_empty() => format!("{base}.{}", t.pane),
+                _ => base.to_owned(),
+            };
+            let auto: String = display.chars().take(128).collect();
             self.create.name = (!auto.is_empty()).then_some(auto);
         }
     }
 
-    pub(crate) async fn run(mut self, api: &ApiClient, node: &str) -> Result<()> {
-        let detach = attach::parse_detach_key(&self.detach_key)?;
-        ensure!(
-            io::stdin().is_terminal(),
-            "wrap requires a terminal on stdin"
-        );
+    fn auto_split(&self, tmux: Option<&Tmux>) -> bool {
+        self.create.session.is_none()
+            && self.create.window.is_none()
+            && tmux.is_some_and(|t| t.panes > 1)
+    }
+
+    async fn launch(mut self, api: &ApiClient, node: &str, pane: Option<&str>) -> Result<PaneKey> {
         // Do not forward a local directory name or shell path to another machine.
-        let local = !api.is_remote()
-            && self
-                .create
-                .host
-                .as_deref()
-                .is_none_or(|h| h.trim().eq_ignore_ascii_case(node));
+        let host = target_host(node, self.create.host.as_deref())?;
+        let local = !api.is_remote() && host == node;
         let cwd = self.naming_cwd(local);
-        self.infer_names(Tmux::probe().await.as_ref(), cwd.as_deref());
+        let probe = Tmux::probe(pane).await;
+        let candidate = pane.filter(|_| self.auto_split(probe.as_ref()));
+        self.infer_names(probe.as_ref(), cwd.as_deref());
         let argv = if !self.cmd.is_empty() {
             Some(self.cmd)
         } else if local {
@@ -180,35 +319,125 @@ impl Wrap {
         } else {
             None
         };
-        let key = match api.create(node, self.create, None, argv).await {
-            Ok(key) => key,
+        let split = match candidate {
+            Some(id) => split_target(api, id, &host).await,
+            None => None,
+        };
+        Self::split_or_create(api, node, self.create, argv, split).await
+    }
+
+    async fn split_or_create(
+        api: &ApiClient,
+        node: &str,
+        create: Create,
+        argv: Option<Vec<String>>,
+        split: Option<(PaneKey, SplitAxis)>,
+    ) -> Result<PaneKey> {
+        if let Some((target, axis)) = split {
+            match api
+                .split_pane(
+                    node,
+                    &target,
+                    axis,
+                    create.cwd.clone(),
+                    argv.clone(),
+                    create.name.clone(),
+                )
+                .await
+            {
+                // Retry only a missing sibling. A 404 on the name PATCH means
+                // the command has already started and must never be replayed.
+                Err(err) if err.is::<NotFound>() && !err.is::<NamePatchFailed>() => {}
+                result => return result,
+            }
+        }
+        api.create(node, create, None, argv).await
+    }
+
+    pub(crate) async fn run(self, api: &ApiClient, node: &str) -> Result<()> {
+        let detach = attach::parse_detach_key(&self.detach_key)?;
+        ensure!(
+            io::stdin().is_terminal(),
+            "wrap requires a terminal on stdin"
+        );
+        let pane = env::var("TMUX_PANE")
+            .ok()
+            .filter(|id| valid_pane_id(id) && env::var_os("TMUX").is_some_and(|s| !s.is_empty()));
+        let pane = pane.as_deref();
+        // Don't cancel an in-flight create on hangup: we need its key to close it.
+        let mut signals = attach::Signals::listen()?;
+        let (key, patch_error) = match self.launch(api, node, pane).await {
+            Ok(key) => (key, None),
             Err(err) => {
-                // A remote command can finish even before the follow-up PATCH.
-                if let Some(NamePatchFailed(key)) = err.downcast_ref()
-                    && already_exited(api, key).await
-                {
-                    eprintln!("Created {key} (exited)");
-                    return Ok(());
-                }
-                return Err(err);
+                let Some(NamePatchFailed(key)) = err.downcast_ref() else {
+                    return Err(err);
+                };
+                (key.clone(), Some(err))
             }
         };
-        eprintln!("Created {key}");
-        match attach::attach(&api.attach_endpoint(), key.clone(), detach, false).await {
-            Ok(attach::AttachEnd::Detached) => {
-                let id = key.pane_id().strip_prefix("p-").unwrap_or(key.pane_id());
-                let short = id.get(..8).unwrap_or(id);
-                eprintln!("Detached from {key} (reattach: axon attach {short})");
-            }
-            Ok(attach::AttachEnd::Closed) => {}
-            Err(err) => {
-                if !err.is::<attach::PaneUnavailable>() || !already_exited(api, &key).await {
+        // stderr may be the same hung-up PTY. A failed diagnostic must not
+        // prevent the DELETE or clearing the tmux option.
+        let end = signals
+            .run(async |detaching| {
+                if let Some(err) = patch_error {
+                    if already_exited(api, &key).await {
+                        let _ = writeln!(io::stderr(), "Created {key} (exited)");
+                        return Ok(AttachEnd::Exited);
+                    }
                     return Err(err);
                 }
-            }
+                let _ = writeln!(io::stderr(), "Created {key}");
+                if let Some(id) = pane {
+                    tmux(&["set-option", "-p", "-t", id, "@axon_pane", &key.to_string()]).await;
+                }
+                match attach::session(
+                    &api.attach_endpoint(),
+                    key.clone(),
+                    detach,
+                    false,
+                    detaching,
+                )
+                .await
+                {
+                    Err(err)
+                        if err.is::<attach::PaneUnavailable>()
+                            && already_exited(api, &key).await =>
+                    {
+                        Ok(AttachEnd::Exited)
+                    }
+                    result => result,
+                }
+            })
+            .await;
+        if matches!(end, Ok(AttachEnd::HostClosed))
+            && let Err(err) = close_pane(api, &key).await
+        {
+            let _ = writeln!(io::stderr(), "Could not close {key}: {err}");
+        }
+        if let Some(id) = pane {
+            tmux(&["set-option", "-pu", "-t", id, "@axon_pane"]).await;
+        }
+        if let AttachEnd::Detached = end? {
+            let id = key.pane_id().strip_prefix("p-").unwrap_or(key.pane_id());
+            let short = id.get(..8).unwrap_or(id);
+            let _ = writeln!(
+                io::stderr(),
+                "Detached from {key} (reattach: axon attach {short})"
+            );
         }
         Ok(())
     }
+}
+
+async fn close_pane(api: &ApiClient, key: &PaneKey) -> Result<()> {
+    let path = format!("/panes/{key}");
+    let request = api.control_request(Method::DELETE, &path, json!({"killTree": true}));
+    let report = match timeout(Duration::from_secs(2), request).await? {
+        Err(err) if err.is::<NotFound>() => return Ok(()),
+        result => result?,
+    };
+    ensure!(report["partial"] == false, "incomplete shutdown: {report}");
+    Ok(())
 }
 
 // The shim can close before Subscribe or before Exited reaches the client.
@@ -255,6 +484,171 @@ mod tests {
     }
 
     #[test]
+    fn list_panes_preserves_geometry_but_rejects_malformed_rows() {
+        let me = TmuxPane::parse("%13\t8\t3\t40\t12\t").unwrap();
+        assert_eq!((me.id, me.x, me.y, me.key), ("%13", 8..48, 3..15, None));
+        let pane = TmuxPane::parse("%1\t0\t0\t80\t24\ta:p-1").unwrap();
+        assert_eq!(pane.key.unwrap().to_string(), "a:p-1");
+        for row in [
+            "%1\t0\t0\t80\t24",
+            "%1\t0\t0\t80\t24\ta:p-1\textra",
+            "%x\t0\t0\t80\t24\t",
+            "%1\t-1\t0\t80\t24\t",
+            "%1\t0\t0\t0\t24\t",
+            "%1\t0\t0\t80\t65536\t",
+        ] {
+            assert!(TmuxPane::parse(row).is_none(), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_option_keeps_self_geometry_and_disqualifies_sibling() {
+        let dirty = "%1\t0\t0\t80\t24\ta:bad/key";
+        let sibling = "%2\t81\t0\t80\t24\ta:p1";
+        assert_eq!(
+            target(&format!("{dirty}\n{sibling}")),
+            Some(("a:p1".into(), SplitAxis::Horizontal))
+        );
+        assert_eq!(target(&format!("{sibling}\n{dirty}")), None);
+        assert!(
+            TmuxPane::parse("%2\t81\t0\t80\t24\ta:p1\x1b")
+                .unwrap()
+                .key
+                .is_none()
+        );
+    }
+
+    // The first row is the new tmux pane, included in list-panes like its siblings.
+    fn target(rows: &str) -> Option<(String, SplitAxis)> {
+        let panes: Vec<_> = rows.lines().map(|s| TmuxPane::parse(s).unwrap()).collect();
+        let live = ["a:p1", "a:p2", "a:p3", "b:p1", "a:local:p1"]
+            .map(|s| s.parse().unwrap())
+            .into();
+        find_split_target(&panes[0], &panes, &live, "a").map(|(key, axis)| (key.to_string(), axis))
+    }
+
+    #[test]
+    fn two_panes_split_on_either_side_of_the_border() {
+        use SplitAxis::{Horizontal, Vertical};
+        for (x, y, axis) in [(41, 0, Horizontal), (0, 13, Vertical)] {
+            let origin = "%1\t0\t0\t40\t12\ta:p1";
+            let offset = format!("%2\t{x}\t{y}\t40\t12\ta:p2");
+            assert_eq!(
+                target(&format!("{offset}\n{origin}")),
+                Some(("a:p1".into(), axis))
+            );
+            assert_eq!(
+                target(&format!("{origin}\n{offset}")),
+                Some(("a:p2".into(), axis))
+            );
+        }
+    }
+
+    #[test]
+    fn nested_splits_prefer_full_edges_then_second_then_overlap_then_id() {
+        use SplitAxis::{Horizontal, Vertical};
+        let me = "%4\t11\t21\t10\t20\t";
+        let left = "%1\t0\t0\t10\t41\ta:p1";
+        let above = "%2\t11\t0\t10\t20\ta:p2";
+        // The left edge has twice the overlap, but only the upper pane fits exactly.
+        assert_eq!(
+            target(&format!("{me}\n{left}\n{above}")),
+            Some(("a:p2".into(), Vertical))
+        );
+        // Four quadrants. Both edges fit, so prefer the longer left edge.
+        assert_eq!(
+            target(&format!(
+                "{me}\n{above}\n%3\t0\t21\t10\t20\ta:p3\n%1\t0\t0\t10\t20\ta:p1"
+            )),
+            Some(("a:p3".into(), Horizontal))
+        );
+        let right = "%1\t22\t21\t10\t20\ta:p1";
+        assert_eq!(
+            target(&format!("{me}\n{right}\n{above}")),
+            Some(("a:p2".into(), Vertical))
+        );
+        let middle = "%4\t11\t11\t10\t10\t";
+        for rows in [
+            "%3\t0\t11\t10\t10\ta:p3\n%12\t11\t0\t10\t10\ta:p1",
+            "%12\t11\t0\t10\t10\ta:p1\n%3\t0\t11\t10\t10\ta:p3",
+        ] {
+            assert_eq!(
+                target(&format!("{middle}\n{rows}")),
+                Some(("a:p1".into(), Vertical))
+            );
+        }
+    }
+
+    #[test]
+    fn only_live_native_siblings_on_target_host_participate_in_distance_fallback() {
+        use SplitAxis::{Horizontal, Vertical};
+        let rows = "%0\t42\t42\t20\t20\ta:p1\n%1\t21\t42\t20\t20\t\n%2\t42\t21\t20\t20\ta:gone\n%3\t63\t42\t20\t20\tb:p1\n%4\t42\t63\t20\t20\ta:local:p1";
+        assert_eq!(target(rows), None);
+        let distant = format!("{rows}\n%5\t0\t42\t20\t20\ta:p2\n%6\t0\t0\t20\t20\ta:p3");
+        assert_eq!(target(&distant), Some(("a:p2".into(), Horizontal)));
+        assert_eq!(
+            target(&format!("{distant}\n%7\t42\t0\t20\t30\ta:p1")),
+            Some(("a:p1".into(), Vertical))
+        );
+    }
+
+    #[test]
+    fn explicit_destination_skips_automatic_splits() {
+        let tmux = Tmux::parse("dev\tbackend\t0\t0\t2").unwrap();
+        assert!(wrap(&[]).auto_split(Some(&tmux)));
+        for flag in ["--window", "--session"] {
+            assert!(!wrap(&[flag, "dev"]).auto_split(Some(&tmux)));
+        }
+        assert!(!wrap(&[]).auto_split(None));
+        assert!(!wrap(&[]).auto_split(Some(&Tmux { panes: 1, ..tmux })));
+    }
+
+    #[tokio::test]
+    async fn only_split_post_404_can_replay_creation() {
+        use crate::client::tests::with_responses;
+        let post = "POST /internal/cli/panes/a:p1/split";
+        let missing = r#"{"error":"pane missing"}"#;
+        let created = r#"{"paneKey":"a:p2"}"#;
+        let launch = async |api: &ApiClient| {
+            Wrap::split_or_create(
+                api,
+                "a",
+                wrap(&["--name", "backend.1"]).create,
+                Some(vec!["/bin/sh".into()]),
+                Some(("a:p1".parse().unwrap(), SplitAxis::Horizontal)),
+            )
+            .await
+        };
+        let key = with_responses(
+            &[
+                (post, "404 Not Found", missing),
+                ("POST /v1/panes", "200 OK", created),
+            ],
+            launch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(key.to_string(), "a:p2");
+
+        let err = with_responses(
+            &[
+                (post, "200 OK", created),
+                ("PATCH /internal/cli/panes/a:p2", "404 Not Found", missing),
+            ],
+            launch,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is::<NotFound>());
+        assert_eq!(err.downcast_ref::<NamePatchFailed>().unwrap().0, key);
+
+        let err = with_responses(&[(post, "409 Conflict", "conflict")], launch)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("409 "), "{err}");
+    }
+
+    #[test]
     fn tmux_names_keep_unicode_spaces_dots_and_split_index() {
         let single = names(
             &[],
@@ -265,8 +659,8 @@ mod tests {
         assert_eq!(single.window.as_deref(), Some("前端 api.v2"));
         assert_eq!(single.name, single.window);
         let split = names(&[], Some("s\tbackend\t7\t1\t3\n"), None);
-        assert_eq!(split.window.as_deref(), Some("backend.1"));
-        assert_eq!(split.name, split.window);
+        assert_eq!(split.window.as_deref(), Some("backend"));
+        assert_eq!(split.name.as_deref(), Some("backend.1"));
     }
 
     #[test]
@@ -278,7 +672,7 @@ mod tests {
 
         let base = "窗".repeat(127);
         let c = names(&[], Some(&format!("dev\t{base}\t0\t1\t2")), None);
-        assert_eq!(c.window.unwrap(), format!("{base}.1"));
+        assert_eq!(c.window.unwrap(), base);
         assert_eq!(c.name.unwrap(), format!("{base}."));
 
         // Explicit --name must reach validation intact, even if too long.
@@ -320,8 +714,8 @@ mod tests {
             for prefix in ["", "-"] {
                 let probe = format!("dev\t{prefix}{shell}\t8\t0\t2\n");
                 let c = names(&["/bin/cat"], Some(&probe), Some("/tmp/服务 api.v2/"));
-                assert_eq!(c.window.as_deref(), Some("服务 api.v2.0"), "{probe:?}");
-                assert_eq!(c.name, c.window);
+                assert_eq!(c.window.as_deref(), Some("服务 api.v2"), "{probe:?}");
+                assert_eq!(c.name.as_deref(), Some("服务 api.v2.0"));
             }
         }
     }
@@ -363,10 +757,10 @@ mod tests {
         assert_eq!(c.window.as_deref(), Some("api.v2"));
         assert_eq!(c.name.as_deref(), Some("代码 审查"));
         let c = names(&["--window", "manual"], tmux, None);
-        assert_eq!(c.name.as_deref(), Some("manual"));
+        assert_eq!(c.name.as_deref(), Some("manual.0"));
         for args in [&["--no-name"][..], &["--name", "ignored", "--no-name"]] {
             let c = names(args, tmux, None);
-            assert_eq!(c.window.as_deref(), Some("w.0"));
+            assert_eq!(c.window.as_deref(), Some("w"));
             assert_eq!(c.name, None);
         }
     }

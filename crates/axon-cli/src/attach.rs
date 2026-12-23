@@ -9,7 +9,7 @@ use axon_proto::{
 use std::{
     fmt,
     io::{self, IsTerminal, Write},
-    os::fd::{AsFd, AsRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, OwnedFd, RawFd},
     panic,
     sync::Arc,
     time::Duration,
@@ -17,7 +17,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, unix::AsyncFd},
     net::UnixStream,
-    signal::unix::{SignalKind, signal},
+    signal::unix::{Signal, SignalKind, signal},
     time::timeout,
 };
 
@@ -109,8 +109,9 @@ pub(crate) fn ws_term_url(base_url: &str) -> Result<String> {
 }
 
 pub(crate) enum AttachEnd {
+    Exited,
     Detached,
-    Closed,
+    HostClosed,
 }
 
 /// A wrapped command may exit before subscription or before Exited arrives.
@@ -129,16 +130,54 @@ pub(crate) async fn attach(
     detach_key: Option<DetachKey>,
     read_only: bool,
 ) -> Result<AttachEnd> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    let mut quit = signal(SignalKind::quit())?;
-    tokio::select! {
-        result = session(endpoint, key, detach_key, read_only) => result,
-        _ = interrupt.recv() => Ok(AttachEnd::Closed),
-        _ = terminate.recv() => Ok(AttachEnd::Closed),
-        _ = hangup.recv() => Ok(AttachEnd::Closed),
-        _ = quit.recv() => Ok(AttachEnd::Closed),
+    Signals::listen()?
+        .run(async |detaching| session(endpoint, key, detach_key, read_only, detaching).await)
+        .await
+}
+
+// Wrap registers before creating the pane. Keep the same receivers through
+// subscription so a signal during creation isn't lost between listeners.
+pub(crate) struct Signals {
+    terminate: Signal,
+    hangup: Signal,
+    interrupt: Signal,
+    quit: Signal,
+}
+
+impl Signals {
+    pub(crate) fn listen() -> io::Result<Self> {
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            quit: signal(SignalKind::quit())?,
+        })
+    }
+
+    pub(crate) async fn run(
+        &mut self,
+        session: impl AsyncFnOnce(&mut bool) -> Result<AttachEnd>,
+    ) -> Result<AttachEnd> {
+        let mut detaching = false;
+        let result = tokio::select! {
+            biased;
+            _ = self.terminate.recv() => Ok(AttachEnd::HostClosed),
+            _ = self.hangup.recv() => Ok(AttachEnd::HostClosed),
+            _ = self.interrupt.recv() => Ok(AttachEnd::Detached),
+            _ = self.quit.recv() => Ok(AttachEnd::Detached),
+            result = session(&mut detaching) => result,
+        };
+        // Output, resize or raw-mode setup can fail before stdin EOF.
+        let result = match result {
+            Err(_) if stdin_hung_up() => Ok(AttachEnd::HostClosed),
+            result => result,
+        };
+        // Once the key is read, hanging up while flushing input or
+        // waiting for the Pause acknowledgement must not kill the pane.
+        match result {
+            Ok(AttachEnd::HostClosed) if detaching => Ok(AttachEnd::Detached),
+            result => result,
+        }
     }
 }
 
@@ -252,11 +291,36 @@ async fn connect_and_subscribe(endpoint: &AttachEndpoint, sub: Subscribe) -> Res
     }
 }
 
-async fn session(
+fn stdin_hung_up() -> bool {
+    fd_hung_up(libc::STDIN_FILENO)
+}
+
+fn fd_hung_up(fd: RawFd) -> bool {
+    let mut p = libc::pollfd {
+        fd,
+        // Request read events for Darwin's poll implementation. Only HUP
+        // establishes closure, even if there are unread bytes.
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid pollfd, no ownership transfer and no waiting.
+        let ready = unsafe { libc::poll(&mut p, 1, 0) };
+        if ready >= 0 {
+            return ready > 0 && p.revents & libc::POLLHUP != 0;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+pub(crate) async fn session(
     endpoint: &AttachEndpoint,
     key: PaneKey,
     detach_key: Option<DetachKey>,
     read_only: bool,
+    detaching: &mut bool,
 ) -> Result<AttachEnd> {
     let mut resize = signal(SignalKind::window_change())?;
     let _raw = RawTerminal::enter().context("attach requires a terminal on stdin")?;
@@ -277,6 +341,9 @@ async fn session(
 
     let ack = timeout(Duration::from_secs(10), transport.recv()).await??;
     match ack {
+        Payload::StreamState(state) if state.state == StreamStatus::Exited => {
+            return Ok(AttachEnd::Exited);
+        }
         Payload::StreamState(state) if state.state == StreamStatus::Reconnecting => {
             bail!(PaneUnavailable("terminal connection lost"));
         }
@@ -324,9 +391,9 @@ async fn session(
                         out.flush()?;
                     }
                     Payload::StreamState(state) => match state.state {
-                        StreamStatus::Exited => return Ok(AttachEnd::Closed),
+                        StreamStatus::Exited => return Ok(AttachEnd::Exited),
                         StreamStatus::Reconnecting => bail!(PaneUnavailable("terminal connection lost")),
-                        StreamStatus::Connected if !read_only && state.lease_granted != Some(true) => return Ok(AttachEnd::Closed),
+                        StreamStatus::Connected if !read_only && state.lease_granted != Some(true) => return Ok(AttachEnd::Detached),
                         StreamStatus::Connected => {}
                     },
                     Payload::Error(e) => bail!("{}", e.message),
@@ -338,15 +405,23 @@ async fn session(
                 transport.send(Payload::Resize {cols, rows}).await?;
             }
             count = read_keys(&stdin, &mut buf) => {
+                if matches!(count, Ok(0)) || count.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EIO)) {
+                    let _ = timeout(Duration::from_millis(200), async {
+                        let _ = transport.send(Payload::Pause).await;
+                        let _ = transport.send(Payload::Unsubscribe).await;
+                    }).await;
+                    return Ok(AttachEnd::HostClosed);
+                }
                 let bytes = &buf[..count?];
                 let end = match detach_byte {
                     Some(b) => bytes.iter().position(|&c| c == b).unwrap_or(bytes.len()),
                     None => bytes.len(),
                 };
+                *detaching = end < bytes.len();
                 if !read_only && end != 0 {
                     transport.send(Payload::Input(bytes[..end].to_vec())).await?;
                 }
-                if bytes.is_empty() || end < bytes.len() {
+                if *detaching {
                     // Pause is ordered after preceding input. Give the owner
                     // a chance to acknowledge it before dropping the socket.
                     transport.send(Payload::Pause).await?;
@@ -366,11 +441,7 @@ async fn session(
                     })
                     .await;
                     let _ = transport.send(Payload::Unsubscribe).await;
-                    return Ok(if bytes.is_empty() {
-                        AttachEnd::Closed
-                    } else {
-                        AttachEnd::Detached
-                    });
+                    return Ok(AttachEnd::Detached);
                 }
             }
         }
@@ -497,7 +568,44 @@ fn dimensions() -> io::Result<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{env, process::Command};
+    use std::{env, fs::File, os::fd::FromRawFd, process::Command};
+
+    fn open_pty() -> (File, File) {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty initializes two distinct descriptors on success,
+        // each transferred to a File exactly once.
+        unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
+                0
+            );
+            let pair = (File::from_raw_fd(master), File::from_raw_fd(slave));
+            for fd in [master, slave] {
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+            pair
+        }
+    }
+
+    #[test]
+    fn pty_readability_is_not_a_hangup() {
+        let (mut master, slave) = open_pty();
+        let fd = slave.as_raw_fd();
+        assert!(!fd_hung_up(fd));
+        master.write_all(b"pending\n").unwrap();
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll borrows one initialized entry while slave is open.
+        assert_eq!(unsafe { libc::poll(&mut p, 1, 1000) }, 1);
+        assert_ne!(p.revents & libc::POLLIN, 0);
+        assert!(!fd_hung_up(fd));
+        drop(master);
+        assert!(fd_hung_up(fd));
+    }
 
     #[test]
     fn detach_key_parsing() {
@@ -569,15 +677,10 @@ mod tests {
             return;
         }
 
-        let (mut master, mut slave) = (-1, -1);
-        // SAFETY: openpty initializes both descriptors. The child owns stdin
-        // and retains the master until the test process exits.
+        let (_master, slave) = open_pty();
+        let slave = slave.as_raw_fd();
+        // SAFETY: the child owns stdin and holds both PTY ends open.
         unsafe {
-            let null = std::ptr::null_mut();
-            assert_eq!(
-                libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
-                0
-            );
             assert_eq!(libc::dup2(slave, libc::STDIN_FILENO), libc::STDIN_FILENO);
         }
         let attrs = || unsafe {

@@ -1,6 +1,10 @@
 //! End-to-end tests for the 6 axon CLI ergonomics & remote-creation improvements.
 //! Runs on isolated temp directories, ephemeral loopback ports, and self-signed TLS.
-use axon_proto::{address::PaneKey, topology::TopologyResponse};
+use axon_proto::{
+    address::PaneKey,
+    layout::{SplitAxis, SplitTree},
+    topology::TopologyResponse,
+};
 use rcgen::generate_simple_self_signed;
 use serde_json::Value;
 use std::{
@@ -169,7 +173,16 @@ fn open_pty() -> (fs::File, fs::File) {
             libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
             0
         );
-        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+        // openpty need not set CLOEXEC. An inherited master would suppress
+        // the hangup when the test closes its copy.
+        let master = fs::File::from_raw_fd(master);
+        let slave = fs::File::from_raw_fd(slave);
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            assert_ne!(flags, -1);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC), 0);
+        }
+        (master, slave)
     }
 }
 
@@ -230,6 +243,12 @@ impl Attached {
             self.remaining_stderr()
         );
     }
+    fn signal(&mut self, signal: i32) {
+        // SAFETY: only this test's live CLI child is targeted.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+        self.wait();
+    }
+
     fn detach(&mut self) {
         self.master.write_all(b"\x1d").unwrap();
         self.wait();
@@ -243,16 +262,20 @@ impl Drop for Attached {
     }
 }
 
-#[test]
-fn wrap_and_shared_attach() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+fn single_daemon(root: &Path) -> Daemon {
     let cert = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let cert_path = root.join("cert.pem");
     let key_path = root.join("key.pem");
     fs::write(&cert_path, cert.cert.pem()).unwrap();
     fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
-    let a = Daemon::start_node(root, "a", free_tcp(), None, "", (&cert_path, &key_path));
+    Daemon::start_node(root, "a", free_tcp(), None, "", (&cert_path, &key_path))
+}
+
+#[test]
+fn wrap_and_shared_attach() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let a = single_daemon(root);
     let nested = a
         .cmd()
         .env("AXON_PANE_ID", "a:p-123")
@@ -336,15 +359,15 @@ done"#;
     assert_eq!(p.window_name, "前端.1");
     assert_eq!(p.display_name, "接口 预览");
     let pane = topo.panes.iter().find(|p| p.key != first).unwrap();
-    assert_eq!(pane.window_name, "后端 api.2");
-    assert_eq!(pane.display_name, pane.window_name);
+    assert_eq!(pane.window_name, "后端 api");
+    assert_eq!(pane.display_name, "后端 api.2");
     let key = pane.key.to_string();
     let tree = a.cli(&["tree"]);
     assert!(
         tree.contains(&format!("{} (接口 预览)", first.pane_id())),
         "{tree}"
     );
-    assert!(!tree.contains("(后端 api.2)"), "{tree}");
+    assert!(tree.contains("(后端 api.2)"), "{tree}");
 
     let mut second = Attached::start(a.cmd().args(["attach", &key]));
     expect_pty(&mut second.master, "WRAP_READY");
@@ -408,6 +431,189 @@ done"#;
     let mut short = Attached::start(a.cmd().args(["wrap", "/bin/true"]));
     short.wait();
     assert!(!short.remaining_stderr().contains("Detached from"));
+}
+
+// Only the stand-in is on PATH. Each simulated tmux pane owns a separate
+// option file; list-panes reads the keys actually published by the wrappers.
+fn fake_tmux(root: &Path) {
+    let path = root.join("tmux");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+set -eu
+pane() {
+    key=
+    if [ -f "$HOME/$1" ]; then read -r key < "$HOME/$1"; fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$@" "$key"
+}
+case "$1" in
+    display-message)
+        [ "$2 $3 $4" = "-p -t $TMUX_PANE" ]
+        printf 'dev\tbackend\t0\t%s\t%s\n' "${TMUX_PANE#%}" "$COUNT" ;;
+    list-panes)
+        [ "$2 $3 $4" = "-t $TMUX_PANE -F" ]
+        pane %0 0 0 60 41
+        if [ "$COUNT" = 3 ]; then
+            pane %1 61 0 60 20
+            pane %2 61 21 60 20
+        else
+            pane %1 61 0 60 41
+        fi ;;
+    set-option)
+        [ "$3 $4 $5" = "-t $TMUX_PANE @axon_pane" ]
+        case "$2" in
+            -p) echo "$6" > "$HOME/$4"
+                if [ -n "${EARLY_HUP:-}" ]; then
+                    echo "$6" > "$HOME/early"
+                    kill -HUP "$PPID"
+                    exec /bin/sleep 2
+                fi ;;
+            -pu) /bin/rm -f "$HOME/$4" ;;
+            *) exit 1 ;;
+        esac ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn tmux_cmd(a: &Daemon, id: &str, count: &str) -> Command {
+    let mut cmd = a.cmd();
+    cmd.env("PATH", a.dir.parent().unwrap())
+        .env("TMUX", "isolated")
+        .env("TMUX_PANE", id)
+        .env("COUNT", count)
+        .current_dir(&a.dir);
+    cmd
+}
+
+fn topology(a: &Daemon) -> TopologyResponse {
+    serde_json::from_str(&a.cli(&["tree", "--json"])).unwrap()
+}
+
+#[test]
+fn wrap_aligns_nested_splits_and_only_closes_its_own_pane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = single_daemon(tmp.path());
+    fake_tmux(tmp.path());
+    let start = |id, count| {
+        let mut client = Attached::start(tmux_cmd(&a, id, count).args([
+            "wrap",
+            "/bin/sh",
+            "-c",
+            "printf 'WRAP_READY'; exec /bin/sleep 45",
+        ]));
+        expect_pty(&mut client.master, "WRAP_READY");
+        let key: PaneKey = fs::read_to_string(a.dir.join(id))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (client, key)
+    };
+    let check = |tree: &SplitTree, keys: &[&PaneKey]| {
+        let topo = topology(&a);
+        assert_eq!(topo.windows.len(), 1, "{topo:?}");
+        let window = &topo.windows[0];
+        assert_eq!(
+            (window.window_index, window.window_name.as_str()),
+            (0, "backend")
+        );
+        assert_eq!(&window.split_tree.root, &tree.root);
+        assert_eq!(topo.panes.len(), keys.len());
+        for (index, key) in keys.iter().enumerate() {
+            let p = topo.panes.iter().find(|p| &p.key == *key).unwrap();
+            assert_eq!(p.window_id, window.window_id);
+            assert_eq!(p.display_name, format!("backend.{index}"));
+        }
+    };
+    let (mut left, k0) = start("%0", "2");
+    let mut tree = SplitTree::new(k0.pane_id().to_owned());
+    check(&tree, &[&k0]);
+    let (mut top, k1) = start("%1", "2");
+    assert!(tree.split(
+        k0.pane_id(),
+        k1.pane_id().into(),
+        SplitAxis::Horizontal,
+        0.5
+    ));
+    check(&tree, &[&k0, &k1]);
+    let (mut bottom, k2) = start("%2", "3");
+    assert!(tree.split(k1.pane_id(), k2.pane_id().into(), SplitAxis::Vertical, 0.5));
+    check(&tree, &[&k0, &k1, &k2]);
+
+    bottom.signal(libc::SIGTERM);
+    assert!(!a.dir.join("%2").exists());
+    assert!(!bottom.remaining_stderr().contains("Could not close"));
+    assert!(tree.remove(k2.pane_id()));
+    check(&tree, &[&k0, &k1]);
+
+    top.detach();
+    assert!(
+        top.remaining_stderr()
+            .contains(&format!("Detached from {k1}"))
+    );
+    assert!(!a.dir.join("%1").exists());
+    check(&tree, &[&k0, &k1]);
+
+    // A regular attach must neither kill the pane nor touch any tmux option.
+    let mut attached = Attached::start(tmux_cmd(&a, "%0", "2").args(["attach", &k1.to_string()]));
+    expect_pty(&mut attached.err, "Attached to");
+    attached.signal(libc::SIGHUP);
+    check(&tree, &[&k0, &k1]);
+    assert_eq!(
+        fs::read_to_string(a.dir.join("%0")).unwrap().trim(),
+        k0.to_string()
+    );
+    a.cli(&["kill", &k1.to_string()]);
+
+    // No controlling terminal or explicit signal: exercise stdin EOF/EIO.
+    left.master = fs::File::open("/dev/null").unwrap();
+    left.wait();
+    assert!(!a.dir.join("%0").exists());
+    assert!(topology(&a).panes.is_empty());
+}
+
+#[test]
+fn wrap_handles_hangup_before_attach_and_keeps_non_close_interrupts_alive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = single_daemon(tmp.path());
+    fake_tmux(tmp.path());
+    let mut early = Attached::start(tmux_cmd(&a, "%0", "1").env("EARLY_HUP", "1").args([
+        "wrap",
+        "/bin/sleep",
+        "45",
+    ]));
+    early.wait();
+    assert!(a.dir.join("early").exists());
+    assert!(!a.dir.join("%0").exists());
+    assert!(topology(&a).panes.is_empty());
+
+    for (command, signal) in [
+        ("wrap", libc::SIGINT),
+        ("wrap", libc::SIGQUIT),
+        ("run", libc::SIGTERM),
+    ] {
+        let mut client =
+            Attached::start(tmux_cmd(&a, "%0", "1").args([command, "/bin/sleep", "45"]));
+        expect_pty(&mut client.err, "Attached to");
+        assert_eq!(a.dir.join("%0").exists(), command == "wrap");
+        client.signal(signal);
+        assert!(!a.dir.join("%0").exists());
+        let topo = topology(&a);
+        assert_eq!(topo.panes.len(), 1);
+        a.cli(&["kill", &topo.panes[0].key.to_string()]);
+    }
+
+    let mut natural = Attached::start(tmux_cmd(&a, "%0", "1").args(["wrap", "/bin/sh"]));
+    expect_pty(&mut natural.err, "Attached to");
+    assert!(a.dir.join("%0").exists());
+    natural.master.write_all(b"exit\n").unwrap();
+    natural.wait();
+    assert!(!a.dir.join("%0").exists());
+    assert!(!natural.remaining_stderr().contains("Detached from"));
 }
 
 #[test]

@@ -3,6 +3,7 @@ use crate::{Create, attach::AttachEndpoint};
 use anyhow::{Context, Result, bail, ensure};
 use axon_proto::{
     address::{PaneKey, validate_node_name},
+    layout::SplitAxis,
     topology::TopologyResponse,
 };
 use reqwest::{
@@ -158,6 +159,15 @@ impl fmt::Display for NamePatchFailed {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct NotFound(String);
+
+impl fmt::Display for NotFound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", StatusCode::NOT_FOUND, self.0)
+    }
+}
+
 pub(crate) struct ApiClient {
     http: Client,
     endpoint: Endpoint,
@@ -263,7 +273,13 @@ impl ApiClient {
                     req = req.json(&data);
                 }
                 let res = req.send().await.map_err(sanitize_reqwest_error)?;
+                // Old daemons have no private route (empty 404). A JSON 404
+                // is an application error, not a reason to replay a mutation.
                 if res.status() == StatusCode::NOT_FOUND {
+                    let body = res.text().await?;
+                    if !body.is_empty() {
+                        bail!(NotFound(body));
+                    }
                     let lazy_token;
                     let token = match fallback_token.as_deref() {
                         Some(tok) => Some(tok),
@@ -288,6 +304,9 @@ impl ApiClient {
     pub(crate) async fn response(res: reqwest::Response) -> Result<Value> {
         let status = res.status();
         let body = res.text().await?;
+        if status == StatusCode::NOT_FOUND {
+            bail!(NotFound(body));
+        }
         ensure!(status.is_success(), "{status} {body}");
         Ok(serde_json::from_str(&body)?)
     }
@@ -356,14 +375,7 @@ impl ApiClient {
         cmd: Option<String>,
         argv: Option<Vec<String>>,
     ) -> Result<PaneKey> {
-        let target_host = match c.host {
-            Some(raw) => {
-                let normalized = raw.trim().to_ascii_lowercase();
-                validate_node_name(&normalized)?;
-                normalized
-            }
-            None => local_node.to_owned(),
-        };
+        let target_host = target_host(local_node, c.host.as_deref())?;
         if target_host == local_node {
             let dir = if self.is_remote() {
                 c.cwd
@@ -382,14 +394,7 @@ impl ApiClient {
         }
         // A remote name is patched separately. Reject invalid input before
         // starting a process that the caller would then have to clean up.
-        let name = c
-            .name
-            .as_deref()
-            .map(|raw| trimmed_remote_name(raw, "--name"))
-            .transpose()?;
-        if let Some(name) = name {
-            ensure!(name.chars().count() <= 128, "invalid --name");
-        }
+        let name = patch_name(c.name.as_deref())?;
         let command = match (cmd, argv) {
             (Some(c), None) => Some(c),
             (None, Some(args)) => Some(shell_join_exec(&args)?),
@@ -408,6 +413,36 @@ impl ApiClient {
         let pane = self
             .control_request(Method::POST, &plan.sub_path, plan.body)
             .await?;
+        self.finish_creation(pane, name).await
+    }
+
+    pub(crate) async fn split_pane(
+        &self,
+        local_node: &str,
+        target: &PaneKey,
+        axis: SplitAxis,
+        cwd: Option<String>,
+        argv: Option<Vec<String>>,
+        name: Option<String>,
+    ) -> Result<PaneKey> {
+        let name = patch_name(name.as_deref())?;
+        let cwd = if target.node_id() == local_node && !self.is_remote() {
+            Some(local_cwd(cwd)?)
+        } else {
+            cwd
+        };
+        let command = argv.map(|a| shell_join_exec(&a)).transpose()?;
+        let pane = self
+            .control_request(
+                Method::POST,
+                &format!("/panes/{target}/split"),
+                json!({"axis": axis, "cwd": cwd, "command": command}),
+            )
+            .await?;
+        self.finish_creation(pane, name).await
+    }
+
+    async fn finish_creation(&self, pane: Value, name: Option<&str>) -> Result<PaneKey> {
         let key: PaneKey = serde_json::from_value(pane["paneKey"].clone())?;
         if let Some(name) = name {
             self.control_request(
@@ -420,6 +455,23 @@ impl ApiClient {
         }
         Ok(key)
     }
+}
+
+pub(crate) fn target_host(local_node: &str, host: Option<&str>) -> Result<String> {
+    let Some(raw) = host else {
+        return Ok(local_node.to_owned());
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    validate_node_name(&normalized)?;
+    Ok(normalized)
+}
+
+fn patch_name(raw: Option<&str>) -> Result<Option<&str>> {
+    let name = raw.map(|s| trimmed_remote_name(s, "--name")).transpose()?;
+    if let Some(name) = name {
+        ensure!(name.chars().count() <= 128, "invalid --name");
+    }
+    Ok(name)
 }
 
 fn same_socket_path(a: &str, b: &str) -> bool {
@@ -582,9 +634,96 @@ pub(crate) fn plan_remote_create(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axon_proto::topology::SessionSummary;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+
+    // Script exact requests over a private socket. Close-delimited responses
+    // deliberately have no Content-Length, including the legacy empty 404.
+    pub(crate) async fn with_responses<T>(
+        responses: &[(&str, &str, &str)],
+        request: impl AsyncFnOnce(&ApiClient) -> Result<T>,
+    ) -> Result<T> {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let api = ApiClient::new(Endpoint::Local {
+            socket: socket.to_str().unwrap().into(),
+            fallback_token: Some("test-token".into()),
+        })
+        .unwrap();
+        let mut steps = responses.iter();
+        let serve = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let &(expected, status, body) = steps.next().expect("unexpected replay");
+                assert_eq!(line, format!("{expected} HTTP/1.1\r\n"));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).await.unwrap();
+                let reply = format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{body}");
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let result = tokio::select! {
+            result = request(&api) => result,
+            _ = serve => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("control request stalled"),
+        };
+        assert_eq!(steps.len(), 0, "missing requests: {steps:?}");
+        result
+    }
+
+    #[tokio::test]
+    async fn control_falls_back_only_for_an_empty_private_404_without_length() {
+        let private = "POST /internal/cli/panes/a:p1/split";
+        let request = async |api: &ApiClient| {
+            api.control_request(
+                Method::POST,
+                "/panes/a:p1/split",
+                json!({"axis": "horizontal"}),
+            )
+            .await
+        };
+        let response = with_responses(
+            &[
+                (private, "404 Not Found", ""),
+                (
+                    "POST /v1/panes/a:p1/split",
+                    "200 OK",
+                    r#"{"paneKey":"a:p2"}"#,
+                ),
+            ],
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["paneKey"], "a:p2");
+
+        let body = r#"{"error":"pane missing"}"#;
+        let err = with_responses(&[(private, "404 Not Found", body)], request)
+            .await
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<NotFound>().unwrap().0, body);
+    }
 
     #[test]
     fn endpoint_precedence_and_token_redaction() {
