@@ -516,3 +516,124 @@ fn cli_six_ergonomics_end_to_end() {
     b.stop();
     a.stop();
 }
+
+#[test]
+fn server_auto_identifies_caller_pane_without_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    let cert = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert_path = root.join("cert.pem");
+    let key_path = root.join("key.pem");
+    fs::write(&cert_path, cert.cert.pem()).unwrap();
+    fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+    let addr_a = free_tcp();
+    let peers = format!("[[peers]]\nid = \"a\"\nurl = \"https://{addr_a}\"\n");
+    let mut a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
+
+    let chan_dir = a.dir.join("docs/tmux-channel");
+    fs::create_dir_all(&chan_dir).unwrap();
+    let doc_path = chan_dir.join("auto-id.md");
+    fs::write(
+        &doc_path,
+        "# Auto ID\n\n## Task\n\nVerify peer_cred PID detection.\n",
+    )
+    .unwrap();
+
+    // Pane 1: passive receiver pane.
+    let p1_key = a
+        .cli(&[
+            "new",
+            "--session",
+            "auto",
+            "--window",
+            "receiver",
+            "--cmd",
+            "sleep 30",
+        ])
+        .trim()
+        .to_owned();
+
+    let cfg_path = a.dir.join("config.toml");
+    let self_out = a.dir.join("self_receipt.json");
+    let cross_out = a.dir.join("cross_receipt.json");
+    let join_err = a.dir.join("join_err.txt");
+    let done_marker = a.dir.join("done.marker");
+
+    // Pane 2: runs CLI commands with AXON_PANE_ID & AXON_INSTANCE_ID explicitly unset.
+    let script = format!(
+        "unset AXON_PANE_ID AXON_INSTANCE_ID; \
+         '{AXON}' --config '{}' dispatch auto/caller '{}' self > '{}' 2>&1; \
+         '{AXON}' --config '{}' dispatch '{p1_key}' '{}' cross > '{}' 2>&1; \
+         '{AXON}' --config '{}' join --name auto-joined > /dev/null 2> '{}' || true; \
+         touch '{}'; sleep 30",
+        cfg_path.display(),
+        doc_path.display(),
+        self_out.display(),
+        cfg_path.display(),
+        doc_path.display(),
+        cross_out.display(),
+        cfg_path.display(),
+        join_err.display(),
+        done_marker.display(),
+    );
+    let p2_key = a
+        .cli(&[
+            "new",
+            "--session",
+            "auto",
+            "--window",
+            "caller",
+            "--cmd",
+            &script,
+        ])
+        .trim()
+        .to_owned();
+
+    eventually("pane2 commands finished", || done_marker.exists());
+
+    // 1. Self-dispatch without AXON_PANE_ID must be rejected_self via server peer_cred PID detection.
+    let self_receipt: Value =
+        serde_json::from_str(&fs::read_to_string(&self_out).unwrap()).unwrap();
+    assert_eq!(self_receipt["status"], "rejected_self", "{self_receipt}");
+
+    // 2. Cross-pane dispatch without AXON_PANE_ID records p2_key as sender_pane_key in SQLite.
+    let cross_receipt: Value =
+        serde_json::from_str(&fs::read_to_string(&cross_out).unwrap()).unwrap();
+    let cross_id = cross_receipt["dispatchId"].as_str().unwrap();
+    let conn = rusqlite::Connection::open(a.dir.join("axon.db")).unwrap();
+    let recorded_sender: Option<String> = conn
+        .query_row(
+            "SELECT sender_pane_key FROM dispatches WHERE dispatch_id = ?1",
+            [cross_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded_sender.as_deref(), Some(p2_key.as_str()));
+
+    // 3. `axon join` inside pane2 without AXON_PANE_ID reached pane lookup (not "specify --pane").
+    let join_stderr = fs::read_to_string(&join_err).unwrap();
+    assert!(
+        join_stderr.contains("no active agent in this pane"),
+        "expected agent lookup inside auto-detected pane, got: {join_stderr}"
+    );
+
+    // 4. Outside any axon pane with AXON_PANE_ID unset, `axon join` cleanly asks for --pane.
+    let outside_join = a
+        .cmd()
+        .env_remove("AXON_PANE_ID")
+        .args(["join", "--name", "x"])
+        .output()
+        .unwrap();
+    assert!(!outside_join.status.success());
+    let outside_err = String::from_utf8_lossy(&outside_join.stderr);
+    assert!(
+        outside_err.contains("specify --pane outside an axon pane"),
+        "{outside_err}"
+    );
+
+    a.cli(&["kill", &p2_key]);
+    a.cli(&["kill", &p1_key]);
+    a.stop();
+}

@@ -103,11 +103,13 @@ pub(super) async fn receive(
 }
 pub(super) async fn dispatch(
     State(m): State<Mesh>,
-    Json(req): Json<DispatchRequest>,
+    peer: Option<Extension<axum::extract::ConnectInfo<crate::LocalPeer>>>,
+    Json(mut req): Json<DispatchRequest>,
 ) -> Api<DispatchReceipt> {
     if req.dispatch_id.starts_with("reply-") {
         return Err(Error::Forbidden.into());
     }
+    let caller_pid = peer.and_then(|Extension(c)| c.0.pid);
     // Serialize only calls sharing a dispatch UUID. Otherwise two concurrent
     // submissions could both reach different targets before either receipt
     // has been committed. Never hold a connection or SQLite lock over RPC.
@@ -122,6 +124,11 @@ pub(super) async fn dispatch(
     let _guard = lock.lock().await;
     let (req, sender, old) = m
         .db(move |m| {
+            if let Some(pid) = caller_pid
+                && let Some(pane) = m.caller_pane_sync(pid, false)?
+            {
+                req.sender_pane_key = Some(pane.pane_key);
+            }
             let req = m.channels.prepare_dispatch(req)?;
             let service = DispatchService::new(m.store.clone());
             // Check the stored fingerprint before forwarding any retry.
@@ -312,10 +319,20 @@ struct Report {
     body: String,
     status_line: Option<String>,
 }
-pub(super) async fn reply(State(m): State<Mesh>, Json(req): Json<Reply>) -> Api<DispatchReceipt> {
+pub(super) async fn reply(
+    State(m): State<Mesh>,
+    peer: Option<Extension<axum::extract::ConnectInfo<crate::LocalPeer>>>,
+    Json(mut req): Json<Reply>,
+) -> Api<DispatchReceipt> {
+    let caller_pid = peer.and_then(|Extension(c)| c.0.pid);
     let mut results = m.outbox_result.subscribe();
     let (id, report, target, mut status) = m
         .db(move |m| {
+            if let Some(pid) = caller_pid
+                && let Some(pane) = m.caller_pane_sync(pid, false)?
+            {
+                req.sender_pane_key = Some(pane.pane_key);
+            }
             let id = match (req.channel_id, req.doc_path) {
                 (Some(id), None) => id,
                 (None, Some(path)) => m.channels.register(path)?.channel_id,

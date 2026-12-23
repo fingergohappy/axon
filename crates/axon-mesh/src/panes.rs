@@ -77,6 +77,25 @@ impl Mesh {
             .find(|p| p.pane_key == *key && p.lifecycle_state == Life::Live)
             .ok_or(Error::NotFound.into())
     }
+    pub(crate) fn caller_pane_sync(
+        &self,
+        pid: u32,
+        include_creating: bool,
+    ) -> Result<Option<PaneInstance>> {
+        let (ancestors, sid) = axon_mux::process_ancestors(pid);
+        let panes = WorkspaceTreeService::new(self.store.clone())
+            .snapshot()?
+            .pane_instances;
+        let boot = axon_mux::boot_id();
+        Ok(match_caller_pane(
+            &panes,
+            &boot,
+            &ancestors,
+            sid,
+            include_creating,
+            axon_mux::read_start_time,
+        ))
+    }
     pub(super) fn window(&self, key: &PaneKey) -> Result<WindowRecord> {
         let id = self.lookup(key)?.window_id;
         WorkspaceTreeService::new(self.store.clone())
@@ -404,4 +423,148 @@ pub(super) async fn read(
         })
         .await?,
     ))
+}
+
+fn match_caller_pane(
+    panes: &[PaneInstance],
+    boot: &str,
+    ancestors: &[(u32, u64)],
+    sid: Option<u32>,
+    include_creating: bool,
+    read_start: impl Fn(u32) -> Option<u64>,
+) -> Option<PaneInstance> {
+    let eligible = |p: &&PaneInstance| {
+        (p.lifecycle_state == Life::Live
+            || (include_creating && p.lifecycle_state == Life::Creating))
+            && !boot.is_empty()
+            && p.boot_id.as_deref() == Some(boot)
+            && p.child_pid.is_some_and(|pid| pid >= 2)
+            && p.child_start_time.is_some_and(|start| start > 0)
+    };
+    for &(apid, astart) in ancestors {
+        if let Some(pane) = panes
+            .iter()
+            .filter(eligible)
+            .find(|p| p.child_pid == Some(apid) && p.child_start_time == Some(astart))
+        {
+            return Some(pane.clone());
+        }
+    }
+    if let Some(sid) = sid
+        && let Some(pane) = panes
+            .iter()
+            .filter(eligible)
+            .find(|p| p.child_pid == Some(sid))
+        && read_start(sid) == pane.child_start_time
+    {
+        return Some(pane.clone());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_instance(
+        pane_id: &str,
+        pid: u32,
+        start: u64,
+        boot: &str,
+        state: Life,
+    ) -> PaneInstance {
+        PaneInstance {
+            pane_key: format!("ffl:{pane_id}").parse().unwrap(),
+            instance_id: format!("inst-{pane_id}").parse().unwrap(),
+            window_id: "w-1".into(),
+            pane_index: 0,
+            lifecycle_state: state,
+            operation_id: "op-1".into(),
+            control_gen: Some(1),
+            boot_id: Some(boot.into()),
+            child_pid: Some(pid),
+            child_start_time: Some(start),
+            exit_code: None,
+            exit_reason: None,
+            exited_at: None,
+            final_offset: None,
+        }
+    }
+
+    #[test]
+    fn match_caller_pane_prefers_closest_ancestor_and_validates_identity() {
+        let outer = sample_instance("p-outer", 100, 1000, "boot-1", Life::Live);
+        let inner = sample_instance("p-inner", 200, 2000, "boot-1", Life::Live);
+        let creating = sample_instance("p-creating", 300, 3000, "boot-1", Life::Creating);
+        let exited = sample_instance("p-exited", 400, 4000, "boot-1", Life::Exited);
+        let old_boot = sample_instance("p-old", 500, 5000, "boot-0", Life::Live);
+        let panes = vec![
+            outer.clone(),
+            inner.clone(),
+            creating.clone(),
+            exited,
+            old_boot,
+        ];
+
+        // Closest ancestor wins over outer ancestor.
+        let found = match_caller_pane(
+            &panes,
+            "boot-1",
+            &[(999, 9999), (200, 2000), (100, 1000)],
+            Some(200),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(found.pane_key, inner.pane_key);
+
+        // Wrong start_time (PID reuse), Exited state, and old boot_id never match.
+        assert!(
+            match_caller_pane(&panes, "boot-1", &[(200, 2999)], None, false, |_| None).is_none()
+        );
+        assert!(
+            match_caller_pane(&panes, "boot-1", &[(400, 4000)], Some(400), true, |_| Some(
+                4000
+            ))
+            .is_none()
+        );
+        assert!(
+            match_caller_pane(
+                &panes,
+                "boot-1",
+                &[(500, 5000)],
+                Some(500),
+                false,
+                |_| Some(5000)
+            )
+            .is_none()
+        );
+
+        // Reparented descendant in pane's private session matches only when read_start agrees.
+        let via_sid =
+            match_caller_pane(&panes, "boot-1", &[(999, 9999)], Some(100), false, |pid| {
+                (pid == 100).then_some(1000)
+            })
+            .unwrap();
+        assert_eq!(via_sid.pane_key, outer.pane_key);
+        assert!(
+            match_caller_pane(
+                &panes,
+                "boot-1",
+                &[(999, 9999)],
+                Some(100),
+                false,
+                |_| Some(1001),
+            )
+            .is_none()
+        );
+
+        // Creating pane only matches when include_creating is true.
+        assert!(
+            match_caller_pane(&panes, "boot-1", &[(300, 3000)], None, false, |_| None).is_none()
+        );
+        let found_creating =
+            match_caller_pane(&panes, "boot-1", &[(300, 3000)], None, true, |_| None).unwrap();
+        assert_eq!(found_creating.pane_key, creating.pane_key);
+    }
 }

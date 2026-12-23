@@ -33,23 +33,24 @@ async fn post(config: Option<PathBuf>, provider: String) -> Result<()> {
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 <= LIMIT, "oversized hook");
-        let mut raw: Value = serde_json::from_slice(&bytes)?;
+        let raw: Value = serde_json::from_slice(&bytes)?;
         ensure!(raw.is_object(), "invalid hook");
+        let mut body = json!({ "provider": provider, "payload": raw });
         for (key, alias, var) in [
             ("paneId", "pane_id", "AXON_PANE_ID"),
             ("instanceId", "instance_id", "AXON_INSTANCE_ID"),
         ] {
-            if raw[key].is_null() || raw[key] == "" {
-                raw[key] = match raw[alias].as_str().filter(|s| !s.is_empty()) {
-                    Some(s) => json!(s),
-                    None => json!(env::var(var)?),
-                };
+            let val = body["payload"][key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| body["payload"][alias].as_str().filter(|s| !s.is_empty()))
+                .map(str::to_owned)
+                .or_else(|| env::var(var).ok().filter(|s| !s.is_empty()));
+            if let Some(v) = val {
+                body["payload"][key] = json!(v);
+                body[key] = json!(v);
             }
         }
-        let body = json!({
-            "provider": provider, "paneId": raw["paneId"],
-            "instanceId": raw["instanceId"], "payload": raw
-        });
         Ok((socket, body))
     })
     .await??;

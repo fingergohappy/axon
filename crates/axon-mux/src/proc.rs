@@ -360,6 +360,29 @@ pub(crate) fn in_session(pid: u32, sid: u32) -> bool {
         && unsafe { libc::getsid(pid as i32) } == sid as i32
 }
 
+/// Walk parent PIDs directly via OS process metadata (no `/bin/ps` fork),
+/// returning `(pid, start_time)` pairs starting from `pid` up to PID 1,
+/// together with `getsid(pid)` when valid. Cycle-safe and capped at 256 hops.
+pub fn process_ancestors(mut pid: u32) -> (Vec<(u32, u64)>, Option<u32>) {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    // SAFETY: only query positive pid_t values; getsid returns -1 on error.
+    let sid = (2..=i32::MAX as u32)
+        .contains(&pid)
+        .then(|| unsafe { libc::getsid(pid as i32) })
+        .and_then(|s| u32::try_from(s).ok())
+        .filter(|&s| s >= 2);
+    while (2..=i32::MAX as u32).contains(&pid) && seen.insert(pid) && chain.len() < 256 {
+        let Some(info) = identity(pid) else { break };
+        chain.push((pid, info.start));
+        if info.ppid == pid {
+            break;
+        }
+        pid = info.ppid;
+    }
+    (chain, sid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +471,21 @@ mod tests {
         assert!(ProcessSnapshot::parse("2 3").is_err());
         assert_eq!(tty_name("/dev/pts/1"), Some("pts/1"));
         assert_eq!(tty_name("??"), None);
+    }
+
+    #[test]
+    fn process_ancestors_includes_self_and_parent() {
+        let self_pid = std::process::id();
+        let self_info = identity(self_pid).expect("self identity");
+        let (chain, _sid) = process_ancestors(self_pid);
+        assert_eq!(chain.first().copied(), Some((self_pid, self_info.start)));
+        if let Some(parent_info) = identity(self_info.ppid) {
+            assert!(
+                chain.contains(&(self_info.ppid, parent_info.start)),
+                "{chain:?}"
+            );
+        }
+        assert!(process_ancestors(0).0.is_empty());
+        assert!(process_ancestors(1).0.is_empty());
     }
 }

@@ -139,6 +139,23 @@ pub(super) async fn run(m: &Mesh, req: Request, send: bool) -> Result<Response> 
             *v = h.to_str()?.to_owned();
         }
     }
+    if input.session_id.is_empty() && input.pane_id.is_empty() {
+        let caller_pid = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<crate::LocalPeer>>()
+            .and_then(|c| c.0.pid);
+        if let Some(pid) = caller_pid
+            && let Some(pane) = m.db(move |m| m.caller_pane_sync(pid, false)).await?
+        {
+            input.machine_id = pane.pane_key.node_id().to_owned();
+            input.pane_id = pane.pane_key.pane_id().to_owned();
+        } else {
+            return Err(error(
+                ERR_BAD_REQUEST,
+                "specify --pane outside an axon pane",
+            ));
+        }
+    }
     let node = if !input.session_id.is_empty() {
         let node = owner(&input.session_id)?;
         ensure!(

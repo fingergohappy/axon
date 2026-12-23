@@ -10,7 +10,7 @@ use axon_proto::{
     v2::PaneLifecycleState,
 };
 use axon_providers::{NormalizedHookEvent, NormalizedHookEventType as Event, clip_line};
-use axum::{Json, extract::State};
+use axum::{Extension, Json, extract::State};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,16 +22,21 @@ use crate::{Api, Mesh};
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Hook {
     provider: ProviderId,
-    #[serde(alias = "pane_id")]
-    pane_id: String,
-    #[serde(alias = "instance_id")]
-    instance_id: InstanceId,
+    #[serde(default, alias = "pane_id")]
+    pane_id: Option<String>,
+    #[serde(default, alias = "instance_id")]
+    instance_id: Option<String>,
     #[serde(flatten)]
     fields: serde_json::Map<String, Value>,
 }
 
-pub(crate) async fn hook(State(mesh): State<Mesh>, Json(request): Json<Hook>) -> Api<Value> {
-    let accepted = mesh.db(move |m| m.ingest_hook(request)).await?;
+pub(crate) async fn hook(
+    State(mesh): State<Mesh>,
+    peer: Option<Extension<axum::extract::ConnectInfo<crate::LocalPeer>>>,
+    Json(request): Json<Hook>,
+) -> Api<Value> {
+    let caller_pid = peer.and_then(|Extension(c)| c.0.pid);
+    let accepted = mesh.db(move |m| m.ingest_hook(request, caller_pid)).await?;
     if accepted {
         mesh.sync_targets(true).await?;
     }
@@ -39,7 +44,7 @@ pub(crate) async fn hook(State(mesh): State<Mesh>, Json(request): Json<Hook>) ->
 }
 
 impl Mesh {
-    fn ingest_hook(&self, mut req: Hook) -> Result<bool> {
+    fn ingest_hook(&self, mut req: Hook, caller_pid: Option<u32>) -> Result<bool> {
         // The CLI envelopes the provider payload. Also accept SiliGo's flat
         // provider fields, with the same mandatory native launch fence.
         let payload = req
@@ -47,10 +52,25 @@ impl Mesh {
             .remove("payload")
             .unwrap_or(Value::Object(req.fields));
         ensure!(payload.is_object(), "invalid hook payload");
-        validate_id(&req.pane_id)?;
-        let pane = WorkspaceTreeService::new(self.store.clone()).instance(&req.instance_id)?;
+        let mut pane_id = req.pane_id.filter(|s| !s.is_empty());
+        let mut instance_id = req.instance_id.filter(|s| !s.is_empty());
+        if (pane_id.is_none() || instance_id.is_none())
+            && let Some(pid) = caller_pid
+            && let Some(pane) = self.caller_pane_sync(pid, true)?
+        {
+            if pane_id.is_none() {
+                pane_id = Some(pane.pane_key.pane_id().to_owned());
+            }
+            if instance_id.is_none() {
+                instance_id = Some(pane.instance_id.to_string());
+            }
+        }
+        let pane_id = pane_id.context("missing pane_id")?;
+        let instance_id: InstanceId = instance_id.context("missing instance_id")?.parse()?;
+        validate_id(&pane_id)?;
+        let pane = WorkspaceTreeService::new(self.store.clone()).instance(&instance_id)?;
         ensure!(
-            pane.pane_key.pane_id() == req.pane_id
+            pane.pane_key.pane_id() == pane_id
                 && matches!(
                     pane.lifecycle_state,
                     PaneLifecycleState::Live | PaneLifecycleState::Creating
@@ -58,10 +78,10 @@ impl Mesh {
             "stale hook"
         );
         for (name, expected) in [
-            ("paneId", req.pane_id.as_str()),
-            ("pane_id", &req.pane_id),
-            ("instanceId", req.instance_id.as_str()),
-            ("instance_id", req.instance_id.as_str()),
+            ("paneId", pane_id.as_str()),
+            ("pane_id", &pane_id),
+            ("instanceId", instance_id.as_str()),
+            ("instance_id", instance_id.as_str()),
         ] {
             if let Some(value) = payload[name].as_str().filter(|v| !v.is_empty()) {
                 ensure!(value == expected, "hook identity mismatch");
@@ -80,7 +100,7 @@ impl Mesh {
         }
         let sessions = SessionService::new(self.store.clone());
         let old = sessions
-            .by_instance(req.instance_id.as_str())?
+            .by_instance(instance_id.as_str())?
             .filter(|r| r.active);
         let mut record = match old {
             Some(mut old) if old.session.provider == event.provider_id => {

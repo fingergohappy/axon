@@ -8,7 +8,7 @@ use std::{env, path::PathBuf};
 
 #[derive(Args)]
 pub(super) struct Target {
-    /// Native pane (supports exact key, unique prefix, or [host:]session/window). Defaults to AXON_PANE_ID.
+    /// Native pane (supports exact key, unique prefix, or [host:]session/window). Auto-detected inside an axon pane.
     #[arg(long)]
     pane: Option<String>,
     #[arg(long)]
@@ -68,23 +68,37 @@ impl Action {
             | Self::Send { target, .. } => target,
         };
         let json = target.json;
-        let raw_pane = match &target.pane {
-            Some(p) => p.clone(),
-            None => env::var("AXON_PANE_ID")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .context("specify --pane outside an axon pane")?,
+        let resolved = match &target.pane {
+            Some(p) => {
+                let topo = api.topology().await?;
+                let key = resolve_pane_target(p, node, &topo)?;
+                ensure!(
+                    key.backend() == PaneBackend::Native,
+                    "expected a native pane"
+                );
+                Some(key)
+            }
+            None => match env::var("AXON_PANE_ID").ok().filter(|s| !s.is_empty()) {
+                Some(p) => {
+                    let topo = api.topology().await?;
+                    let key = resolve_pane_target(&p, node, &topo)?;
+                    ensure!(
+                        key.backend() == PaneBackend::Native,
+                        "expected a native pane"
+                    );
+                    Some(key)
+                }
+                None if !api.is_remote() => None,
+                None => anyhow::bail!("specify --pane in remote mode"),
+            },
         };
-        let topo = api.topology().await?;
-        let key = resolve_pane_target(&raw_pane, node, &topo)?;
-        ensure!(
-            key.backend() == PaneBackend::Native,
-            "expected a native pane"
-        );
         let control = |action: &str, name: Option<String>, task: Option<String>| {
-            json!({
-                "machineId":key.node_id(),"paneId":key.pane_id(),"action":action,"name":name,"taskTitle":task
-            })
+            let mut body = json!({"action": action, "name": name, "taskTitle": task});
+            if let Some(ref key) = resolved {
+                body["machineId"] = json!(key.node_id());
+                body["paneId"] = json!(key.pane_id());
+            }
+            body
         };
         let response = match self {
             Self::Join { name, task, .. } => api.agent_session(control("join", name, task)).await?,
@@ -109,10 +123,13 @@ impl Action {
                     "provide files or --text"
                 );
                 let mut form = Form::new()
-                    .text("machineId", key.node_id().to_owned())
-                    .text("paneId", key.pane_id().to_owned())
                     .text("notify", (!silent).to_string())
                     .text("autoAttach", (!no_attach).to_string());
+                if let Some(ref key) = resolved {
+                    form = form
+                        .text("machineId", key.node_id().to_owned())
+                        .text("paneId", key.pane_id().to_owned());
+                }
                 for (k, v) in [
                     ("name", name),
                     ("taskTitle", task),

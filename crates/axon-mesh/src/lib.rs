@@ -191,24 +191,39 @@ impl IntoResponse for ApiError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LocalPeer {
+    pub(crate) pid: Option<u32>,
+}
+
 #[derive(Clone)]
 struct Private;
 struct Local(UnixListener);
 impl Listener for Local {
     type Io = UnixStream;
-    type Addr = tokio::net::unix::SocketAddr;
+    type Addr = LocalPeer;
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let (s, addr) = Listener::accept(&mut self.0).await;
-            if s.peer_cred()
-                .is_ok_and(|c| c.uid() == unsafe { libc::geteuid() })
+            let (s, _) = Listener::accept(&mut self.0).await;
+            if let Ok(cred) = s.peer_cred()
+                && cred.uid() == unsafe { libc::geteuid() }
             {
-                return (s, addr);
+                let pid = cred
+                    .pid()
+                    .and_then(|p| u32::try_from(p).ok())
+                    .filter(|&p| p >= 2);
+                return (s, LocalPeer { pid });
             }
         }
     }
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.0.local_addr()
+        self.0.local_addr().map(|_| LocalPeer::default())
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Local>> for LocalPeer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Local>) -> Self {
+        *stream.remote_addr()
     }
 }
 
@@ -513,7 +528,12 @@ pub async fn serve(
                 async { tokio::try_join!(public, quic::serve(udp, mesh.clone())).map(|_| ()) };
             tokio::try_join!(
                 public,
-                axum::serve(uds, mesh.routes(true)).with_graceful_shutdown(wait_for_stop())
+                axum::serve(
+                    uds,
+                    mesh.routes(true)
+                        .into_make_service_with_connect_info::<LocalPeer>()
+                )
+                .with_graceful_shutdown(wait_for_stop())
             )
         };
         tokio::pin!(servers);
