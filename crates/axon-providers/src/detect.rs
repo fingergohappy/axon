@@ -1,0 +1,318 @@
+//! Foreground classification is independent of which adapters are installed.
+use crate::{DetectContext, DetectResult, ProcNode, ProviderId};
+use regex::Regex;
+use std::{collections::HashMap, sync::LazyLock};
+
+pub struct DetectSignature {
+    pub provider_id: ProviderId,
+    pub label: &'static str,
+    pub comm: Regex,
+    pub args: Regex,
+}
+
+fn pattern(s: &str) -> Regex {
+    Regex::new(s).expect("static process signature")
+}
+
+static WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"^(node|nodejs|bun|deno|python3?|bash|sh|\d+\.\d+\.\d+(?:[-+.\w]*)?)$")
+});
+static SHELL: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"^-?(bash|zsh|fish|sh|dash|ksh|tcsh|csh|nu|pwsh)$"));
+static PI_BATCH: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)(?:^|[/\s])rpc-entry(?:\.[cm]?js)?(?:\s|$)",
+        r"|(?:^|\s)(?:-p|--print|--list-models|--export|--help|-h|--version|-v|--mode(?:=|\s+)(?:json|rpc))\b",
+        r"|(?:^|[/\s])pi(?:\.[cm]?js)?(?:-(?:linux|darwin|macos|aarch64|x86_64|arm64|coding-agent)\S*)?\s+(?:install|remove|uninstall|update|list|auth|mcp)(?:\s|$)"
+    ))
+});
+
+const PI_ARGS: &str = concat!(
+    r"(?i)@(?:earendil-works|mariozechner)/pi-coding-agent\b",
+    r"|(?:^|[/\s])pi-coding-agent(?:[/\s]|$)",
+    r"|^\S*(?:node|nodejs|bun|deno)\s+(?:--?\S+\s+)*(?:\S*/)?pi(?:\.[cm]?js)?(?:\s|$)",
+);
+
+fn build(provider_id: ProviderId, label: &'static str, comm: &str, args: &str) -> DetectSignature {
+    DetectSignature {
+        provider_id,
+        label,
+        comm: pattern(comm),
+        args: pattern(args),
+    }
+}
+
+pub static SIGNATURES: LazyLock<[DetectSignature; 5]> = LazyLock::new(|| {
+    [
+        build(
+            ProviderId::Agy,
+            "agy",
+            r"(?i)^(?:agy|antigravity)$",
+            r"(?i)(?:^|[/\s])(?:agy|antigravity)(?:\s|$)|antigravity-cli",
+        ),
+        build(
+            ProviderId::Claude,
+            "Claude Code",
+            r"(?i)^claude$",
+            r"(?i)(?:^|[/\s])claude(?:\s|$)|@anthropic-ai/claude-code",
+        ),
+        build(
+            ProviderId::Codex,
+            "Codex",
+            r"(?i)^codex(?:-(?:linux|darwin|aarch64|x86_64|arm64|macos|cli).*)?$",
+            r"(?i)(?:^|[/\s])codex(?:\.js)?(?:\s|$)|@openai/codex",
+        ),
+        build(
+            ProviderId::Pi,
+            "Pi",
+            r"(?i)^pi(?:-(?:linux|darwin|macos|aarch64|x86_64|arm64|coding-agent).*)?$",
+            PI_ARGS,
+        ),
+        build(
+            ProviderId::OpenCode,
+            "OpenCode",
+            r"(?i)^opencode$",
+            r"(?i)(?:^|[/\s])opencode(?:\s|$)|@opencode-ai|opencode-ai",
+        ),
+    ]
+});
+
+pub fn signature(id: ProviderId) -> &'static DetectSignature {
+    SIGNATURES
+        .iter()
+        .find(|s| s.provider_id == id)
+        .expect("signature for every provider")
+}
+
+fn tty(name: &str) -> Option<&str> {
+    let name = name.trim();
+    match name.strip_prefix("/dev/").unwrap_or(name) {
+        "" | "?" | "??" | "-" => None,
+        name => Some(name),
+    }
+}
+fn foreground(p: &ProcNode, pane_tty: &str) -> bool {
+    !p.stat.starts_with(['T', 't', 'Z'])
+        && p.stat.contains('+')
+        && tty(&p.tty).is_some_and(|t| Some(t) == tty(pane_tty))
+}
+
+pub fn is_bare_shell(fg_command: &str, tree: &[ProcNode], pane_tty: &str) -> bool {
+    SHELL.is_match(fg_command.trim())
+        && tree
+            .iter()
+            .filter(|p| foreground(p, pane_tty))
+            .all(|p| SHELL.is_match(&p.comm))
+}
+
+fn depth(mut pid: u32, root: u32, parents: &HashMap<u32, u32>) -> u32 {
+    let mut hops = 0;
+    while pid != root && hops < 50 {
+        let Some(&parent) = parents.get(&pid) else {
+            break;
+        };
+        if parent == pid {
+            break;
+        }
+        pid = parent;
+        hops += 1;
+    }
+    hops
+}
+
+pub fn detect_foreground_agent(ctx: &DetectContext, sig: &DetectSignature) -> Option<DetectResult> {
+    score(ctx, std::slice::from_ref(sig))
+}
+
+/// Ties prefer signature order, then lower PID, independent of ps row order.
+pub fn detect_best_signature(ctx: &DetectContext) -> Option<DetectResult> {
+    score(ctx, &*SIGNATURES)
+}
+
+fn score(ctx: &DetectContext, signatures: &[DetectSignature]) -> Option<DetectResult> {
+    let result = |sig: &DetectSignature, pid, confidence| DetectResult {
+        provider_id: sig.provider_id,
+        confidence,
+        label: sig.label.into(),
+        pid,
+    };
+    if ctx.process_tree.is_empty() {
+        return signatures
+            .iter()
+            .find(|sig| sig.comm.is_match(ctx.fg_command.trim()))
+            .map(|sig| result(sig, 0, 0.90));
+    }
+    let parents = ctx.process_tree.iter().map(|p| (p.pid, p.ppid)).collect();
+    let mut best = None;
+    for p in ctx
+        .process_tree
+        .iter()
+        .filter(|p| foreground(p, &ctx.pane_tty))
+    {
+        let wrapper = WRAPPER.is_match(&p.comm);
+        for (order, sig) in signatures.iter().enumerate() {
+            let base: u32 = if sig.comm.is_match(&p.comm) {
+                95
+            } else if wrapper && sig.args.is_match(&p.args) {
+                92
+            } else {
+                continue;
+            };
+            if sig.provider_id == ProviderId::Pi && PI_BATCH.is_match(&p.args) {
+                continue;
+            }
+            let points = base
+                .saturating_sub(5 * depth(p.pid, ctx.pane_pid, &parents))
+                .max(55);
+            let rank = (std::cmp::Reverse(points), order, p.pid);
+            best = Some(best.map_or(rank, |prior| rank.min(prior)));
+        }
+    }
+    best.map(|(std::cmp::Reverse(points), order, pid)| {
+        result(&signatures[order], pid, f64::from(points) / 100.0)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ProviderId::*;
+    fn proc(pid: u32, comm: &str, args: &str) -> ProcNode {
+        ProcNode {
+            pid,
+            ppid: pid - 1,
+            pgid: 1,
+            tty: "pts/1".into(),
+            stat: "Ss+".into(),
+            comm: comm.into(),
+            args: args.into(),
+        }
+    }
+    fn context(tree: Vec<ProcNode>) -> DetectContext {
+        DetectContext {
+            pane_pid: 1,
+            pane_tty: "/dev/pts/1".into(),
+            process_tree: tree,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn comm_and_wrappers() {
+        for (comm, args, provider, score) in [
+            ("antigravity", "", Agy, 0.95),
+            ("CLAUDE", "", Claude, 0.95),
+            ("codex-x86_64", "", Codex, 0.95),
+            ("pi-linux", "", Pi, 0.95),
+            ("opencode", "", OpenCode, 0.95),
+            ("node", "node /bin/agy", Agy, 0.92),
+            ("2.1.326", "/bin/claude", Claude, 0.92),
+            ("bun", "bun @openai/codex", Codex, 0.92),
+            ("nodejs", "nodejs /bin/pi.js", Pi, 0.92),
+            ("python3", "python3 @opencode-ai", OpenCode, 0.92),
+        ] {
+            let hit = detect_best_signature(&context(vec![proc(1, comm, args)])).unwrap();
+            assert_eq!((hit.provider_id, hit.confidence), (provider, score));
+        }
+        assert!(detect_best_signature(&context(vec![proc(1, "vim", "vim /bin/agy")])).is_none());
+    }
+    #[test]
+    fn skip_unusable_rows_even_when_fg_command_matches() {
+        for (stat, tty) in [
+            ("T+", "pts/1"),
+            ("t+", "pts/1"),
+            ("Z+", "pts/1"),
+            ("S", "pts/1"),
+            ("", "pts/1"),
+            ("S+", "pts/2"),
+            ("S+", "?"),
+            ("S+", "??"),
+            ("S+", "-"),
+            ("S+", ""),
+        ] {
+            let mut p = proc(2, "claude", "");
+            p.tty = tty.into();
+            p.stat = stat.into();
+            let mut ctx = context(vec![p]);
+            ctx.fg_command = "claude".into();
+            assert!(detect_best_signature(&ctx).is_none());
+            assert!(is_bare_shell("-zsh", &ctx.process_tree, &ctx.pane_tty));
+        }
+        assert!(!is_bare_shell("bash", &[proc(1, "less", "")], "pts/1"));
+        assert!(!is_bare_shell("less", &[], "pts/1"));
+        assert!(is_bare_shell("nu", &[proc(1, "-nu", "")], "pts/1"));
+    }
+    #[test]
+    fn tty_whitespace_is_normalized_before_matching() {
+        let mut ctx = context(vec![proc(2, "agy", "")]);
+        ctx.pane_tty = " \t/dev/pts/1\n".into();
+        ctx.process_tree[0].tty = " pts/1 ".into();
+        assert_eq!(detect_best_signature(&ctx).unwrap().provider_id, Agy);
+        assert!(!is_bare_shell("zsh", &ctx.process_tree, &ctx.pane_tty));
+        for invalid in [" \n", " ? ", " /dev/??\n", " -\t"] {
+            assert!(tty(invalid).is_none());
+        }
+    }
+    #[test]
+    fn pi_interactive_only() {
+        for arg in [
+            "-p hello",
+            "--print",
+            "--mode json",
+            "--mode=rpc",
+            "install x",
+            "remove",
+            "uninstall",
+            "update",
+            "list",
+            "auth",
+            "mcp",
+            "rpc-entry",
+            "/bin/rpc-entry.mjs",
+            "--help",
+        ] {
+            for (comm, prefix) in [
+                ("pi", "pi"),
+                ("node", "node /tools/pi.js"),
+                ("bun", "bun @earendil-works/pi-coding-agent/cli.js"),
+            ] {
+                let args = format!("{prefix} {arg}");
+                assert!(
+                    detect_best_signature(&context(vec![proc(1, comm, &args)])).is_none(),
+                    "{args}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn depth_cycles_floor_and_ties() {
+        let mut ctx = context(vec![
+            proc(2, "node", "node /bin/claude"),
+            proc(3, "agy", ""),
+        ]);
+        let hit = detect_best_signature(&ctx).unwrap();
+        assert_eq!((hit.pid, hit.confidence), (2, 0.87));
+        ctx.process_tree = (2..15)
+            .map(|pid| proc(pid, "sh", ""))
+            .chain([proc(15, "agy", "")])
+            .collect();
+        assert_eq!(detect_best_signature(&ctx).unwrap().confidence, 0.55);
+        ctx.process_tree[0].ppid = 15;
+        assert_eq!(detect_best_signature(&ctx).unwrap().confidence, 0.55);
+        ctx.process_tree = vec![proc(2, "claude", ""), proc(4, "agy", "")];
+        ctx.process_tree[1].ppid = 1;
+        for _ in 0..2 {
+            assert_eq!(detect_best_signature(&ctx).unwrap().provider_id, Agy);
+            ctx.process_tree.reverse();
+        }
+    }
+    #[test]
+    fn registry_only_claims_supported_agents() {
+        let registry = crate::default_registry();
+        let mut ctx = context(vec![]);
+        ctx.fg_command = "codex".into();
+        assert_eq!(detect_best_signature(&ctx).unwrap().confidence, 0.9);
+        assert_eq!(registry.detect_best(&ctx), None);
+        ctx.fg_command = "claude".into();
+        assert_eq!(registry.detect_best(&ctx).unwrap().provider_id, Claude);
+    }
+}

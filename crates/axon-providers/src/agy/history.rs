@@ -1,0 +1,348 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::Value;
+
+use super::{background, string};
+use crate::{
+    ChatEntry, StreamCursor, TranscriptPollResult, clip_line, parse_ask_questions,
+    transcript_io::{MAX_LINE, anchor_until, read_batch_until, read_tail},
+};
+
+static EXIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)Command exited with code (\d+)").unwrap());
+
+fn pending(line: &str, has_later: bool) -> bool {
+    let Ok(r) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let status = string(&r["status"]).to_ascii_uppercase();
+    let terminal = matches!(
+        status.as_str(),
+        "" | "DONE" | "ERROR" | "CANCELED" | "CANCELLED" | "INVALID"
+    );
+    match string(&r["type"]) {
+        // Even newline-terminated planner rows are rewritten in place while streaming.
+        "PLANNER_RESPONSE" => {
+            !terminal
+                || (!has_later
+                    && matches!(status.as_str(), "" | "DONE")
+                    && string(&r["content"]).is_empty()
+                    && array(&r["tool_calls"]).is_empty()
+                    && array(&r["truncated_fields"]).is_empty())
+        }
+        "GENERIC" if !terminal && !has_later => {
+            let text = string(&r["content"]).to_ascii_lowercase();
+            !text.contains("running as a background task")
+                && !text.contains("created the following subagent:")
+        }
+        _ => !terminal && !has_later,
+    }
+}
+
+pub(super) fn poll(
+    file: &Path,
+    cursor: Option<&StreamCursor>,
+) -> anyhow::Result<TranscriptPollResult> {
+    let source = file.to_string_lossy().into_owned();
+    let (lines, mut next, check_restart) = if let Some(prev) = cursor {
+        let batch = read_batch_until(file, Some(prev), pending)?;
+        // O_TRUNC can briefly expose an empty file between two snapshots.
+        if prev.offset > 0 && batch.file_len == 0 {
+            return Ok(TranscriptPollResult {
+                next_cursor: Some(prev.clone()),
+                entries: vec![],
+                source,
+            });
+        }
+        let mut next = batch.next;
+        // The byte cursor follows the inode. agy step numbers belong to the
+        // session path and survive an atomic replacement of the same log.
+        let replaced = next.inode != prev.inode || next.device != prev.device;
+        if next.file == prev.file {
+            next.last_step_index = prev.last_step_index;
+        }
+        let check_restart = batch.complete_from_start && (replaced || batch.file_len < prev.offset);
+        (batch.lines, next, check_restart)
+    } else {
+        let (lines, next) = anchor_until(file, pending)?;
+        (lines, next, false)
+    };
+    let mut records: Vec<Value> = lines
+        .into_iter()
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .collect();
+    if check_restart && let Some(last) = next.last_step_index {
+        let mut steps = records
+            .iter()
+            .filter_map(|v| v["step_index"].as_i64())
+            .peekable();
+        if steps.peek().is_some_and(|&first| first <= 1) && steps.all(|step| step < last) {
+            next.last_step_index = None;
+        }
+    }
+    records.retain(|record| {
+        if let Some(step) = record["step_index"].as_i64() {
+            if next.last_step_index.is_some_and(|prev| step <= prev) {
+                return false;
+            }
+            next.last_step_index = Some(step);
+        }
+        cursor.is_some()
+    });
+    Ok(TranscriptPollResult {
+        next_cursor: Some(next),
+        entries: parse(records, file),
+        source,
+    })
+}
+
+pub(super) fn fetch(file: &Path, limit: usize) -> anyhow::Result<(Vec<ChatEntry>, String)> {
+    let limit = if limit == 0 { 20 } else { limit };
+    let lines = read_tail(file, limit.saturating_mul(16).max(400))?;
+    let records = lines
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let mut entries = parse(records, file);
+    entries.drain(..entries.len().saturating_sub(limit));
+    Ok((entries, file.to_string_lossy().into_owned()))
+}
+
+fn array(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn restore_field(record: &Value, key: &str) -> bool {
+    let clipped = array(&record["truncated_fields"])
+        .iter()
+        .any(|field| field == key);
+    match string(&record["type"]) {
+        "PLANNER_RESPONSE" | "USER_INPUT" => clipped,
+        "SYSTEM_MESSAGE" if key == "content" => {
+            let text = string(&record["content"]);
+            text.contains("finished with result:") && !EXIT.is_match(text)
+        }
+        _ => false,
+    }
+}
+
+// Match step numbers before building a DOM. The JSON check below verifies
+// the top-level field even if the prefilter matched a nested tool argument.
+fn restore(records: &mut [Value], file: &Path) {
+    const FIELDS: [&str; 3] = ["content", "thinking", "tool_calls"];
+    static STEP: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new(r#""step_index"\s*:\s*(-?[0-9]+)"#).unwrap());
+    let full = file.with_file_name("transcript_full.jsonl");
+    if full == file {
+        return;
+    }
+    let mut missing: HashMap<i64, &mut Value> = records
+        .iter_mut()
+        .filter(|r| FIELDS.iter().any(|key| restore_field(r, key)))
+        .filter_map(|r| Some((r["step_index"].as_i64()?, r)))
+        .collect();
+    if missing.is_empty() || !full.is_file() {
+        return;
+    }
+    let Ok(file) = File::open(full) else { return };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    while !missing.is_empty() {
+        line.clear();
+        let Ok(n) = reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) else {
+            break;
+        };
+        if !line.ends_with(b"\n") {
+            if n as u64 == MAX_LINE && reader.skip_until(b'\n').is_ok() {
+                continue;
+            }
+            break;
+        }
+        if !STEP.captures_iter(&line).any(|m| {
+            std::str::from_utf8(&m[1])
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_some_and(|i| missing.contains_key(&i))
+        }) {
+            continue;
+        }
+        let Ok(mut full_record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let Some(record) = full_record["step_index"]
+            .as_i64()
+            .and_then(|i| missing.remove(&i))
+        else {
+            continue;
+        };
+        for key in FIELDS {
+            let value = &mut full_record[key];
+            let valid = if key == "tool_calls" {
+                value.is_array()
+            } else {
+                value.is_string()
+            };
+            if valid && restore_field(record, key) {
+                record[key] = value.take();
+            }
+        }
+    }
+}
+
+fn entry(role: &str, text: &str, ts: &str) -> ChatEntry {
+    ChatEntry {
+        role: role.into(),
+        text: text.into(),
+        ts: ts.into(),
+        ..Default::default()
+    }
+}
+
+fn parse(mut records: Vec<Value>, file: &Path) -> Vec<ChatEntry> {
+    static REQUEST: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<USER_REQUEST>(.*?)</USER_REQUEST>").unwrap());
+    static SYSTEM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^<SYSTEM_MESSAGE>").unwrap());
+    restore(&mut records, file);
+    let mut out = vec![];
+    for r in records {
+        let ts = string(&r["created_at"]);
+        let text = string(&r["content"]);
+        match (string(&r["type"]), string(&r["source"])) {
+            ("USER_INPUT", "USER_EXPLICIT") | ("SYSTEM_MESSAGE", _) => {
+                let system = r["type"] == "SYSTEM_MESSAGE" || SYSTEM.is_match(text);
+                if r["type"] == "USER_INPUT" {
+                    if REQUEST.is_match(text) {
+                        for c in REQUEST.captures_iter(text) {
+                            if !c[1].trim().is_empty() {
+                                out.push(entry("user", c[1].trim(), ts));
+                            }
+                        }
+                    } else if !system && !text.is_empty() {
+                        out.push(entry("user", text, ts));
+                    }
+                }
+                if system || text.contains("finished with result:") {
+                    let events = background::system(text, ts, &EXIT);
+                    if !events.is_empty() {
+                        out.push(ChatEntry {
+                            background_events: events,
+                            ..entry("bg_event", "", ts)
+                        });
+                    }
+                }
+            }
+            ("PLANNER_RESPONSE", "MODEL") => planner(&r, text, ts, &mut out),
+            ("GENERIC", "MODEL") if !text.is_empty() => {
+                let events = background::generic(text, ts, file);
+                if let Some((summary, is_error)) = result(text) {
+                    out.push(ChatEntry {
+                        is_error,
+                        background_events: events,
+                        ..entry("tool_result", &summary, ts)
+                    });
+                } else if !events.is_empty() {
+                    out.push(ChatEntry {
+                        background_events: events,
+                        ..entry("bg_event", "", ts)
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn planner(r: &Value, text: &str, ts: &str, out: &mut Vec<ChatEntry>) {
+    let thinking = string(&r["thinking"]);
+    if !thinking.is_empty() {
+        out.push(entry("thinking", &clip_line(thinking, 140), ts));
+    }
+    let calls = array(&r["tool_calls"]);
+    let mut tools = vec![];
+    let mut asked = false;
+    for call in calls {
+        let name = string(&call["name"]);
+        let args = &call["args"];
+        if name == "ask_question" {
+            let questions = parse_ask_questions(args);
+            if !questions.is_empty() {
+                asked = true;
+                tools.push(ChatEntry {
+                    questions,
+                    ..entry("question", text, ts)
+                });
+                continue;
+            }
+        }
+        let label = tool_label(name, args);
+        tools.push(ChatEntry {
+            tool_label: label.clone(),
+            background_events: background::call(name, args, ts),
+            ..entry("tool", &label, ts)
+        });
+    }
+    if !asked && !text.is_empty() {
+        out.push(ChatEntry {
+            is_final: Some(calls.is_empty()),
+            ..entry("assistant", text, ts)
+        });
+    }
+    out.extend(tools);
+}
+
+fn tool_label(name: &str, args: &Value) -> String {
+    let name = if name.is_empty() { "tool" } else { name };
+    let key = match name {
+        "run_command" => "CommandLine",
+        "read_file" | "write_file" | "edit_file" => "Path",
+        "search_web" => "query",
+        _ => "",
+    };
+    let mut arg = string(&args[key]);
+    if arg.is_empty()
+        && let Some(map) = args.as_object()
+    {
+        arg = map
+            .iter()
+            .filter(|(_, v)| !string(v).is_empty())
+            .min_by_key(|(k, _)| *k)
+            .map_or("", |(_, v)| string(v));
+    }
+    if arg.is_empty() {
+        name.into()
+    } else {
+        format!("{name}({})", clip_line(arg, 80))
+    }
+}
+
+fn result(text: &str) -> Option<(String, bool)> {
+    static META: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(Created At|Completed At|Log output):").unwrap());
+    static ERROR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)Encountered error|Error:|FAIL\b").unwrap());
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !META.is_match(s));
+    let first = lines.clone().next()?;
+    let mut error = ERROR.is_match(first);
+    let Some(exit) = EXIT.captures(text) else {
+        return Some((clip_line(first, 100), error));
+    };
+    error |= &exit[1] != "0";
+    let mut label = format!("exit {}", &exit[1]);
+    if lines.any(|s| s.to_ascii_lowercase().starts_with("command output:"))
+        && let Some(detail) = lines.find(|s| !s.starts_with('>') && !EXIT.is_match(s))
+    {
+        label.push_str(" · ");
+        label.push_str(detail);
+    }
+    Some((clip_line(&label, 100), error))
+}

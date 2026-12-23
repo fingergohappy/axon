@@ -1,0 +1,313 @@
+use crate::{EnvMap, StreamCursor};
+use async_trait::async_trait;
+pub use axon_mux::ProcessInfo as ProcNode;
+pub use axon_proto::v1::{
+    BackgroundTaskItem, BackgroundTaskKind, BackgroundTaskStatus, ProviderId,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[async_trait]
+pub trait AgentProvider: Send + Sync {
+    fn id(&self) -> ProviderId;
+    fn display_name(&self) -> &'static str;
+    fn shortcuts(&self) -> Vec<Shortcut>;
+    fn builtin_commands(&self) -> Vec<SlashCommand>;
+    fn discover_commands(
+        &self,
+        cwd: &str,
+        transcript_path: &str,
+        env: &EnvMap,
+    ) -> Vec<SlashCommand>;
+    fn detect(&self, ctx: &DetectContext) -> Option<DetectResult> {
+        crate::detect_foreground_agent(ctx, crate::signature(self.id()))
+    }
+    fn normalize_hook(&self, raw: &serde_json::Value) -> Option<NormalizedHookEvent>;
+    /// None follows an existing file from its last complete record. Pass a
+    /// default cursor to replay from zero. A missing file has no next cursor.
+    async fn poll_transcript(
+        &self,
+        transcript: &TranscriptRef,
+        cursor: Option<&StreamCursor>,
+        env: &EnvMap,
+    ) -> anyhow::Result<TranscriptPollResult>;
+    /// Latest normalized entries in chronological order and their source path.
+    /// A zero limit requests the default of 20 entries, including tool activity.
+    async fn fetch_history(
+        &self,
+        transcript: &TranscriptRef,
+        limit: usize,
+        env: &EnvMap,
+    ) -> anyhow::Result<(Vec<ChatEntry>, String)>;
+    /// Prefer PID evidence. Only a caller explicitly requesting a fallback
+    /// may select a transcript by the working directory alone.
+    async fn resolve_native_session(
+        &self,
+        pane_id: &str,
+        agent_pid: u32,
+        cwd: &str,
+        allow_cwd_fallback: bool,
+        env: &EnvMap,
+    ) -> Option<NativeSession>;
+    fn install_hook(&self, ctx: &HookInstallContext) -> Vec<HookInstallReport> {
+        crate::hook_fs::configure(self.id(), ctx, true)
+    }
+    fn uninstall_hook(&self, ctx: &HookInstallContext) -> Vec<HookInstallReport> {
+        crate::hook_fs::configure(self.id(), ctx, false)
+    }
+    fn format_input(&self, text: &str, immediate: bool, env: &EnvMap) -> FormattedInput;
+    fn send_now_capability(&self, env: &EnvMap) -> SendNowInfo;
+    fn dismiss_question_esc_count(&self, question_count: usize) -> usize;
+    async fn inspect_model_state(
+        &self,
+        pane_id: &str,
+        screen_tail: &str,
+        transcript_path: &str,
+        env: &EnvMap,
+    ) -> anyhow::Result<ModelStateSnapshot>;
+    fn build_switch_model_command(&self, family: &ModelFamilyOption, effort: &str) -> String;
+    fn build_switch_effort_command(&self, effort: &str) -> String;
+    async fn warm_model_catalog(&self, _env: &EnvMap) {}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalizedHookEventType {
+    SessionStart,
+    UserPrompt,
+    ToolUse,
+    Question,
+    TurnDone,
+    Waiting,
+    Permission,
+    Error,
+    SessionEnd,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectContext {
+    pub pane_id: String,
+    pub pane_pid: u32,
+    pub pane_tty: String,
+    pub fg_command: String,
+    pub cwd: String,
+    pub process_tree: Vec<ProcNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectResult {
+    pub provider_id: ProviderId,
+    pub confidence: f64,
+    pub label: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedHookEvent {
+    pub provider_id: ProviderId,
+    pub pane_id: String,
+    pub session_id: String,
+    pub transcript_path: String,
+    pub cwd: String,
+    #[serde(rename = "type")]
+    pub event_type: NormalizedHookEventType,
+    pub summary: String,
+    pub questions: Vec<PromptQuestion>,
+    pub ts: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommand {
+    pub cmd: String,
+    pub description: String,
+    pub group: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptQuestionOption {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub multi_select: bool,
+    pub options: Vec<PromptQuestionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    pub kind: String,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunk {
+    pub header: String,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub hunks: Vec<DiffHunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSummary {
+    pub summary: String,
+    pub file_count: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub files: Vec<DiffFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTaskEvent {
+    pub action: String,
+    pub id: String,
+    pub alias_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BackgroundTaskKind>,
+    pub title: String,
+    pub subtitle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<BackgroundTaskStatus>,
+    pub ts: String,
+    pub log_path: String,
+    pub detail: String,
+    pub immediate: bool,
+    pub only_known: bool,
+    pub snapshot: Vec<BackgroundTaskItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatEntry {
+    pub role: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_final: Option<bool>,
+    pub tool_label: String,
+    pub is_error: bool,
+    pub questions: Vec<PromptQuestion>,
+    pub tool_diffs: Vec<DiffFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<DiffSummary>,
+    pub background_events: Vec<BackgroundTaskEvent>,
+    pub ts: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptRef {
+    pub pane_id: String,
+    pub session_id: String,
+    pub transcript_path: String,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptPollResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<StreamCursor>,
+    pub entries: Vec<ChatEntry>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSession {
+    pub session_id: String,
+    pub transcript_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HookInstallContext {
+    pub hook_script_path: String,
+    pub env: EnvMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookInstallReport {
+    pub provider_id: ProviderId,
+    pub path: String,
+    pub action: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Shortcut {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub group: String,
+    pub tmux_keys: Vec<String>,
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFamilyOption {
+    pub id: String,
+    pub label: String,
+    pub short_label: String,
+    pub description: String,
+    pub efforts: Vec<String>,
+    pub default_effort: String,
+    pub variant_ids: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStateSnapshot {
+    pub current_model_label: String,
+    pub current_family_id: String,
+    pub current_model_id: String,
+    pub current_effort: String,
+    pub models: Vec<ModelFamilyOption>,
+    pub available_efforts: Vec<String>,
+    pub supports_model_switch: bool,
+    pub supports_effort_switch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FormattedInput {
+    pub keys: String,
+    pub enter: bool,
+    pub enter_delay_ms: u64,
+    pub submit_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SendNowInfo {
+    pub supports_trigger: bool,
+    pub trigger_keys: Vec<String>,
+    pub label: String,
+}

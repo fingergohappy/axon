@@ -1,0 +1,286 @@
+use super::*;
+use crate::{BackgroundTaskKind, BackgroundTaskStatus};
+use serde_json::json;
+use std::{fs::OpenOptions, io::Write, path::PathBuf};
+use tempfile::TempDir;
+
+const SAMPLE: &str = include_str!("transcript.jsonl");
+
+fn isolated() -> (TempDir, EnvMap) {
+    let temp = tempfile::tempdir().unwrap();
+    let env = EnvMap::from([("HOME".into(), temp.path().display().to_string())]);
+    (temp, env)
+}
+
+fn write(root: &Path, path: &str, contents: &str) -> PathBuf {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, contents).unwrap();
+    file
+}
+
+#[tokio::test]
+async fn anchor_append_partial_truncate_and_replay() {
+    let (tmp, env) = isolated();
+    let file = write(tmp.path(), ".claude/projects/-demo/sample.jsonl", SAMPLE);
+    let r = TranscriptRef {
+        cwd: "/demo".into(),
+        session_id: "sample".into(),
+        ..Default::default()
+    };
+    let p = ClaudeProvider;
+    let anchored = p.poll_transcript(&r, None, &env).await.unwrap();
+    assert!(anchored.entries.is_empty());
+    assert_eq!(anchored.source, file.to_string_lossy());
+    assert_eq!(anchored.next_cursor.unwrap().offset, SAMPLE.len() as u64);
+    let polled = p
+        .poll_transcript(&r, Some(&StreamCursor::default()), &env)
+        .await
+        .unwrap();
+    let (entries, source) = p.fetch_history(&r, 0, &env).await.unwrap();
+    assert_eq!(entries, polled.entries);
+    assert_eq!(source, file.to_string_lossy());
+    assert_eq!(
+        entries.iter().map(|e| e.role.as_str()).collect::<Vec<_>>(),
+        [
+            "user",
+            "thinking",
+            "question",
+            "tool",
+            "tool_result",
+            "background",
+            "assistant",
+            "tool",
+            "tool_result",
+            "assistant"
+        ]
+    );
+    assert_eq!(entries[0].text, "Review this file");
+    assert_eq!(entries[1].text, "Check options");
+    assert_eq!(entries[2].text, "Choose a mode");
+    assert!(entries[2].questions[0].multi_select);
+    assert_eq!(entries[2].questions[0].options[1].label, "B");
+    assert_eq!(entries[3].tool_label, "Agent(Review sample)");
+    for (index, action) in [(3, "pending_call"), (4, "start"), (5, "finish")] {
+        let ev = &entries[index].background_events[0];
+        assert_eq!(ev.kind, Some(BackgroundTaskKind::Subagent));
+        assert_eq!(ev.alias_id, "review");
+        assert_eq!(ev.action, action);
+    }
+    assert_eq!(
+        entries[4].background_events[0].log_path,
+        "logs/sample.jsonl"
+    );
+    assert_eq!(entries[5].text, "Agent review & validation");
+    assert_eq!(entries[6].is_final, Some(false));
+    let diff = &entries[7].tool_diffs[0];
+    assert_eq!((diff.additions, diff.deletions), (2, 1));
+    assert!(entries[8].is_error);
+    assert_eq!(entries[8].text, "Failed to apply");
+    assert_eq!(
+        entries[8].background_events[0].status,
+        Some(BackgroundTaskStatus::Error)
+    );
+    assert_eq!(entries[9].is_final, Some(true));
+    assert_eq!(entries[9].ts, "2025-01-01T00:00:00Z");
+    assert_eq!(p.fetch_history(&r, 1, &env).await.unwrap().0, entries[9..]);
+
+    let mut out = OpenOptions::new().append(true).open(&file).unwrap();
+    let record = r#"{"type":"user","message":{"content":"Next"}}"#;
+    out.write_all(record.as_bytes()).unwrap();
+    let partial = p
+        .poll_transcript(&r, polled.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert!(partial.entries.is_empty());
+    assert_eq!(
+        partial.next_cursor.as_ref().unwrap().offset,
+        SAMPLE.len() as u64
+    );
+    writeln!(out).unwrap();
+    let next = p
+        .poll_transcript(&r, partial.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert_eq!(next.entries.len(), 1);
+    assert_eq!(next.entries[0].text, "Next");
+    fs::write(
+        &file,
+        format!("invalid\n{}\n", record.replace("Next", "New")),
+    )
+    .unwrap();
+    let reset = p
+        .poll_transcript(&r, next.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert_eq!(reset.entries[0].text, "New");
+}
+
+#[test]
+fn hook_questions_permissions_errors_and_session_end() {
+    let p = ClaudeProvider;
+    let event=p.normalize_hook(&json!({"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","session_id":"x","paneId":"p","tool_input":{"questions":[{"question":"Mode?","multiSelect":true,"options":["yes","no"]}]}})).unwrap();
+    assert_eq!(event.event_type, Event::Question);
+    assert_eq!(event.session_id, "x");
+    assert_eq!(event.pane_id, "p");
+    assert!(event.questions[0].multi_select);
+    assert!(
+        p.normalize_hook(&json!({"hook_event_name":"PreToolUse","tool_name":"Bash"}))
+            .is_none()
+    );
+    assert!(
+        p.normalize_hook(&json!({"hook_event_name":"SessionEnd","reason":"resume"}))
+            .is_none()
+    );
+    assert!(
+        p.normalize_hook(&json!({"hook_event_name":"Notification","notification_type":"other"}))
+            .is_none()
+    );
+    for (kind, event) in [
+        ("permission_prompt", Event::Permission),
+        ("idle_prompt", Event::Waiting),
+    ] {
+        assert_eq!(
+            p.normalize_hook(&json!({"hook_event_name":"Notification","notification_type":kind}))
+                .unwrap()
+                .event_type,
+            event
+        );
+    }
+    let err=p.normalize_hook(&json!({"hook_event_name":"StopFailure","error":"sample","error_details":"failed\nhidden"})).unwrap();
+    assert_eq!(err.event_type, Event::Error);
+    assert_eq!(err.summary, "API 失败（sample）：failed");
+}
+
+#[tokio::test]
+async fn config_dedup_scoped_commands_and_cwd_fallback() {
+    let (tmp, mut env) = isolated();
+    let root = tmp.path();
+    let p = ClaudeProvider;
+    env.insert("CLAUDE_CONFIG_DIR".into(), "~/custom".into());
+    write(root, ".claude-team/settings.json", "{}");
+    write(root, ".claude-unused/ignored.md", "");
+    write(root, "custom/.claude.json", "{}");
+    std::os::unix::fs::symlink(root.join("custom"), root.join(".claude-link")).unwrap();
+    assert_eq!(
+        resolve_config_dirs(&env),
+        [".claude", "custom", ".claude-team"].map(|p| root.join(p))
+    );
+    let file = write(root, ".claude-team/projects/-demo-1/sample.jsonl", SAMPLE);
+    write(
+        root,
+        "local/.claude/commands/group/check.md",
+        "---\ndescription: Local\n---",
+    );
+    write(
+        root,
+        ".claude-team/commands/group/CHECK.md",
+        "---\ndescription: Duplicate\n---",
+    );
+    write(root, ".claude-team/commands/README.md", "");
+    write(
+        root,
+        ".claude-team/skills/tool/SKILL.md",
+        "---\ndescription: Team\n---",
+    );
+    write(root, "custom/commands/ignored.md", "");
+    let commands = p.discover_commands(
+        root.join("local").to_str().unwrap(),
+        file.to_str().unwrap(),
+        &env,
+    );
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].cmd, "/group:check");
+    assert_eq!(commands[0].description, "Local");
+    assert_eq!(commands[1].cmd, "/tool");
+    assert_eq!(commands[1].description, "Team");
+    assert!(
+        p.resolve_native_session("", 0, "/demo_1", false, &env)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        p.resolve_native_session("", 0, "/demo_1", true, &env)
+            .await
+            .unwrap()
+            .transcript_path,
+        file.to_string_lossy()
+    );
+    assert_eq!(
+        p.format_input("text\r\nnext  ", false, &env).keys,
+        "text\nnext"
+    );
+    assert_eq!(
+        p.format_input("text\r\nnext", false, &env).enter_delay_ms,
+        400
+    );
+    assert_eq!(p.format_input("short", false, &env).enter_delay_ms, 150);
+    assert!(!p.send_now_capability(&env).supports_trigger);
+    assert_eq!(p.dismiss_question_esc_count(2), 1);
+    assert!(p.builtin_commands().iter().any(|c| c.cmd == "/model"));
+    assert!(p.shortcuts().iter().any(|c| c.tmux_keys == ["BTab"]));
+}
+
+#[tokio::test]
+async fn catalog_and_settings_fallback_screen_then_transcript() {
+    let (tmp, env) = isolated();
+    let p = ClaudeProvider;
+    let dir = tmp.path().join(".claude");
+    write(
+        &dir,
+        "settings.json",
+        r#"{"model":"opus","effortLevel":"high","modelSettings":{"claude-opus-5-9":{},"claude-opus-5-10":{},"claude-fable-5-2":{}}}"#,
+    );
+    let snapshot = p.inspect_model_state("", "", "", &env).await.unwrap();
+    assert_eq!(snapshot.current_model_label, "Claude Opus 5.10");
+    assert_eq!(snapshot.current_effort, "high");
+    assert_eq!(snapshot.models[1].id, "fable");
+    let file = write(&dir, "projects/-demo/sample.jsonl", SAMPLE);
+    let transcript = file.to_str().unwrap();
+    write(
+        &dir,
+        "cache/model-catalog/older-cc.json",
+        r#"{"fetchedAt":1,"catalog":{"config":{"models":[{"id":"old","section":"main"}]}}}"#,
+    );
+    write(
+        &dir,
+        "cache/model-catalog/new-cc.badges.json",
+        r#"{"fetchedAt":100,"catalog":{"config":{"models":[]}}}"#,
+    );
+    write(
+        &dir,
+        "cache/model-catalog/current-cc.json",
+        r#"{"fetchedAt":2,"catalog":{"config":{"models":[
+      {"id":"claude-fable-5-2","section":"main","runtime":{"family":"fable","effort_levels":["medium","high"]}},
+      {"id":"claude-opus-5-6","section":"main","name":"Opus 5.6","runtime":{"family":"opus"}},
+      {"id":"other","section":"main","disabled":true},
+      {"id":"obsolete","section":"main","deprecated":true},
+      {"id":"old","section":"overflow"}
+    ]}}}"#,
+    );
+    let s = p
+        .inspect_model_state("", "plain", transcript, &env)
+        .await
+        .unwrap();
+    assert_eq!(s.models.len(), 3);
+    assert_eq!(s.current_family_id, "fable");
+    assert_eq!(s.current_model_label, "Claude Fable 5.2");
+    assert_eq!(s.available_efforts, ["medium", "high"]);
+    for screen in [
+        "info │ \x1b[32mOpus 5.6/xhigh\x1b[0m │ ctx 3%",
+        "Claude Opus 5.6 with xhigh effort",
+    ] {
+        let s = p
+            .inspect_model_state("", screen, transcript, &env)
+            .await
+            .unwrap();
+        assert_eq!(s.current_family_id, "opus");
+        assert_eq!(s.current_effort, "xhigh");
+    }
+    assert_eq!(
+        p.build_switch_model_command(&s.models[0], ""),
+        "/model fable"
+    );
+    assert_eq!(p.build_switch_effort_command(" AUTO "), "/effort auto");
+    assert_eq!(p.build_switch_effort_command("no"), "");
+}

@@ -1,0 +1,10 @@
+{"type":"user","message":{"content":"<system-reminder>hidden</system-reminder><pasted_content>Review this file</pasted_content>"}}
+{"type":"assistant","isSidechain":true,"message":{"content":"nested message"}}
+{"type":"assistant","message":{"id":"a","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"  Check   options "},{"type":"text","text":"Choose a mode"}]}}
+{"type":"assistant","message":{"id":"a","stop_reason":"tool_use","content":[{"type":"tool_use","name":"AskUserQuestion","input":{"questions":[{"question":"Mode?","multiSelect":true,"options":[{"label":"A"},"B"]}]}}]}}
+{"type":"assistant","message":{"id":"b","stop_reason":"tool_use","content":[{"type":"tool_use","id":"review","name":"Agent","input":{"description":"Review sample","subagent_type":"reviewer","prompt":"Check changes"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"review","content":[{"type":"text","text":"Async agent launched\nagentId: sample\nOutput file: logs/sample.jsonl"}]}]}}
+{"type":"user","message":{"content":"<task-notification><task-id>sample</task-id><tool-use-id>review</tool-use-id><status>completed</status><summary>Agent review &amp; validation</summary></task-notification>"}}
+{"type":"assistant","message":{"id":"c","stop_reason":"tool_use","content":[{"type":"text","text":"Applying patch"},{"type":"tool_use","id":"patch","name":"Edit","input":{"file_path":"demo.txt","old_string":"head\nold\ntail","new_string":"head\nnew\nadd\ntail"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"patch","is_error":true,"content":"<tool_use_error>Failed to apply</tool_use_error>"}]}}
+{"type":"assistant","timestamp":"2025-01-01T00:00:00Z","message":{"model":"claude-fable-5-2","id":"d","stop_reason":"end_turn","content":[{"type":"text","text":"Check the patch"}]}}

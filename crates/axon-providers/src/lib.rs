@@ -1,6 +1,28 @@
-//! Coding agent provider adapters (agy, claude, codex, pi, opencode) and process-tree scoring.
+//! Provider adapters and foreground process recognition. Only the application
+//! captures the process environment. All provider lookups use the supplied map.
+pub mod agy;
+pub mod claude;
+pub mod commands;
+pub mod detect;
+pub mod env;
+pub mod hook_fs;
+pub mod questions;
+pub mod registry;
+pub mod shortcuts;
+pub mod transcript_io;
+pub mod types;
+pub mod watcher;
 
-/// Returns the crate identifier for smoke testing the workspace scaffold.
+pub use commands::clip_line;
+pub use detect::*;
+pub use env::*;
+pub use questions::parse_ask_questions;
+pub use registry::{Registry, default_registry};
+pub use shortcuts::COMMON_NAV_SHORTCUTS;
+pub use transcript_io::StreamCursor;
+pub use types::*;
+pub use watcher::TranscriptWatcher;
+
 pub fn crate_name() -> &'static str {
     "axon-providers"
 }
@@ -8,9 +30,28 @@ pub fn crate_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn smoke() {
         assert_eq!(crate_name(), "axon-providers");
+    }
+
+    #[test]
+    fn wire_keys_and_empty_collections() {
+        use serde_json::{json, to_value};
+        let entry = to_value(ChatEntry::default()).unwrap();
+        for key in ["questions", "toolDiffs", "backgroundEvents"] {
+            assert_eq!(entry[key], json!([]));
+        }
+        assert_eq!(entry["isError"], false);
+        assert!(entry.get("isFinal").is_none());
+        assert_eq!(
+            to_value(ModelFamilyOption::default()).unwrap()["variantIds"],
+            json!({})
+        );
+        assert_eq!(
+            to_value(NormalizedHookEventType::TurnDone).unwrap(),
+            "turn_done"
+        );
+        assert_eq!(to_value(ProviderId::OpenCode).unwrap(), "opencode");
     }
 }

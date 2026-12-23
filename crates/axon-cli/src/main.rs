@@ -1,4 +1,5 @@
 mod attach;
+mod setup;
 
 use anyhow::{Context, Result, ensure};
 use axon_proto::{
@@ -34,6 +35,8 @@ enum Command {
     #[command(hide = true)]
     Shim,
     Daemon,
+    /// Install or remove agent hooks without contacting the daemon.
+    Setup(setup::Setup),
     Peers {
         #[arg(long)]
         json: bool,
@@ -189,6 +192,9 @@ fn field<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 async fn run(cli: Cli) -> Result<()> {
     use Command::*;
+    if let Setup(options) = cli.command {
+        return options.run();
+    }
     if matches!(cli.command, Daemon) {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
@@ -222,7 +228,7 @@ async fn run(cli: Cli) -> Result<()> {
             .transpose()
     };
     match cli.command {
-        Daemon | Shim => unreachable!(),
+        Daemon | Shim | Setup(_) => unreachable!(),
         Peers { json } => {
             let peers = api.get("/v1/peers").await?;
             if json {

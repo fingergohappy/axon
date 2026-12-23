@@ -1,0 +1,507 @@
+use super::*;
+use crate::BackgroundTaskStatus;
+use serde_json::json;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use tempfile::TempDir;
+
+const LOG: &str = include_str!("transcript.jsonl");
+const FULL: &str = include_str!("transcript_full.jsonl");
+
+fn setup() -> (TempDir, EnvMap, TranscriptRef) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let env = EnvMap::from([
+        ("HOME".into(), root.clone()),
+        ("PATH".into(), root.clone()),
+        ("AXON_PROC_ROOT".into(), root.clone()),
+    ]);
+    let reference = TranscriptRef {
+        transcript_path: format!("{root}/transcript.jsonl"),
+        ..Default::default()
+    };
+    (dir, env, reference)
+}
+
+#[tokio::test]
+async fn replay_and_incremental_entries() {
+    let (tmp, env, r) = setup();
+    fs::write(&r.transcript_path, LOG).unwrap();
+    fs::write(tmp.path().join("transcript_full.jsonl"), FULL).unwrap();
+    let p = AgyProvider::default();
+    let cursor = StreamCursor::default();
+    let poll = p.poll_transcript(&r, Some(&cursor), &env).await.unwrap();
+    let e = &poll.entries;
+    assert_eq!(
+        e.iter().map(|e| e.role.as_str()).collect::<Vec<_>>(),
+        [
+            "user",
+            "user",
+            "thinking",
+            "assistant",
+            "tool",
+            "tool_result",
+            "question",
+            "assistant"
+        ]
+    );
+    assert_eq!(e[0].text, "first");
+    assert_eq!(e[1].text, "second");
+    assert_eq!(e[2].text, "Plan next");
+    assert_eq!(e[3].is_final, Some(false));
+    assert_eq!(e[4].tool_label, "run_command(echo hello)");
+    assert_eq!(e[4].background_events[0].action, "pending_call");
+    assert!(e[5].is_error);
+    assert_eq!(e[5].text, "exit 1 · hello");
+    assert!(e[6].questions[0].multi_select);
+    assert_eq!(e[6].questions[0].options[1].label, "Two");
+    assert_eq!(e[7].text, "Done with both tasks.");
+    assert_eq!(e[7].is_final, Some(true));
+    assert_eq!(
+        p.fetch_history(&r, 0, &env).await.unwrap(),
+        (e.clone(), r.transcript_path.clone())
+    );
+    assert_eq!(p.fetch_history(&r, 2, &env).await.unwrap().0, e[6..]);
+    assert!(
+        p.poll_transcript(&r, poll.next_cursor.as_ref(), &env)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pending_steps_truncation_and_rotation() {
+    let (tmp, env, r) = setup();
+    let p = AgyProvider::default();
+    let path = &r.transcript_path;
+    let pending = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":6,"status":"RUNNING","thinking":"planning"});
+    fs::write(path, format!("{LOG}{pending}\n")).unwrap();
+    let anchor = p.poll_transcript(&r, None, &env).await.unwrap();
+    assert!(anchor.entries.is_empty());
+    let cursor = anchor.next_cursor.unwrap();
+    assert_eq!(cursor.last_step_index, Some(5));
+    assert_eq!(cursor.offset, LOG.len() as u64);
+
+    let done = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":6,"status":"DONE","content":"output"});
+    fs::write(path, format!("{FULL}{done}")).unwrap();
+    let mid = p.poll_transcript(&r, Some(&cursor), &env).await.unwrap();
+    assert!(mid.entries.is_empty());
+    assert_eq!(mid.next_cursor.as_ref().unwrap().offset, FULL.len() as u64);
+    fs::write(path, format!("{FULL}{done}\n")).unwrap();
+    let next = p
+        .poll_transcript(&r, mid.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert_eq!(next.entries.len(), 1);
+    assert_eq!(next.entries[0].text, "output");
+    assert_eq!(next.next_cursor.as_ref().unwrap().last_step_index, Some(6));
+
+    let replaced = done
+        .to_string()
+        .replace("index\":6", "index\":7")
+        .replace("output", "answer");
+    fs::write(path, format!("{FULL}{replaced}\n")).unwrap();
+    let rewrite = p
+        .poll_transcript(&r, next.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert_eq!(rewrite.entries[0].text, "answer");
+    fs::rename(path, tmp.path().join("previous")).unwrap();
+    // A genuine rotation starts a low-numbered sequence. A replacement
+    // containing only the old step 5 must remain deduplicated.
+    fs::write(path, FULL).unwrap();
+    let duplicate = p
+        .poll_transcript(&r, rewrite.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert!(duplicate.entries.is_empty());
+    assert_eq!(
+        duplicate.next_cursor.as_ref().unwrap().last_step_index,
+        Some(7)
+    );
+    fs::rename(path, tmp.path().join("older")).unwrap();
+    fs::write(path, FULL.replace("\"step_index\":5", "\"step_index\":1")).unwrap();
+    let rotated = p
+        .poll_transcript(&r, duplicate.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert_eq!(rotated.entries[0].text, "Done with both tasks.");
+}
+
+#[tokio::test]
+async fn native_session_by_open_lock() {
+    let (tmp, env, _) = setup();
+    let sid = "00000000-0000-4000-8000-000000000001";
+    let fd = tmp.path().join("42/fd");
+    fs::create_dir_all(&fd).unwrap();
+    let agy = tmp.path().join(".gemini/antigravity-cli");
+    symlink(agy.join(format!("presence/{sid}.lock")), fd.join("5")).unwrap();
+    let logs = agy.join(format!("brain/{sid}/.system_generated/logs"));
+    fs::create_dir_all(&logs).unwrap();
+    let full = logs.join("transcript_full.jsonl");
+    fs::write(&full, FULL).unwrap();
+    let p = AgyProvider::default();
+    assert!(
+        p.resolve_native_session("", 1, "", false, &env)
+            .await
+            .is_none()
+    );
+    let native = p
+        .resolve_native_session("", 42, "", false, &env)
+        .await
+        .unwrap();
+    assert_eq!(native.session_id, sid);
+    assert_eq!(native.transcript_path, full.to_string_lossy());
+    let compact = logs.join("transcript.jsonl");
+    fs::write(&compact, LOG).unwrap();
+    let r = TranscriptRef {
+        session_id: sid.into(),
+        ..Default::default()
+    };
+    assert_eq!(transcript_path(&r, &env).unwrap(), compact);
+}
+
+#[test]
+fn hooks_commands_and_immediate_input() {
+    let (tmp, env, _) = setup();
+    let p = AgyProvider::default();
+    for (path, desc) in [
+        ("skills/Build", "local"),
+        ("config/skills/build", "global"),
+        ("skills/.hidden", "hidden"),
+        ("config/skills/Check", "other"),
+    ] {
+        let dir = tmp.path().join(".gemini").join(path);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\ndescription: {desc}\n---\n"),
+        )
+        .unwrap();
+    }
+    let found = p.discover_commands(user_home(&env), "", &env);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].description, "local");
+    assert_eq!(found[1].cmd, "/Check");
+    assert_eq!(p.builtin_commands().len(), 21);
+    assert_eq!(p.shortcuts()[1].tmux_keys, ["M-m"]);
+    assert_eq!(p.dismiss_question_esc_count(0), 1);
+    assert_eq!(p.dismiss_question_esc_count(3), 3);
+    let fi = p.format_input("a\r\nb\rc", true, &env);
+    assert_eq!(fi.keys, "a\nb\nc");
+    assert_eq!(fi.enter_delay_ms, 300);
+    assert_eq!(fi.submit_keys, ["M-m"]);
+    let settings = tmp.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(
+        settings.join("settings.json"),
+        r#"{"queuedMessages":"send-immediately"}"#,
+    )
+    .unwrap();
+    assert!(!p.send_now_capability(&env).supports_trigger);
+    assert!(p.format_input("x", true, &env).submit_keys.is_empty());
+
+    assert!(p.normalize_hook(&json!({})).is_none());
+    let tool=p.normalize_hook(&json!({"hookEventName":"PostToolUse","conversationId":"session","toolCall":{"name":"read_file"}})).unwrap();
+    assert_eq!(tool.session_id, "session");
+    assert_eq!(tool.event_type, Event::ToolUse);
+    assert_eq!(tool.summary, "read_file");
+    let error = p
+        .normalize_hook(&json!({"hookEventName":"Stop","terminationReason":"ERROR","error":"bad"}))
+        .unwrap();
+    assert_eq!(error.event_type, Event::Error);
+    assert_eq!(error.summary, "bad");
+}
+
+#[tokio::test]
+async fn model_catalog_and_precedence() {
+    let (tmp, env, r) = setup();
+    let exe = tmp.path().join("agy");
+    fs::write(
+        &exe,
+        r#"#!/bin/sh
+[ "$1" = models ] || exit 1
+printf 'sample-high  Sample (High)\nsample-low  Sample (Low)\nsample-low  Ignored\nfixed  Fixed\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&r.transcript_path, LOG).unwrap();
+    let p = AgyProvider::default();
+    p.warm_model_catalog(&env).await;
+    fs::remove_file(exe).unwrap();
+    let inspect = |screen| p.inspect_model_state("", screen, &r.transcript_path, &env);
+    let state = inspect("no bar").await.unwrap();
+    assert_eq!(state.models.len(), 2);
+    assert_eq!(state.current_model_id, "sample-high");
+    assert_eq!(state.current_effort, "high");
+    assert_eq!(state.available_efforts, ["low", "high"]);
+    assert_eq!(
+        p.build_switch_model_command(&state.models[0], "bad"),
+        "/model sample-high"
+    );
+    assert_eq!(
+        p.build_switch_model_command(&state.models[0], "LOW"),
+        "/model sample-low"
+    );
+    assert_eq!(
+        p.build_switch_model_command(&state.models[1], ""),
+        "/model fixed"
+    );
+    assert_eq!(p.build_switch_effort_command(" XHIGH "), "/effort xhigh");
+    assert_eq!(p.build_switch_effort_command("unknown"), "");
+    let state = inspect("\x1b[1m● Sample (Low) │ ctx 12%\x1b[0m")
+        .await
+        .unwrap();
+    assert_eq!(state.current_model_id, "sample-low");
+    let state = inspect("Orchestrator (Neon) │ ctx").await.unwrap();
+    assert_eq!(state.current_model_id, "gemini-pro-orchestrator-neon");
+    assert!(!state.supports_effort_switch);
+
+    let settings = tmp.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(settings.join("settings.json"), r#"{"model":"offline"}"#).unwrap();
+    let offline = AgyProvider::default()
+        .inspect_model_state("", "", "", &env)
+        .await
+        .unwrap();
+    assert!(!offline.supports_model_switch);
+    assert_eq!(offline.current_model_id, "offline");
+}
+
+#[tokio::test]
+async fn background_starts_and_finishes() {
+    let (_tmp, env, r) = setup();
+    let start = json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"Tool is running as a background task with task id: task-1\nTask Description: checking"});
+    let done = json!({"type":"SYSTEM_MESSAGE","content":"[Message] Task id \"task-1\" finished with result:\nCommand exited with code 2\nDuration: 1s"});
+    fs::write(&r.transcript_path, format!("{start}\n{done}\n")).unwrap();
+    let p = AgyProvider::default();
+    let e = p
+        .poll_transcript(&r, Some(&StreamCursor::default()), &env)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(e[0].background_events[0].title, "checking");
+    assert_eq!(e[1].role, "bg_event");
+    assert_eq!(e[1].background_events[0].id, "task-1");
+    assert_eq!(
+        e[1].background_events[0].status,
+        Some(BackgroundTaskStatus::Error)
+    );
+    assert_eq!(e[1].background_events[0].detail, "exit 2 · 1s");
+}
+
+#[tokio::test]
+async fn empty_log_restarts_step_numbers() {
+    let (_tmp, env, r) = setup();
+    let p = AgyProvider::default();
+    fs::write(&r.transcript_path, LOG).unwrap();
+    let anchor = p.poll_transcript(&r, None, &env).await.unwrap();
+    fs::write(&r.transcript_path, "").unwrap();
+    let empty = p
+        .poll_transcript(&r, anchor.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    fs::write(
+        &r.transcript_path,
+        format!("{}\n", LOG.lines().next().unwrap()),
+    )
+    .unwrap();
+    let fresh = p
+        .poll_transcript(&r, empty.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert_eq!(fresh.entries.len(), 2);
+    assert_eq!(fresh.next_cursor.unwrap().last_step_index, Some(1));
+}
+
+#[tokio::test]
+async fn timed_out_catalog_probe_and_invalid_switch() {
+    use std::time::Duration;
+    let (tmp, env, _) = setup();
+    let exe = tmp.path().join("agy");
+    fs::write(&exe, "#!/bin/sh\nexec /bin/sleep 10\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        models::probe(&env, Duration::from_millis(50)),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_empty());
+    let bad = ModelFamilyOption {
+        id: "bad\u{1b}id".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        AgyProvider::default().build_switch_model_command(&bad, ""),
+        ""
+    );
+}
+
+#[tokio::test]
+async fn truncate_and_restart_between_polls() {
+    let (_tmp, env, r) = setup();
+    let p = AgyProvider::default();
+    fs::write(&r.transcript_path, LOG).unwrap();
+    let anchor = p.poll_transcript(&r, None, &env).await.unwrap();
+    let new_first = json!({"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"A new prompt"});
+    fs::write(&r.transcript_path, format!("{new_first}\n")).unwrap();
+    let fresh = p
+        .poll_transcript(&r, anchor.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    assert_eq!(fresh.entries.len(), 1);
+    assert_eq!(fresh.entries[0].text, "A new prompt");
+    assert_eq!(fresh.next_cursor.unwrap().last_step_index, Some(1));
+}
+
+fn step(index: i64, content: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"step_index":index,"source":"USER_EXPLICIT","type":"USER_INPUT","content":content})
+    )
+}
+
+#[test]
+fn rewrite_empty_window_preserves_entire_cursor() {
+    let (_tmp, _env, r) = setup();
+    let path = Path::new(&r.transcript_path);
+    fs::write(path, LOG).unwrap();
+    let prev = history::poll(path, None).unwrap().next_cursor.unwrap();
+    fs::write(path, []).unwrap();
+    let empty = history::poll(path, Some(&prev)).unwrap();
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.next_cursor.as_ref(), Some(&prev));
+    fs::write(path, format!("{LOG}{}", step(6, "new"))).unwrap();
+    let result = history::poll(path, empty.next_cursor.as_ref()).unwrap();
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.entries[0].text, "new");
+}
+
+#[test]
+fn rewrite_larger_than_one_batch_cannot_restart_numbering() {
+    let (_tmp, _env, r) = setup();
+    let path = Path::new(&r.transcript_path);
+    let mut contents = step(1, "old");
+    // Padding consumes the 8 MiB batch before the later steps can be observed.
+    let padding = " ".repeat(65535) + "\n";
+    for _ in 0..128 {
+        contents.push_str(&padding)
+    }
+    contents.push_str(&step(2, "old too"));
+    fs::write(path, format!("{contents}{}", step(3, &"a".repeat(1024)))).unwrap();
+    let prev = history::poll(path, None).unwrap().next_cursor.unwrap();
+    assert_eq!(prev.last_step_index, Some(3));
+    contents.push_str(&step(3, "short"));
+    contents.push_str(&step(4, "new"));
+    assert!((contents.len() as u64) < prev.offset);
+    fs::write(path, &contents).unwrap();
+    let batch = history::poll(path, Some(&prev)).unwrap();
+    assert!(batch.entries.is_empty());
+    let cursor = batch.next_cursor.unwrap();
+    assert!(cursor.offset < contents.len() as u64);
+    assert_eq!(cursor.last_step_index, Some(3));
+    let next = history::poll(path, Some(&cursor)).unwrap();
+    assert_eq!(next.entries.len(), 1);
+    assert_eq!(next.entries[0].text, "new");
+}
+
+#[test]
+fn rewrite_by_rename_keeps_the_session_watermark() {
+    let (tmp, _env, r) = setup();
+    let path = Path::new(&r.transcript_path);
+    fs::write(path, LOG).unwrap();
+    let prev = history::poll(path, None).unwrap().next_cursor.unwrap();
+    let replacement = tmp.path().join("replacement");
+    fs::write(&replacement, format!("{LOG}{}", step(6, "new"))).unwrap();
+    fs::rename(replacement, path).unwrap();
+    let result = history::poll(path, Some(&prev)).unwrap();
+    assert_ne!(prev.inode, result.next_cursor.as_ref().unwrap().inode);
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.entries[0].text, "new");
+    assert_eq!(result.next_cursor.unwrap().last_step_index, Some(6));
+}
+
+#[test]
+fn rewrite_needs_observed_steps_strictly_below_watermark() {
+    let (_tmp, _env, r) = setup();
+    let path = Path::new(&r.transcript_path);
+    fs::write(path, step(1, "long original message")).unwrap();
+    let prev = history::poll(path, None).unwrap().next_cursor.unwrap();
+    for replacement in ["{}\n".into(), step(1, "short")] {
+        fs::write(path, replacement).unwrap();
+        let result = history::poll(path, Some(&prev)).unwrap();
+        assert_eq!(result.next_cursor.unwrap().last_step_index, Some(1));
+        assert!(result.entries.is_empty());
+    }
+}
+
+#[test]
+fn restore_selects_needed_fields_and_only_complete_matching_rows() {
+    use std::io::Write;
+    let (tmp, _env, r) = setup();
+    let path = Path::new(&r.transcript_path);
+    let compact = [
+        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","truncated_fields":["thinking","tool_calls"],"thinking":"...","content":"ask","tool_calls":[]}),
+        json!({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","truncated_fields":["content"],"content":"..." }),
+        json!({"step_index":3,"source":"MODEL","type":"GENERIC","truncated_fields":["content"],"content":"summary"}),
+        json!({"step_index":4,"type":"SYSTEM_MESSAGE","truncated_fields":["content"],"content":"Task id \"a\" finished with result:\nCommand exited with code 0"}),
+        json!({"step_index":5,"type":"SYSTEM_MESSAGE","truncated_fields":["content"],"content":"Task id \"b\" finished with result:\n..."}),
+        json!({"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","truncated_fields":["content"],"content":"partial"}),
+    ];
+    let mut log = fs::File::create(path).unwrap();
+    for row in compact {
+        writeln!(log, "{row}").unwrap()
+    }
+    let mut full = fs::File::create(tmp.path().join("transcript_full.jsonl")).unwrap();
+    writeln!(
+        full,
+        "{}",
+        json!({"step_index":20,"nested":{"step_index":2},"content":"wrong"})
+    )
+    .unwrap();
+    writeln!(full,"{}",json!({"step_index":1,"thinking":"more","content":"unrelated","tool_calls":[{"name":"read_file","args":{"Path":"demo"}}]})).unwrap();
+    writeln!(full, "{}", json!({"step_index":2,"content":"user text"})).unwrap();
+    writeln!(
+        full,
+        "{}",
+        json!({"step_index":3,"content":"private output"})
+    )
+    .unwrap();
+    for (index, id) in [(4, "a"), (5, "b")] {
+        writeln!(full,"{}",json!({"step_index":index,"content":format!("Task id \"{id}\" finished with result:\nCommand exited with code 9")})).unwrap();
+    }
+    write!(full, "{}", json!({"step_index":6,"content":"unfinished"})).unwrap();
+    let (entries, _) = history::fetch(path, 20).unwrap();
+    assert_eq!(
+        entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+        [
+            "more",
+            "ask",
+            "read_file(demo)",
+            "user text",
+            "summary",
+            "",
+            "",
+            "partial"
+        ]
+    );
+    assert_eq!(entries[5].background_events[0].detail, "exit 0");
+    assert_eq!(entries[6].background_events[0].detail, "exit 9");
+}
+
+#[test]
+fn restore_can_stop_before_an_oversized_trailing_history() {
+    use std::io::Write;
+    let (tmp, _env, r) = setup();
+    let path = Path::new(&r.transcript_path);
+    fs::write(path, LOG).unwrap();
+    let mut full = fs::File::create(tmp.path().join("transcript_full.jsonl")).unwrap();
+    full.write_all(FULL.as_bytes()).unwrap();
+    // Sparse suffix puts the requested record outside the former 32 MiB tail.
+    full.set_len(33 << 20).unwrap();
+    let (entries, _) = history::fetch(path, 20).unwrap();
+    assert_eq!(entries.last().unwrap().text, "Done with both tasks.");
+}

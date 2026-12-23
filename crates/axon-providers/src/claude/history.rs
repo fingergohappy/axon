@@ -1,0 +1,220 @@
+use std::sync::LazyLock;
+
+use super::{field, first_line, tools};
+use crate::{ChatEntry, clip_line, parse_ask_questions};
+use regex::Regex;
+use serde_json::Value;
+
+static REMINDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<system-reminder>.*?</system-reminder>").unwrap());
+
+pub(super) fn synthetic(text: &str) -> bool {
+    static SYNTHETIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:<(?:command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|system-reminder|task-notification|bash-stdout|bash-stderr|user-prompt-submit-hook)\b|\[Request interrupted by user[^\]]*\]$)").unwrap()
+    });
+    SYNTHETIC.is_match(text)
+}
+
+fn clean_user(text: &str) -> Option<String> {
+    static PASTE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)</?pasted_content\b[^>]*>").unwrap());
+    static BASH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^<bash-input>(.*?)</bash-input>$").unwrap());
+    let text = REMINDER.replace_all(text, "");
+    let text = PASTE.replace_all(&text, "");
+    let text = text.trim();
+    if let Some(cap) = BASH.captures(text) {
+        return Some(format!("! {}", cap[1].trim()));
+    }
+    (!text.is_empty() && !synthetic(text)).then(|| text.into())
+}
+
+pub(super) fn entry(role: &str, text: String, ts: &str) -> ChatEntry {
+    ChatEntry {
+        role: role.into(),
+        text,
+        ts: ts.into(),
+        ..Default::default()
+    }
+}
+
+fn blocks(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+pub(super) fn content_text(v: &Value) -> String {
+    if let Some(text) = v.as_str() {
+        return text.trim().into();
+    }
+    blocks(v)
+        .iter()
+        .map(|b| field(b, "text"))
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn user(rec: &Value, content: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
+    let mut images = 0;
+    let mut texts: Vec<&str> = content.as_str().into_iter().collect();
+    for block in blocks(content) {
+        match field(block, "type") {
+            "image" => images += 1,
+            "text" => texts.push(field(block, "text")),
+            "tool_result" => out.extend(tools::result(block, ts)),
+            _ => {}
+        }
+    }
+    let origin = field(&rec["origin"], "kind");
+    let turn = field(rec, "turnOrigin");
+    if turn == "scheduled" {
+        let line = first_line(&REMINDER.replace_all(&texts.join("\n"), ""), 140);
+        let text = if line.is_empty() {
+            "定时任务".into()
+        } else {
+            format!("定时任务：{line}")
+        };
+        out.push(entry("background", text, ts));
+        return;
+    }
+    if rec["isMeta"] == true {
+        return;
+    }
+    if origin == "task-notification"
+        || turn == "task_notification"
+        || texts.first().is_some_and(|t| {
+            t.trim_start()
+                .get(..18)
+                .is_some_and(|s| s.eq_ignore_ascii_case("<task-notification"))
+        })
+    {
+        out.push(tools::notification(&texts.join("\n"), ts));
+        return;
+    }
+    if rec["promptSource"] == "system"
+        || !matches!(turn, "" | "human" | "user")
+        || !matches!(origin, "" | "human")
+    {
+        return;
+    }
+    let mut clean: Vec<_> = texts.into_iter().filter_map(clean_user).collect();
+    match images {
+        0 => {}
+        1 => clean.push("[图片]".into()),
+        n => clean.push(format!("[图片 ×{n}]")),
+    }
+    if !clean.is_empty() {
+        out.push(entry("user", clean.join("\n"), ts))
+    }
+}
+
+fn assistant(rec: &Value, ts: &str, out: &mut Vec<ChatEntry>, previous: &str) -> String {
+    let msg = &rec["message"];
+    let content = &msg["content"];
+    let id = field(msg, "id");
+    if rec["isApiErrorMessage"] == true {
+        let mut detail = content_text(content);
+        if detail.is_empty() {
+            detail = match field(rec, "error") {
+                "" => "API Error".into(),
+                e => format!("API Error: {e}"),
+            }
+        }
+        out.push(ChatEntry {
+            is_final: Some(true),
+            ..entry("assistant", format!("⚠️ {detail}"), ts)
+        });
+        return String::new();
+    }
+    let mut tools = Vec::new();
+    let mut questions = Vec::new();
+    let mut texts: Vec<_> = content
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .collect();
+    for block in blocks(content) {
+        match field(block, "type") {
+            "thinking" if !field(block, "thinking").is_empty() => out.push(entry(
+                "thinking",
+                clip_line(field(block, "thinking"), 140),
+                ts,
+            )),
+            "text" if !field(block, "text").is_empty() => texts.push(field(block, "text")),
+            "tool_use" if !field(block, "name").is_empty() => {
+                if block["name"] == "AskUserQuestion" {
+                    let parsed = parse_ask_questions(&block["input"]);
+                    if !parsed.is_empty() {
+                        questions.extend(parsed);
+                        continue;
+                    }
+                }
+                tools.push(tools::call(block, ts))
+            }
+            _ => {}
+        }
+    }
+    let mut text = texts.join("\n");
+    let mut lead = String::new();
+    if !questions.is_empty() {
+        // Claude can split the lead-in and the question into consecutive records.
+        if text.is_empty()
+            && !id.is_empty()
+            && previous == id
+            && out
+                .last()
+                .is_some_and(|e| e.role == "assistant" && e.is_final == Some(false))
+        {
+            text = out.pop().unwrap().text;
+        }
+        out.push(ChatEntry {
+            questions,
+            ..entry("question", text, ts)
+        });
+    } else if !text.is_empty() {
+        let is_final = tools.is_empty() && field(msg, "stop_reason") != "tool_use";
+        if !is_final && tools.is_empty() {
+            lead = id.to_owned()
+        }
+        out.push(ChatEntry {
+            is_final: Some(is_final),
+            ..entry("assistant", text, ts)
+        });
+    }
+    out.extend(tools);
+    lead
+}
+
+pub(super) fn parse(lines: &[String]) -> Vec<ChatEntry> {
+    let mut out = Vec::new();
+    let mut previous = String::new();
+    for line in lines {
+        let Ok(rec) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !rec["message"].is_object()
+            || [
+                "isCompactSummary",
+                "isVisibleInTranscriptOnly",
+                "isSidechain",
+            ]
+            .iter()
+            .any(|&key| rec[key] == true)
+        {
+            continue;
+        }
+        let ts = field(&rec, "timestamp");
+        match field(&rec, "type") {
+            "user" => {
+                previous.clear();
+                user(&rec, &rec["message"]["content"], ts, &mut out)
+            }
+            "assistant" if rec["isMeta"] != true => {
+                previous = assistant(&rec, ts, &mut out, &previous)
+            }
+            _ => {}
+        }
+    }
+    out
+}

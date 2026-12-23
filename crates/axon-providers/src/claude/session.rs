@@ -1,0 +1,441 @@
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::field;
+use crate::{EnvMap, NativeSession, TranscriptRef, expand_tilde, get_env, user_home};
+
+pub(super) fn sorted_paths(root: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn custom_dir(env: &EnvMap) -> Option<PathBuf> {
+    let custom = get_env(env, "CLAUDE_CONFIG_DIR").trim();
+    if custom.is_empty()
+        || ((custom == "~" || custom.starts_with("~/")) && user_home(env).is_empty())
+    {
+        return None;
+    }
+    std::path::absolute(expand_tilde(custom, user_home(env))).ok()
+}
+
+fn home(env: &EnvMap) -> Option<&Path> {
+    let h = user_home(env);
+    (!h.is_empty()).then(|| Path::new(h))
+}
+
+/// Include the default directory even before setup has created it. Ignore backups
+/// and inactive .claude-* directories without either Claude settings file.
+pub fn resolve_config_dirs(env: &EnvMap) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(h) = home(env) {
+        dirs.push(h.join(".claude"));
+    }
+    dirs.extend(custom_dir(env));
+    if let Some(h) = home(env) {
+        dirs.extend(sorted_paths(h).into_iter().filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(".claude-"))
+                .is_some_and(|suffix| !suffix.is_empty())
+                && (path.join("settings.json").is_file() || path.join(".claude.json").is_file())
+        }));
+    }
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())));
+    dirs
+}
+
+pub(super) fn config_for(transcript: &str, env: &EnvMap) -> Option<PathBuf> {
+    Path::new(transcript)
+        .ancestors()
+        .skip(2)
+        .take(6)
+        .find(|path| path.ends_with("projects"))
+        .and_then(Path::parent)
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_owned)
+        .or_else(|| custom_dir(env))
+        .or_else(|| home(env).map(|h| h.join(".claude")))
+}
+
+fn slug(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+// Match exact cwd first across all profiles, then the same session in a different cwd.
+fn by_id(dirs: &[PathBuf], slug: &str, id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let name = format!("{id}.jsonl");
+    if !matches!(slug, "" | "." | "..") {
+        for dir in dirs {
+            let path = dir.join("projects").join(slug).join(&name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    dirs.iter()
+        .flat_map(|dir| sorted_paths(&dir.join("projects")))
+        .map(|project| project.join(&name))
+        .find(|path| path.is_file())
+}
+
+fn newest(env: &EnvMap, cwd: &str) -> Option<PathBuf> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let slug = slug(cwd);
+    resolve_config_dirs(env)
+        .into_iter()
+        .flat_map(|dir| sorted_paths(&dir.join("projects").join(&slug)))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl") && p.is_file())
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+
+pub(super) fn resolve(r: &TranscriptRef, env: &EnvMap, strict: bool) -> Option<PathBuf> {
+    if Path::new(&r.transcript_path).is_file() {
+        return Some(r.transcript_path.clone().into());
+    }
+    if !r.session_id.is_empty() {
+        return by_id(&resolve_config_dirs(env), &slug(&r.cwd), &r.session_id);
+    }
+    if strict || !r.transcript_path.is_empty() {
+        return None;
+    }
+    newest(env, &r.cwd)
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn from_metadata(pid: u32, start: Option<u64>, dirs: &[PathBuf]) -> Option<NativeSession> {
+    for dir in dirs {
+        let meta = super::read_json(&dir.join("sessions").join(format!("{pid}.json")));
+        let id = field(&meta, "sessionId");
+        if !valid_id(id) || !(meta["pid"].is_null() || meta["pid"] == pid) {
+            continue;
+        }
+        if let Some(live) = start
+            && !meta["procStart"].is_null()
+        {
+            let stamped = &meta["procStart"];
+            let value = stamped
+                .as_u64()
+                .or_else(|| stamped.as_str()?.trim().parse().ok());
+            if value != Some(live) {
+                continue;
+            }
+        }
+        let path = by_id(std::slice::from_ref(dir), &slug(field(&meta, "cwd")), id);
+        return Some(NativeSession {
+            session_id: id.to_owned(),
+            transcript_path: path
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+    }
+    None
+}
+
+fn from_open_files(dirs: &[PathBuf], files: Vec<PathBuf>) -> Option<NativeSession> {
+    for path in files {
+        let Some((_, suffix)) = path.to_str().and_then(|s| s.rsplit_once("/claude-")) else {
+            continue;
+        };
+        let mut parts = suffix.split('/');
+        if let (Some(uid), Some(slug), Some(id), Some("tasks")) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && uid.parse::<u32>().is_ok()
+            && valid_id(id)
+            && let Some(path) = by_id(dirs, slug, id)
+        {
+            return Some(NativeSession {
+                session_id: id.to_owned(),
+                transcript_path: path.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    None
+}
+
+fn proc_start(pid: u32, env: &EnvMap) -> Option<u64> {
+    let Some(root) = env.get("AXON_PROC_ROOT") else {
+        return axon_mux::proc::read_start_time(pid);
+    };
+    // Linux stat comm may itself contain spaces and ')'. Start time is field 22.
+    let bytes = fs::read(Path::new(root).join(pid.to_string()).join("stat")).ok()?;
+    let end = bytes.iter().rposition(|&b| b == b')')?;
+    std::str::from_utf8(&bytes[end + 1..])
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+async fn process_config(pid: u32, env: &EnvMap) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if !env.contains_key("AXON_PROC_ROOT") {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::process::Command::new("/bin/ps")
+                .env_clear()
+                .envs(env)
+                .args(["eww", "-p", &pid.to_string(), "-o", "command="])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        return parse_ps_config(&String::from_utf8_lossy(&output.stdout), env);
+    }
+    let root = env.get("AXON_PROC_ROOT").map_or("/proc", String::as_str);
+    let bytes = tokio::fs::read(Path::new(root).join(pid.to_string()).join("environ"))
+        .await
+        .ok()?;
+    let fields = bytes
+        .split(|&b| b == 0)
+        .filter_map(|item| std::str::from_utf8(item).ok());
+    config_from_fields(fields, env)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_config(stdout: &str, env: &EnvMap) -> Option<PathBuf> {
+    // BSD ps joins fields with spaces. Split at the next assignment so that
+    // ordinary spaces inside a profile path survive.
+    static KEY: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?:^|\s)[A-Za-z_][A-Za-z0-9_]*=").unwrap());
+    let mut keys = KEY.find_iter(stdout).peekable();
+    keys.peek()?;
+    let fields = std::iter::from_fn(|| {
+        let start = keys.next()?.start();
+        let end = keys.peek().map_or(stdout.len(), |m| m.start());
+        Some(stdout[start..end].trim())
+    });
+    config_from_fields(fields, env)
+}
+
+fn config_from_fields<'a>(fields: impl Iterator<Item = &'a str>, env: &EnvMap) -> Option<PathBuf> {
+    let (mut target_home, mut custom) = ("", "");
+    for field in fields {
+        match field.split_once('=') {
+            Some(("HOME", value)) => target_home = value.trim(),
+            Some(("CLAUDE_CONFIG_DIR", value)) => custom = value.trim(),
+            _ => {}
+        }
+    }
+    // Respect the caller's HOME even if the PID belongs to another account.
+    if !target_home.is_empty() && Path::new(target_home) != Path::new(user_home(env)) {
+        return None;
+    }
+    if custom.is_empty() {
+        return home(env).map(|h| h.join(".claude"));
+    }
+    if !Path::new(custom).is_absolute() && custom != "~" && !custom.starts_with("~/") {
+        return None;
+    }
+    let mut local = EnvMap::from([("HOME".into(), user_home(env).into())]);
+    local.insert("CLAUDE_CONFIG_DIR".into(), custom.into());
+    custom_dir(&local)
+}
+
+pub(super) async fn native(
+    pid: u32,
+    cwd: &str,
+    fallback: bool,
+    env: &EnvMap,
+) -> Option<NativeSession> {
+    if pid > 1 {
+        let profile = process_config(pid, env).await;
+        let injected = env.clone();
+        let (session, dirs) = tokio::task::spawn_blocking(move || {
+            let dirs = if let Some(profile) = profile {
+                vec![profile]
+            } else {
+                let mut dirs = resolve_config_dirs(&injected);
+                if let Some(custom) = custom_dir(&injected) {
+                    dirs.sort_by_key(|d| d != &custom)
+                }
+                dirs
+            };
+            (from_metadata(pid, proc_start(pid, &injected), &dirs), dirs)
+        })
+        .await
+        .ok()?;
+        if session.is_some() {
+            return session;
+        }
+        if let Some(files) = crate::open_files(pid, env).await
+            && let Some(session) =
+                tokio::task::spawn_blocking(move || from_open_files(&dirs, files))
+                    .await
+                    .ok()
+                    .flatten()
+        {
+            return Some(session);
+        }
+    }
+    if !fallback {
+        return None;
+    }
+    let (env, cwd) = (env.clone(), cwd.to_owned());
+    let path = tokio::task::spawn_blocking(move || newest(&env, &cwd))
+        .await
+        .ok()??;
+    Some(NativeSession {
+        transcript_path: path.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_projects_path_uses_configured_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = EnvMap::from([("HOME".into(), home.path().display().to_string())]);
+        let path = "projects/demo/a.jsonl";
+        assert_eq!(config_for(path, &env).unwrap(), home.path().join(".claude"));
+        env.insert("CLAUDE_CONFIG_DIR".into(), "~/other".into());
+        assert_eq!(config_for(path, &env).unwrap(), home.path().join("other"));
+    }
+
+    #[test]
+    fn ps_extracts_process_profile_or_default() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let env = EnvMap::from([
+            ("HOME".into(), root.display().to_string()),
+            ("CLAUDE_CONFIG_DIR".into(), "~/daemon".into()),
+        ]);
+        let ps = format!("claude --resume HOME={} SHELL=/bin/sh", root.display());
+        assert_eq!(parse_ps_config(&ps, &env).unwrap(), root.join(".claude"));
+        let ps = format!("{ps} CLAUDE_CONFIG_DIR=~/work profile TERM=xterm\n");
+        assert_eq!(
+            parse_ps_config(&ps, &env).unwrap(),
+            root.join("work profile")
+        );
+        assert!(parse_ps_config("claude HOME=other CLAUDE_CONFIG_DIR=~/x", &env).is_none());
+        assert!(parse_ps_config("claude --resume", &env).is_none());
+    }
+
+    #[tokio::test]
+    async fn readable_process_environment_takes_priority_over_daemon_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let proc_root = root.join("proc");
+        let env = EnvMap::from([
+            ("HOME".into(), root.display().to_string()),
+            ("AXON_PROC_ROOT".into(), proc_root.display().to_string()),
+            ("CLAUDE_CONFIG_DIR".into(), "~/daemon".into()),
+        ]);
+        let default_id = "11111111-1111-1111-1111-111111111111";
+        let daemon_id = "22222222-2222-2222-2222-222222222222";
+        for (profile, id) in [(".claude", default_id), ("daemon", daemon_id)] {
+            let sessions = root.join(profile).join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            fs::write(
+                sessions.join("5555.json"),
+                format!(r#"{{"pid":5555,"sessionId":"{id}"}}"#),
+            )
+            .unwrap();
+        }
+        let proc = proc_root.join("5555");
+        fs::create_dir_all(&proc).unwrap();
+        assert_eq!(
+            native(5555, "", false, &env).await.unwrap().session_id,
+            daemon_id
+        );
+        fs::write(proc.join("environ"), format!("HOME={}\0", root.display())).unwrap();
+        assert_eq!(
+            native(5555, "", false, &env).await.unwrap().session_id,
+            default_id
+        );
+        fs::remove_file(root.join(".claude/sessions/5555.json")).unwrap();
+        assert!(native(5555, "", false, &env).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn pid_reuse_and_task_fd_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let proc_root = root.join("proc");
+        let env = EnvMap::from([
+            ("HOME".into(), root.display().to_string()),
+            ("AXON_PROC_ROOT".into(), proc_root.display().to_string()),
+        ]);
+        let dir = root.join("custom");
+        let id = "11111111-1111-1111-1111-111111111111";
+        fs::create_dir_all(dir.join("sessions")).unwrap();
+        fs::write(
+            dir.join("sessions/5555.json"),
+            format!(r#"{{"pid":5555,"sessionId":"{id}","procStart":"111222"}}"#),
+        )
+        .unwrap();
+        let proc = proc_root.join("5555");
+        let fds = proc.join("fd");
+        fs::create_dir_all(&fds).unwrap();
+        fs::write(
+            proc.join("environ"),
+            format!("HOME={}\0CLAUDE_CONFIG_DIR=~/custom\0", root.display()),
+        )
+        .unwrap();
+        let set_start = |tick| {
+            fs::write(
+                proc.join("stat"),
+                format!(
+                    "5555 (cl) aude) S 1 5555 1 0 5555 0 0 0 0 0 0 0 0 0 20 0 1 0 {tick} 0 0\n"
+                ),
+            )
+            .unwrap()
+        };
+        set_start(111222);
+        assert_eq!(native(5555, "", false, &env).await.unwrap().session_id, id);
+        set_start(1);
+        assert!(native(5555, "", false, &env).await.is_none());
+        std::os::unix::fs::symlink(format!("/tmp/claude-99/demo/{id}/tasks"), fds.join("2"))
+            .unwrap();
+        let project = dir.join("projects/demo");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join(format!("{id}.jsonl"));
+        fs::write(&file, "").unwrap();
+        assert_eq!(
+            native(5555, "", false, &env).await.unwrap().transcript_path,
+            file.to_string_lossy()
+        );
+        fs::write(
+            proc.join("environ"),
+            "HOME=other\0CLAUDE_CONFIG_DIR=~/custom\0",
+        )
+        .unwrap();
+        assert!(native(5555, "", false, &env).await.is_none());
+    }
+}

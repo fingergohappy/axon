@@ -1,0 +1,690 @@
+//! One task owns the subscriptions, notify handle and cursor file. This keeps
+//! poll, remove and rebind operations ordered without holding locks across I/O.
+use crate::{
+    ChatEntry, EnvMap, ProviderId, Registry, StreamCursor, TranscriptRef,
+    transcript_io::save_cursors,
+};
+use anyhow::{Result, anyhow, ensure};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, mpsc, oneshot},
+    task::JoinHandle,
+    time::{self, Instant, MissedTickBehavior},
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchTarget {
+    pub session_id: String,
+    pub provider_id: ProviderId,
+    pub transcript: TranscriptRef,
+}
+
+#[derive(Debug)]
+pub struct TranscriptUpdate {
+    pub target: WatchTarget,
+    pub entries: Vec<ChatEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchOptions {
+    pub cursor_path: Option<PathBuf>,
+    pub poll_interval: Duration,
+    pub kick_debounce: Duration,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        Self {
+            cursor_path: None,
+            poll_interval: Duration::from_secs(20),
+            kick_debounce: Duration::from_millis(250),
+        }
+    }
+}
+
+enum Command {
+    Upsert(WatchTarget),
+    Remove(String),
+}
+type Request = (Command, oneshot::Sender<Result<()>>);
+
+pub struct TranscriptWatcher {
+    commands: mpsc::Sender<Request>,
+    kick: Arc<Notify>,
+    worker: JoinHandle<Result<()>>,
+}
+
+impl TranscriptWatcher {
+    /// Start inside a Tokio runtime. A full output channel delays delivery
+    /// without advancing the cursor or blocking shutdown.
+    pub fn start(
+        registry: Arc<Registry>,
+        env: EnvMap,
+        options: WatchOptions,
+        updates: mpsc::Sender<TranscriptUpdate>,
+    ) -> Result<Self> {
+        ensure!(
+            !options.poll_interval.is_zero(),
+            "zero transcript poll interval"
+        );
+        let cursors = CursorFile::load(options.cursor_path.as_deref())?;
+        let kick = Arc::new(Notify::new());
+        let signal = kick.clone();
+        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            if !matches!(result, Ok(event) if matches!(event.kind, EventKind::Access(_))) {
+                signal.notify_one();
+            }
+        })
+        .map_err(|err| tracing::warn!(%err, "using periodic transcript polling"))
+        .ok();
+        let mut state = State {
+            registry,
+            env,
+            options,
+            updates,
+            kick: kick.clone(),
+            watcher,
+            dirs: BTreeMap::new(),
+            targets: BTreeMap::new(),
+            cursors,
+            dirty: false,
+        };
+        let (commands, requests) = mpsc::channel(32);
+        let worker = tokio::spawn(async move {
+            state.run(requests).await;
+            state.save().await
+        });
+        Ok(Self {
+            commands,
+            kick,
+            worker,
+        })
+    }
+
+    async fn request(&self, command: Command) -> Result<()> {
+        let (ack, reply) = oneshot::channel();
+        self.commands
+            .send((command, ack))
+            .await
+            .map_err(|_| anyhow!("transcript watcher stopped"))?;
+        reply.await?
+    }
+
+    /// Return after the initial anchor (or registration for a future file).
+    pub async fn upsert_target(&self, target: WatchTarget) -> Result<()> {
+        self.request(Command::Upsert(target)).await
+    }
+
+    /// Forget a pane and its persisted cursor.
+    pub async fn remove_target(&self, pane_id: &str) -> Result<()> {
+        self.request(Command::Remove(pane_id.to_owned())).await
+    }
+
+    pub fn kick(&self) {
+        self.kick.notify_one();
+    }
+
+    pub async fn stop(self) -> Result<()> {
+        // Finish any provider I/O already in progress before closing the
+        // notify handle, including providers using spawn_blocking.
+        drop(self.commands);
+        self.worker.await?
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CursorFile {
+    version: u32,
+    cursors: BTreeMap<String, StreamCursor>,
+}
+
+impl CursorFile {
+    fn load(path: Option<&Path>) -> Result<Self> {
+        if let Some(path) = path {
+            match fs::read(path) {
+                Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                    Ok(doc) if doc.version == 1 => return Ok(doc),
+                    Ok(doc) => {
+                        tracing::warn!(path = %path.display(), version = doc.version, "ignoring unsupported transcript cursor version")
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %path.display(), %err, "ignoring invalid transcript cursor file")
+                    }
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(Self {
+            version: 1,
+            cursors: BTreeMap::new(),
+        })
+    }
+}
+
+struct Subscription {
+    target: WatchTarget,
+    awaiting_file: bool,
+}
+
+struct State {
+    registry: Arc<Registry>,
+    env: EnvMap,
+    options: WatchOptions,
+    updates: mpsc::Sender<TranscriptUpdate>,
+    kick: Arc<Notify>,
+    watcher: Option<RecommendedWatcher>,
+    dirs: BTreeMap<PathBuf, (u64, u64)>,
+    targets: BTreeMap<String, Subscription>,
+    cursors: CursorFile,
+    dirty: bool,
+}
+
+impl State {
+    async fn run(&mut self, mut requests: mpsc::Receiver<Request>) {
+        let mut ticker = time::interval(self.options.poll_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ticker.tick().await;
+        let timer = time::sleep(Duration::ZERO);
+        tokio::pin!(timer);
+        let mut pending = false;
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    let Some((command,ack)) = request else {return};
+                    let result = self.apply(command).await;
+                    let _ = ack.send(result);
+                    continue;
+                }
+                _ = self.updates.closed() => return,
+                _ = self.kick.notified() => {
+                    if !pending {
+                        timer.as_mut().reset(Instant::now() + self.options.kick_debounce);
+                        pending = true;
+                    }
+                    continue;
+                }
+                _ = &mut timer, if pending => (),
+                _ = ticker.tick() => (),
+            }
+            pending = false;
+            for pane in self.targets.keys().cloned().collect::<Vec<_>>() {
+                if requests.is_closed() {
+                    return;
+                }
+                self.poll(&pane).await;
+            }
+            self.sync_watches();
+            if let Err(err) = self.save().await {
+                tracing::warn!(%err, "saving transcript cursors failed");
+            }
+        }
+    }
+
+    async fn apply(&mut self, command: Command) -> Result<()> {
+        match command {
+            Command::Remove(pane) => {
+                self.targets.remove(&pane);
+                self.dirty |= self.cursors.cursors.remove(&pane).is_some();
+            }
+            Command::Upsert(target) => {
+                let pane = target.transcript.pane_id.clone();
+                ensure!(!pane.is_empty(), "empty transcript pane ID");
+                ensure!(
+                    self.registry.get(target.provider_id).is_some(),
+                    "unknown transcript provider"
+                );
+                let path = &target.transcript.transcript_path;
+                let prev = self.targets.get(&pane);
+                let same = prev.filter(|s| {
+                    s.target.provider_id == target.provider_id
+                        && s.target.session_id == target.session_id
+                });
+                // Compare against the resolved path, not the last hint. A
+                // provider may have found the file before the caller did.
+                let cursor = self.cursors.cursors.get(&pane);
+                let rotated = cursor.is_some_and(|c| !path.is_empty() && c.file != *path);
+                // A hook may fill in a native ID after cwd discovery. Keep
+                // unread bytes when the same pane session still uses this file.
+                let same_file = same.is_some() && cursor.is_some() && !rotated && !path.is_empty();
+                let same_native = same_file
+                    || same.is_some_and(|s| {
+                        let old_id = &s.target.transcript.session_id;
+                        *old_id == target.transcript.session_id
+                            || (old_id.is_empty() && cursor.is_some() && !rotated)
+                    });
+                let awaiting_file = same.is_some_and(|s| s.awaiting_file)
+                    || (same_native && rotated)
+                    || (!same_file && !path.is_empty() && !Path::new(path).exists())
+                    || (path.is_empty() && target.transcript.session_id.is_empty());
+                let changed = (prev.is_some() && !same_native) || rotated;
+                if changed || awaiting_file {
+                    self.dirty |= self.cursors.cursors.remove(&pane).is_some();
+                }
+                self.targets.insert(
+                    pane.clone(),
+                    Subscription {
+                        target,
+                        awaiting_file,
+                    },
+                );
+                self.sync_watches();
+                self.poll(&pane).await;
+            }
+        }
+        self.sync_watches();
+        self.save().await
+    }
+
+    async fn poll(&mut self, pane: &str) {
+        let Some(sub) = self.targets.get_mut(pane) else {
+            return;
+        };
+        let Some(provider) = self.registry.get(sub.target.provider_id) else {
+            return;
+        };
+        let reference = &sub.target.transcript;
+        let zero = StreamCursor {
+            file: reference.transcript_path.clone(),
+            ..Default::default()
+        };
+        let prev = self.cursors.cursors.get(pane);
+        let cursor = if sub.awaiting_file { Some(&zero) } else { prev };
+        let result = match provider.poll_transcript(reference, cursor, &self.env).await {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::debug!(%pane, %err, "transcript poll failed");
+                sub.awaiting_file |= prev.is_none();
+                return;
+            }
+        };
+        let Some(next) = result.next_cursor else {
+            sub.awaiting_file |= prev.is_none();
+            // Persist a known future path at byte zero too. The first turn
+            // might be written while the watcher is down.
+            if prev.is_none() && !zero.file.is_empty() {
+                self.cursors.cursors.insert(pane.to_owned(), zero);
+                self.dirty = true;
+            }
+            return;
+        };
+        if !result.entries.is_empty()
+            && self
+                .updates
+                .try_send(TranscriptUpdate {
+                    target: sub.target.clone(),
+                    entries: result.entries,
+                })
+                .is_err()
+        {
+            return;
+        }
+        sub.awaiting_file = false;
+        if prev != Some(&next) {
+            // Drain another bounded batch promptly. Partial or pending
+            // records leave the cursor unchanged and won't spin.
+            if prev.is_none_or(|c| c.offset != next.offset)
+                && fs::metadata(&next.file).is_ok_and(|meta| meta.len() > next.offset)
+            {
+                self.kick.notify_one();
+            }
+            self.cursors.cursors.insert(pane.to_owned(), next);
+            self.dirty = true;
+        }
+    }
+
+    // Directory watches survive atomic replacement and catch first creation.
+    // Share a single watch when several panes use the same directory.
+    fn sync_watches(&mut self) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        let desired: BTreeSet<_> = self
+            .targets
+            .iter()
+            .filter_map(|(pane, sub)| {
+                let name = self
+                    .cursors
+                    .cursors
+                    .get(pane)
+                    .map(|c| c.file.as_str())
+                    .unwrap_or(&sub.target.transcript.transcript_path);
+                Path::new(name).parent().map(Path::to_path_buf)
+            })
+            .collect();
+        let identity = |dir: &Path| {
+            let meta = fs::metadata(dir).ok()?;
+            meta.is_dir().then(|| (meta.dev(), meta.ino()))
+        };
+        self.dirs.retain(|dir, previous| {
+            if desired.contains(dir) && identity(dir) == Some(*previous) {
+                return true;
+            }
+            let _ = watcher.unwatch(dir);
+            false
+        });
+        for dir in desired {
+            if !self.dirs.contains_key(&dir)
+                && let Some(id) = identity(&dir)
+                && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+            {
+                self.dirs.insert(dir, id);
+            }
+        }
+    }
+
+    async fn save(&mut self) -> Result<()> {
+        if self.dirty
+            && let Some(path) = &self.options.cursor_path
+        {
+            let path = path.clone();
+            let snapshot = self.cursors.clone();
+            tokio::task::spawn_blocking(move || save_cursors(&path, &snapshot)).await??;
+        }
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+    use tokio::time::timeout;
+    const WAIT: Duration = Duration::from_secs(3);
+    const SLOW: Duration = Duration::from_secs(60);
+
+    fn start(
+        home: &TempDir,
+        interval: Duration,
+    ) -> (TranscriptWatcher, mpsc::Receiver<TranscriptUpdate>) {
+        let env = EnvMap::from([("HOME".into(), home.path().display().to_string())]);
+        let options = WatchOptions {
+            cursor_path: Some(home.path().join("state/cursors.json")),
+            poll_interval: interval,
+            kick_debounce: Duration::from_millis(25),
+        };
+        let (sender, receiver) = mpsc::channel(1);
+        let watcher =
+            TranscriptWatcher::start(Arc::new(crate::default_registry()), env, options, sender)
+                .unwrap();
+        (watcher, receiver)
+    }
+
+    fn target(path: &Path) -> WatchTarget {
+        WatchTarget {
+            session_id: "axon-session".into(),
+            provider_id: ProviderId::Claude,
+            transcript: TranscriptRef {
+                pane_id: "%4".into(),
+                transcript_path: path.display().to_string(),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn line(text: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":text}],"stop_reason":"end_turn"}})
+        )
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(line(text).as_bytes()).unwrap();
+    }
+
+    async fn receive(receiver: &mut mpsc::Receiver<TranscriptUpdate>, text: &str) {
+        let update = timeout(WAIT, receiver.recv()).await.unwrap().unwrap();
+        assert_eq!(update.target.transcript.pane_id, "%4");
+        assert_eq!(update.entries.len(), 1);
+        assert_eq!(update.entries[0].text, text);
+    }
+
+    #[tokio::test]
+    async fn notify_handles_lazy_create_append_truncate_and_rotation() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        fs::write(&path, line("first")).unwrap();
+        receive(&mut updates, "first").await;
+        append(&path, "second");
+        receive(&mut updates, "second").await;
+        fs::write(&path, line("new")).unwrap();
+        receive(&mut updates, "new").await;
+        let replacement = home.path().join("new.jsonl");
+        fs::write(&replacement, line("replacement")).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        receive(&mut updates, "replacement").await;
+        timeout(WAIT, watcher.stop()).await.unwrap().unwrap();
+        assert!(updates.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_history_on_attach_resume_after_restart_and_forget() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        fs::write(&path, line("old")).unwrap();
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        watcher.stop().await.unwrap();
+        assert!(updates.recv().await.is_none());
+        append(&path, "offline");
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        receive(&mut updates, "offline").await;
+        watcher.remove_target("%4").await.unwrap();
+        append(&path, "forgotten");
+        watcher.upsert_target(target(&path)).await.unwrap();
+        watcher.remove_target("%4").await.unwrap();
+        watcher.stop().await.unwrap();
+        assert!(updates.recv().await.is_none());
+        let cursors = CursorFile::load(Some(&home.path().join("state/cursors.json"))).unwrap();
+        assert!(cursors.cursors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn path_discovered_after_registration_starts_from_zero() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(Path::new(""))).await.unwrap();
+        fs::write(&path, line("discovered")).unwrap();
+        watcher.upsert_target(target(&path)).await.unwrap();
+        receive(&mut updates, "discovered").await;
+        watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lazy_creation_while_stopped_resumes_from_zero() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let (watcher, _updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        watcher.stop().await.unwrap();
+        fs::write(&path, line("first")).unwrap();
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        receive(&mut updates, "first").await;
+        watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_path_after_native_lookup_keeps_anchor() {
+        let home = TempDir::new().unwrap();
+        let dir = home.path().join(".claude/projects/example");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("native.jsonl");
+        fs::write(&path, line("old")).unwrap();
+        let (watcher, mut updates) = start(&home, SLOW);
+        let mut session = target(Path::new(""));
+        session.transcript.session_id = "native".into();
+        watcher.upsert_target(session.clone()).await.unwrap();
+        session.transcript.transcript_path = path.display().to_string();
+        watcher.upsert_target(session).await.unwrap();
+        append(&path, "second");
+        receive(&mut updates, "second").await;
+        watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn filling_native_id_after_cwd_fallback_preserves_unread_entries() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("uuid.jsonl");
+        fs::write(&path, line("history")).unwrap();
+        let (watcher, mut updates) = start(&home, SLOW);
+        let mut session = target(&path);
+        watcher.upsert_target(session.clone()).await.unwrap();
+        append(&path, "unread");
+        session.transcript.session_id = "uuid".into();
+        watcher.upsert_target(session).await.unwrap();
+        watcher.stop().await.unwrap();
+        receive(&mut updates, "unread").await;
+        assert!(updates.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn damaged_or_unsupported_cursor_file_recovers_on_next_save() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        fs::write(&path, line("history")).unwrap();
+        let checkpoint = home.path().join("state/cursors.json");
+        fs::create_dir(home.path().join("state")).unwrap();
+        for bytes in ["{", r#"{"version":2,"cursors":{}}"#] {
+            fs::write(&checkpoint, bytes).unwrap();
+            let (watcher, mut updates) = start(&home, SLOW);
+            watcher.upsert_target(target(&path)).await.unwrap();
+            watcher.stop().await.unwrap();
+            assert!(updates.recv().await.is_none());
+            let saved: CursorFile =
+                serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+            assert_eq!(saved.version, 1);
+            assert_eq!(
+                saved.cursors["%4"].offset,
+                fs::metadata(&path).unwrap().len()
+            );
+        }
+        assert!(CursorFile::load(Some(home.path())).is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_retries_a_failed_checkpoint() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let state = home.path().join("state");
+        fs::write(&path, line("history")).unwrap();
+        let (watcher, _updates) = start(&home, SLOW);
+        fs::write(&state, "not a directory").unwrap();
+        assert!(watcher.upsert_target(target(&path)).await.is_err());
+        fs::remove_file(&state).unwrap();
+        watcher.stop().await.unwrap();
+        let saved = CursorFile::load(Some(&state.join("cursors.json"))).unwrap();
+        assert_eq!(
+            saved.cursors["%4"].offset,
+            fs::metadata(&path).unwrap().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn continuous_sibling_writes_do_not_starve_delivery() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        fs::write(&path, line("first")).unwrap();
+        let sibling = home.path().join("sibling.jsonl");
+        let writes = async {
+            let mut interval = time::interval(Duration::from_millis(3));
+            loop {
+                interval.tick().await;
+                fs::write(&sibling, line("busy")).unwrap();
+            }
+        };
+        tokio::select! {
+            _ = writes => unreachable!(),
+            _ = receive(&mut updates, "first") => (),
+        }
+        watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recreated_directory_recovers_notifications_after_resync() {
+        let home = TempDir::new().unwrap();
+        let dir = home.path().join("project");
+        let path = dir.join("session.jsonl");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&path, line("history")).unwrap();
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+
+        // Pin the old inode so it cannot be reused by the new directory.
+        let _old = fs::File::open(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&path, line("replacement")).unwrap();
+        watcher.upsert_target(target(&path)).await.unwrap();
+        receive(&mut updates, "replacement").await;
+        // Let deletion notifications expire before testing the new watch.
+        time::sleep(Duration::from_millis(100)).await;
+        append(&path, "live");
+        receive(&mut updates, "live").await;
+        watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_parent_falls_back_to_kick_and_periodic_scan() {
+        for manual in [true, false] {
+            let home = TempDir::new().unwrap();
+            let dir = home.path().join("future");
+            let path = dir.join("session.jsonl");
+            let (watcher, mut updates) = start(
+                &home,
+                if manual {
+                    SLOW
+                } else {
+                    Duration::from_millis(50)
+                },
+            );
+            watcher.upsert_target(target(&path)).await.unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(&path, line("lazy")).unwrap();
+            if manual {
+                for _ in 0..10 {
+                    watcher.kick();
+                }
+            }
+            receive(&mut updates, "lazy").await;
+            watcher.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn full_channel_does_not_advance_checkpoint_or_block_stop() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        fs::write(&path, line("buffered")).unwrap();
+        watcher.upsert_target(target(&path)).await.unwrap();
+        append(&path, "retry");
+        watcher.upsert_target(target(&path)).await.unwrap();
+        timeout(WAIT, watcher.stop()).await.unwrap().unwrap();
+        receive(&mut updates, "buffered").await;
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        receive(&mut updates, "retry").await;
+        watcher.stop().await.unwrap();
+    }
+}
