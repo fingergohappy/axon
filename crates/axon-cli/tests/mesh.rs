@@ -63,13 +63,26 @@ struct Node {
     daemon: Option<Child>,
 }
 
+fn copy_cat(dst: &Path) {
+    fs::copy("/bin/cat", dst).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(dst)
+            .status()
+            .unwrap();
+        assert!(status.success(), "codesign failed for {}", dst.display());
+    }
+}
+
 impl Node {
     fn configure(root: &Path, id: &'static str, addr: SocketAddr, peers: &str) -> Self {
         let dir = root.join(id);
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         // The real gate checks the executable name. Keep the harmless echo
         // agent private to this fixture, with no production exception for cat.
-        fs::copy("/bin/cat", dir.join("codex")).unwrap();
+        copy_cat(&dir.join("codex"));
         fs::create_dir_all(dir.join("docs/tmux-channel")).unwrap();
         fs::write(dir.join("peers.toml"), peers).unwrap();
         fs::write(

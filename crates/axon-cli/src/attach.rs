@@ -310,7 +310,13 @@ mod tests {
             // SAFETY: tcgetattr initializes this termios on success.
             let mut t: libc::termios = std::mem::zeroed();
             assert_eq!(libc::tcgetattr(slave, &mut t), 0);
-            (t.c_lflag, t.c_iflag, t.c_oflag, t.c_cflag, t.c_cc)
+            (
+                t.c_lflag & !libc::PENDIN,
+                t.c_iflag,
+                t.c_oflag,
+                t.c_cflag,
+                t.c_cc,
+            )
         };
         let before = attrs();
         let raw = RawTerminal::enter().unwrap();

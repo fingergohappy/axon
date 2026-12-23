@@ -31,7 +31,7 @@ impl Ring {
             bytes: VecDeque::with_capacity(cap),
             cap,
             end: 0,
-            changes: broadcast::channel(16).0,
+            changes: broadcast::channel(256).0,
         }
     }
     pub fn push(&mut self, bytes: &[u8], rev: u64) {

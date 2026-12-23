@@ -349,7 +349,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
 }
 
 fn native_trigger(owner: &Node, gateway: &Node, uds: &Client) {
-    fs::copy("/bin/cat", owner.dir.join("agy")).unwrap();
+    copy_cat(&owner.dir.join("agy"));
     let key: PaneKey = owner
         .cli(
             None,
@@ -535,7 +535,7 @@ fn at_shim(
 }
 
 fn model_and_effort(owner: &Node, gateway: &Node, uds: &Client) {
-    fs::copy("/bin/cat", owner.dir.join("claude")).unwrap();
+    copy_cat(&owner.dir.join("claude"));
     let key: PaneKey = owner
         .cli(
             None,

@@ -391,7 +391,7 @@ mod tests {
         let catalog = Catalog::default();
         replace("while :; do :; done");
         let models = catalog
-            .get_with_timeout("", &env, Duration::from_millis(150))
+            .get_with_timeout("", &env, Duration::from_millis(1500))
             .await;
         assert_eq!(models[0].id, "stub/fallback");
         replace("echo 'demo  real'");

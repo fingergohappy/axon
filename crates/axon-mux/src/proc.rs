@@ -124,28 +124,90 @@ fn platform_identity(pid: u32) -> Option<Identity> {
     let mut buf = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: only read the matching full-size struct after a successful call.
-    let info = unsafe {
-        if libc::proc_pidinfo(
+    let rc = unsafe {
+        libc::proc_pidinfo(
             pid as i32,
             libc::PROC_PIDTBSDINFO,
             0,
             buf.as_mut_ptr().cast(),
             size,
-        ) != size
-        {
-            return None;
-        }
-        buf.assume_init()
+        )
     };
-    (info.pbi_pid == pid).then_some(Identity {
-        start: info
-            .pbi_start_tvsec
-            .checked_mul(1_000_000)?
-            .checked_add(info.pbi_start_tvusec)?,
-        ppid: info.pbi_ppid,
-        pgid: info.pbi_pgid,
-        zombie: info.pbi_status == libc::SZOMB,
+    if rc == size {
+        let info = unsafe { buf.assume_init() };
+        return (info.pbi_pid == pid).then_some(Identity {
+            start: info
+                .pbi_start_tvsec
+                .checked_mul(1_000_000)?
+                .checked_add(info.pbi_start_tvusec)?,
+            ppid: info.pbi_ppid,
+            pgid: info.pbi_pgid,
+            zombie: info.pbi_status == libc::SZOMB,
+        });
+    }
+    // Darwin's proc_pidinfo(PROC_PIDTBSDINFO) returns 0 for zombie processes.
+    // Fall back to sysctl KERN_PROC_PID so natural exit still reaps descendants.
+    platform_identity_sysctl(pid)
+}
+
+#[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+fn platform_identity_sysctl(pid: u32) -> Option<Identity> {
+    #[repr(C, align(8))]
+    struct RawKinfo([u8; 648]);
+
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as libc::c_int,
+    ];
+    let mut raw = RawKinfo([0u8; 648]);
+    let mut len = size_of::<RawKinfo>();
+    // SAFETY: mib has 4 elements and raw is an aligned 648-byte buffer matching
+    // Darwin's 64-bit struct kinfo_proc ABI.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            raw.0.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len != size_of::<RawKinfo>() {
+        return None;
+    }
+    let ptr = raw.0.as_ptr();
+    // SAFETY: verified offsets for 64-bit Darwin struct kinfo_proc (648 bytes):
+    // kp_proc.p_starttime @ 0 (timeval), p_stat @ 36 (u8), p_pid @ 40 (pid_t),
+    // kp_eproc.e_ppid @ 560 (pid_t), e_pgid @ 564 (pid_t).
+    let (tv, p_stat, p_pid, e_ppid, e_pgid) = unsafe {
+        (
+            ptr.cast::<libc::timeval>().read_unaligned(),
+            *ptr.add(36),
+            ptr.add(40).cast::<libc::pid_t>().read_unaligned(),
+            ptr.add(560).cast::<libc::pid_t>().read_unaligned(),
+            ptr.add(564).cast::<libc::pid_t>().read_unaligned(),
+        )
+    };
+    if p_pid != pid as libc::pid_t || tv.tv_sec < 0 || tv.tv_usec < 0 {
+        return None;
+    }
+    let start = (tv.tv_sec as u64)
+        .checked_mul(1_000_000)?
+        .checked_add(tv.tv_usec as u64)?;
+    Some(Identity {
+        start,
+        ppid: u32::try_from(e_ppid).ok()?,
+        pgid: u32::try_from(e_pgid).ok()?,
+        zombie: p_stat == libc::SZOMB as u8,
     })
+}
+
+#[cfg(all(target_os = "macos", not(target_pointer_width = "64")))]
+fn platform_identity_sysctl(_pid: u32) -> Option<Identity> {
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +384,34 @@ mod tests {
         let rows = inspect_pane_processes(pid, "??").unwrap();
         assert_eq!(rows[0].pid, pid);
         assert_eq!(rows[0].ppid, identity(pid).unwrap().ppid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_identity_detects_unreaped_zombie() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.1; exit 7"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let live = identity(pid).expect("live child identity");
+        assert!(!live.zombie);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let zomb = loop {
+            if let Some(info) = identity(pid)
+                && info.zombie
+            {
+                break info;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child never observed as zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(zomb.start, live.start);
+        assert_eq!(zomb.ppid, std::process::id());
+        let _ = child.wait();
     }
 
     #[cfg(target_os = "linux")]
