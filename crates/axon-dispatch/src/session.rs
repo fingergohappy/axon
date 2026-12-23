@@ -5,8 +5,9 @@ use axon_proto::{
     topology::PaneStateEvent,
     v1::{AgentSession, SessionStatus, TimelineItem},
 };
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::{
     Error, Result, Store, prompts,
@@ -54,6 +55,71 @@ pub struct SessionRecord {
 #[derive(Clone)]
 pub struct SessionService(Store);
 
+const MAX_ROWS: usize = 5000;
+const ACTIVE_SESSIONS: &str =
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path
+     FROM sessions INDEXED BY active_session_per_pane WHERE active=1 ORDER BY pane_key LIMIT ?";
+const CLOSED_SESSIONS: &str =
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path
+     FROM sessions WHERE active=0 ORDER BY rowid DESC LIMIT ?";
+const ACTIVE_ORDINAL: &str = "SELECT ordinal FROM timeline_items INDEXED BY timeline_page
+     WHERE session_id=?1 AND ordinal<=?2 ORDER BY ordinal DESC LIMIT 1";
+
+#[derive(Default)]
+pub struct SearchRows {
+    pub sessions: HashMap<String, SessionRecord>,
+    /// (session ID, raw TimelineItem JSON), newest ordinal first.
+    pub items: Vec<(String, String)>,
+    pub truncated: bool,
+}
+
+impl SearchRows {
+    fn load_sessions(&mut self, tx: &Transaction<'_>, sql: &str) -> Result<()> {
+        let mut stmt = tx.prepare_cached(sql)?;
+        let mut rows = stmt.query([MAX_ROWS - self.sessions.len() + 1])?;
+        while let Some(row) = rows.next()? {
+            if self.sessions.len() == MAX_ROWS {
+                self.truncated = true;
+                break;
+            }
+            let record = session_record(row)?;
+            self.sessions.insert(record.session.id.clone(), record);
+        }
+        Ok(())
+    }
+
+    // Merge one indexed ordinal per session. Fetch bodies only for the global
+    // newest MAX_ROWS, so a busy pane can't exhaust the budget ahead of others.
+    fn load_active_items(&mut self, tx: &Transaction<'_>) -> Result<()> {
+        let mut next = tx.prepare_cached(ACTIVE_ORDINAL)?;
+        let mut ordinal = |id: &str, upper: i64| {
+            next.query_row(params![id, upper], |r| r.get::<_, i64>(0))
+                .optional()
+        };
+        let mut heads = BinaryHeap::new();
+        for id in self.sessions.keys() {
+            if let Some(n) = ordinal(id, i64::MAX)? {
+                heads.push((n, id));
+            }
+        }
+        let mut body = tx.prepare_cached("SELECT item_json FROM timeline_items WHERE ordinal=?")?;
+        while let Some((n, id)) = heads.pop() {
+            if self.items.len() == MAX_ROWS {
+                self.truncated = true;
+                break;
+            }
+            self.items
+                .push((id.clone(), body.query_row([n], |r| r.get(0))?));
+            if let Some(upper) = n.checked_sub(1)
+                && let Some(previous) = ordinal(id, upper)?
+            {
+                heads.push((previous, id));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn records(
     tx: &Transaction<'_>,
     filter: &str,
@@ -61,19 +127,19 @@ fn records(
     limit: i64,
 ) -> Result<Vec<SessionRecord>> {
     let mut stmt = tx.prepare_cached(&format!("SELECT * FROM sessions WHERE {filter} ORDER BY active DESC,updated_at DESC,rowid DESC LIMIT {limit}"))?;
-    stmt.query(args)?
-        .and_then(|r| {
-            Ok(SessionRecord {
-                session: serde_json::from_str(&r.get::<_, String>("session_json")?)?,
-                pane_key: r.get("pane_key")?,
-                instance_id: r.get("instance_id")?,
-                run_id: r.get("run_id")?,
-                native_session_id: r.get("native_session_id")?,
-                transcript_path: r.get("transcript_path")?,
-                active: r.get("active")?,
-            })
-        })
-        .collect()
+    stmt.query(args)?.and_then(session_record).collect()
+}
+
+fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
+    Ok(SessionRecord {
+        session: serde_json::from_str(&r.get::<_, String>("session_json")?)?,
+        pane_key: r.get("pane_key")?,
+        instance_id: r.get("instance_id")?,
+        run_id: r.get("run_id")?,
+        native_session_id: r.get("native_session_id")?,
+        transcript_path: r.get("transcript_path")?,
+        active: r.get("active")?,
+    })
 }
 
 fn emit_upsert(tx: &Transaction<'_>, session: &AgentSession) -> Result<()> {
@@ -201,6 +267,32 @@ impl SessionService {
 
     pub fn list(&self) -> Result<Vec<SessionRecord>> {
         self.0.read(|tx| records(tx, "active=1", [], -1))
+    }
+
+    /// Snapshot only raw message bodies. The caller decodes and matches them
+    /// after releasing the store connection and the gateway's database permit.
+    pub fn scan_search(&self, include_closed: bool) -> Result<SearchRows> {
+        self.0.read(|tx| {
+            let mut result = SearchRows::default();
+            result.load_sessions(tx, ACTIVE_SESSIONS)?;
+            if include_closed {
+                result.load_sessions(tx, CLOSED_SESSIONS)?;
+                let mut stmt = tx.prepare_cached(
+                    "SELECT session_id, item_json FROM timeline_items ORDER BY ordinal DESC LIMIT ?"
+                )?;
+                let mut rows = stmt.query([MAX_ROWS + 1])?;
+                while let Some(row) = rows.next()? {
+                    if result.items.len() == MAX_ROWS {
+                        result.truncated = true;
+                        break;
+                    }
+                    result.items.push((row.get(0)?, row.get(1)?));
+                }
+            } else {
+                result.load_active_items(tx)?;
+            }
+            Ok(result)
+        })
     }
 
     pub fn pending_approvals(&self) -> Result<Vec<axon_proto::v1::PendingApproval>> {
@@ -483,5 +575,115 @@ impl TimelineService {
             items.reverse();
             Ok(items)
         })
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn store_with_active_sessions() -> Result<Store> {
+        let store = Store::open(":memory:", "a")?;
+        let session = json!({
+            "id":"a:one", "title":"old but live", "shortTitle":"", "taskTitle":"",
+            "provider":"codex", "machineId":"a", "branch":"", "paneId":"one", "paneCoord":"",
+            "cwd":"", "modelId":"", "modelLabel":"", "modelShort":"", "effort":"",
+            "ctxPct":0, "quotaText":"", "quotaPct":0, "quotas":[], "status":"idle",
+            "attached":true, "pinned":false, "muted":false, "preview":"", "unreadCount":0,
+            "updatedAt":"2026-01-01T00:00:00Z", "queuePaused":false, "queue":[],
+            "supportsSendNow":false
+        });
+        store.write(|tx| {
+            tx.execute(
+                "INSERT INTO sessions VALUES ('a:one','a:one','i','r','','',1,?1),
+                 ('a:two','a:two','j','r','','',1,json_set(?1,'$.id','a:two','$.paneId','two'))",
+                [session.to_string()],
+            )?;
+            Ok(())
+        })?;
+        Ok(store)
+    }
+
+    #[test]
+    fn active_search_uses_indexes_and_skips_closed_history() -> Result<()> {
+        let store = store_with_active_sessions()?;
+        store.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO timeline_items(session_id,item_id,item_json)
+                    VALUES ('a:one','first','raw active message');
+                 WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<5001)
+                 INSERT INTO sessions
+                    SELECT 'a:c'||n, 'a:p', 'i', 'r', '', '', 0,
+                           json_set(session_json,'$.id','a:c'||n,'$.paneId','p')
+                    FROM sessions, ids WHERE id='a:one';
+                 INSERT INTO timeline_items(session_id,item_id,item_json)
+                    SELECT id, 'closed', 'closed message' FROM sessions WHERE active=0;",
+            )?;
+            Ok(())
+        })?;
+        store.read(|tx| {
+            for (sql, index) in [
+                (ACTIVE_SESSIONS, "active_session_per_pane"),
+                (ACTIVE_ORDINAL, "timeline_page"),
+            ] {
+                let mut stmt = tx.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let plan: String = stmt.raw_query().next()?.unwrap().get(3)?;
+                assert!(plan.contains(index), "{plan}");
+                if sql == ACTIVE_ORDINAL {
+                    assert!(
+                        plan.contains("SEARCH") && plan.contains("session_id=?"),
+                        "{plan}"
+                    );
+                }
+            }
+            Ok(())
+        })?;
+        let service = SessionService::new(store);
+        let active = service.scan_search(false)?;
+        assert!(!active.truncated);
+        assert_eq!(active.sessions.len(), 2);
+        assert!(active.sessions.values().all(|s| s.active));
+        assert_eq!(
+            active.items,
+            [("a:one".into(), "raw active message".into())]
+        );
+        let history = service.scan_search(true)?;
+        assert!(history.truncated);
+        assert_eq!(history.sessions.len(), MAX_ROWS);
+        assert_eq!(history.sessions["a:one"].session.title, "old but live");
+        assert!(history.sessions.contains_key("a:two"));
+        assert!(history.sessions.contains_key("a:c5001"));
+        assert!(!history.sessions.contains_key("a:c1"));
+        assert_eq!(history.items.len(), MAX_ROWS);
+        assert!(
+            history
+                .items
+                .iter()
+                .all(|(_, body)| body == "closed message")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn active_search_merges_interleaved_sessions_before_applying_global_limit() -> Result<()> {
+        let store = store_with_active_sessions()?;
+        store.write(|tx| {
+            tx.execute_batch(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<5001)
+                 INSERT INTO timeline_items(session_id,item_id,item_json)
+                 SELECT CASE n%2 WHEN 1 THEN 'a:one' ELSE 'a:two' END,n,n FROM ids;",
+            )?;
+            Ok(())
+        })?;
+        for closed in [false, true] {
+            let rows = SessionService::new(store.clone()).scan_search(closed)?;
+            assert!(rows.truncated);
+            assert_eq!(rows.items.len(), MAX_ROWS);
+            for (i, (id, body)) in rows.items.iter().enumerate() {
+                assert_eq!(id, if i % 2 == 0 { "a:one" } else { "a:two" });
+                assert_eq!(body, &(5001 - i).to_string());
+            }
+        }
+        Ok(())
     }
 }

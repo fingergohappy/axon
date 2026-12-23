@@ -1,12 +1,12 @@
-//! End-to-end tests for the 6 axon CLI ergonomics & remote-creation improvements.
+//! End-to-end tests for CLI ergonomics, remote creation and global search.
 //! Runs on isolated temp directories, ephemeral loopback ports, and self-signed TLS.
 use axon_proto::{
     address::PaneKey,
     layout::{SplitAxis, SplitTree},
-    topology::TopologyResponse,
+    topology::{SearchHitKind, SearchResponse, TopologyResponse},
 };
 use rcgen::generate_simple_self_signed;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
@@ -28,6 +28,7 @@ const WAIT: Duration = Duration::from_secs(15);
 
 struct Daemon {
     id: &'static str,
+    addr: SocketAddr,
     dir: PathBuf,
     #[cfg(feature = "quic")]
     quic_addr: Option<SocketAddr>,
@@ -86,15 +87,17 @@ unix_socket = \"{}/axon.sock\"\n",
             .spawn()
             .unwrap();
         let sock = dir.join("axon.sock");
-        eventually("daemon unix socket", || sock.exists());
-        Self {
+        let node = Self {
             id,
+            addr,
             dir,
             #[cfg(feature = "quic")]
             quic_addr: quic_port.map(|p| SocketAddr::from(([127, 0, 0, 1], p))),
             ca_file: cert_path.to_path_buf(),
             child: Some(child),
-        }
+        };
+        eventually("daemon unix socket", || sock.exists());
+        node
     }
 
     fn cmd(&self) -> Command {
@@ -616,11 +619,7 @@ fn wrap_handles_hangup_before_attach_and_keeps_non_close_interrupts_alive() {
     assert!(!natural.remaining_stderr().contains("Detached from"));
 }
 
-#[test]
-fn cli_six_ergonomics_end_to_end() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-
+fn daemon_pair(root: &Path) -> (Daemon, Daemon) {
     // Generate self-signed TLS cert valid for 127.0.0.1.
     let cert = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let cert_path = root.join("cert.pem");
@@ -628,7 +627,9 @@ fn cli_six_ergonomics_end_to_end() {
     fs::write(&cert_path, cert.cert.pem()).unwrap();
     fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
 
-    let addr_a = free_tcp();
+    // Keep A's port reserved while selecting B's so they are distinct.
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = reserved.local_addr().unwrap();
     let addr_b = free_tcp();
     #[cfg(feature = "quic")]
     let quic_b = Some(free_udp_port());
@@ -646,8 +647,18 @@ fn cli_six_ergonomics_end_to_end() {
 
     // Start B before A's first heartbeat. The next heartbeat is 15s later,
     // exactly the deadline for the online assertion below.
-    let mut b = Daemon::start_node(root, "b", addr_b, quic_b, &peers, (&cert_path, &key_path));
-    let mut a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
+    let b = Daemon::start_node(root, "b", addr_b, quic_b, &peers, (&cert_path, &key_path));
+    drop(reserved);
+    let a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
+    (a, b)
+}
+
+#[test]
+fn cli_six_ergonomics_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (mut a, mut b) = daemon_pair(root);
+    let cert_path = a.ca_file.clone();
 
     // Wait for peer heartbeat so `a` sees `b` online.
     eventually("peer b online", || {
@@ -846,7 +857,7 @@ fn cli_six_ergonomics_end_to_end() {
     assert!(attach_child.wait().unwrap().success());
 
     // 6. Direct remote mode (`--url` / `--token`) without any local daemon or UDS.
-    let direct_url = format!("https://{addr_b}");
+    let direct_url = format!("https://{}", b.addr);
     let direct_cmd = || {
         let mut c = Command::new(AXON);
         c.env_clear()
@@ -950,6 +961,251 @@ fn cli_six_ergonomics_end_to_end() {
 
     b.stop();
     a.stop();
+}
+
+// Keep the daemon alive for cleanup even if an assertion unwinds the test.
+struct SearchPane<'a> {
+    node: &'a Daemon,
+    key: PaneKey,
+}
+
+impl Drop for SearchPane<'_> {
+    fn drop(&mut self) {
+        let result = self
+            .node
+            .cmd()
+            .args(["kill", &self.key.to_string()])
+            .output();
+        if !std::thread::panicking() {
+            let out = result.unwrap();
+            assert!(out.status.success(), "kill {}: {out:?}", self.key);
+        }
+    }
+}
+
+impl<'a> SearchPane<'a> {
+    fn start(node: &'a Daemon) -> Self {
+        // A keeps the matching line visible. B pushes it into scrollback.
+        let padding = if node.id == "b" {
+            "\\n".repeat(80)
+        } else {
+            String::new()
+        };
+        let command = format!(
+            "printf 'before-{0}\\n终端 Needle+7&x {0}\\nafter-{0}\\n{padding}ready-{0}\\n'; exec /bin/sleep 60",
+            node.id
+        );
+        let key = node.cli(&[
+            "new",
+            "--session",
+            "demo",
+            "--window",
+            "logs",
+            "--name",
+            "窗口 Needle+7&x",
+            "--cmd",
+            &command,
+        ]);
+        let pane = Self {
+            node,
+            key: key.trim().parse().unwrap(),
+        };
+        eventually("complete screen context", || {
+            node.cli(&["peek", &pane.key.to_string()])
+                .contains(&format!("ready-{}", node.id))
+        });
+        // The needle occurs inside the nested question, outside the hook summary.
+        pane.hook(json!({
+            "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+            "tool_input": {"questions": [{
+                "question": format!("提问 Needle+7&x {}?", node.id), "options": ["yes", "no"]
+            }]},
+            "cwd": node.dir
+        }));
+        pane
+    }
+
+    fn hook(&self, payload: Value) {
+        let pane = topology(self.node)
+            .panes
+            .into_iter()
+            .find(|p| p.key == self.key)
+            .unwrap();
+        let result: Value = reqwest::blocking::Client::builder()
+            .unix_socket(self.node.dir.join("axon.sock"))
+            .no_proxy()
+            .timeout(WAIT)
+            .build()
+            .unwrap()
+            .post("http://localhost/internal/hook")
+            .json(&json!({
+                "provider": "claude", "paneId": pane.pane_id,
+                "instanceId": pane.instance_id.unwrap(), "payload": payload
+            }))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(result["accepted"], true, "{result}");
+    }
+}
+
+#[test]
+fn global_search_across_two_nodes() {
+    use SearchHitKind::{Meta, Screen, Timeline};
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, mut b) = daemon_pair(tmp.path());
+    let local = SearchPane::start(&a);
+    let remote = SearchPane::start(&b);
+    let grep = |query: &str, flags: &[&str]| -> SearchResponse {
+        let mut args = vec!["grep", query, "--json"];
+        args.extend_from_slice(flags);
+        serde_json::from_str(&a.cli(&args)).unwrap()
+    };
+
+    // '+' and '&' must survive both URL encodings and remain literal by default.
+    let query = "needle+7&x";
+    let all = grep(query, &[]);
+    assert_eq!(all.query, query);
+    assert!(!all.truncated);
+    assert_eq!(all.hosts.len(), 2);
+    assert_eq!(all.hits.len(), 8, "{all:?}");
+    for pane in [&local, &remote] {
+        let id = pane.node.id;
+        assert!(all.hosts.iter().any(|h| h.host_id == id && h.online));
+        let hits: Vec<_> = all.hits.iter().filter(|h| h.host_id == id).collect();
+        assert_eq!(
+            hits.iter().map(|h| h.kind).collect::<Vec<_>>(),
+            [Meta, Screen, Timeline, Timeline]
+        );
+        // A same-second question sorts ahead of the session title (empty ID).
+        let timeline = &hits[2..];
+        let title = timeline.iter().find(|h| h.item_id.is_empty()).unwrap();
+        assert!(title.snippet.contains("窗口 Needle+7&x"));
+        let chat = *timeline.iter().find(|h| !h.item_id.is_empty()).unwrap();
+        if chat.timestamp == title.timestamp {
+            assert_eq!(timeline[0], chat);
+        }
+        assert!(chat.timestamp.is_some());
+        assert_eq!(chat.item_type, "question");
+        assert!(chat.snippet.contains(&format!("提问 Needle+7&x {id}?")));
+        assert!(chat.session_id.starts_with(&format!("{id}:")));
+        for hit in hits {
+            assert!(hit.active);
+            assert_eq!(hit.pane_key.as_ref(), Some(&pane.key));
+            assert_eq!(hit.session_id, chat.session_id);
+            assert_eq!(hit.workspace_session, "demo");
+            assert_eq!(hit.window_name, "logs");
+            assert_eq!(&hit.snippet[hit.match_start..hit.match_end], "Needle+7&x");
+        }
+    }
+
+    // Check the public bearer-authenticated REST route independently of CLI UDS.
+    let http = reqwest::blocking::Client::builder()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(&fs::read(&a.ca_file).unwrap()).unwrap(),
+        )
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let endpoint = format!("https://{}/v1/search", a.addr);
+    let public: SearchResponse = http
+        .get(&endpoint)
+        .bearer_auth(TOKEN)
+        .query(&[("q", query)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(public, all);
+    let invalid = http
+        .get(&endpoint)
+        .bearer_auth(TOKEN)
+        .query(&[("q", "["), ("regex", "1")])
+        .send()
+        .unwrap();
+    assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let only_b = grep(query, &["--host", "b"]);
+    assert_eq!(only_b.hosts.len(), 1);
+    assert_eq!(only_b.hosts[0].host_id, "b");
+    assert_eq!(only_b.hits.len(), 4);
+    assert!(only_b.hits.iter().all(|h| h.host_id == "b"));
+    let screens = grep(r"needle\+[0-9]&x", &["--scope", "screen", "-E", "-C", "1"]);
+    assert_eq!(screens.hits.len(), 2, "{screens:?}");
+    for hit in screens.hits {
+        assert_eq!(hit.kind, Screen);
+        assert!(hit.line_number > 0);
+        assert_eq!(hit.before, [format!("before-{}", hit.host_id)]);
+        assert_eq!(hit.after, [format!("after-{}", hit.host_id)]);
+    }
+    // Zero context must override the default on both the gateway and its peer.
+    let direct: SearchResponse = serde_json::from_str(&a.cli(&[
+        "--url",
+        &format!("https://{}", a.addr),
+        "--token",
+        TOKEN,
+        "search",
+        query,
+        "--scope",
+        "screen",
+        "-C",
+        "0",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(direct.hits.len(), 2);
+    assert!(
+        direct
+            .hits
+            .iter()
+            .all(|h| h.kind == Screen && h.before.is_empty() && h.after.is_empty())
+    );
+    let sensitive = grep(query, &["--case-sensitive"]);
+    assert!(sensitive.hits.is_empty());
+    assert_eq!(sensitive.hosts.len(), 2);
+    assert!(sensitive.hosts.iter().all(|h| h.online));
+    let limited = grep(query, &["-n", "1"]);
+    assert!(limited.truncated);
+    assert_eq!(limited.hits.len(), 1);
+
+    remote.hook(json!({"hook_event_name": "SessionEnd"}));
+    drop(remote);
+    assert!(grep(query, &["--host", "b"]).hits.is_empty());
+    let history = grep(
+        query,
+        &["--host", "b", "--scope", "timeline", "--include-closed"],
+    );
+    assert_eq!(history.hits.len(), 2, "{history:?}");
+    for closed in &history.hits {
+        assert!(!closed.active);
+        assert_eq!(closed.kind, Timeline);
+        assert!(only_b.hits.iter().any(|h| {
+            h.kind == Timeline
+                && h.item_id == closed.item_id
+                && h.session_id == closed.session_id
+                && h.snippet == closed.snippet
+        }));
+    }
+    assert!(history.hits.iter().any(|h| h.item_id.is_empty()));
+    assert!(history.hits.iter().any(|h| !h.item_id.is_empty()));
+
+    b.stop();
+    let offline = grep(query, &[]);
+    assert_eq!(offline.hits.len(), 4, "{offline:?}");
+    assert!(offline.hits.iter().all(|h| h.host_id == "a"));
+    assert!(offline.hosts.iter().any(|h| h.host_id == "a" && h.online));
+    assert!(
+        offline
+            .hosts
+            .iter()
+            .any(|h| h.host_id == "b" && !h.online && !h.error.is_empty())
+    );
 }
 
 #[test]

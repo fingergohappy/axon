@@ -82,6 +82,92 @@ pub struct PeekResponse {
     pub text: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchScope {
+    #[default]
+    All,
+    Screen,
+    Timeline,
+    Meta,
+}
+
+/// Declaration order is the priority used when merging host results.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchHitKind {
+    #[default]
+    Meta,
+    Screen,
+    Timeline,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub kind: SearchHitKind,
+    #[serde(deserialize_with = "deserialize_node_name")]
+    pub host_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_key: Option<PaneKey>,
+    /// SiliGo agent session ID, independent of the workspace session name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    pub workspace_session: String,
+    pub window_name: String,
+    pub display_name: String,
+    pub cwd: String,
+    pub active: bool,
+    /// One-based capture line for screen hits, zero otherwise.
+    pub line_number: usize,
+    pub snippet: String,
+    /// Half-open UTF-8 byte range of the first match within the snippet.
+    pub match_start: usize,
+    pub match_end: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_type: String,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_time"
+    )]
+    pub timestamp: Option<DateTime<Utc>>,
+}
+
+fn serialize_optional_time<S: serde::Serializer>(
+    time: &Option<DateTime<Utc>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match time {
+        Some(t) => crate::rfc3339_secs::serialize(t, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHostStatus {
+    #[serde(deserialize_with = "deserialize_node_name")]
+    pub host_id: String,
+    pub online: bool,
+    pub truncated: bool,
+    pub error: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub query: String,
+    pub hits: Vec<SearchHit>,
+    pub truncated: bool,
+    pub hosts: Vec<SearchHostStatus>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaneProcess {
@@ -223,6 +309,42 @@ mod tests {
         snapshot::<ProcessesResponse>(json!({"panePid":42,"paneTty":"pts/1","processes":[
             {"pid":42,"ppid":10,"stat":"S","comm":"sh","args":"sh -i"}
         ]}));
+    }
+
+    #[test]
+    fn search_wire() {
+        for scope in ["all", "screen", "timeline", "meta"] {
+            snapshot::<SearchScope>(json!(scope));
+        }
+        snapshot::<SearchHitKind>(json!("meta"));
+        let mut screen = json!({
+            "kind":"screen","hostId":"a","paneKey":"a:p","workspaceSession":"demo",
+            "windowName":"first","displayName":"one","cwd":"/tmp","active":true,
+            "lineNumber":2,"snippet":"找中文","matchStart":3,"matchEnd":9,
+            "before":["one"],"after":["three"]
+        });
+        snapshot::<SearchHit>(screen.clone());
+        let timeline = json!({
+            "kind":"timeline","hostId":"a","sessionId":"s","workspaceSession":"demo",
+            "windowName":"first","displayName":"one","cwd":"/tmp","active":false,
+            "lineNumber":0,"snippet":"中文","matchStart":0,"matchEnd":6,
+            "itemId":"i","itemType":"message","timestamp":"2026-01-01T00:00:00Z"
+        });
+        snapshot::<SearchResponse>(json!({
+            "query":"中文","hits":[screen,timeline],"truncated":true,
+            "hosts":[{"hostId":"a","online":true,"truncated":true,"error":""}]
+        }));
+        let mut hit = from_value::<SearchHit>(timeline.clone()).unwrap();
+        hit.timestamp = Some("2026-01-01T01:00:00.999+01:00".parse().unwrap());
+        assert_eq!(to_value(hit).unwrap(), timeline);
+        screen["hostId"] = json!("bad/host");
+        assert!(from_value::<SearchHit>(screen).is_err());
+        assert!(
+            from_value::<SearchHostStatus>(
+                json!({"hostId":"bad/host","online":false,"truncated":false,"error":"offline"})
+            )
+            .is_err()
+        );
     }
 
     #[test]

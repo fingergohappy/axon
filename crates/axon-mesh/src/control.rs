@@ -5,6 +5,7 @@ use crate::{
     Api, Mesh,
     auth::Sender,
     panes::{self, Create, Destination},
+    search,
 };
 use anyhow::Result;
 use axon_dispatch::{
@@ -31,6 +32,7 @@ use serde_json::{Value, json};
 pub(super) fn routes() -> Router<Mesh> {
     Router::new()
         .route("/topology", get(topology))
+        .route("/search", get(search::handle))
         .route("/machines/{host}/sessions", post(create_session))
         .route(
             "/machines/{host}/sessions/{id}/windows",

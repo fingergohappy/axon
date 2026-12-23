@@ -2,6 +2,7 @@ mod agent;
 mod attach;
 mod client;
 mod hook;
+mod search;
 mod service;
 mod setup;
 mod target;
@@ -99,6 +100,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Search pane metadata, terminal output and agent conversations across hosts.
+    #[command(alias = "search")]
+    Grep(search::Grep),
     /// Create a pane on the local or a remote --host node.
     New {
         #[command(flatten)]
@@ -341,6 +345,9 @@ async fn run(cli: Cli) -> Result<()> {
         cli.config.as_deref(),
     )?;
     let api = ApiClient::new(endpoint)?;
+    if let Grep(options) = cli.command {
+        return options.run(&api).await;
+    }
     let node = api.node_id().await?;
     let sender = || -> Result<Option<PaneKey>> {
         env::var("AXON_PANE_ID")
@@ -352,7 +359,9 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Agent(cmd) => cmd.run(&api, &node).await?,
-        Daemon | Shim | Hook { .. } | Setup(_) | Service(_) | Pair { .. } => unreachable!(),
+        Daemon | Shim | Hook { .. } | Setup(_) | Service(_) | Pair { .. } | Grep(_) => {
+            unreachable!()
+        }
         Peers { json } => {
             let peers = api.get("/v1/peers").await?;
             if json {

@@ -17,6 +17,7 @@ mod push;
 pub mod quic;
 mod rest;
 mod runtime;
+mod search;
 mod term;
 mod tls;
 mod workers;

@@ -171,6 +171,7 @@ dependencies = [
  "p256",
  "quinn",
  "rcgen",
+ "regex",
  "reqwest",
  "ring",
  "rustix",
