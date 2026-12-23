@@ -3,12 +3,16 @@
 mod adapter;
 mod auth;
 mod bus;
+mod compat;
 mod control;
 mod events;
+mod files;
+mod interaction;
 mod origins;
 mod panes;
 mod peers;
 mod projection;
+mod rest;
 mod runtime;
 mod term;
 mod workers;
@@ -131,6 +135,7 @@ struct Inner {
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
     presence: events::Presence,
+    bootstraps: Mutex<HashMap<String, axon_proto::v1::BootstrapResponse>>,
     views: Mutex<HashMap<String, Value>>,
     adapters: Mutex<adapter::Registry>,
     notify: Notify,
@@ -256,7 +261,7 @@ impl Mesh {
 
     fn routes(&self, private: bool) -> Router {
         let control = Router::new()
-            .nest("/v1", control::routes())
+            .nest("/v1", control::routes().merge(rest::routes()))
             .route("/v1/events", get(events::page))
             .route("/v1/ws", get(events::upgrade))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::client));
@@ -276,6 +281,7 @@ impl Mesh {
                     get(|State(m): State<Mesh>| async move { Json(m.config.node_id.clone()) }),
                 )
                 .route("/internal/hook", post(runtime::hook))
+                .merge(rest::private())
                 // CLI uses the same handlers over the uid-checked socket,
                 // without distributing the client bearer to child processes.
                 .route("/internal/cli/panes/{key}/split", post(panes::split))
@@ -289,7 +295,9 @@ impl Mesh {
             clients.route_layer(middleware::from_fn_with_state(self.clone(), auth::client))
         };
         let peers = Router::new()
-            .nest("/peer/v1", control::routes())
+            .nest("/peer/v1", control::routes().merge(rest::routes()))
+            .route("/peer/v1/terminal/{id}", get(term::resolve))
+            .route("/peer/v1/devices/sync", post(rest::devices::sync))
             .route("/peer/v1/health", get(peers::health))
             .route("/peer/v1/snapshot", get(peers::snapshot))
             .route("/peer/v1/events", get(peers::events))
@@ -396,7 +404,20 @@ pub async fn serve(
                 env::current_exe()?,
             )?;
             let store = Store::open(&config.db_path, &config.node_id)?;
-            let channels = ChannelService::new(store.clone(), &config.allowed_workspaces)?;
+            // ChannelService pins physical directories and rejects symlinks in
+            // document paths. Resolve only the trusted configuration roots.
+            let roots = config
+                .allowed_workspaces
+                .iter()
+                .map(|p| {
+                    Ok(Path::new(p)
+                        .canonicalize()?
+                        .to_str()
+                        .context("invalid workspace")?
+                        .to_owned())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let channels = ChannelService::new(store.clone(), &roots)?;
             Ok((config, store, channels, mux, uds, _guard))
         })
         .await??;
@@ -420,6 +441,7 @@ pub async fn serve(
         topologies: Mutex::default(),
         attachments: Mutex::default(),
         presence: events::Presence::default(),
+        bootstraps: Mutex::default(),
         views: Mutex::default(),
         adapters: Mutex::default(),
         notify: Notify::new(),

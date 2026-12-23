@@ -75,7 +75,8 @@ pub struct Snapshot {
 impl Store {
     pub fn open(path: impl AsRef<Path>, owner: &str) -> Result<Self> {
         validate_node_name(owner)?;
-        let path = path.as_ref();
+        let mut path = path.as_ref();
+        let physical;
         // The database contains full task documents and offline replies. Limit
         // access from creation without changing permissions on existing paths.
         if path != Path::new(":memory:") {
@@ -84,6 +85,12 @@ impl Store {
                     .recursive(true)
                     .mode(0o700)
                     .create(dir)?;
+                // SQLite NOFOLLOW also checks ancestors. Trust the configured
+                // parent while preserving the check on the database itself.
+                physical = dir
+                    .canonicalize()?
+                    .join(path.file_name().ok_or(Error::Invalid("database path"))?);
+                path = &physical;
             }
             match std::fs::OpenOptions::new()
                 .write(true)

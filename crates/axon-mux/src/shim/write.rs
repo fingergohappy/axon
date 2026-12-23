@@ -80,6 +80,24 @@ impl Pane {
         }
     }
 
+    pub(super) async fn control_input(
+        &self,
+        rpc: &UnixStream,
+        token: Uuid,
+        instance: &InstanceId,
+        bytes: &[u8],
+    ) -> Result<()> {
+        super::check_control_input(bytes)?;
+        if instance != &self.hello.instance_id {
+            return reject("stale control input");
+        }
+        let _guard = self.writer.lock().await;
+        // The token changes on every controller takeover. Also reject an
+        // abandoned RPC that timed out while waiting behind a dispatch.
+        self.write(bytes, || self.current(token) && super::connected(rpc))
+            .await
+    }
+
     pub(super) async fn interrupt(&self, token: Uuid, byte: u8) -> Result<()> {
         let _guard = self.writer.lock().await;
         self.write(&[byte], || self.current(token)).await

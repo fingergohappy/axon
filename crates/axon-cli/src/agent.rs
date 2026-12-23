@@ -1,0 +1,181 @@
+use super::Local;
+use anyhow::{Context, Result, ensure};
+use axon_proto::address::{PaneBackend, PaneTarget};
+use clap::{Args, Subcommand};
+use reqwest::multipart::{Form, Part};
+use serde_json::json;
+use std::{env, path::PathBuf};
+
+#[derive(Args)]
+pub(super) struct Target {
+    /// Native pane. Defaults to AXON_PANE_ID.
+    #[arg(long)]
+    pane: Option<PaneTarget>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Action {
+    /// Add a running agent to the SiliGo workbench.
+    Join {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Leave the workbench and keep the pane running.
+    Leave {
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Rename the agent session in the workbench.
+    Rename {
+        name: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Publish a message and optional files to the SiliGo timeline.
+    Send {
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        silent: bool,
+        #[arg(long)]
+        no_attach: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+}
+
+impl Action {
+    pub(super) async fn run(self, api: &Local, node: &str) -> Result<()> {
+        let target = match &self {
+            Self::Join { target, .. }
+            | Self::Leave { target }
+            | Self::Rename { target, .. }
+            | Self::Send { target, .. } => target,
+        };
+        let json = target.json;
+        let key = match &target.pane {
+            Some(p) => p.resolve(node)?,
+            None => env::var("AXON_PANE_ID")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .context("specify --pane outside an axon pane")?
+                .parse::<PaneTarget>()?
+                .resolve(node)?,
+        };
+        ensure!(
+            key.backend() == PaneBackend::Native,
+            "expected a native pane"
+        );
+        let control = |action: &str, name: Option<String>, task: Option<String>| {
+            json!({
+                "machineId":key.node_id(),"paneId":key.pane_id(),"action":action,"name":name,"taskTitle":task
+            })
+        };
+        let response = match self {
+            Self::Join { name, task, .. } => {
+                api.post("/internal/session", control("join", name, task))
+                    .await?
+            }
+            Self::Rename { name, task, .. } => {
+                api.post("/internal/session", control("rename", Some(name), task))
+                    .await?
+            }
+            Self::Leave { .. } => {
+                api.post("/internal/session", control("leave", None, None))
+                    .await?
+            }
+            Self::Send {
+                files,
+                text,
+                name,
+                task,
+                title,
+                silent,
+                no_attach,
+                ..
+            } => {
+                ensure!(files.len() <= 10, "at most 10 files");
+                ensure!(
+                    !files.is_empty() || text.as_ref().is_some_and(|s| !s.trim().is_empty()),
+                    "provide files or --text"
+                );
+                let mut form = Form::new()
+                    .text("machineId", key.node_id().to_owned())
+                    .text("paneId", key.pane_id().to_owned())
+                    .text("notify", (!silent).to_string())
+                    .text("autoAttach", (!no_attach).to_string());
+                for (k, v) in [
+                    ("name", name),
+                    ("taskTitle", task),
+                    ("title", title),
+                    ("text", text),
+                ] {
+                    if let Some(v) = v {
+                        form = form.text(k, v);
+                    }
+                }
+                let mut total = 0;
+                for path in files {
+                    let meta = tokio::fs::metadata(&path).await?;
+                    ensure!(
+                        meta.is_file() && meta.len() <= 20 << 20,
+                        "expected a regular file of at most 20 MiB"
+                    );
+                    total += meta.len();
+                    ensure!(total <= 64 << 20, "attachments exceed 64 MiB");
+                    form = form.part("file", Part::file(path).await?);
+                }
+                let res = api
+                    .0
+                    .post("http://localhost/internal/send")
+                    .timeout(std::time::Duration::from_secs(60))
+                    .multipart(form)
+                    .send()
+                    .await?;
+                Local::response(res).await?
+            }
+        };
+        if json {
+            println!("{response}");
+        } else {
+            println!(
+                "{}",
+                response["session"]["id"]
+                    .as_str()
+                    .context("missing session id")?
+            );
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn upload_preserves_non_json_error_status_and_body() {
+    let response = tokio_tungstenite::tungstenite::http::Response::builder()
+        .status(413)
+        .body("length limit exceeded")
+        .unwrap();
+    let error = Local::response(response.into())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("413") && error.contains("length limit exceeded"),
+        "{error}"
+    );
+}

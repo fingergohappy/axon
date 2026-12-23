@@ -1,5 +1,6 @@
 //! One owner subscription per stream. The shim owns lease arbitration, the
 //! snapshot cut and lag recovery. Never reconnect and replay interactive input.
+pub(crate) mod legacy;
 use crate::{Mesh, Private};
 use anyhow::{Result, bail, ensure};
 use axon_mux::{Mux, MuxError};
@@ -21,6 +22,7 @@ use futures_util::{
 };
 use http::{Method, StatusCode, header};
 use hyper_util::rt::TokioIo;
+pub(crate) use legacy::resolve;
 use std::{
     collections::HashMap,
     sync::{

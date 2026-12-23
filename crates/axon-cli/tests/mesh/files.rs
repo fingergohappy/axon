@@ -1,0 +1,324 @@
+//! Run under the single mesh fixture reaper. All paths, provider executables,
+//! git configuration, sockets and databases are private to this invocation.
+use super::*;
+use reqwest::blocking::{
+    Response,
+    multipart::{Form, Part},
+};
+use std::os::unix::fs::symlink;
+
+fn expect(response: Response, status: StatusCode) -> Value {
+    let actual = response.status();
+    let body = response.text().unwrap();
+    assert_eq!(actual, status, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn reject_before_body(addr: SocketAddr, id: &str) {
+    use std::io::{Read, Write};
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    // A 100 Continue would authorize the 64 MiB body and expose a premature
+    // body read. Wait for the final response without sending any body bytes.
+    write!(
+        stream,
+        "POST /v1/sessions/{id}/attachments HTTP/1.1\r\nHost: {addr}\r\n\
+        Content-Type: multipart/form-data; boundary=test\r\nContent-Length: {}\r\n\
+        Expect: 100-continue\r\nConnection: close\r\n\r\n",
+        64 << 20
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 401 "), "{response}");
+    assert!(response.contains(r#""code":"unauthorized""#), "{response}");
+}
+
+fn check_git_drivers(repo: &Path, diff: impl Fn() -> Response) {
+    let config = repo.join(".git/config");
+    let original = fs::read_to_string(&config).unwrap();
+    let marker = repo.join("driver-executed");
+    let hooks = repo.join(".git/sentinel-hooks");
+    fs::create_dir(&hooks).unwrap();
+    for name in ["driver", "post-index-change", "fsmonitor-watchman"] {
+        let script = hooks.join(name);
+        fs::write(&script, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let driver = hooks.join("driver");
+    // Exercise the diff itself before the clean/process rejection cases.
+    let configured = format!(
+        "{original}\n[core]\nfsmonitor = {driver:?}\nhooksPath = {hooks:?}\n[diff]\nexternal = {driver:?}\n"
+    );
+    fs::write(&config, &configured).unwrap();
+    let body = expect(diff(), StatusCode::OK);
+    assert_eq!(body["additions"], 5, "{body}");
+    assert!(!marker.exists());
+    fs::write(repo.join(".gitattributes"), "*.rs filter=sentinel\n").unwrap();
+    for key in ["clean", "process"] {
+        fs::write(
+            &config,
+            format!("{configured}[filter \"sentinel\"]\n{key} = {driver:?}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            expect(diff(), StatusCode::BAD_GATEWAY)["error"]["code"],
+            "provider_error"
+        );
+        assert!(!marker.exists(), "{key} executed");
+    }
+    fs::write(config, original).unwrap();
+    fs::remove_file(repo.join(".gitattributes")).unwrap();
+}
+
+pub(super) fn exercise(root: &Path) {
+    let ids = ["fg", "fo"];
+    let ports = ids.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let peers: String = ids
+        .iter()
+        .zip(&ports)
+        .map(|(id, p)| {
+            format!(
+                "[[peers]]\nid = \"{id}\"\nurl = \"http://{}\"\n",
+                p.local_addr().unwrap()
+            )
+        })
+        .collect();
+    let [mut gateway, mut owner] = std::array::from_fn(|i| {
+        Node::configure(root, ids[i], ports[i].local_addr().unwrap(), &peers)
+    });
+    let alias = root.join("fo-link");
+    symlink(&owner.dir, &alias).unwrap();
+    let config = owner.dir.join("config.toml");
+    let content = fs::read_to_string(&config)
+        .unwrap()
+        .replace(
+            &format!("allowed_workspaces = [{:?}]", owner.dir),
+            &format!("allowed_workspaces = [{alias:?}]"),
+        )
+        .replace(
+            &format!("{}/axon.db", owner.dir.display()),
+            &format!("{}/axon.db", alias.display()),
+        );
+    fs::write(config, content).unwrap();
+    drop(ports);
+    owner.start();
+    gateway.start();
+    let base = format!("http://{}/v1", gateway.addr);
+    let repo = alias.join("work");
+    let dirs = format!("{base}/machines/{}/dirs", owner.id);
+    let http = &gateway.http;
+    let mkdir = |path: &Path| {
+        http.post(&dirs)
+            .bearer_auth(TOKEN)
+            .json(&json!({"path":path}))
+            .send()
+            .unwrap()
+    };
+    assert_eq!(expect(mkdir(&repo.join("src")), StatusCode::OK)["ok"], true);
+    assert!(repo.join("src").is_dir());
+    assert!(!gateway.dir.join("work").exists());
+    symlink(&gateway.dir, repo.join("escape")).unwrap();
+    assert_eq!(
+        expect(mkdir(&repo.join("escape/oops")), StatusCode::BAD_REQUEST)["error"]["code"],
+        "bad_request"
+    );
+    assert_eq!(
+        mkdir(Path::new("../oops")).status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!gateway.dir.join("oops").exists());
+    assert!(!root.join("oops").exists());
+    let get = |url: &str| http.get(url).bearer_auth(TOKEN).send().unwrap();
+    let listed = expect(get(&format!("{dirs}?path=work")), StatusCode::OK);
+    assert_eq!(listed["machineId"], owner.id);
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["entries"][0]["name"], "src");
+    assert_eq!(
+        get(&format!("{dirs}?path=work/escape")).status(),
+        StatusCode::BAD_REQUEST
+    );
+    fs::write(repo.join("src/test.rs"), "one\ntwo\nthree\nfour\n").unwrap();
+    for args in [&["init", "-q"][..], &["add", "--", "src/test.rs"][..]] {
+        let result = Command::new("git")
+            .env_clear()
+            .env("HOME", &owner.dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    fs::write(repo.join("src/test.dat"), b"a\0b").unwrap();
+    fs::write(repo.join("extra"), "untracked\n").unwrap();
+    symlink(owner.dir.join("config.toml"), repo.join("linked")).unwrap();
+    let create = |cwd: &Path| {
+        http.post(format!("{base}/sessions")).bearer_auth(TOKEN)
+        .json(&json!({"provider":"codex","machineId":owner.id,"cwd":cwd,"command":"exec ../codex"}))
+        .send().unwrap()
+    };
+    assert_eq!(
+        create(&repo.join("escape")).status(),
+        StatusCode::BAD_REQUEST
+    );
+    let session = expect(create(&repo), StatusCode::CREATED);
+    let id = session["session"]["id"].as_str().unwrap();
+    let api = format!("{base}/sessions/{id}");
+    let diff = expect(get(&format!("{api}/diff")), StatusCode::OK);
+    assert_eq!(diff["isGitRepo"], true, "{diff}");
+    assert_eq!(diff["additions"], 5, "{diff}");
+    assert_eq!(diff["files"][0]["path"], "src/test.rs");
+    assert_eq!(diff["files"][0]["hunks"][0]["lines"][1]["newLine"], 2);
+    assert_eq!(diff["files"][1]["path"], "extra");
+    assert_eq!(diff["files"].as_array().unwrap().len(), 2);
+    check_git_drivers(&repo, || get(&format!("{api}/diff")));
+    let preview = |query: &str| get(&format!("{api}/file?path={query}"));
+    let file = expect(preview("src/test.rs&startLine=2&limit=2"), StatusCode::OK);
+    assert_eq!(file["content"], "two\nthree");
+    assert_eq!(file["language"], "rust");
+    assert_eq!(file["totalLines"], 4);
+    assert_eq!(file["hasMoreBefore"], true);
+    assert_eq!(file["hasMoreAfter"], true);
+    assert_eq!(
+        expect(preview("test.rs&mode=tail&limit=1"), StatusCode::OK)["content"],
+        "four"
+    );
+    assert_eq!(
+        expect(preview("src/test.dat"), StatusCode::OK)["kind"],
+        "binary"
+    );
+    for path in ["../config.toml", "linked", "escape/config.toml"] {
+        assert_eq!(
+            expect(preview(path), StatusCode::BAD_REQUEST)["error"]["code"],
+            "bad_request"
+        );
+    }
+    reject_before_body(gateway.addr, id);
+    let too_large = http
+        .post(format!("{api}/attachments"))
+        .timeout(Duration::from_secs(60))
+        .bearer_auth(TOKEN)
+        .multipart(Form::new().part(
+            "file",
+            Part::bytes(vec![0; (20 << 20) + 1]).file_name("large.bin"),
+        ))
+        .send()
+        .unwrap();
+    assert_eq!(
+        expect(too_large, StatusCode::PAYLOAD_TOO_LARGE)["error"]["code"],
+        "payload_too_large"
+    );
+    let upload = |count: usize| {
+        let mut form = Form::new().text("inject", "false");
+        for _ in 0..count {
+            form = form.part(
+                "files",
+                Part::bytes(b"abcdefgh".to_vec())
+                    .file_name("../note.txt")
+                    .mime_str("text/plain")
+                    .unwrap(),
+            );
+        }
+        http.post(format!("{api}/attachments"))
+            .bearer_auth(TOKEN)
+            .multipart(form)
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        expect(upload(11), StatusCode::BAD_REQUEST)["error"]["code"],
+        "bad_request"
+    );
+    assert!(!owner.dir.join("media").exists());
+    let body = expect(upload(1), StatusCode::CREATED);
+    assert_eq!(body["deliveryApplied"], "uploaded_only");
+    let att = &body["attachments"][0];
+    let media_id = att["id"].as_str().unwrap();
+    assert!(media_id.starts_with("fo:"));
+    assert_eq!(att["name"], "note.txt");
+    let local = Path::new(att["localPath"].as_str().unwrap());
+    assert!(
+        local
+            .canonicalize()
+            .unwrap()
+            .starts_with(owner.dir.canonicalize().unwrap().join("media/inbox"))
+    );
+    assert_eq!(fs::read(local).unwrap(), b"abcdefgh");
+    let media = format!("{base}/media/{media_id}");
+    let response = http
+        .get(format!("{media}?token={TOKEN}"))
+        .header("Range", "bytes=0-3")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let headers = response.headers();
+    assert_eq!(headers["accept-ranges"], "bytes");
+    assert_eq!(headers["content-range"], "bytes 0-3/8");
+    assert_eq!(headers["content-type"], "text/plain");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(response.bytes().unwrap().as_ref(), b"abcd");
+    assert_eq!(get(&media).bytes().unwrap().as_ref(), b"abcdefgh");
+    let invalid = http
+        .get(&media)
+        .bearer_auth(TOKEN)
+        .header("Range", "bytes=8-")
+        .send()
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(invalid.headers()["content-range"], "bytes */8");
+    assert!(!gateway.dir.join("media").exists());
+    let normal = owner.dir.join("media");
+    let moved = owner.dir.join("moved");
+    fs::rename(&normal, &moved).unwrap();
+    symlink(&moved, &normal).unwrap();
+    assert_eq!(get(&media).status(), StatusCode::NOT_FOUND);
+    assert!(!upload(1).status().is_success());
+    assert_eq!(fs::read_dir(moved.join("inbox")).unwrap().count(), 1);
+    fs::remove_file(&normal).unwrap();
+    fs::rename(moved, normal).unwrap();
+
+    expect(
+        http.patch(&api)
+            .bearer_auth(TOKEN)
+            .json(&json!({"attached":false}))
+            .send()
+            .unwrap(),
+        StatusCode::OK,
+    );
+    // The routing fields follow the file, crossing several parser chunks.
+    let form = Form::new()
+        .part(
+            "file",
+            Part::bytes(vec![42; 256 << 10]).file_name("sent.bin"),
+        )
+        .text("sessionId", id.to_owned())
+        .text("autoAttach", " FaLSe ")
+        .text("notify", "  OFF ");
+    let sent = expect(
+        http.post(format!("{base}/agent/send"))
+            .bearer_auth(TOKEN)
+            .multipart(form)
+            .send()
+            .unwrap(),
+        StatusCode::CREATED,
+    );
+    assert_eq!(sent["session"]["attached"], false, "{sent}");
+    assert_eq!(sent["attachments"][0]["size"], 256 << 10);
+    assert!(
+        sent["attachments"][0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("fo:")
+    );
+    assert!(owner.exists("SELECT 1 FROM events WHERE type='timeline.append' AND json_extract(payload_json,'$.notify')=0 AND json_extract(payload_json,'$.item.id')=?", sent["item"]["id"].as_str().unwrap()));
+    assert!(!gateway.dir.join("media").exists());
+    owner.stop(false);
+    assert_eq!(
+        expect(upload(1), StatusCode::SERVICE_UNAVAILABLE)["error"]["code"],
+        "machine_offline"
+    );
+    assert!(!gateway.dir.join("media").exists());
+    assert!(!gateway.exists("SELECT 1 FROM media WHERE session_id=?", id));
+    gateway.stop(false);
+}

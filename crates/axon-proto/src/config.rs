@@ -33,7 +33,7 @@ pub enum ConfigError {
     EmptyDbPath,
     #[error("tls_cert and tls_key must be configured together")]
     IncompleteTls,
-    #[error("question_answer_mode must be native or escape")]
+    #[error("question_answer_mode must be tui, chat, native or escape")]
     InvalidAnswerMode,
     #[error("duplicate peer ID {0}")]
     DuplicatePeer(String),
@@ -168,7 +168,10 @@ impl NodeConfig {
         if self.tls_cert.trim().is_empty() != self.tls_key.trim().is_empty() {
             return Err(ConfigError::IncompleteTls);
         }
-        if !matches!(self.question_answer_mode.as_str(), "native" | "escape") {
+        if !matches!(
+            self.question_answer_mode.as_str(),
+            "native" | "escape" | "tui" | "chat"
+        ) {
             return Err(ConfigError::InvalidAnswerMode);
         }
         Ok(())
@@ -278,6 +281,14 @@ mod tests {
         assert!(!cfg.tls_enabled());
         assert!(cfg.pairing_uri().is_empty());
         assert_eq!("".parse::<PeersConfig>().unwrap().peers, []);
+    }
+
+    #[test]
+    fn answer_modes_accept_siligo_and_legacy_names() {
+        for mode in ["native", "tui", "escape", "chat"] {
+            let cfg: NodeConfig = format!("question_answer_mode = '{mode}'").parse().unwrap();
+            assert_eq!(cfg.question_answer_mode, mode);
+        }
     }
 
     #[test]

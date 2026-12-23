@@ -143,6 +143,22 @@ impl SessionService {
         self.0.read(|tx| records(tx, "active=1", [], -1))
     }
 
+    pub fn pending_approvals(&self) -> Result<Vec<axon_proto::v1::PendingApproval>> {
+        self.pending()
+    }
+    pub fn pending_questions(&self) -> Result<Vec<axon_proto::v1::PendingQuestion>> {
+        self.pending()
+    }
+
+    fn pending<P: prompts::Prompt>(&self) -> Result<Vec<P>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT p.data_json FROM {} p JOIN sessions s ON s.id=p.session_id AND s.run_id=p.run_id
+                 WHERE s.active=1 AND p.status IN ('pending','applying') ORDER BY p.rowid", P::TABLE))?;
+            stmt.query([])?.and_then(|row| Ok(serde_json::from_str(&row.get::<_, String>(0)?)?)).collect()
+        })
+    }
+
     pub fn has_pending(&self, session_id: &str, run_id: &str) -> Result<bool> {
         self.0.read(|tx| {
             Ok(tx.query_row(
@@ -160,6 +176,29 @@ impl SessionService {
 
     pub fn upsert(&self, record: &SessionRecord) -> Result<()> {
         self.upsert_with_events(record, &[])
+    }
+
+    /// Save the final projection first, so mirrored pane metadata and read
+    /// receipts cannot publish intermediate session snapshots.
+    pub fn edit(
+        &self,
+        record: &SessionRecord,
+        edits: crate::read_state::PaneEdits,
+        message: Option<(&TimelineItem, bool)>,
+    ) -> Result<()> {
+        self.0.write(|tx| {
+            self.save(tx, record)?;
+            edits.apply(tx, &record.pane_key.parse()?, &record.session)?;
+            if let Some((item, notify)) = message {
+                TimelineService::insert_event(
+                    tx,
+                    &record.session.id,
+                    item,
+                    json!({"item":item,"notify":notify}),
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn upsert_with_events(
@@ -196,7 +235,8 @@ impl SessionService {
                 crate::read_state::mark_done(tx, &state.pane_key)?;
             }
             if record.session.status != SessionStatus::Waiting {
-                prompts::expire(tx, id, run)?;
+                // A reply may have dismissed the dialog while still sending keys.
+                prompts::expire_pending(tx, id, run)?;
             }
             for item in items {
                 if let Some(a) = &item.approval
@@ -217,7 +257,8 @@ impl SessionService {
 
     fn save(&self, tx: &Transaction<'_>, record: &SessionRecord) -> Result<()> {
         let key = record.pane_key.parse::<PaneKey>()?;
-        let s = &record.session;
+        let mut session = record.session.clone();
+        let s = &mut session;
         if key.node_id() != self.0.owner() || s.machine_id != self.0.owner() {
             return Err(Error::Forbidden);
         }
@@ -254,6 +295,11 @@ impl SessionService {
                 return Err(Error::Conflict("session identity changed"));
             }
             if old.session.id != s.id || old.run_id != record.run_id || !record.active {
+                if old.active {
+                    crate::dispatch::retire_prompts(tx, &old.pane_key, &old.instance_id)?;
+                    s.queue.clear();
+                    s.queue_paused = false;
+                }
                 prompts::expire(tx, &old.session.id, &old.run_id)?;
             }
             if old.session.id != s.id {
@@ -298,7 +344,28 @@ impl TimelineService {
         self.0.write(|tx| Self::insert(tx, session_id, item))
     }
 
-    fn insert(tx: &Transaction<'_>, session_id: &str, item: &TimelineItem) -> Result<bool> {
+    pub(crate) fn insert(
+        tx: &Transaction<'_>,
+        session_id: &str,
+        item: &TimelineItem,
+    ) -> Result<bool> {
+        Self::insert_event(tx, session_id, item, json!({"item":item}))
+    }
+
+    fn insert_event(
+        tx: &Transaction<'_>,
+        session_id: &str,
+        item: &TimelineItem,
+        payload: Value,
+    ) -> Result<bool> {
+        let inserted = Self::insert_row(tx, session_id, item)?;
+        if inserted {
+            emit_session(tx, "timeline.append", Some(session_id), payload)?;
+        }
+        Ok(inserted)
+    }
+
+    fn insert_row(tx: &Transaction<'_>, session_id: &str, item: &TimelineItem) -> Result<bool> {
         if item.id.is_empty() {
             return Err(Error::Invalid("timeline item id"));
         }
@@ -307,15 +374,24 @@ impl TimelineService {
                  ON CONFLICT(session_id,item_id) DO NOTHING",
             params![session_id, item.id, serde_json::to_string(item)?],
         )?;
-        if inserted != 0 {
-            emit_session(
-                tx,
-                "timeline.append",
-                Some(session_id),
-                json!({"item":item}),
-            )?;
-        }
         Ok(inserted != 0)
+    }
+
+    /// A history fetch races live updates and concurrent cold reads. Only
+    /// the first observer may populate an empty timeline.
+    pub fn seed(&self, session_id: &str, items: &[TimelineItem]) -> Result<()> {
+        self.0.write(|tx| {
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM timeline_items WHERE session_id=?)",
+                [session_id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                for item in items {
+                    Self::insert_row(tx, session_id, item)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Latest items in insertion order. A cursor is scoped to its session.
@@ -332,7 +408,7 @@ impl TimelineService {
                  ORDER BY ordinal DESC LIMIT ?3",
             )?;
             let mut items = stmt
-                .query(params![session_id, before, limit.clamp(1, 1000)])?
+                .query(params![session_id, before, limit.clamp(1, 1001)])?
                 .and_then(|r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?))
                 .collect::<Result<Vec<_>>>()?;
             items.reverse();

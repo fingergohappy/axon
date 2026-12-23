@@ -185,10 +185,19 @@ fn resolve<P: Prompt>(store: &Store, key: [&str; 3], apply: impl FnOnce(&mut P))
     })
 }
 
-fn expire_all<P: Prompt>(tx: &Transaction<'_>, session: &str, run: &str) -> Result<usize> {
-    let mut stmt = tx.prepare(&format!("SELECT data_json FROM {} WHERE session_id=? AND run_id=? AND status IN ('pending','applying')", P::TABLE))?;
+fn expire_items<P: Prompt>(
+    tx: &Transaction<'_>,
+    session: &str,
+    run: &str,
+    only: Option<&str>,
+) -> Result<usize> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT data_json FROM {} WHERE session_id=? AND run_id=?
+         AND status IN ('pending','applying') AND (?3 IS NULL OR status=?3)",
+        P::TABLE
+    ))?;
     let items = stmt
-        .query([session, run])?
+        .query(params![session, run, only])?
         .and_then(|r| Ok(serde_json::from_str::<P>(&r.get::<_, String>(0)?)?))
         .collect::<Result<Vec<_>>>()?;
     let n = items.len();
@@ -204,8 +213,35 @@ fn expire_all<P: Prompt>(tx: &Transaction<'_>, session: &str, run: &str) -> Resu
 }
 
 pub(crate) fn expire(tx: &Transaction<'_>, session: &str, run: &str) -> Result<usize> {
-    Ok(expire_all::<PendingApproval>(tx, session, run)?
-        + expire_all::<PendingQuestion>(tx, session, run)?)
+    Ok(expire_items::<PendingApproval>(tx, session, run, None)?
+        + expire_items::<PendingQuestion>(tx, session, run, None)?)
+}
+
+/// Called only after the daemon takes exclusive control. A previous
+/// writer may have sent bytes. Never retry or disturb unclaimed prompts.
+pub(crate) fn recover_claims(tx: &Transaction<'_>) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT session_id,run_id FROM approvals WHERE status='applying'
+         UNION SELECT session_id,run_id FROM questions WHERE status='applying'",
+    )?;
+    let runs = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (session, run) in runs {
+        expire_items::<PendingApproval>(tx, &session, &run, Some("applying"))?;
+        expire_items::<PendingQuestion>(tx, &session, &run, Some("applying"))?;
+    }
+    Ok(())
+}
+
+/// On a same-run hook only retire requests that no writer has claimed.
+/// A run replacement or close uses expire() to invalidate both states.
+pub(crate) fn expire_pending(tx: &Transaction<'_>, session: &str, run: &str) -> Result<()> {
+    expire_items::<PendingApproval>(tx, session, run, Some("pending"))?;
+    expire_items::<PendingQuestion>(tx, session, run, Some("pending"))?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -268,6 +304,16 @@ impl QuestionService {
     }
     pub fn claim(&self, session: &str, run: &str, ask: &str) -> Result<PendingQuestion> {
         claim(&self.0, [session, run, ask])
+    }
+    pub fn cancel(&self, session: &str, run: &str, ask: &str) -> Result<()> {
+        resolve(
+            &self.0,
+            [session, run, ask],
+            |item: &mut PendingQuestion| {
+                item.status = QuestionStatus::Cancelled;
+                item.resolved_at = Some(Utc::now());
+            },
+        )
     }
     pub fn answer(
         &self,

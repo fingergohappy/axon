@@ -209,7 +209,7 @@ async fn focus(State(m): State<Mesh>, peer: Peer, Path(key): Path<PaneKey>) -> A
 impl Mesh {
     // The physical APIs below address a shim by pane ID. Fence replacement
     // with the lifecycle lock and verify that the instance still matches.
-    async fn checked_pid(&self, key: &PaneKey) -> Result<u32> {
+    pub(crate) async fn checked_pid(&self, key: &PaneKey) -> Result<u32> {
         let pane = self.live_pane(key).await?;
         if self.mux.observe_gate(key.pane_id()).await?.instance_id != pane.instance_id {
             return Err(Error::Conflict("stale pane instance").into());

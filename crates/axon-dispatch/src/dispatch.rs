@@ -19,8 +19,8 @@ use serde_json::json;
 use crate::{Error, Result, Store, emit};
 
 mod queue;
-pub use queue::{Claim, Delivery, QueueItem, WriteOutcome};
-pub(crate) use queue::{recover_applying, write_blocked};
+pub use queue::{Claim, Delivery, PromptContext, QueueItem, WriteOutcome};
+pub(crate) use queue::{recover_applying, retire_prompts, write_blocked};
 #[cfg(test)]
 mod tests;
 
@@ -221,6 +221,18 @@ impl DispatchService {
         prompt: &Prompt,
         gate: &GateObservation,
     ) -> Result<(Decision, Option<i64>)> {
+        self.submit_session_prompt(target, prompt, gate, None)
+    }
+
+    /// Keep the display text and attachment metadata separate from the
+    /// actual PTY paste, including across restarts and delayed delivery.
+    pub fn submit_session_prompt(
+        &self,
+        target: &PaneKey,
+        prompt: &Prompt,
+        gate: &GateObservation,
+        context: Option<&PromptContext>,
+    ) -> Result<(Decision, Option<i64>)> {
         if target.node_id() != self.0.owner() {
             return Err(Error::Forbidden);
         }
@@ -235,17 +247,25 @@ impl DispatchService {
             if decision == Decision::BlockedWaiting {
                 return Ok((decision, None));
             }
+            let mut payload = serde_json::to_value(prompt)?;
+            if let Some(context) = context {
+                if !context.active(tx, target, &gate.instance_id)? {
+                    return Err(Error::Conflict("stale prompt run"));
+                }
+                payload["context"] = serde_json::to_value(context)?;
+            }
             let id = enqueue(
                 tx,
                 target,
                 &gate.instance_id,
                 None,
-                Some(serde_json::to_string(prompt)?),
+                Some(payload.to_string()),
                 matches!(
                     prompt.delivery_mode,
                     PromptDeliveryMode::CutIn | PromptDeliveryMode::Interrupt
                 ),
             )?;
+            queue::sync_prompts(tx, target, None)?;
             Ok((decision, Some(id)))
         })
     }

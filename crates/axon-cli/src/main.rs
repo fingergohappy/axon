@@ -1,3 +1,4 @@
+mod agent;
 mod attach;
 mod hook;
 mod setup;
@@ -33,6 +34,8 @@ struct Create {
 }
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Agent(agent::Action),
     #[command(hide = true)]
     Shim,
     Daemon,
@@ -162,7 +165,9 @@ impl Local {
         if !data.is_null() {
             req = req.json(&data);
         }
-        let res = req.send().await?;
+        Self::response(req.send().await?).await
+    }
+    async fn response(res: reqwest::Response) -> Result<Value> {
         let status = res.status();
         let body = res.text().await?;
         ensure!(status.is_success(), "{status} {body}");
@@ -240,6 +245,7 @@ async fn run(cli: Cli) -> Result<()> {
             .transpose()
     };
     match cli.command {
+        Agent(cmd) => cmd.run(&api, &node).await?,
         Daemon | Shim | Hook { .. } | Setup(_) => unreachable!(),
         Peers { json } => {
             let peers = api.get("/v1/peers").await?;

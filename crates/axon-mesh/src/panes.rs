@@ -37,6 +37,7 @@ pub(super) enum Destination {
     Legacy,
     Session(String),
     Window(String),
+    Named { name: String, create: bool },
     Split(PaneKey, SplitAxis),
 }
 
@@ -125,6 +126,21 @@ impl Mesh {
                     let (session, name) = match destination {
                         Destination::Session(name) => (Uuid::new_v4().to_string(), Some(name)),
                         Destination::Window(id) => (id, None),
+                        Destination::Named { name, create } => {
+                            // Resolve names under the same lifecycle lock as the
+                            // launch. The native API permits duplicate names.
+                            match (
+                                crate::compat::named_session(&tree.snapshot()?, &name)?,
+                                create,
+                            ) {
+                                (Some(_), true) => {
+                                    return Err(Error::Conflict("session already exists").into());
+                                }
+                                (Some(id), false) => (id, None),
+                                (None, true) => (Uuid::new_v4().to_string(), Some(name)),
+                                (None, false) => return Err(Error::NotFound.into()),
+                            }
+                        }
                         Destination::Legacy => {
                             let id = req.session.unwrap_or_else(|| "default".into());
                             validate_id(&id)?;
@@ -302,11 +318,32 @@ pub(super) async fn close_split(
     tokio::spawn(close(m, key, true)).await?
 }
 
-async fn close(m: Mesh, key: PaneKey, split_only: bool) -> Api<Value> {
+pub(crate) async fn close(m: Mesh, key: PaneKey, split_only: bool) -> Api<Value> {
+    close_checked(m, key, split_only, None).await
+}
+
+pub(crate) async fn close_checked(
+    m: Mesh,
+    key: PaneKey,
+    split_only: bool,
+    expected: Option<axon_dispatch::SessionRecord>,
+) -> Api<Value> {
     let _guard = m.lifecycle.lock().await;
     let pane = m
         .db(move |m| {
             let tree = WorkspaceTreeService::new(m.store.clone());
+            if let Some(r) = expected {
+                // Recheck under the lifecycle lock and the database permit,
+                // immediately before marking this particular launch closing.
+                let current =
+                    axon_dispatch::SessionService::new(m.store.clone()).get(&r.session.id)?;
+                if !current.is_some_and(|s| {
+                    s.active && s.run_id == r.run_id && s.instance_id == r.instance_id
+                }) || m.lookup(&key)?.instance_id.as_str() != r.instance_id
+                {
+                    return Err(Error::Conflict("session replaced").into());
+                }
+            }
             let closing = tree
                 .snapshot()?
                 .pane_instances

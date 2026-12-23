@@ -15,13 +15,13 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", features = ["sink"] }
 http = "1"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tracing-subscriber = "0.3"
 anyhow = "1"

@@ -305,6 +305,15 @@ impl Mux for NativePtyBackend {
     async fn send_interrupt(&self, pane: &str, kind: InterruptKind) -> Result<()> {
         self.endpoint(pane)?.rpc(Action::Interrupt(kind)).await
     }
+    async fn write_control_input(&self, pane: &str, id: &InstanceId, bytes: &[u8]) -> Result<()> {
+        check_control_input(bytes)?;
+        let ep = self.endpoint(pane)?;
+        if id != &ep.hello.instance_id {
+            return reject("stale control input");
+        }
+        ep.rpc(Action::ControlInput(id.clone(), bytes.to_vec()))
+            .await
+    }
     async fn peek_capture(&self, pane: &str, lines: usize, ansi: bool) -> Result<String> {
         self.endpoint(pane)?.rpc(Action::Capture(lines, ansi)).await
     }

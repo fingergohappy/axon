@@ -59,6 +59,7 @@ impl WorkspaceTreeService {
             *counts.entry(&exit.instance_id).or_insert(0usize) += 1;
         }
         self.store.write(|tx| {
+            crate::prompts::recover_claims(tx)?;
             let mut report = ReconcileReport {
                 recovered_applying: recover_applying(tx)?,
                 ..Default::default()

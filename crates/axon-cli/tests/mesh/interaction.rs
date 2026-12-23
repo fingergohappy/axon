@@ -1,0 +1,593 @@
+//! The harmless fixture has a real foreground executable and a raw PTY.
+//! Recording its stdin lets us assert which physical keys actually arrived.
+use super::*;
+use reqwest::Method;
+
+fn request(node: &Node, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+    let req = node
+        .http
+        .request(method, format!("http://{}/v1/{path}", node.addr))
+        .bearer_auth(TOKEN);
+    let res = if body.is_null() { req } else { req.json(&body) }
+        .send()
+        .unwrap();
+    let code = res.status();
+    let text = res.text().unwrap();
+    (
+        code,
+        serde_json::from_str(&text).unwrap_or_else(|_| panic!("{path}: {code} {text}")),
+    )
+}
+
+#[track_caller]
+fn ok((code, value): (StatusCode, Value)) -> Value {
+    assert_eq!(code, StatusCode::OK, "{value}");
+    value
+}
+
+pub(super) fn run(owner: &Node, gateway: &Node) {
+    let key: PaneKey = owner
+        .cli(
+            None,
+            &[
+                "new",
+                "--cmd",
+                "stty raw -echo; exec ./codex > interaction-input",
+            ],
+        )
+        .parse()
+        .unwrap();
+    let input = owner.dir.join("interaction-input");
+    eventually("fixture started", || input.is_file());
+    let uds = Client::builder()
+        .unix_socket(owner.dir.join("axon.sock"))
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let instance = owner.pane(&key).0;
+    let hook = |payload: Value| {
+        let result:Value=uds.post("http://localhost/internal/hook")
+            .json(&json!({"provider":"codex","paneId":key.pane_id(),"instanceId":instance,"payload":payload}))
+            .send().unwrap().error_for_status().unwrap().json().unwrap();
+        assert_eq!(result["accepted"], true);
+    };
+    hook(json!({"hook_event_name":"SessionStart","session_id":"interaction","cwd":owner.dir}));
+    let boot = ok(request(gateway, Method::GET, "bootstrap", Value::Null));
+    let session = boot["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["paneId"] == key.pane_id() && s["machineId"] == owner.id)
+        .unwrap();
+    let base = format!("sessions/{}/", session["id"].as_str().unwrap());
+    let post =
+        |path: &str, body: Value| request(gateway, Method::POST, &format!("{base}{path}"), body);
+    let get = |path: &str| {
+        ok(request(
+            gateway,
+            Method::GET,
+            &format!("{base}{path}"),
+            Value::Null,
+        ))
+    };
+    assert!(!get("commands")["commands"].as_array().unwrap().is_empty());
+    assert_eq!(get("models")["provider"], "codex");
+    assert_eq!(
+        post("model", json!({"modelId":"unknown\nmodel"})).0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post("prompt", json!({"text":"wrong","delivery":"safe"})).0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(post("send-now", Value::Null).0, StatusCode::CONFLICT);
+    let queue = |action: &str| ok(post("queue", json!({"action":action})))["session"].clone();
+    assert_eq!(queue("pause")["queuePaused"], true);
+    let enqueue = |text: &str| {
+        let result = ok(post("prompt", json!({"delivery":"queue","text":text})));
+        assert_eq!(result["deliveryApplied"], "queued");
+        assert_eq!(result["queuedItem"]["text"], text);
+        result["queuedItem"]["id"].as_str().unwrap().to_string()
+    };
+    let a = enqueue("first");
+    let b = enqueue("second");
+    assert_eq!(
+        ok(post(&format!("queue/{b}"), json!({"action":"promote"})))["session"]["queue"][0]["id"],
+        b
+    );
+    let delete = || {
+        request(
+            gateway,
+            Method::DELETE,
+            &format!("{base}queue/{a}"),
+            Value::Null,
+        )
+    };
+    assert_eq!(
+        ok(delete())["session"]["queue"].as_array().unwrap().len(),
+        1
+    );
+    let (code, missing) = delete();
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"]["code"], "queue_item_not_found");
+    assert_eq!(
+        ok(post("send-now", json!({"queueItemId":b})))["consumedQueueItemId"],
+        b
+    );
+    let c = enqueue("third");
+    assert_eq!(
+        ok(post(&format!("queue/{c}"), json!({"action":"send_now"})))["session"]["queue"],
+        json!([])
+    );
+    enqueue("discard");
+    assert_eq!(queue("clear")["queue"], json!([]));
+    assert_eq!(queue("resume")["queuePaused"], false);
+    hook(json!({"hook_event_name":"Stop"}));
+    assert_eq!(
+        ok(post("prompt", json!({"text":"direct"})))["deliveryApplied"],
+        "sent"
+    );
+    assert_eq!(
+        ok(post("prompt", json!({"text":"cut","delivery":"cut_in"})))["deliveryApplied"],
+        "cut_in"
+    );
+    assert_eq!(
+        ok(post(
+            "prompt",
+            json!({"text":"stop","delivery":"interrupt"})
+        ))["deliveryApplied"],
+        "interrupted"
+    );
+    assert_eq!(
+        ok(post("send-now", json!({"text":"now"})))["mode"],
+        "cut_in_text"
+    );
+    let (mut terminal, _) = Terminal::open(gateway, &key);
+    ok(post("keys", json!({"text":"short","keys":["Enter"]})));
+    eventually("input delivered", || {
+        fs::read(&input).unwrap().ends_with(b"short\r")
+    });
+    let actual = fs::read_to_string(&input).unwrap();
+    assert_eq!(
+        actual,
+        ["second", "third", "direct", "cut", "stop", "now"]
+            .map(|s| format!(
+                "{}\x1b[200~{s}\x1b[201~\r",
+                if s == "stop" { "\x1b" } else { "" }
+            ))
+            .join("")
+            + "short\r"
+    );
+    hook(json!({"hook_event_name":"PermissionRequest","permId":"perm-a","tool_name":"test"}));
+    let missing = post("approve", json!({"permId":"unknown","decision":"deny"}));
+    assert_eq!(missing.1["error"]["code"], "approval_not_found");
+    assert_eq!(
+        post("prompt", json!({"text":"unsafe","delivery":"cut_in"})).0,
+        StatusCode::CONFLICT
+    );
+    let approve = |node: &Node| {
+        request(
+            node,
+            Method::POST,
+            &format!("{base}approve"),
+            json!({"permId":"perm-a","decision":"allow"}),
+        )
+    };
+    let mut results = std::thread::scope(|s| {
+        let remote = s.spawn(|| approve(gateway));
+        let local = approve(owner);
+        [local, remote.join().unwrap()]
+    });
+    results.sort_by_key(|(code, _)| *code);
+    assert_eq!(results[0].0, StatusCode::OK, "{results:?}");
+    assert_eq!(results[0].1["approval"]["status"], "approved");
+    assert_eq!(results[1].0, StatusCode::CONFLICT);
+    assert_eq!(results[1].1["error"]["code"], "conflict");
+    hook(
+        json!({"hook_event_name":"PreToolUse","tool_name":"request_user_input","askId":"ask-a","tool_input":{"questions":[{"question":"Pick","options":["one","two"]}]}}),
+    );
+    let answer = |id: &str| {
+        post(
+            "answer",
+            json!({"askId":"ask-a","answers":{"q1":{"selectedIds":[id]}}}),
+        )
+    };
+    assert_eq!(answer("absent").0, StatusCode::BAD_REQUEST);
+    assert_eq!(ok(answer("opt-2"))["question"]["status"], "submitted");
+    assert_eq!(answer("opt-2").0, StatusCode::CONFLICT);
+    eventually("one approval and second choice", || {
+        fs::read(&input).unwrap().ends_with(b"short\r\r\x1b[B\r")
+    });
+    let question = |id: &str| {
+        hook(
+            json!({"hook_event_name":"PreToolUse","tool_name":"request_user_input","askId":id,"tool_input":{"questions":[{"question":"Pick","options":["one","two"]}]}}),
+        )
+    };
+    question("ask-chat");
+    let answer = ok(at_shim(
+        owner,
+        &key,
+        Boundary::AfterEsc(&|| {
+            hook(json!({"hook_event_name":"Stop"}));
+            assert!(owner.exists(
+                "SELECT 1 FROM sessions WHERE id=? AND status='idle'",
+                session["id"].as_str().unwrap()
+            ));
+            let blocked = post("send-now", json!({"text":"never-interleave"}));
+            assert_eq!(blocked.0, StatusCode::CONFLICT, "{blocked:?}");
+            assert_eq!(blocked.1["error"]["message"], "delivery blocked");
+        }),
+        || {
+            post(
+                "answer",
+                json!({"askId":"ask-chat","answers":{"q1":{"selectedIds":["opt-1"],"customText":"note\r\nnext"}}}),
+            )
+        },
+    ));
+    assert_eq!(answer["question"]["status"], "submitted");
+    eventually("custom note falls back to chat", || {
+        fs::read(&input).unwrap().ends_with(
+            "\x1b\x1b[200~关于刚才的问题，我的选择：1) Pick → one（补充：note；next）\x1b[201~\r"
+                .as_bytes(),
+        )
+    });
+    question("ask-cancel");
+    assert_eq!(
+        ok(post("answer", json!({"askId":"ask-cancel","cancel":true})))["question"]["status"],
+        "cancelled"
+    );
+    eventually("cancel dismissed", || {
+        fs::read(&input).unwrap().ends_with(b"\r\x1b")
+    });
+    terminal.send(Payload::Input(b"still-owner".to_vec()));
+    eventually("original lease still writes", || {
+        fs::read(&input).unwrap().ends_with(b"still-owner")
+    });
+    terminal.send(Payload::Pause);
+    assert!(matches!(terminal.read(), Payload::StreamState(_)));
+    terminal.send(Payload::Resume);
+    assert!(matches!(terminal.read(), Payload::StreamState(_)));
+    assert!(matches!(
+        terminal.read(),
+        Payload::HydrateSnapshot {
+            cols: 160,
+            rows: 24,
+            ..
+        }
+    ));
+    drop(terminal);
+
+    let check_bootstrap = || {
+        let boot = ok(request(owner, Method::GET, "bootstrap", Value::Null));
+        for collection in ["pendingApprovals", "pendingQuestions"] {
+            assert!(
+                boot[collection]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|it| it["sessionId"] != session["id"])
+            );
+        }
+        let current = boot["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == session["id"])
+            .unwrap();
+        assert_ne!(current["status"], "waiting");
+        assert_eq!(current["queue"], json!([]));
+    };
+    check_bootstrap();
+    let failed = at_shim(
+        owner,
+        &key,
+        Boundary::BeforePaste(&|| {
+            hook(
+                json!({"hook_event_name":"PermissionRequest","permId":"perm-fail","tool_name":"test"}),
+            );
+        }),
+        || post("send-now", json!({"text":"never-deliver"})),
+    );
+    assert_eq!(failed.0, StatusCode::CONFLICT, "{failed:?}");
+    assert_eq!(failed.1["error"]["message"], "delivery deferred");
+    assert!(!owner.exists(
+        "SELECT 1 FROM delivery_queue WHERE pane_key=?",
+        &key.to_string()
+    ));
+    let deny = || post("approve", json!({"permId":"perm-fail","decision":"deny"}));
+    let failed = at_shim(owner, &key, Boundary::RejectControl, deny);
+    assert_eq!(failed.0, StatusCode::BAD_GATEWAY, "{failed:?}");
+    assert!(owner.exists("SELECT 1 FROM approvals WHERE permission_id=? AND status='resolved' AND data_json ->> 'status'='resolved_terminal'", "perm-fail"));
+    assert_eq!(deny().0, StatusCode::CONFLICT);
+    check_bootstrap();
+
+    question("ask-fail");
+    let reply = || {
+        post(
+            "answer",
+            json!({"askId":"ask-fail","answers":{"q1":{"selectedIds":["opt-2"]}}}),
+        )
+    };
+    let failed = at_shim(owner, &key, Boundary::LoseAck, reply);
+    assert_eq!(failed.0, StatusCode::BAD_GATEWAY, "{failed:?}");
+    assert!(owner.exists("SELECT 1 FROM questions WHERE ask_id=? AND status='resolved' AND data_json ->> 'status'='cancelled'", "ask-fail"));
+    assert_eq!(reply().0, StatusCode::CONFLICT);
+    check_bootstrap();
+    eventually("partial answer not retried", || {
+        fs::read(&input).unwrap().ends_with(b"still-owner\x1b[B")
+    });
+    let switched = ok(post("model", json!({"effort":"high"})));
+    assert_eq!(switched["catalog"]["currentEffort"], "high");
+    eventually("model effort command", || {
+        fs::read(&input)
+            .unwrap()
+            .ends_with(b"\x1b[200~/model --reasoning=high\x1b[201~\r")
+    });
+    hook(json!({"hook_event_name":"Stop"}));
+    enqueue("drain");
+    eventually("idle queue drained", || {
+        fs::read(&input)
+            .unwrap()
+            .ends_with(b"\x1b[200~drain\x1b[201~\r")
+    });
+    eventually("timeline persisted", || {
+        get("timeline")["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "drain")
+    });
+    assert!(
+        !fs::read_to_string(&input)
+            .unwrap()
+            .contains("never-deliver")
+    );
+    owner.cli(None, &["kill", &key.to_string()]);
+    native_trigger(owner, gateway, &uds);
+    model_and_effort(owner, gateway, &uds);
+}
+
+fn native_trigger(owner: &Node, gateway: &Node, uds: &Client) {
+    fs::copy("/bin/cat", owner.dir.join("agy")).unwrap();
+    let key: PaneKey = owner
+        .cli(
+            None,
+            &["new", "--cmd", "stty raw -echo; exec ./agy > native-input"],
+        )
+        .parse()
+        .unwrap();
+    let input = owner.dir.join("native-input");
+    eventually("native fixture started", || input.is_file());
+    let result: Value = uds
+        .post("http://localhost/internal/hook")
+        .json(
+            &json!({"provider":"agy","paneId":key.pane_id(),"instanceId":owner.pane(&key).0,
+            "payload":{"hookEventName":"SessionStart","cwd":owner.dir}}),
+        )
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(result["accepted"], true);
+    let boot = ok(request(gateway, Method::GET, "bootstrap", Value::Null));
+    let id = boot["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["paneId"] == key.pane_id() && s["machineId"] == owner.id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let (_terminal, _) = Terminal::open(gateway, &key);
+    let response = ok(request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/send-now"),
+        Value::Null,
+    ));
+    assert_eq!(response["mode"], "native_trigger");
+    eventually("provider M-m trigger", || {
+        fs::read(&input).unwrap() == b"\x1bm"
+    });
+    owner.cli(None, &["kill", &key.to_string()]);
+}
+
+// Interpose on one fixture RPC to place a hook precisely at a physical write
+// boundary. All process inspections, gate checks and PTY writes use the real
+// daemon and shim. No sleeps racing the HTTP handler or SQL state injection.
+enum Boundary<'a> {
+    RejectControl,
+    LoseAck,
+    AfterEsc(&'a dyn Fn()),
+    BeforePaste(&'a dyn Fn()),
+    AfterSubmit(&'a dyn Fn()),
+}
+
+fn at_shim(
+    owner: &Node,
+    key: &PaneKey,
+    boundary: Boundary<'_>,
+    request: impl FnOnce() -> (StatusCode, Value) + Send,
+) -> (StatusCode, Value) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    fn frame(socket: &mut UnixStream) -> Option<Value> {
+        let mut len = [0; 4];
+        let n = socket.read(&mut len).unwrap();
+        if n == 0 {
+            return None;
+        }
+        socket.read_exact(&mut len[n..]).unwrap();
+        let len = u32::from_be_bytes(len) as usize;
+        assert!(len <= 4 << 20);
+        let mut bytes = vec![0; len];
+        socket.read_exact(&mut bytes).unwrap();
+        Some(serde_json::from_slice(&bytes).unwrap())
+    }
+    fn read(socket: &mut UnixStream) -> Value {
+        frame(socket).expect("missing shim frame")
+    }
+    fn send(socket: &mut UnixStream, frame: &Value) {
+        let bytes = serde_json::to_vec(frame).unwrap();
+        socket
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        socket.write_all(&bytes).unwrap();
+    }
+    struct Restore(PathBuf, PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            fs::rename(&self.1, &self.0).unwrap();
+        }
+    }
+    let path = owner.dir.join(format!("shims/{}.sock", key.pane_id()));
+    let real = path.with_extension("rpc");
+    fs::rename(&path, &real).unwrap();
+    let guard = Restore(path.clone(), real.clone());
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let target = match boundary {
+        Boundary::BeforePaste(_) | Boundary::AfterSubmit(_) => "Dispatch",
+        _ => "ControlInput",
+    };
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(request);
+        let start = Instant::now();
+        loop {
+            let mut client = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        start.elapsed() < WAIT && !worker.is_finished(),
+                        "missing {target}"
+                    );
+                    sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let mut shim = UnixStream::connect(&real).unwrap();
+            for socket in [&client, &shim] {
+                socket.set_read_timeout(Some(WAIT)).unwrap();
+                socket.set_write_timeout(Some(WAIT)).unwrap();
+            }
+            send(&mut client, &read(&mut shim));
+            // A concurrent reconciliation probe only consumes the greeting.
+            // Require a complete frame if the peer starts a call.
+            let Some(mut call) = frame(&mut client) else {
+                continue;
+            };
+            if call["Call"][1].get(target).is_none() {
+                send(&mut shim, &call);
+                send(&mut client, &read(&mut shim));
+                continue;
+            }
+            // Restore the original path before the next gate observation.
+            drop(guard);
+            drop(listener);
+            if let Boundary::RejectControl = boundary {
+                call["Call"][1][target][0] = json!("stale-instance");
+            }
+            send(&mut shim, &call);
+            match boundary {
+                Boundary::RejectControl => {
+                    assert_eq!(shim.read(&mut [0]).unwrap(), 0);
+                }
+                Boundary::LoseAck => assert!(read(&mut shim).is_null()),
+                Boundary::AfterEsc(hook) => {
+                    assert_eq!(call["Call"][1][target][1], json!([27]));
+                    let ack = read(&mut shim);
+                    hook();
+                    send(&mut client, &ack);
+                }
+                Boundary::BeforePaste(hook) => {
+                    let paste = read(&mut shim);
+                    assert_eq!(paste["Err"], "Paste");
+                    hook();
+                    send(&mut client, &paste);
+                    send(&mut shim, &read(&mut client));
+                    let outcome = read(&mut shim);
+                    assert!(outcome["Ok"]["ZeroWritten"].is_object(), "{outcome}");
+                    send(&mut client, &outcome);
+                }
+                Boundary::AfterSubmit(hook) => {
+                    for barrier in ["Paste", "Submit"] {
+                        let check = read(&mut shim);
+                        assert_eq!(check["Err"], barrier);
+                        send(&mut client, &check);
+                        send(&mut shim, &read(&mut client));
+                    }
+                    let outcome = read(&mut shim);
+                    assert_eq!(outcome["Ok"], "Delivered");
+                    hook();
+                    send(&mut client, &outcome);
+                }
+            }
+            drop(client);
+            return worker.join().unwrap();
+        }
+    })
+}
+
+fn model_and_effort(owner: &Node, gateway: &Node, uds: &Client) {
+    fs::copy("/bin/cat", owner.dir.join("claude")).unwrap();
+    let key: PaneKey = owner
+        .cli(
+            None,
+            &[
+                "new",
+                "--cmd",
+                "stty raw -echo; exec ./claude > model-input",
+            ],
+        )
+        .parse()
+        .unwrap();
+    let input = owner.dir.join("model-input");
+    eventually("model fixture started", || input.is_file());
+    let hook = |payload: Value| {
+        let result: Value = uds.post("http://localhost/internal/hook")
+            .json(&json!({"provider":"claude","paneId":key.pane_id(),"instanceId":owner.pane(&key).0,"payload":payload}))
+            .send().unwrap().error_for_status().unwrap().json().unwrap();
+        assert_eq!(result["accepted"], true);
+    };
+    hook(json!({"hook_event_name":"SessionStart","cwd":owner.dir}));
+    let boot = ok(request(owner, Method::GET, "bootstrap", Value::Null));
+    let id = boot["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["paneId"] == key.pane_id() && s["machineId"] == owner.id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let switch = |model: &str| {
+        request(
+            gateway,
+            Method::POST,
+            &format!("sessions/{id}/model"),
+            json!({"modelId":model,"effort":"low"}),
+        )
+    };
+    let blocked = at_shim(
+        owner,
+        &key,
+        Boundary::AfterSubmit(&|| {
+            hook(json!({"hook_event_name":"Notification","notification_type":"idle_prompt"}));
+        }),
+        || switch("opus"),
+    );
+    assert_eq!(blocked.0, StatusCode::CONFLICT, "{blocked:?}");
+    assert!(owner.exists("SELECT 1 FROM sessions WHERE id=? AND model_id='opus' AND session_json ->> 'effort' != 'low'", id));
+    hook(json!({"hook_event_name":"Stop"}));
+    let result = ok(switch("sonnet"));
+    assert_eq!(result["catalog"]["currentEffort"], "low");
+    eventually("each submitted command exactly once", || {
+        fs::read(&input).unwrap() == b"\x1b[200~/model opus\x1b[201~\r\x1b[200~/model sonnet\x1b[201~\r\x1b[200~/effort low\x1b[201~\r"
+    });
+    owner.cli(None, &["kill", &key.to_string()]);
+}

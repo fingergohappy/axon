@@ -23,6 +23,16 @@ use uuid::Uuid;
 
 pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub const MAX_CONTROL: usize = 4 * 1024 * 1024;
+// JSON encodes each byte as up to three digits and a comma. Leave space
+// for the RPC envelope, controller token and bounded instance ID.
+const MAX_CONTROL_INPUT: usize = (MAX_CONTROL - 1024) / 4;
+
+pub fn check_control_input(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() || bytes.len() > MAX_CONTROL_INPUT {
+        return reject("invalid control input length");
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
@@ -34,6 +44,7 @@ pub enum Action {
     Subscribe,
     SetPaused(Uuid, bool),
     Interactive(Uuid, Lease),
+    ControlInput(InstanceId, Vec<u8>),
     Interrupt(InterruptKind),
     Dispatch(InstanceId, String, std::time::Duration),
     Capture(usize, bool),
@@ -151,6 +162,18 @@ pub async fn read_frame(s: &mut UnixStream) -> Result<TermFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_input_bound_fits_worst_case_rpc() {
+        let id = InstanceId::new("x".repeat(axon_proto::address::MAX_ID_LEN)).unwrap();
+        let mut bytes = vec![255; MAX_CONTROL_INPUT + 1];
+        assert!(check_control_input(&bytes).is_err());
+        bytes.pop();
+        check_control_input(&bytes).unwrap();
+        let request = Request::Call(Uuid::new_v4(), Action::ControlInput(id, bytes));
+        assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_CONTROL);
+    }
+
     #[test]
     fn socket_limit_includes_directory_suffix_and_nul() {
         let limit = if cfg!(target_os = "macos") { 104 } else { 108 };

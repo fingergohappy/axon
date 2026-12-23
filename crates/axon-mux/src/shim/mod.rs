@@ -422,6 +422,10 @@ impl Pane {
                 self.interactive(token, id, &lease, frame.payload).await?;
                 send(&mut s, &()).await
             }
+            Action::ControlInput(id, bytes) => {
+                self.control_input(&s, token, &id, &bytes).await?;
+                send(&mut s, &()).await
+            }
             Action::Interrupt(kind) => {
                 self.interrupt(
                     token,

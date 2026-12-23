@@ -39,7 +39,7 @@ impl Providers {
     }
 }
 
-fn target(record: &SessionRecord) -> WatchTarget {
+pub(crate) fn target(record: &SessionRecord) -> WatchTarget {
     WatchTarget {
         // A native conversation can be replaced within one agent session.
         // Fence queued batches from its previous run.
@@ -238,7 +238,7 @@ impl Mesh {
     }
 }
 
-fn timeline_item(entry: ChatEntry) -> Result<TimelineItem> {
+pub(crate) fn timeline_item(entry: ChatEntry) -> Result<TimelineItem> {
     let mut item = TimelineItem {
         id: fresh_id(),
         ts: entry.ts.parse().unwrap_or_else(|_| Utc::now()),

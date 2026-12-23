@@ -23,7 +23,7 @@ pub(super) async fn client(
     State(m): State<Mesh>,
     req: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, Response> {
     let auth = req
         .headers()
         .get(http::header::AUTHORIZATION)
@@ -31,14 +31,17 @@ pub(super) async fn client(
     let token = req
         .uri()
         .query()
-        .filter(|_| matches!(req.uri().path(), "/v1/ws" | "/v1/ws/term"))
+        .filter(|_| {
+            matches!(req.uri().path(), "/v1/ws" | "/v1/ws/term")
+                || req.uri().path().starts_with("/v1/media/")
+        })
         .and_then(|q| {
             url::form_urlencoded::parse(q.as_bytes())
                 .find(|(k, _)| k == "token")
                 .map(|(_, v)| v)
         });
     if !check_bearer(&m.config.auth_token, auth, token.as_deref()) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(crate::rest::unauthorized());
     }
     Ok(next.run(req).await)
 }
@@ -59,6 +62,7 @@ async fn read_peer_body(
     sig: &str,
     now: i64,
     body: Body,
+    limit: usize,
 ) -> Result<Bytes, StatusCode> {
     let timestamp = ts
         .trim()
@@ -78,11 +82,11 @@ async fn read_peer_body(
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or(StatusCode::BAD_REQUEST)?;
-        if length > MAX_BODY as u64 {
+        if length > limit as u64 {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
     }
-    to_bytes(body, MAX_BODY)
+    to_bytes(body, limit)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
 }
@@ -131,7 +135,7 @@ pub(super) async fn peer(
     if !m.peers.contains_key(node) || nonce.len() > 256 {
         return Err(denied);
     }
-    let body = read_peer_body(&parts.headers, ts, sig, Utc::now().timestamp(), body).await?;
+
     // Router::nest strips the mount point, but the signature covers
     // the complete original request target including any query.
     let uri = parts
@@ -139,6 +143,12 @@ pub(super) async fn peer(
         .get::<axum::extract::OriginalUri>()
         .map_or(&parts.uri, |original| &original.0);
     let path = uri.path_and_query().ok_or(denied)?.as_str();
+    let limit = if uri.path() == "/peer/v1/agent/send" || uri.path().ends_with("/attachments") {
+        crate::files::MAX_UPLOAD
+    } else {
+        MAX_BODY
+    };
+    let body = read_peer_body(&parts.headers, ts, sig, Utc::now().timestamp(), body, limit).await?;
     let msg = canonical_peer_message(
         PEER_AUTH_VERSION,
         purpose(path),
@@ -266,19 +276,19 @@ mod tests {
             ("1000", "sha256=short"),
         ] {
             assert_eq!(
-                read_peer_body(&headers, ts, signature, 1000, unreadable_body()).await,
+                read_peer_body(&headers, ts, signature, 1000, unreadable_body(), MAX_BODY).await,
                 Err(StatusCode::UNAUTHORIZED)
             );
         }
         headers.insert(http::header::CONTENT_LENGTH, (MAX_BODY + 1).into());
         assert_eq!(
-            read_peer_body(&headers, "1000", &sig, 1000, unreadable_body()).await,
+            read_peer_body(&headers, "1000", &sig, 1000, unreadable_body(), MAX_BODY).await,
             Err(StatusCode::PAYLOAD_TOO_LARGE)
         );
         headers.insert(http::header::CONTENT_LENGTH, MAX_BODY.into());
         for ts in ["700", "1300"] {
             assert!(
-                read_peer_body(&headers, ts, &sig, 1000, Body::empty())
+                read_peer_body(&headers, ts, &sig, 1000, Body::empty(), MAX_BODY)
                     .await
                     .is_ok()
             );

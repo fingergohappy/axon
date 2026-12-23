@@ -2,6 +2,14 @@
 //! SQL is read-only evidence of durable state, never a way to drive the workers.
 #[path = "mesh/control.rs"]
 mod control;
+#[path = "mesh/files.rs"]
+mod files;
+#[path = "mesh/interaction.rs"]
+mod interaction;
+#[path = "mesh/siligo.rs"]
+mod siligo;
+#[path = "mesh/terminal.rs"]
+mod terminal;
 
 use std::{
     fs,
@@ -96,6 +104,13 @@ unix_socket = "{}/axon.sock"
             .env("HOME", &self.dir)
             .env("SHELL", "/bin/sh")
             .env("AXON_CONFIG", self.dir.join("config.toml"))
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
             .env_remove("AXON_SOCK")
             .env_remove("AXON_PANE_ID")
             .env_remove("AXON_INSTANCE_ID");
@@ -889,6 +904,7 @@ fn three_node_mesh() {
     };
     let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let root = tmp.path().canonicalize().unwrap();
+    files::exercise(&root);
     streams::exercise(&root);
     let ids = ["a", "b", "c"];
     let ports = ids.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
@@ -1143,6 +1159,9 @@ fn three_node_mesh() {
     offline.assert_report(&b, "DONE: recovered");
     a.cli(None, &["kill", &sender.to_string()]);
     control::exercise(&a, &mut b);
+    terminal::exercise(&a, &b);
+    siligo::exercise(&a, &mut b);
+    interaction::run(&b, &a);
     a.stop(false);
     b.stop(false);
 }

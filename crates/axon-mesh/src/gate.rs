@@ -83,6 +83,12 @@ impl Mesh {
                         SessionService::new(m.store.clone()).by_instance(id.as_str())?
                     && record.active
                 {
+                    // A different agent can take the foreground on the same
+                    // launch before the next provider scan retires old work.
+                    anyhow::ensure!(
+                        run.starts_with(&format!("{:?}-", record.session.provider)),
+                        "foreground provider changed"
+                    );
                     run.push(':');
                     run.push_str(&record.run_id);
                     gate.state = match (gate.state, record.session.status) {
@@ -101,7 +107,7 @@ impl Mesh {
         gate
     }
 
-    pub(super) async fn inject(
+    pub(crate) async fn inject(
         &self,
         key: &PaneKey,
         initial: &GateObservation,

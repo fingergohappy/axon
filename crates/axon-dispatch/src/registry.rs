@@ -71,6 +71,14 @@ impl DeviceService {
     pub fn new(store: Store) -> Self {
         Self(store)
     }
+    pub fn list(&self) -> Result<Vec<DeviceRecord>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare("SELECT data_json FROM devices ORDER BY device_id")?;
+            stmt.query([])?
+                .and_then(|row| Ok(serde_json::from_str(&row.get::<_, String>(0)?)?))
+                .collect()
+        })
+    }
     pub fn get(&self, id: &str) -> Result<Option<DeviceRecord>> {
         self.0.read(|tx| device(tx, id))
     }
@@ -134,32 +142,49 @@ impl MediaService {
         size_bytes: u64,
         storage_path: &str,
     ) -> Result<MediaRecord> {
-        if storage_path
-            .split('/')
-            .any(|s| matches!(s, "" | "." | ".."))
-            || storage_path.contains('\\')
-            || storage_path.chars().any(char::is_control)
-            || content_type.trim().is_empty()
-            || content_type.chars().any(char::is_control)
-            || size_bytes > i64::MAX as u64
-        {
-            return Err(Error::Invalid("media metadata"));
-        }
-        let item = MediaRecord {
-            id: format!("{}:{}", self.0.owner(), Uuid::new_v4()),
-            session_id: session_id.into(),
-            content_type: content_type.into(),
-            size_bytes,
-            storage_path: storage_path.into(),
-            created_at: DateTime::from_timestamp_secs(Utc::now().timestamp()).unwrap(),
-        };
+        self.create_batch(session_id, &[(content_type, size_bytes, storage_path)])?
+            .pop()
+            .ok_or(Error::Invalid("missing media record"))
+    }
+
+    /// Register (content type, byte count, relative storage path) triples in
+    /// order. The records and their events commit together or all roll back.
+    pub fn create_batch(
+        &self,
+        session_id: &str,
+        files: &[(&str, u64, &str)],
+    ) -> Result<Vec<MediaRecord>> {
         self.0.write(|tx| {
-            tx.execute(
-                "INSERT INTO media(id,session_id,content_type,size_bytes,storage_path,created_at) VALUES(?,?,?,?,?,?)",
-                params![item.id, item.session_id, item.content_type, item.size_bytes, item.storage_path, item.created_at.timestamp()],
-            )?;
-            emit_session(tx, "media.created", Some(session_id), json!({"id":item.id,"contentType":content_type,"sizeBytes":size_bytes}))?;
-            Ok(item)
+            let mut rows = Vec::with_capacity(files.len());
+            for &(content_type, size_bytes, storage_path) in files {
+                if storage_path
+                    .split('/')
+                    .any(|s| matches!(s, "" | "." | ".."))
+                    || storage_path.contains('\\')
+                    || storage_path.chars().any(char::is_control)
+                    || content_type.trim().is_empty()
+                    || !content_type.is_ascii()
+                    || content_type.chars().any(char::is_control)
+                    || size_bytes > i64::MAX as u64
+                {
+                    return Err(Error::Invalid("media metadata"));
+                }
+                let item = MediaRecord {
+                    id: format!("{}:{}", self.0.owner(), Uuid::new_v4()),
+                    session_id: session_id.into(),
+                    content_type: content_type.into(),
+                    size_bytes,
+                    storage_path: storage_path.into(),
+                    created_at: DateTime::from_timestamp_secs(Utc::now().timestamp()).unwrap(),
+                };
+                tx.execute(
+                    "INSERT INTO media(id,session_id,content_type,size_bytes,storage_path,created_at) VALUES(?,?,?,?,?,?)",
+                    params![item.id, item.session_id, item.content_type, item.size_bytes, item.storage_path, item.created_at.timestamp()],
+                )?;
+                emit_session(tx, "media.created", Some(session_id), json!({"id":item.id,"contentType":content_type,"sizeBytes":size_bytes}))?;
+                rows.push(item);
+            }
+            Ok(rows)
         })
     }
 
@@ -184,5 +209,47 @@ impl MediaService {
                 created_at: DateTime::from_timestamp_secs(r.get(4)?).ok_or(Error::Invalid("media timestamp"))?,
             }))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_media_insert_failure_rolls_back_rows_and_events() -> Result<()> {
+        let store = Store::open(":memory:", "node")?;
+        store.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json)
+                VALUES ('node:s','node:p','instance','run','','',1,'{}');
+                CREATE TEMP TRIGGER fail_second BEFORE INSERT ON media
+                WHEN NEW.storage_path='inbox/second'
+                BEGIN SELECT RAISE(ABORT,'second insert failed'); END;"
+            )?;
+            Ok(())
+        })?;
+        let service = MediaService::new(store.clone());
+        let before = store.cursor()?;
+        let first = ("text/plain", 1, "inbox/first");
+        let second = ("text/plain", 2, "inbox/second");
+        let err = service
+            .create_batch("node:s", &[first, second])
+            .unwrap_err();
+        assert!(err.to_string().contains("second insert failed"), "{err}");
+        assert_eq!(store.cursor()?, before);
+        let count: i64 =
+            store.read(|tx| Ok(tx.query_row("SELECT count(*) FROM media", [], |r| r.get(0))?))?;
+        assert_eq!(count, 0);
+        assert!(
+            service
+                .create("node:s", "image/图", 1, "inbox/file")
+                .is_err()
+        );
+        let rows = service.create_batch("node:s", &[first, ("text/plain", 3, "inbox/last")])?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].storage_path, "inbox/last");
+        assert_eq!(service.get(&rows[0].id)?, Some(rows[0].clone()));
+        Ok(())
     }
 }

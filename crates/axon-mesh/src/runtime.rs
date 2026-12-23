@@ -2,7 +2,7 @@
 //! revalidate the launch inside Mesh::db before merging into its current run.
 mod hook;
 mod screen;
-mod transcript;
+pub(crate) mod transcript;
 
 pub(crate) use hook::hook;
 
@@ -24,9 +24,48 @@ use uuid::Uuid;
 
 use crate::Mesh;
 
+#[cfg(target_os = "linux")]
+pub(crate) fn process_cwd(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_cwd(pid: u32) -> Option<String> {
+    let mut buf = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let len = size_of::<libc::proc_vnodepathinfo>() as i32;
+    // SAFETY: the buffer matches PROC_PIDVNODEPATHINFO. Inspect the bounded
+    // path only after the kernel returned a complete structure.
+    let info = unsafe {
+        if libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            buf.as_mut_ptr().cast(),
+            len,
+        ) != len
+        {
+            return None;
+        }
+        buf.assume_init()
+    };
+    let bytes = info
+        .pvi_cdir
+        .vip_path
+        .into_iter()
+        .flatten()
+        .take_while(|b| *b != 0)
+        .map(|b| b as u8)
+        .collect();
+    String::from_utf8(bytes).ok()
+}
+
 pub(crate) struct Providers {
-    registry: Arc<Registry>,
-    env: EnvMap,
+    pub(crate) registry: Arc<Registry>,
+    pub(crate) env: EnvMap,
     ready: tokio::sync::Notify,
     bindings: tokio::sync::Mutex<Option<transcript::Bindings>>,
     trackers: Mutex<HashMap<String, BackgroundTaskTracker>>,
@@ -70,7 +109,7 @@ fn fresh_id() -> String {
 }
 
 impl Providers {
-    fn new_session(&self, pane: &PaneInstance, id: ProviderId) -> Result<SessionRecord> {
+    pub(crate) fn new_session(&self, pane: &PaneInstance, id: ProviderId) -> Result<SessionRecord> {
         let adapter = self.registry.get(id).context("unknown provider")?;
         let key = &pane.pane_key;
         Ok(SessionRecord {
@@ -131,7 +170,7 @@ impl Providers {
 }
 
 impl Mesh {
-    fn publish_session(
+    pub(crate) fn publish_session(
         &self,
         record: &mut SessionRecord,
         done: bool,

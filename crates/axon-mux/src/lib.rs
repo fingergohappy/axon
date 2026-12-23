@@ -144,6 +144,14 @@ pub trait Mux: Send + Sync {
     async fn inspect_pane_processes(&self, pane_id: &str) -> Result<Vec<ProcessInfo>>;
     async fn subscribe_stream(&self, stream_id: u32, request: Subscribe) -> Result<Subscription>;
     async fn send_interrupt(&self, pane_id: &str, kind: InterruptKind) -> Result<()>;
+    /// Controller commands only. Terminal clients must use their stream lease.
+    /// A failed acknowledgement does not prove that zero bytes were written.
+    async fn write_control_input(
+        &self,
+        pane_id: &str,
+        instance_id: &InstanceId,
+        bytes: &[u8],
+    ) -> Result<()>;
     async fn peek_capture(&self, pane_id: &str, lines: usize, keep_ansi: bool) -> Result<String>;
     async fn observe_gate(&self, pane_id: &str) -> Result<GateObservation>;
     async fn inject_dispatch(

@@ -28,3 +28,8 @@ toml.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+base64.workspace = true
+rustix.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
+mime_guess = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }

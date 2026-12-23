@@ -1,6 +1,6 @@
 //! A broadcast is only a wakeup. The WAL is the single ordered queue for
 //! both replay and live delivery, including events imported by this gateway.
-use crate::{Api, ApiError, Mesh};
+use crate::{ApiError, Mesh, rest};
 use anyhow::Result;
 use axon_dispatch::resync_event;
 use axon_proto::{
@@ -35,14 +35,25 @@ use uuid::Uuid;
 #[serde(default)]
 pub(super) struct Params {
     after_seq: Option<i64>,
-    limit: usize,
+    limit: Option<usize>,
     device_id: String,
 }
 
-pub(super) async fn page(State(m): State<Mesh>, Query(q): Query<Params>) -> Api<EventsResponse> {
+pub(super) async fn page(
+    State(m): State<Mesh>,
+    uri: http::Uri,
+) -> Result<Json<EventsResponse>, Response> {
+    let Query(q) = Query::<Params>::try_from_uri(&uri).map_err(|e| rest::failure(e.into()))?;
+    if q.limit == Some(0) {
+        return Err(rest::failure(axon_dispatch::Error::Invalid("limit").into()));
+    }
     let mut page = m
-        .db(move |m| Ok(m.store.events_after(q.after_seq.unwrap_or(0), q.limit)?))
-        .await?;
+        .db(move |m| {
+            Ok(m.store
+                .events_after(q.after_seq.unwrap_or(0), q.limit.unwrap_or(200))?)
+        })
+        .await
+        .map_err(rest::failure)?;
     for event in &mut page.events {
         public_event(&m, event);
     }
@@ -230,6 +241,7 @@ async fn serve(
     let (out, mut events) = mpsc::channel(32);
     let (mut sink, mut input) = ws.split();
     let (control, mut controls) = mpsc::channel(1);
+    let (mut terminals, mut frames) = crate::term::legacy::Subscriptions::new();
     let writer = async {
         const PERIOD: Duration = Duration::from_secs(15);
         let mut ticks = interval_at(Instant::now() + PERIOD, PERIOD);
@@ -258,6 +270,10 @@ async fn serve(
                     public_event(&m, &mut event);
                     Message::Text(serde_json::to_string(&event)?.into())
                 }
+                Some(frame) = frames.recv() => {
+                    let Some(event) = frame.current() else { continue };
+                    Message::Text(serde_json::to_string(&event)?.into())
+                }
             };
             timeout(Duration::from_secs(5), sink.send(msg)).await??;
         }
@@ -269,6 +285,9 @@ async fn serve(
                 Message::Text(text) => {
                     let msg: Value = serde_json::from_str(&text)?;
                     match msg["type"].as_str() {
+                        Some(kind) if kind.starts_with("terminal.") => {
+                            terminals.handle(&m, &msg).await?
+                        }
                         Some("client.state") => client.foreground(
                             !msg["state"]
                                 .as_str()

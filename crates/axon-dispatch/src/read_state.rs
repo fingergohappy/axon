@@ -45,6 +45,76 @@ pub struct MetaPatch {
     pub custom_name: Option<Change<Option<String>>>,
 }
 
+impl MetaPatch {
+    fn apply(self, meta: &mut PaneMeta) -> Result<()> {
+        if let Some(name) = self.custom_name.as_ref().and_then(|c| c.value.as_deref())
+            && (name.trim().is_empty() || name.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid("invalid custom name"));
+        }
+        if self.pinned.is_none() && self.custom_name.is_none() {
+            return Ok(());
+        }
+        if let Some(change) = self.pinned {
+            if change.expected_version != meta.pin_version {
+                return Err(Error::Conflict("pin version"));
+            }
+            meta.pinned = change.value;
+            meta.pin_version += 1;
+        }
+        if let Some(change) = self.custom_name {
+            if change.expected_version != meta.name_version {
+                return Err(Error::Conflict("name version"));
+            }
+            meta.custom_name = change.value;
+            meta.name_version += 1;
+        }
+        meta.meta_version += 1;
+        Ok(())
+    }
+}
+
+/// Which session fields were explicitly edited by a v1 client.
+#[derive(Default)]
+pub struct PaneEdits {
+    pub pin: bool,
+    pub rename: bool,
+    pub mark_read: bool,
+}
+
+impl PaneEdits {
+    pub(crate) fn apply(
+        self,
+        tx: &Transaction<'_>,
+        key: &PaneKey,
+        session: &axon_proto::v1::AgentSession,
+    ) -> Result<()> {
+        if self.pin || self.rename {
+            update(tx, key, "pane.meta", None, |_, meta| {
+                MetaPatch {
+                    pinned: self.pin.then_some(Change {
+                        expected_version: meta.pin_version,
+                        value: session.pinned,
+                    }),
+                    custom_name: self.rename.then(|| Change {
+                        expected_version: meta.name_version,
+                        value: (!session.title.is_empty()).then(|| session.title.clone()),
+                    }),
+                }
+                .apply(meta)
+            })?;
+        }
+        if self.mark_read {
+            let done = load(tx, key)?.done_rev;
+            update(tx, key, "pane.read", Some(done), |_, meta| {
+                meta.read_through = done;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct ReadStateService(Store);
 impl ReadStateService {
@@ -89,34 +159,11 @@ impl ReadStateService {
         patch: MetaPatch,
         rename: Option<(&str, u64, &str)>,
     ) -> Result<PaneMeta> {
-        if let Some(name) = patch.custom_name.as_ref().and_then(|c| c.value.as_deref())
-            && (name.trim().is_empty() || name.chars().any(char::is_control))
-        {
-            return Err(Error::Invalid("invalid custom name"));
-        }
         self.update(key, "pane.meta", None, |tx, meta| {
             if let Some((id, revision, name)) = rename {
                 crate::tree::rename_window(tx, id, revision, name, Some(key))?;
             }
-            if patch.pinned.is_none() && patch.custom_name.is_none() {
-                return Ok(());
-            }
-            if let Some(change) = patch.pinned {
-                if change.expected_version != meta.pin_version {
-                    return Err(Error::Conflict("pin version"));
-                }
-                meta.pinned = change.value;
-                meta.pin_version += 1;
-            }
-            if let Some(change) = patch.custom_name {
-                if change.expected_version != meta.name_version {
-                    return Err(Error::Conflict("name version"));
-                }
-                meta.custom_name = change.value;
-                meta.name_version += 1;
-            }
-            meta.meta_version += 1;
-            Ok(())
+            patch.apply(meta)
         })
     }
 

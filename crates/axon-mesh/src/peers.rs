@@ -137,6 +137,7 @@ impl Mesh {
         let mut view = None;
         if h.online {
             view = self.fetch_view(node).await.ok();
+            crate::rest::devices::repair(self, node).await?;
             if let Err(e) = self.refresh_receipts(node).await {
                 tracing::warn!(node, "receipt reconciliation: {e}");
             }

@@ -265,6 +265,71 @@ async fn lease_is_bound_to_subscription_and_generation() {
 }
 
 #[tokio::test]
+async fn control_input_keeps_the_interactive_lease_and_pty_size() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    let h = t
+        .start(
+            &b,
+            "stty raw -echo; printf READY; dd bs=1 count=3 of=input 2>/dev/null; \
+             stty size > size; exec tee -a input",
+        )
+        .await;
+    let mut owner = attach(&b, true, 113).await;
+    let lease = owner.lease().unwrap();
+    let before = next(&mut owner).await;
+    b.write_control_input("p", &h.instance_id, b"\x1b\x00\xff")
+        .await
+        .unwrap();
+    owner.input(&lease, b"owner").await.unwrap();
+    t.input(b"\x1b\x00\xffowner").await;
+    assert_eq!(
+        fs::read_to_string(t.path().join("size")).unwrap().trim(),
+        "24 113"
+    );
+
+    let mut other = attach(&b, true, 51).await;
+    assert!(other.lease().is_none());
+    let after = next(&mut other).await;
+    assert_eq!(after.geometry_rev, before.geometry_rev);
+    assert!(matches!(
+        after.frame.payload,
+        Payload::HydrateSnapshot {
+            cols: 113,
+            rows: 24,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn control_input_rejects_invalid_bytes_instance_and_controller() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    let h = t.start(&b, TEE).await;
+    let id = &h.instance_id;
+    assert!(b.write_control_input("p", id, &[]).await.is_err());
+    assert!(
+        b.write_control_input("p", id, &vec![0; 1 << 20])
+            .await
+            .is_err()
+    );
+    assert!(
+        b.write_control_input("p", &InstanceId::fresh(), b"wrong")
+            .await
+            .is_err()
+    );
+    let new = t.backend();
+    let live = new.reconcile_shims().await.unwrap().live;
+    assert!(live[0].control_gen > h.control_gen);
+    assert!(b.write_control_input("p", id, b"old").await.is_err());
+    new.write_control_input("p", id, b"ok").await.unwrap();
+    t.input(b"ok").await;
+    new.kill_pane_tree("p", id, SHORT).await.unwrap();
+    assert!(new.write_control_input("p", id, b"dead").await.is_err());
+}
+
+#[tokio::test]
 async fn atomic_cuts_and_transparent_output() {
     let t = Sandbox::new();
     let b = t.backend();
@@ -640,11 +705,16 @@ async fn takeover_between_paste_and_submit_revokes_the_whole_queue() {
     let new = t.backend();
     let takeover = async {
         t.input(b"\x1b[200~doc\x1b[201~").await;
-        let (input, report) = tokio::join!(a.input(&lease, b"stale"), async {
-            sleep(SHORT).await;
-            new.reconcile_shims().await.unwrap()
-        });
+        let (input, control, report) = tokio::join!(
+            a.input(&lease, b"stale"),
+            b.write_control_input("p", &h.instance_id, b"stale control"),
+            async {
+                sleep(SHORT).await;
+                new.reconcile_shims().await.unwrap()
+            }
+        );
         assert!(input.is_err());
+        assert!(control.is_err());
         assert_eq!(report.live.len(), 1);
     };
     let (outcome, ()) = tokio::join!(delivery, takeover);

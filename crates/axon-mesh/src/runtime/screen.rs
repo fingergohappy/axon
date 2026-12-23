@@ -50,7 +50,7 @@ impl Mesh {
         }
     }
 
-    async fn sample_screen(&self, pane: PaneInstance) -> Result<()> {
+    pub(crate) async fn sample_screen(&self, pane: PaneInstance) -> Result<()> {
         let id = pane.instance_id.clone();
         let name = pane.pane_key.pane_id();
         ensure!(
@@ -89,6 +89,15 @@ impl Mesh {
                     Some(old) if old.session.provider == agent.provider_id => old.clone(),
                     _ => self.providers.new_session(&pane, agent.provider_id)?,
                 };
+                // A freshly discovered CLI pane need not have emitted a hook.
+                if record.session.cwd.is_empty() {
+                    let pid = agent.pid;
+                    if let Some(cwd) =
+                        tokio::task::spawn_blocking(move || super::process_cwd(pid)).await?
+                    {
+                        record.session.cwd = cwd;
+                    }
+                }
                 if record.transcript_path.is_empty()
                     && let Some(native) = adapter
                         .resolve_native_session(

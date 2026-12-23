@@ -80,12 +80,11 @@ fn pane_summary(
     }
 }
 
-#[cfg(target_os = "linux")]
 fn fill_missing_cwd(cwd: &mut String, pid: u32) {
     if cwd.is_empty()
-        && let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd"))
+        && let Some(path) = runtime::process_cwd(pid)
     {
-        *cwd = path.to_string_lossy().into_owned();
+        *cwd = path;
     }
 }
 
@@ -199,7 +198,6 @@ impl Mesh {
                 {
                     pane.provider = runtime::provider(agent.provider_id);
                 }
-                #[cfg(target_os = "linux")]
                 fill_missing_cwd(&mut pane.cwd, pane.pane_pid);
             }
             pane.dir_name = dir_name(&pane.cwd);
@@ -367,7 +365,6 @@ mod tests {
     use super::*;
     use axon_proto::v2::AdapterCapabilities;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn process_cwd_only_fills_missing_hook_cwd() {
         let pid = std::process::id();

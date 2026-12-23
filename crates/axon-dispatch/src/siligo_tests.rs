@@ -444,3 +444,113 @@ fn failed_observation_rolls_back_done_prompt_timeline_and_cursor() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn cold_seed_is_silent_and_live_appends_still_publish() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let id = session(&store)?.session.id;
+    let timeline = TimelineService::new(store.clone());
+    let history: Vec<_> = (0..1000)
+        .map(|n| TimelineItem {
+            id: n.to_string(),
+            ..Default::default()
+        })
+        .collect();
+    let cursor = store.cursor()?;
+    timeline.seed(&id, &history)?;
+    let live = TimelineItem {
+        id: "live".into(),
+        ..Default::default()
+    };
+    timeline.seed(&id, std::slice::from_ref(&live))?;
+    assert_eq!(timeline.list(&id, None, 1001)?, history);
+    assert_eq!(store.cursor()?, cursor);
+    assert!(timeline.append(&id, &live)?);
+    let events = store.events_after(cursor.seq, 10)?.events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "timeline.append");
+    Ok(())
+}
+
+#[test]
+fn session_edits_publish_one_final_snapshot_and_roll_back_together() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    let sessions = SessionService::new(store.clone());
+    let reads = ReadStateService::new(store.clone());
+    let key = record.pane_key.parse()?;
+    reads.mark_done(&key)?;
+    record.session.status = SessionStatus::Idle;
+    record.session.unread_count = 1;
+    sessions.upsert(&record)?;
+    let start = store.cursor()?.seq;
+    record.session.title = "ship · v2".into();
+    record.session.pinned = true;
+    record.session.unread_count = 0;
+    let edits = || read_state::PaneEdits {
+        pin: true,
+        rename: true,
+        mark_read: true,
+    };
+    sessions.edit(&record, edits(), None)?;
+    let events = store.events_after(start, 10)?.events;
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        ["session.upsert", "pane.meta", "pane.read"]
+    );
+    assert_eq!(events[0].payload["session"]["title"], "ship · v2");
+    assert_eq!(events[0].payload["session"]["pinned"], true);
+    assert_eq!(events[0].payload["session"]["unreadCount"], 0);
+    let before = reads.get(&key)?;
+    assert_eq!(before.custom_name.as_deref(), Some("ship · v2"));
+    assert!(before.pinned && !before.unread_done());
+    let cursor = store.cursor()?;
+    record.session.title = "bad\nname".into();
+    record.session.pinned = false;
+    assert!(sessions.edit(&record, edits(), None).is_err());
+    assert_eq!(reads.get(&key)?, before);
+    assert_eq!(sessions.get("node:s")?.unwrap().session.title, "ship · v2");
+    assert_eq!(store.cursor()?, cursor);
+    Ok(())
+}
+
+#[test]
+fn daemon_startup_only_expires_abandoned_prompt_claims() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    session(&store)?;
+    let approvals = ApprovalService::new(store.clone());
+    let questions = QuestionService::new(store.clone());
+    let sessions = SessionService::new(store.clone());
+    approvals.create("run", &approval())?;
+    approvals.create(
+        "run",
+        &PendingApproval {
+            perm_id: "new".into(),
+            ..approval()
+        },
+    )?;
+    questions.create(
+        "run",
+        &PendingQuestion {
+            session_id: "node:s".into(),
+            ask_id: "q".into(),
+            ..Default::default()
+        },
+    )?;
+    approvals.claim("node:s", "run", "p")?;
+    questions.claim("node:s", "run", "q")?;
+    WorkspaceTreeService::new(store.clone()).reconcile_startup(&[], &[])?;
+    assert!(sessions.pending_questions()?.is_empty());
+    let pending = sessions.pending_approvals()?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].perm_id, "new");
+    assert!(approvals.claim("node:s", "run", "p").is_err());
+    assert!(questions.claim("node:s", "run", "q").is_err());
+    let cursor = store.cursor()?;
+    WorkspaceTreeService::new(store.clone()).reconcile_startup(&[], &[])?;
+    assert_eq!(store.cursor()?, cursor);
+    Ok(())
+}

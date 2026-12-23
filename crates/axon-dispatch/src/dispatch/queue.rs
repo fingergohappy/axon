@@ -1,5 +1,28 @@
 use super::*;
+use axon_proto::v1::{AgentSession, QueuedPrompt, SessionStatus, TimelineItem};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptContext {
+    pub session_id: String,
+    pub run_id: String,
+    pub item: TimelineItem,
+}
+
+impl PromptContext {
+    pub(super) fn active(
+        &self,
+        tx: &Transaction<'_>,
+        key: &PaneKey,
+        instance: &InstanceId,
+    ) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE active=1 AND id=? AND run_id=? AND pane_key=? AND instance_id=?)",
+            params![self.session_id,self.run_id,key.to_string(),instance.as_str()],
+            |row|row.get(0),
+        )?)
+    }
+}
 
 #[derive(Debug)]
 pub enum Delivery {
@@ -13,6 +36,7 @@ pub struct QueueItem {
     pub target: PaneKey,
     pub instance_id: InstanceId,
     pub delivery: Delivery,
+    pub context: Option<Box<PromptContext>>,
     attempt: Option<String>,
 }
 
@@ -71,13 +95,14 @@ impl DispatchService {
                     "queue.paused",
                     json!({"paneKey":target,"paused":paused}),
                 )?;
+                sync_prompts(tx, target, None)?;
             }
             Ok(())
         })
     }
 
     pub fn pending(&self, target: &PaneKey) -> Result<Vec<QueueItem>> {
-        self.0.read(|tx| load_items(tx, target, "queued", -1))
+        self.0.read(|tx| load_items(tx, target, "queued", -1, None))
     }
 
     /// Discover work after restart, including adapter surfaces absent from the
@@ -105,7 +130,36 @@ impl DispatchService {
             {
                 return Err(Error::NotFound);
             }
+            sync_prompts(tx, target, None)?;
             emit(tx, "queue.promoted", json!({"paneKey":target,"itemId":id}))
+        })
+    }
+
+    /// Session clients must never delete a v2 dispatch or a previous launch's work.
+    pub fn delete_prompts(
+        &self,
+        target: &PaneKey,
+        instance: &InstanceId,
+        id: Option<i64>,
+    ) -> Result<()> {
+        self.0.write(|tx| {
+            let count = tx.execute(
+                "DELETE FROM delivery_queue WHERE pane_key=?1 AND instance_id=?2 AND status='queued'
+                AND dispatch_id IS NULL AND (?3 IS NULL OR id=?3)",
+                params![target.to_string(),instance.as_str(),id],
+            )?;
+            if count == 0 && id.is_some() {
+                return Err(Error::NotFound);
+            }
+            if count > 0 {
+                emit(
+                    tx,
+                    "queue.cleared",
+                    json!({"paneKey":target,"itemId":id,"count":count}),
+                )?;
+                sync_prompts(tx, target, None)?;
+            }
+            Ok(())
         })
     }
 
@@ -122,6 +176,7 @@ impl DispatchService {
             let count = tx.execute("DELETE FROM delivery_queue WHERE pane_key=? AND status='queued'", [key])?;
             if count != 0 {
                 emit(tx, "queue.cleared", json!({"paneKey":target,"count":count}))?;
+                sync_prompts(tx, target, None)?;
             }
             Ok(count)
         })
@@ -145,7 +200,7 @@ impl DispatchService {
     /// Includes v1 prompts and v2 dispatches. Never drain these automatically.
     pub fn unknown(&self, target: &PaneKey) -> Result<Vec<Claim>> {
         self.0.read(|tx| {
-            Ok(load_items(tx, target, "unknown", -1)?
+            Ok(load_items(tx, target, "unknown", -1, None)?
                 .into_iter()
                 .map(|item| Claim { item })
                 .collect())
@@ -155,17 +210,45 @@ impl DispatchService {
     /// An idle drain may consume explicit Queue work. A new instance cannot
     /// inherit old work, even when it has the same pane key.
     pub fn claim(&self, target: &PaneKey, gate: &GateObservation) -> Result<Option<Claim>> {
+        self.claim_next(target, gate, None)
+    }
+
+    /// An explicit send may select a specific queued prompt even when
+    /// auto-draining is paused. Never override an outstanding writer.
+    pub fn claim_prompt(
+        &self,
+        target: &PaneKey,
+        gate: &GateObservation,
+        id: i64,
+        immediate: bool,
+    ) -> Result<Option<Claim>> {
+        self.claim_next(target, gate, Some((id, immediate)))
+    }
+
+    fn claim_next(
+        &self,
+        target: &PaneKey,
+        gate: &GateObservation,
+        requested: Option<(i64, bool)>,
+    ) -> Result<Option<Claim>> {
         self.0.write(|tx| {
-            let busy=write_blocked(tx,target,&gate.instance_id)?;
+            let selected = requested.and_then(|(id, immediate)| immediate.then_some(id));
+            let busy = blocked(tx, target, &gate.instance_id, selected.is_some())?;
             // A close or a replacement in the workspace supersedes even a
             // fresh observation. Verify it before retiring any queued work.
             if busy || !crate::tree::allows_delivery(tx, target, &gate.instance_id)? {
                 return Ok(None);
             }
             let (mut item, state, now) = loop {
-                let Some(item) = load_items(tx, target, "queued", 1)?.pop() else {
+                let Some(item) = load_items(tx, target, "queued", 1, selected)?.pop() else {
                     return Ok(None);
                 };
+                if let Some((id, _)) = requested
+                    && (id != item.id || !matches!(item.delivery, Delivery::Prompt(_))
+                        || item.instance_id != gate.instance_id)
+                {
+                    return Ok(None);
+                }
                 let now = Utc::now().timestamp();
                 let state = effective_gate(gate, now);
                 if state == GateState::Unknown {
@@ -179,6 +262,7 @@ impl DispatchService {
             };
             let immediate = match &item.delivery {
                 Delivery::Dispatch(req) => dispatch_decision(req.delivery_mode, state),
+                Delivery::Prompt(_) if selected.is_some() => prompt_decision(PromptDeliveryMode::CutIn, state),
                 Delivery::Prompt(req) => prompt_decision(req.delivery_mode, state),
             };
             if immediate != Decision::Deliver && !matches!(state, GateState::Idle | GateState::Done) {
@@ -229,31 +313,53 @@ impl DispatchService {
             if !held {
                 return Err(Error::Conflict("expired delivery claim"));
             }
-            let status = outcome.status();
+            let mut status = outcome.status();
+            // A run may end mid-write. Never requeue the old input into a
+            // replacement run after a confirmed zero-byte failure.
+            if status == Status::Queued
+                && let Some(context) = &claim.item.context
+                && !context.active(tx, &claim.item.target, &claim.item.instance_id)?
+            {
+                status = Status::PaneNotFound;
+            }
             settle(tx, &claim.item, status, now)?;
             Ok(status)
         })
     }
 }
 
-// A watchdog pointer and a queued prompt use the same physical input buffer.
-// Whichever one has an outstanding or uncertain write fences the other.
+// A watchdog pointer, queued prompt and explicit reply share the PTY.
+// Esc can make the gate idle before a claimed chat reply finishes.
 pub(crate) fn write_blocked(
     tx: &Transaction<'_>,
     target: &PaneKey,
     instance: &InstanceId,
 ) -> Result<bool> {
+    blocked(tx, target, instance, false)
+}
+fn blocked(
+    tx: &Transaction<'_>,
+    target: &PaneKey,
+    instance: &InstanceId,
+    ignore_pause: bool,
+) -> Result<bool> {
     Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM paused_queues WHERE pane_key=?1)
+        "SELECT EXISTS(SELECT 1 FROM paused_queues WHERE pane_key=?1 AND NOT ?3)
           OR EXISTS(SELECT 1 FROM delivery_queue WHERE pane_key=?1 AND status='applying')
           OR EXISTS(SELECT 1 FROM delivery_queue
                     WHERE pane_key=?1 AND instance_id=?2 AND status='unknown')
+          OR EXISTS(SELECT 1 FROM sessions s
+                    WHERE s.active=1 AND s.pane_key=?1 AND s.instance_id=?2
+                      AND (EXISTS(SELECT 1 FROM questions q WHERE q.session_id=s.id
+                                  AND q.run_id=s.run_id AND q.status='applying')
+                        OR EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=s.id
+                                  AND a.run_id=s.run_id AND a.status='applying')))
           OR EXISTS(SELECT 1 FROM watchdog_dedup w
                     JOIN dispatches d USING(dispatch_id)
                     JOIN watchdog_state s USING(dispatch_id)
                     WHERE w.in_flight=1 AND d.sender_pane_key=?1
                       AND json_extract(s.state_json,'$.sender_instance')=?2)",
-        params![target.to_string(), instance.as_str()],
+        params![target.to_string(), instance.as_str(), ignore_pause],
         |r| r.get(0),
     )?)
 }
@@ -263,23 +369,33 @@ fn load_items(
     target: &PaneKey,
     status: &str,
     limit: i64,
+    id: Option<i64>,
 ) -> Result<Vec<QueueItem>> {
     let mut stmt = tx.prepare(
         "SELECT q.id,q.instance_id,d.request_json,q.prompt_json,q.claim_token FROM delivery_queue q
-        LEFT JOIN dispatches d USING(dispatch_id) WHERE q.pane_key=? AND q.status=?
-        ORDER BY q.position,q.id LIMIT ?",
+        LEFT JOIN dispatches d USING(dispatch_id) WHERE q.pane_key=?1 AND q.status=?2
+        AND (?4 IS NULL OR q.id=?4) ORDER BY q.position,q.id LIMIT ?3",
     )?;
-    stmt.query(params![target.to_string(), status, limit])?
+    stmt.query(params![target.to_string(), status, limit, id])?
         .and_then(|row| -> Result<_> {
+            let mut context = None;
             let delivery = match row.get::<_, Option<String>>(2)? {
                 Some(raw) => Delivery::Dispatch(serde_json::from_str(&raw)?),
-                None => Delivery::Prompt(serde_json::from_str(&row.get::<_, String>(3)?)?),
+                None => {
+                    let mut raw: serde_json::Value =
+                        serde_json::from_str(&row.get::<_, String>(3)?)?;
+                    if let Some(value) = raw.as_object_mut().and_then(|obj| obj.remove("context")) {
+                        context = Some(serde_json::from_value(value)?);
+                    }
+                    Delivery::Prompt(serde_json::from_value(raw)?)
+                }
             };
             Ok(QueueItem {
                 id: row.get(0)?,
                 instance_id: InstanceId::new(row.get::<_, String>(1)?)?,
                 target: target.clone(),
                 delivery,
+                context,
                 attempt: row.get(4)?,
             })
         })
@@ -300,6 +416,13 @@ fn settle(tx: &Transaction<'_>, item: &QueueItem, status: Status, now: i64) -> R
     } else {
         tx.execute("DELETE FROM delivery_queue WHERE id=?", [item.id])?;
     }
+    if matches!(item.delivery, Delivery::Prompt(_)) {
+        let delivered = item
+            .context
+            .as_deref()
+            .filter(|_| status == Status::Delivered);
+        sync_prompts(tx, &item.target, delivered)?;
+    }
     emit(
         tx,
         "queue.status",
@@ -317,12 +440,99 @@ pub(crate) fn recover_applying(tx: &Transaction<'_>) -> Result<usize> {
         receipt.status = Status::Unknown;
         save_receipt(tx, &receipt, Utc::now().timestamp())?;
     }
+    let interrupted = tx.prepare(
+        "SELECT DISTINCT pane_key FROM delivery_queue WHERE status='applying' AND dispatch_id IS NULL",
+    )?.query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let count = tx.execute(
         "UPDATE delivery_queue SET status='unknown' WHERE status='applying'",
         [],
     )?;
+    for key in interrupted {
+        sync_prompts(tx, &key.parse()?, None)?;
+    }
     if count != 0 {
         emit(tx, "queue.recovered", json!({"unknown":count}))?;
     }
     Ok(count)
+}
+
+pub(crate) fn retire_prompts(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM delivery_queue WHERE pane_key=? AND instance_id=? AND dispatch_id IS NULL AND status='queued'",
+        [pane, instance],
+    )?;
+    tx.execute("DELETE FROM paused_queues WHERE pane_key=?", [pane])?;
+    Ok(())
+}
+
+/// Project the physical queue in its own transaction, so a bootstrap or
+/// reconnect never sees a delivered user item as still queued.
+pub(super) fn sync_prompts(
+    tx: &Transaction<'_>,
+    target: &PaneKey,
+    delivered: Option<&PromptContext>,
+) -> Result<()> {
+    let pane = target.to_string();
+    let Some((instance, run, raw)) = tx
+        .query_row(
+            "SELECT instance_id,run_id,session_json FROM sessions WHERE active=1 AND pane_key=?",
+            [&pane],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut session: AgentSession = serde_json::from_str(&raw)?;
+    let paused = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM paused_queues WHERE pane_key=?)",
+        [&pane],
+        |r| r.get::<_, bool>(0),
+    )?;
+    let mut stmt = tx.prepare(
+        "SELECT id,coalesce(prompt_json ->> '$.context.item.text',prompt_json ->> 'text'),created_at
+         FROM delivery_queue WHERE pane_key=? AND instance_id=? AND dispatch_id IS NULL
+         AND status IN ('queued','applying') ORDER BY position,id",
+    )?;
+    let queue = stmt
+        .query([&pane, &instance])?
+        .and_then(|r| -> Result<_> {
+            Ok(QueuedPrompt {
+                id: r.get::<_, i64>(0)?.to_string(),
+                text: r.get(1)?,
+                created_at: chrono::DateTime::from_timestamp(r.get(2)?, 0)
+                    .ok_or(Error::Invalid("queue time"))?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(context) = delivered.filter(|c| c.session_id == session.id && c.run_id == run) {
+        let mut item = context.item.clone();
+        item.ts = Utc::now();
+        crate::TimelineService::insert(tx, &session.id, &item)?;
+        if session.status != SessionStatus::Waiting {
+            session.status = SessionStatus::Running;
+            session.preview = item.text;
+        }
+    } else if queue == session.queue && paused == session.queue_paused {
+        return Ok(());
+    }
+    session.queue = queue;
+    session.queue_paused = paused;
+    session.updated_at = Utc::now();
+    tx.execute(
+        "UPDATE sessions SET session_json=? WHERE id=?",
+        params![serde_json::to_string(&session)?, session.id],
+    )?;
+    crate::store::emit_session(
+        tx,
+        "session.upsert",
+        Some(&session.id),
+        json!({"session":session}),
+    )
 }
