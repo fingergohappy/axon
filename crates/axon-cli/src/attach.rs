@@ -1,4 +1,4 @@
-//! Interactive attach over the daemon's private Unix socket.
+//! Interactive attach over the daemon's private Unix socket, WSS, or QUIC.
 use anyhow::{Context, Result, bail, ensure};
 use axon_proto::{
     address::PaneKey,
@@ -7,7 +7,8 @@ use axon_proto::{
     },
 };
 use std::{
-    io::{self, Write},
+    fmt,
+    io::{self, IsTerminal, Write},
     os::fd::{AsFd, AsRawFd, OwnedFd},
     panic,
     sync::Arc,
@@ -21,15 +22,103 @@ use tokio::{
 };
 
 const STREAM: u32 = 1;
-const DETACH: u8 = 0x1d;
 
-pub async fn attach(socket: &str, key: PaneKey) -> Result<()> {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum AttachEndpoint {
+    Unix {
+        socket: String,
+    },
+    Remote {
+        base_url: String,
+        token: Option<String>,
+        quic_addr: Option<String>,
+    },
+}
+
+impl fmt::Debug for AttachEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unix { socket } => f.debug_struct("Unix").field("socket", socket).finish(),
+            Self::Remote {
+                base_url,
+                token,
+                quic_addr,
+            } => f
+                .debug_struct("Remote")
+                .field("base_url", base_url)
+                .field("has_token", &token.is_some())
+                .field("quic_addr", quic_addr)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DetachKey {
+    pub(crate) byte: u8,
+    pub(crate) label: String,
+}
+
+pub(crate) fn parse_detach_key(spec: &str) -> Result<Option<DetachKey>> {
+    let trimmed = spec.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "empty --detach-key (examples: ctrl-], ctrl-\\, ctrl-q, none)"
+    );
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "none" | "off" | "disable") {
+        return Ok(None);
+    }
+    let key = lower
+        .strip_prefix("ctrl-")
+        .or_else(|| lower.strip_prefix("ctrl+"))
+        .or_else(|| lower.strip_prefix("c-"))
+        .or_else(|| lower.strip_prefix('^'));
+    let Some(rest) = key else {
+        bail!("invalid --detach-key '{spec}' (examples: ctrl-], ctrl-\\, ctrl-q, none)");
+    };
+    let mut chars = rest.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        bail!("invalid --detach-key '{spec}' (examples: ctrl-], ctrl-\\, ctrl-q, none)");
+    };
+    let (byte, display) = match ch {
+        'a'..='z' => ((ch as u8) - b'a' + 1, ch.to_ascii_uppercase().to_string()),
+        '@' => (0x00, "@".into()),
+        '[' => (0x1b, "[".into()),
+        '\\' => (0x1c, "\\".into()),
+        ']' => (0x1d, "]".into()),
+        '^' => (0x1e, "^".into()),
+        '_' => (0x1f, "_".into()),
+        _ => bail!("invalid --detach-key '{spec}' (examples: ctrl-], ctrl-\\, ctrl-q, none)"),
+    };
+    Ok(Some(DetachKey {
+        byte,
+        label: format!("Ctrl+{display}"),
+    }))
+}
+
+pub(crate) fn ws_term_url(base_url: &str) -> Result<String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("https://") {
+        Ok(format!("wss://{rest}/v1/ws/term"))
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        Ok(format!("ws://{rest}/v1/ws/term"))
+    } else {
+        bail!("expected http(s):// base URL");
+    }
+}
+
+pub(crate) async fn attach(
+    endpoint: &AttachEndpoint,
+    key: PaneKey,
+    detach_key: Option<DetachKey>,
+) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut quit = signal(SignalKind::quit())?;
     tokio::select! {
-        result = session(socket, key) => result,
+        result = session(endpoint, key, detach_key) => result,
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
         _ = hangup.recv() => Ok(()),
@@ -37,26 +126,139 @@ pub async fn attach(socket: &str, key: PaneKey) -> Result<()> {
     }
 }
 
-async fn session(socket: &str, key: PaneKey) -> Result<()> {
+enum Transport {
+    Unix {
+        stream: UnixStream,
+        buf: Vec<u8>,
+    },
+    Ws(axon_mesh::WsTermStream),
+    #[cfg(feature = "quic")]
+    Quic(axon_mesh::quic::TermTab),
+}
+
+impl Transport {
+    async fn send(&mut self, payload: Payload) -> Result<()> {
+        match self {
+            Self::Unix { stream, .. } => {
+                let frame = TermFrame {
+                    stream_id: STREAM,
+                    flags: 0,
+                    payload,
+                };
+                stream.write_all(&frame.encode()?).await?;
+                Ok(())
+            }
+            Self::Ws(ws) => {
+                let frame = TermFrame {
+                    stream_id: STREAM,
+                    flags: 0,
+                    payload,
+                };
+                ws.send(&frame).await
+            }
+            #[cfg(feature = "quic")]
+            Self::Quic(tab) => tab.send(payload).await,
+        }
+    }
+
+    async fn recv(&mut self) -> Result<Payload> {
+        match self {
+            Self::Unix { stream, buf } => {
+                // Cancel-safe buffered read: partial header/body bytes stay in `buf`.
+                while buf.len() < HEADER_LEN {
+                    ensure!(stream.read_buf(buf).await? > 0, "terminal stream closed");
+                }
+                let header: &[u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().unwrap();
+                let FrameHeader {
+                    stream_id,
+                    payload_len,
+                    ..
+                } = TermFrame::decode_header(header)?;
+                ensure!(stream_id == STREAM, "unexpected terminal stream");
+                let total = HEADER_LEN + payload_len as usize;
+                while buf.len() < total {
+                    ensure!(stream.read_buf(buf).await? > 0, "terminal stream closed");
+                }
+                let frame: Vec<u8> = buf.drain(..total).collect();
+                Ok(TermFrame::decode(&frame)?.payload)
+            }
+            Self::Ws(ws) => loop {
+                if let Some(frame) = ws.recv().await? {
+                    ensure!(frame.stream_id == STREAM, "unexpected terminal stream");
+                    return Ok(frame.payload);
+                }
+            },
+            #[cfg(feature = "quic")]
+            Self::Quic(tab) => {
+                let frame = tab.recv().await?;
+                ensure!(frame.stream_id == STREAM, "unexpected terminal stream");
+                Ok(frame.payload)
+            }
+        }
+    }
+}
+
+async fn connect_and_subscribe(endpoint: &AttachEndpoint, sub: Subscribe) -> Result<Transport> {
+    match endpoint {
+        AttachEndpoint::Unix { socket } => {
+            let stream = timeout(Duration::from_secs(5), upgrade(socket)).await??;
+            let mut transport = Transport::Unix {
+                stream,
+                buf: Vec::new(),
+            };
+            transport.send(Payload::Subscribe(sub)).await?;
+            Ok(transport)
+        }
+        AttachEndpoint::Remote {
+            base_url,
+            token,
+            quic_addr,
+        } => {
+            let ws_url = ws_term_url(base_url)?;
+            #[cfg(feature = "quic")]
+            if let (Some(udp), Some(tok)) = (
+                quic_addr.as_deref().filter(|s| !s.is_empty()),
+                token.as_deref().filter(|s| !s.is_empty()),
+            ) && ws_url.starts_with("wss://")
+            {
+                let mut client =
+                    axon_mesh::quic::connect_prefer_quic(udp, &ws_url, tok, true).await?;
+                let tab = client.open_tab(STREAM, sub).await?;
+                return Ok(Transport::Quic(tab));
+            }
+            #[cfg(not(feature = "quic"))]
+            let _ = quic_addr;
+            let ws = axon_mesh::WsTermStream::connect(&ws_url, token.as_deref()).await?;
+            let mut transport = Transport::Ws(ws);
+            transport.send(Payload::Subscribe(sub)).await?;
+            Ok(transport)
+        }
+    }
+}
+
+async fn session(
+    endpoint: &AttachEndpoint,
+    key: PaneKey,
+    detach_key: Option<DetachKey>,
+) -> Result<()> {
     let mut resize = signal(SignalKind::window_change())?;
-    let mut socket = timeout(Duration::from_secs(5), upgrade(socket)).await??;
     let _raw = RawTerminal::enter().context("attach requires a terminal on stdin")?;
     let fd = io::stdin().as_fd().try_clone_to_owned()?;
     // SAFETY: AsyncFd exclusively owns this duplicate until it unregisters it.
     let stdin = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)? };
     let (cols, rows) = dimensions()?;
-    let (mut rx, mut tx) = socket.split();
-    send(
-        &mut tx,
-        Payload::Subscribe(Subscribe {
+    let mut transport = connect_and_subscribe(
+        endpoint,
+        Subscribe {
             pane_key: key.clone(),
             cols,
             rows,
             is_owner: true,
-        }),
+        },
     )
     .await?;
-    let ack = timeout(Duration::from_secs(10), receive(&mut rx)).await??;
+
+    let ack = timeout(Duration::from_secs(10), transport.recv()).await??;
     match ack {
         Payload::StreamState(state) => {
             ensure!(
@@ -76,47 +278,70 @@ async fn session(socket: &str, key: PaneKey) -> Result<()> {
         _ => bail!("expected terminal subscription acknowledgement"),
     }
 
-    // A partial header/body read must survive concurrent keystrokes and resizes.
-    let output = async {
-        loop {
-            match receive(&mut rx).await? {
-                Payload::HydrateSnapshot { raw_bytes, .. } | Payload::Output(raw_bytes) => {
-                    let mut out = io::stdout().lock();
-                    out.write_all(&raw_bytes)?;
-                    out.flush()?;
-                }
-                Payload::StreamState(state) => match state.state {
-                    StreamStatus::Exited => break Ok(()),
-                    StreamStatus::Reconnecting => bail!("terminal connection lost"),
-                    StreamStatus::Connected if state.lease_granted != Some(true) => break Ok(()),
-                    StreamStatus::Connected => {}
-                },
-                Payload::Error(e) => bail!("{}", e.message),
-                _ => bail!("unexpected terminal frame"),
-            }
-        }
-    };
-    tokio::pin!(output);
+    if io::stderr().is_terminal() {
+        let mut err = io::stderr().lock();
+        let hint = match &detach_key {
+            Some(dk) => format!("Attached to {key} (detach: {})\r\n", dk.label),
+            None => format!("Attached to {key} (detach key disabled)\r\n"),
+        };
+        let _ = err.write_all(hint.as_bytes());
+        let _ = err.flush();
+    }
+
+    let detach_byte = detach_key.as_ref().map(|d| d.byte);
     let mut buf = [0; 8192];
     loop {
         tokio::select! {
-            result = &mut output => return result,
+            frame = transport.recv() => {
+                match frame? {
+                    Payload::HydrateSnapshot { raw_bytes, .. } | Payload::Output(raw_bytes) => {
+                        let mut out = io::stdout().lock();
+                        out.write_all(&raw_bytes)?;
+                        out.flush()?;
+                    }
+                    Payload::StreamState(state) => match state.state {
+                        StreamStatus::Exited => return Ok(()),
+                        StreamStatus::Reconnecting => bail!("terminal connection lost"),
+                        StreamStatus::Connected if state.lease_granted != Some(true) => return Ok(()),
+                        StreamStatus::Connected => {}
+                    },
+                    Payload::Error(e) => bail!("{}", e.message),
+                    _ => bail!("unexpected terminal frame"),
+                }
+            }
             _ = resize.recv() => {
                 let (cols, rows) = dimensions()?;
-                send(&mut tx, Payload::Resize {cols, rows}).await?;
+                transport.send(Payload::Resize {cols, rows}).await?;
             }
             count = read_keys(&stdin, &mut buf) => {
                 let bytes = &buf[..count?];
-                let end = bytes.iter().position(|&b| b == DETACH).unwrap_or(bytes.len());
+                let end = match detach_byte {
+                    Some(b) => bytes.iter().position(|&c| c == b).unwrap_or(bytes.len()),
+                    None => bytes.len(),
+                };
                 if end != 0 {
-                    send(&mut tx, Payload::Input(bytes[..end].to_vec())).await?;
+                    transport.send(Payload::Input(bytes[..end].to_vec())).await?;
                 }
                 if bytes.is_empty() || end < bytes.len() {
                     // Pause is ordered after preceding input. Give the owner
                     // a chance to acknowledge it before dropping the socket.
-                    send(&mut tx, Payload::Pause).await?;
-                    let _ = timeout(Duration::from_secs(1), &mut output).await;
-                    let _ = send(&mut tx, Payload::Unsubscribe).await;
+                    transport.send(Payload::Pause).await?;
+                    let _ = timeout(Duration::from_secs(1), async {
+                        loop {
+                            match transport.recv().await {
+                                Ok(Payload::StreamState(s))
+                                    if s.state == StreamStatus::Exited
+                                        || s.lease_granted != Some(true) =>
+                                {
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    })
+                    .await;
+                    let _ = transport.send(Payload::Unsubscribe).await;
                     return Ok(());
                 }
             }
@@ -141,31 +366,6 @@ async fn upgrade(path: &str) -> Result<UnixStream> {
         "daemon refused terminal upgrade"
     );
     Ok(socket)
-}
-
-async fn send(tx: &mut tokio::net::unix::WriteHalf<'_>, payload: Payload) -> Result<()> {
-    let frame = TermFrame {
-        stream_id: STREAM,
-        flags: 0,
-        payload,
-    };
-    tx.write_all(&frame.encode()?).await?;
-    Ok(())
-}
-
-async fn receive(rx: &mut tokio::net::unix::ReadHalf<'_>) -> Result<Payload> {
-    let mut header = [0; HEADER_LEN];
-    rx.read_exact(&mut header).await?;
-    let FrameHeader {
-        stream_id,
-        payload_len,
-        ..
-    } = TermFrame::decode_header(&header)?;
-    ensure!(stream_id == STREAM, "unexpected terminal stream");
-    let mut frame = header.to_vec();
-    frame.resize(HEADER_LEN + payload_len as usize, 0);
-    rx.read_exact(&mut frame[HEADER_LEN..]).await?;
-    Ok(TermFrame::decode(&frame)?.payload)
 }
 
 struct RawTerminal(Arc<libc::termios>);
@@ -270,6 +470,52 @@ fn dimensions() -> io::Result<(u16, u16)> {
 mod tests {
     use super::*;
     use std::{env, process::Command};
+
+    #[test]
+    fn detach_key_parsing() {
+        let def = parse_detach_key("ctrl-]").unwrap().unwrap();
+        assert_eq!(def.byte, 0x1d);
+        assert_eq!(def.label, "Ctrl+]");
+
+        let bs = parse_detach_key("CTRL-\\").unwrap().unwrap();
+        assert_eq!(bs.byte, 0x1c);
+        assert_eq!(bs.label, "Ctrl+\\");
+
+        let q = parse_detach_key("ctrl-q").unwrap().unwrap();
+        assert_eq!(q.byte, 0x11);
+        assert_eq!(q.label, "Ctrl+Q");
+
+        assert_eq!(parse_detach_key("c-a").unwrap().unwrap().byte, 0x01);
+        assert_eq!(parse_detach_key("^]").unwrap().unwrap().byte, 0x1d);
+        assert_eq!(parse_detach_key("none").unwrap(), None);
+        assert_eq!(parse_detach_key("OFF").unwrap(), None);
+
+        for bad in ["", "ctrl-", "ctrl-ab", "alt-x", "ctrl-1"] {
+            assert!(parse_detach_key(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ws_url_and_endpoint_debug_redacts_token() {
+        assert_eq!(
+            ws_term_url("https://node.ts.net:7420/").unwrap(),
+            "wss://node.ts.net:7420/v1/ws/term"
+        );
+        assert_eq!(
+            ws_term_url("http://127.0.0.1:7420").unwrap(),
+            "ws://127.0.0.1:7420/v1/ws/term"
+        );
+        assert!(ws_term_url("ftp://example.com").is_err());
+
+        let ep = AttachEndpoint::Remote {
+            base_url: "https://node.ts.net:7420".into(),
+            token: Some("super-secret".into()),
+            quic_addr: None,
+        };
+        let dbg = format!("{ep:?}");
+        assert!(!dbg.contains("super-secret"), "{dbg}");
+        assert!(dbg.contains("has_token: true"), "{dbg}");
+    }
 
     #[test]
     fn panic_restores_terminal_before_drop() {

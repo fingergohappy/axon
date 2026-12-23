@@ -21,6 +21,8 @@ mod term;
 mod tls;
 mod workers;
 
+pub use term::link::WsTermStream;
+pub use tls::http_client_builder;
 pub use workers::Observer;
 
 use anyhow::{Context, Result, ensure};
@@ -337,11 +339,7 @@ impl Mesh {
                 .merge(rest::private())
                 // CLI uses the same handlers over the uid-checked socket,
                 // without distributing the client bearer to child processes.
-                .route("/internal/cli/panes/{key}/split", post(panes::split))
-                .route(
-                    "/internal/cli/panes/{key}",
-                    axum::routing::delete(panes::kill),
-                )
+                .nest("/internal/cli", control::routes())
                 .route("/internal/adapter", get(adapter::upgrade))
                 .layer(Extension(Private))
         } else {

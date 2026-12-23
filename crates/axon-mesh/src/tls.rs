@@ -249,7 +249,7 @@ fn extra_roots() -> Result<Vec<CertificateDer<'static>>> {
     }
 }
 
-pub(super) fn http_client_builder() -> Result<reqwest::ClientBuilder> {
+pub fn http_client_builder() -> Result<reqwest::ClientBuilder> {
     let mut client = reqwest::Client::builder();
     for root in extra_roots()? {
         client = client.add_root_certificate(reqwest::Certificate::from_der(&root)?);

@@ -119,6 +119,7 @@ dependencies = [
  "chrono",
  "clap",
  "libc",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "serde_json",
@@ -126,6 +127,8 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing-subscriber",
+ "unicode-width",
+ "url",
  "uuid",
 ]
 

@@ -93,3 +93,27 @@ impl Link {
         }
     }
 }
+
+/// Authenticated WebSocket binary terminal stream for direct remote CLI attach.
+pub struct WsTermStream(Link);
+
+impl WsTermStream {
+    pub async fn connect(ws_url: &str, token: Option<&str>) -> Result<Self> {
+        let mut headers = HeaderMap::new();
+        if let Some(tok) = token.filter(|s| !s.is_empty()) {
+            let mut value = http::HeaderValue::from_str(&format!("Bearer {tok}"))?;
+            value.set_sensitive(true);
+            headers.insert(http::header::AUTHORIZATION, value);
+        }
+        let connector = tokio::task::spawn_blocking(crate::tls::ws_connector).await??;
+        Ok(Self(Link::websocket(ws_url, headers, connector).await?))
+    }
+
+    pub async fn send(&mut self, frame: &TermFrame) -> Result<()> {
+        self.0.send(frame).await
+    }
+
+    pub async fn recv(&mut self) -> Result<Option<TermFrame>> {
+        self.0.next().await
+    }
+}

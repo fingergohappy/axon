@@ -1,0 +1,495 @@
+//! End-to-end tests for the 6 axon CLI ergonomics & remote-creation improvements.
+//! Runs on isolated temp directories, ephemeral loopback ports, and self-signed TLS.
+use axon_proto::address::PaneKey;
+use rcgen::generate_simple_self_signed;
+use serde_json::Value;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::DirBuilderExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+const AXON: &str = env!("CARGO_BIN_EXE_axon");
+const TOKEN: &str = "cli-ergo-bearer-secret";
+const SECRET: &str = "cli-ergo-cluster-secret";
+const WAIT: Duration = Duration::from_secs(15);
+
+struct Daemon {
+    id: &'static str,
+    dir: PathBuf,
+    #[cfg(feature = "quic")]
+    quic_addr: Option<SocketAddr>,
+    ca_file: PathBuf,
+    child: Option<Child>,
+}
+
+impl Daemon {
+    fn start_node(
+        root: &Path,
+        id: &'static str,
+        addr: SocketAddr,
+        quic_port: Option<u16>,
+        peers_toml: &str,
+        tls: (&Path, &Path),
+    ) -> Self {
+        let (cert_path, key_path) = tls;
+        let dir = root.join(id);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        fs::write(dir.join("peers.toml"), peers_toml).unwrap();
+        let quic_line = match quic_port {
+            Some(p) => format!("quic_listen = \"127.0.0.1:{p}\"\n"),
+            None => String::new(),
+        };
+        let cfg = format!(
+            "node_id = \"{id}\"\n\
+listen = \"{addr}\"\n\
+{quic_line}\
+auth_token = \"{TOKEN}\"\n\
+cluster_secret = \"{SECRET}\"\n\
+tls_cert = \"{}\"\n\
+tls_key = \"{}\"\n\
+allowed_workspaces = [\"{}\"]\n\
+db_path = \"{}/axon.db\"\n\
+unix_socket = \"{}/axon.sock\"\n",
+            cert_path.display(),
+            key_path.display(),
+            dir.display(),
+            dir.display(),
+            dir.display(),
+        );
+        fs::write(dir.join("config.toml"), cfg).unwrap();
+        let child = Command::new(AXON)
+            .env_clear()
+            .env("HOME", &dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AXON_TLS_CA_FILE", cert_path)
+            .args([
+                "--config",
+                dir.join("config.toml").to_str().unwrap(),
+                "daemon",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let sock = dir.join("axon.sock");
+        eventually("daemon unix socket", || sock.exists());
+        Self {
+            id,
+            dir,
+            #[cfg(feature = "quic")]
+            quic_addr: quic_port.map(|p| SocketAddr::from(([127, 0, 0, 1], p))),
+            ca_file: cert_path.to_path_buf(),
+            child: Some(child),
+        }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(AXON);
+        c.env_clear()
+            .env("HOME", &self.dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AXON_TLS_CA_FILE", &self.ca_file)
+            .args(["--config", self.dir.join("config.toml").to_str().unwrap()]);
+        c
+    }
+
+    fn cli(&self, args: &[&str]) -> String {
+        let out = self.cmd().args(args).output().unwrap();
+        assert!(out.status.success(), "{} {args:?}: {out:?}", self.id);
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            unsafe {
+                let _ = libc::kill(c.id() as i32, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                if c.try_wait().unwrap().is_some() {
+                    return;
+                }
+                sleep(Duration::from_millis(20));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn eventually(label: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn free_tcp() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+#[cfg(feature = "quic")]
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn open_pty() -> (fs::File, fs::File) {
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty initializes both descriptors.
+    unsafe {
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
+            0
+        );
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    }
+}
+
+fn expect_pty(master: &mut fs::File, needle: &str) -> String {
+    let mut output = Vec::new();
+    eventually(needle, || {
+        let mut p = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for borrowed master fd.
+        if unsafe { libc::poll(&mut p, 1, 20) } > 0 {
+            let mut buf = [0; 4096];
+            if let Ok(n) = master.read(&mut buf)
+                && n > 0
+            {
+                output.extend_from_slice(&buf[..n]);
+            }
+        }
+        String::from_utf8_lossy(&output).contains(needle)
+    });
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+#[test]
+fn cli_six_ergonomics_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    // Generate self-signed TLS cert valid for 127.0.0.1.
+    let cert = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert_path = root.join("cert.pem");
+    let key_path = root.join("key.pem");
+    fs::write(&cert_path, cert.cert.pem()).unwrap();
+    fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+    let addr_a = free_tcp();
+    let addr_b = free_tcp();
+    #[cfg(feature = "quic")]
+    let quic_b = Some(free_udp_port());
+    #[cfg(not(feature = "quic"))]
+    let quic_b: Option<u16> = None;
+
+    let quic_entry = match quic_b {
+        Some(p) => format!("quic_addr = \"127.0.0.1:{p}\"\n"),
+        None => String::new(),
+    };
+    let peers = format!(
+        "[[peers]]\nid = \"a\"\nurl = \"https://{addr_a}\"\n\n\
+[[peers]]\nid = \"b\"\nurl = \"https://{addr_b}\"\n{quic_entry}"
+    );
+
+    let mut a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
+    let mut b = Daemon::start_node(root, "b", addr_b, quic_b, &peers, (&cert_path, &key_path));
+
+    // Wait for peer heartbeat so `a` sees `b` online.
+    eventually("peer b online", || {
+        let out = a.cli(&["peers", "--json"]);
+        let peers: Value = serde_json::from_str(&out).unwrap();
+        peers
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|p| p["id"] == "b" && p["online"] == true))
+    });
+
+    // 1. Remote creation via `axon new --host b` + session reuse for second window.
+    let key1_str = a
+        .cli(&[
+            "new",
+            "--host",
+            "b",
+            "--session",
+            "demo",
+            "--window",
+            "hi",
+            "--cwd",
+            "~",
+            "--cmd",
+            "stty raw -echo; printf 'REMOTE_HI_READY\\n'; exec /bin/cat",
+        ])
+        .trim()
+        .to_owned();
+    let key1: PaneKey = key1_str.parse().unwrap();
+    assert_eq!(key1.node_id(), "b");
+
+    let key2_str = a
+        .cli(&[
+            "new",
+            "--host",
+            "b",
+            "--session",
+            "demo",
+            "--window",
+            "two",
+            "--cmd",
+            "printf 'WINDOW_TWO_READY\\n'; exec /bin/cat",
+        ])
+        .trim()
+        .to_owned();
+    let key2: PaneKey = key2_str.parse().unwrap();
+    assert_eq!(key2.node_id(), "b");
+
+    // 2. `axon panes` human-readable table + `--json` backward compatibility.
+    let table = a.cli(&["panes"]);
+    assert!(table.lines().next().unwrap().starts_with("HOST"), "{table}");
+    assert!(
+        table.contains("PANE")
+            && table.contains("SESSION")
+            && table.contains("WINDOW")
+            && table.contains("AGENT")
+            && table.contains("STATE")
+            && table.contains("CWD"),
+        "{table}"
+    );
+    assert!(
+        table.contains("demo") && table.contains("hi") && table.contains("two"),
+        "{table}"
+    );
+
+    let raw_json = a.cli(&["panes", "--json"]);
+    let parsed_json: Value = serde_json::from_str(&raw_json).unwrap();
+    assert!(parsed_json.as_array().unwrap().len() >= 2, "{raw_json}");
+
+    // 3 & 4. Short target (`b:demo/hi` & bare prefix) with `peek`, `interrupt`, `rename-window`, `rename-session`.
+    eventually("peek captures REMOTE_HI_READY", || {
+        a.cli(&["peek", "b:demo/hi", "--lines", "20"])
+            .contains("REMOTE_HI_READY")
+    });
+    let short_hex = &key1.pane_id().strip_prefix("p-").unwrap()[..6];
+    let peek_by_prefix = a.cli(&["peek", short_hex, "--lines", "20"]);
+    assert!(
+        peek_by_prefix.contains("REMOTE_HI_READY"),
+        "{peek_by_prefix}"
+    );
+
+    // Ambiguous prefix `p-` matches both panes on `b` -> must fail closed listing both.
+    let ambig = a.cmd().args(["peek", "b:p-"]).output().unwrap();
+    assert!(!ambig.status.success());
+    let ambig_err = String::from_utf8_lossy(&ambig.stderr);
+    assert!(
+        ambig_err.contains(&key1_str) && ambig_err.contains(&key2_str),
+        "{ambig_err}"
+    );
+
+    // `axon interrupt` (default esc + explicit ctrl_c) and `rename-window` / `rename-session`.
+    a.cli(&["interrupt", "b:demo/hi"]);
+    a.cli(&["interrupt", "b:demo/hi", "--kind", "ctrl_c"]);
+
+    let renamed_win = a.cli(&["rename-window", "b:demo/hi", "renamed-hi"]);
+    assert_eq!(renamed_win.trim(), "renamed-hi");
+
+    let renamed_sess = a.cli(&["rename-session", "--host", "b", "demo", "demo-v2"]);
+    assert_eq!(renamed_sess.trim(), "demo-v2");
+
+    // Verify table reflects renamed session and window, and short target uses new names.
+    let table2 = a.cli(&["panes", "--host", "b"]);
+    assert!(
+        table2.contains("demo-v2") && table2.contains("renamed-hi"),
+        "{table2}"
+    );
+    let peek_renamed = a.cli(&["peek", "b:demo-v2/renamed-hi"]);
+    assert!(peek_renamed.contains("REMOTE_HI_READY"), "{peek_renamed}");
+
+    // Verify `axon rename --help` clarifies SiliGo workbench display title, and `axon attach --help` mentions Ctrl+] & --detach-key.
+    let rename_help = String::from_utf8(
+        Command::new(AXON)
+            .args(["rename", "--help"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(rename_help.contains("SiliGo"), "{rename_help}");
+
+    let attach_help = String::from_utf8(
+        Command::new(AXON)
+            .args(["attach", "--help"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        attach_help.contains("Ctrl+]") && attach_help.contains("--detach-key"),
+        "{attach_help}"
+    );
+
+    // 5. `axon attach --detach-key ctrl-q` forwards 0x1d (Ctrl+]) verbatim and detaches on 0x11 (Ctrl+Q),
+    //    and prints TTY hint to stderr without polluting stdout.
+    let key_detach = a
+        .cli(&[
+            "new",
+            "--cmd",
+            "stty raw -echo; printf 'DETACH_READY\\n'; exec /bin/sh -c 'od -An -tx1 -N1'",
+        ])
+        .trim()
+        .to_owned();
+    let (mut master, slave) = open_pty();
+    let (mut err_master, err_slave) = open_pty();
+    let mut attach_child = a
+        .cmd()
+        .args(["attach", &key_detach, "--detach-key", "ctrl-q"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(err_slave)
+        .spawn()
+        .unwrap();
+    expect_pty(&mut master, "DETACH_READY");
+    // Stderr is a TTY -> must receive the detach hint.
+    let err_hint = expect_pty(&mut err_master, "Ctrl+Q");
+    assert!(err_hint.contains("Attached to"), "{err_hint}");
+    // Send 0x1d (default Ctrl+]): must be forwarded to `od`, NOT detach!
+    master.write_all(b"\x1d").unwrap();
+    expect_pty(&mut master, "1d");
+    // Now send 0x11 (Ctrl+Q): must detach cleanly!
+    master.write_all(b"\x11").unwrap();
+    eventually("attach detach on ctrl-q", || {
+        attach_child.try_wait().unwrap().is_some()
+    });
+    assert!(attach_child.wait().unwrap().success());
+
+    // 6. Direct remote mode (`--url` / `--token`) without any local daemon or UDS.
+    let direct_url = format!("https://{addr_b}");
+    let direct_cmd = || {
+        let mut c = Command::new(AXON);
+        c.env_clear()
+            .env("HOME", root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AXON_SOCK", "/nonexistent/must-not-be-used.sock")
+            .env("AXON_TLS_CA_FILE", &cert_path)
+            .args(["--url", &direct_url, "--token", TOKEN]);
+        c
+    };
+
+    let direct_panes = direct_cmd().args(["panes"]).output().unwrap();
+    assert!(direct_panes.status.success(), "{direct_panes:?}");
+    let direct_table = String::from_utf8(direct_panes.stdout).unwrap();
+    assert!(direct_table.contains("demo-v2"), "{direct_table}");
+
+    // Env fallback AXON_URL / AXON_TOKEN (without AXON_SOCK) also works.
+    let env_direct = Command::new(AXON)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("AXON_TLS_CA_FILE", &cert_path)
+        .env("AXON_URL", &direct_url)
+        .env("AXON_TOKEN", TOKEN)
+        .args(["peek", "b:demo-v2/renamed-hi"])
+        .output()
+        .unwrap();
+    assert!(env_direct.status.success(), "{env_direct:?}");
+    assert!(
+        String::from_utf8(env_direct.stdout)
+            .unwrap()
+            .contains("REMOTE_HI_READY")
+    );
+
+    // Direct remote attach over WSS (and QUIC when enabled) without any local UDS.
+    let key_wss = String::from_utf8(
+        direct_cmd()
+            .args([
+                "new",
+                "--session",
+                "direct",
+                "--window",
+                "ws",
+                "--cmd",
+                "stty raw -echo; printf 'DIRECT_ATTACH_OK\\n'; exec /bin/cat",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let (mut w_master, w_slave) = open_pty();
+    let mut direct_attach_cmd = direct_cmd();
+    #[cfg(feature = "quic")]
+    if let Some(q) = b.quic_addr {
+        direct_attach_cmd.args(["--quic-addr", &q.to_string()]);
+    }
+    let mut direct_attach = direct_attach_cmd
+        .args(["attach", &key_wss])
+        .stdin(w_slave.try_clone().unwrap())
+        .stdout(w_slave)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    expect_pty(&mut w_master, "DIRECT_ATTACH_OK");
+    w_master.write_all(b"PING_DIRECT").unwrap();
+    expect_pty(&mut w_master, "PING_DIRECT");
+    w_master.write_all(b"\x1d").unwrap();
+    eventually("direct remote attach detach", || {
+        direct_attach.try_wait().unwrap().is_some()
+    });
+    assert!(direct_attach.wait().unwrap().success());
+
+    // Wrong token must fail and NEVER leak the token in stderr.
+    let bad_tok = "super-secret-wrong-token-xyz";
+    let rejected = Command::new(AXON)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("AXON_TLS_CA_FILE", &cert_path)
+        .args(["--url", &direct_url, "--token", bad_tok, "panes"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let rej_err = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        !rej_err.contains(bad_tok),
+        "token leaked in stderr: {rej_err}"
+    );
+
+    // Cleanup panes via short target before stopping daemons.
+    a.cli(&["kill", "b:demo-v2/renamed-hi"]);
+    a.cli(&["kill", "b:demo-v2/two"]);
+    a.cli(&["kill", &key_wss]);
+
+    b.stop();
+    a.stop();
+}

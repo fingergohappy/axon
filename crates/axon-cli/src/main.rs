@@ -1,8 +1,10 @@
 mod agent;
 mod attach;
+mod client;
 mod hook;
 mod service;
 mod setup;
+mod target;
 
 use anyhow::{Context, Result, ensure};
 use axon_proto::{
@@ -10,9 +12,11 @@ use axon_proto::{
     v2::DispatchRequest,
 };
 use clap::{Args, Parser, Subcommand};
-use reqwest::{Client, Method};
+use client::{ApiClient, resolve_endpoint};
+use reqwest::Method;
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, path::PathBuf};
+use target::{format_panes_table, resolve_pane_target, resolve_session_target};
 use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
 
@@ -21,18 +25,32 @@ use uuid::Uuid;
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Direct remote daemon URL (e.g. https://host:7420), or pairing URL for `pair`. Also reads AXON_URL.
+    #[arg(long, global = true)]
+    url: Option<String>,
+    /// Bearer token for direct remote daemon mode (also reads AXON_TOKEN).
+    #[arg(long, global = true)]
+    token: Option<String>,
+    /// Optional QUIC UDP address (host:port) for direct remote attach (also reads AXON_QUIC_ADDR).
+    #[arg(long, global = true)]
+    quic_addr: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
+
 #[derive(Args)]
-struct Create {
+pub(crate) struct Create {
+    /// Target host node ID (defaults to the connected daemon).
     #[arg(long)]
-    session: Option<String>,
+    pub(crate) host: Option<String>,
     #[arg(long)]
-    window: Option<String>,
+    pub(crate) session: Option<String>,
     #[arg(long)]
-    cwd: Option<String>,
+    pub(crate) window: Option<String>,
+    #[arg(long)]
+    pub(crate) cwd: Option<String>,
 }
+
 #[derive(Subcommand)]
 enum Command {
     #[command(flatten)]
@@ -45,8 +63,6 @@ enum Command {
     Service(service::Action),
     /// Print a credential-bearing pairing URI. Keep this output private.
     Pair {
-        #[arg(long)]
-        url: Option<String>,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -69,20 +85,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Create a pane on the local or a remote --host node.
     New {
         #[command(flatten)]
         create: Create,
         #[arg(long)]
         cmd: Option<String>,
     },
+    /// Create a pane on the local or a remote --host node and attach to it.
     Run {
         #[command(flatten)]
         create: Create,
+        /// Detach key sequence (e.g. ctrl-], ctrl-\, ctrl-q, none). Default: Ctrl+].
+        #[arg(long, default_value = "ctrl-]")]
+        detach_key: String,
         #[arg(required = true, trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+    /// Split an existing pane horizontally or vertically.
     Split {
-        pane: PaneTarget,
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        pane: String,
         #[arg(long,value_parser=["horizontal","vertical"],default_value="horizontal")]
         axis: String,
         #[arg(long)]
@@ -90,14 +113,58 @@ enum Command {
         #[arg(long)]
         cmd: Option<String>,
     },
+    /// Attach interactively to a pane (default detach key: Ctrl+], customize with --detach-key).
     Attach {
-        target: PaneTarget,
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+        /// Detach key sequence (e.g. ctrl-], ctrl-\, ctrl-q, none). Default: Ctrl+].
+        #[arg(long, default_value = "ctrl-]")]
+        detach_key: String,
     },
+    /// Kill a pane and its process tree.
     Kill {
-        target: PaneTarget,
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+    },
+    /// Read recent terminal output from a pane without taking the interactive lease.
+    Peek {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+        /// Number of lines to capture (1..=2000).
+        #[arg(long, default_value_t = 40)]
+        lines: usize,
+        /// Preserve ANSI escape sequences.
+        #[arg(long)]
+        ansi: bool,
+    },
+    /// Send an interrupt key (esc or ctrl_c, default: esc) to a pane.
+    Interrupt {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+        /// Interrupt signal kind: esc (default) or ctrl_c.
+        #[arg(long, default_value = "esc", value_parser = ["esc", "ctrl_c"])]
+        kind: String,
+    },
+    /// Rename a workspace session (accepts --host <node> <session> or <host>:<session>).
+    RenameSession {
+        /// Host node ID (optional if <SESSION> uses <host>:<session> form).
+        #[arg(long)]
+        host: Option<String>,
+        /// Session ID or unique session name (optionally prefixed with <host>:).
+        session: String,
+        /// New session display name.
+        new_name: String,
+    },
+    /// Rename the workspace window containing a pane.
+    RenameWindow {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+        /// New window name.
+        new_name: String,
     },
     Dispatch {
-        target: PaneTarget,
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
         doc_path: String,
         #[arg(default_value = "")]
         headline: String,
@@ -114,7 +181,7 @@ enum Command {
         dispatch_id: Option<Uuid>,
     },
     Reply {
-        /// Sender pane, or "-" if the caller has no managed pane.
+        /// Sender pane (exact key, unique prefix, or [host:]session/window), or "-" if unmanaged.
         target: String,
         #[arg(long)]
         section_id: Option<String>,
@@ -130,6 +197,7 @@ enum Command {
         action: Channel,
     },
 }
+
 #[derive(Subcommand)]
 enum Channel {
     /// Register an existing document or create it from a complete Markdown task.
@@ -167,10 +235,11 @@ fn main() -> Result<()> {
     if let Command::Service(action) = cli.command {
         return service::run(action, cli.config);
     }
-    if let Command::Pair { url, name, json } = cli.command {
+    if let Command::Pair { name, json } = cli.command {
         let (mut config, _) = axon_mesh::load_config(cli.config.as_deref())?;
         ensure!(!config.auth_token.is_empty(), "pair requires auth_token");
-        config.public_url = url
+        config.public_url = cli
+            .url
             .unwrap_or(config.public_url)
             .trim()
             .trim_end_matches('/')
@@ -210,53 +279,19 @@ fn main() -> Result<()> {
         .block_on(run(cli))
 }
 
-struct Local(Client);
-impl Local {
-    async fn request(&self, method: Method, path: &str, data: Value) -> Result<Value> {
-        let mut req = self.0.request(method, format!("http://localhost{path}"));
-        if !data.is_null() {
-            req = req.json(&data);
-        }
-        Self::response(req.send().await?).await
-    }
-    async fn response(res: reqwest::Response) -> Result<Value> {
-        let status = res.status();
-        let body = res.text().await?;
-        ensure!(status.is_success(), "{status} {body}");
-        Ok(serde_json::from_str(&body)?)
-    }
-    async fn get(&self, path: &str) -> Result<Value> {
-        self.request(Method::GET, path, Value::Null).await
-    }
-    async fn post(&self, path: &str, body: Value) -> Result<Value> {
-        self.request(Method::POST, path, body).await
-    }
-    async fn create(
-        &self,
-        c: Create,
-        cmd: Option<String>,
-        argv: Option<Vec<String>>,
-    ) -> Result<PaneKey> {
-        let request = json!({
-            "session": c.session, "window": c.window, "cwd": cwd(c.cwd)?,
-            "command": cmd, "argv": argv
-        });
-        let pane = self.post("/v1/panes", request).await?;
-        Ok(serde_json::from_value(pane["paneKey"].clone())?)
-    }
-}
-fn cwd(dir: Option<String>) -> Result<String> {
-    match dir {
-        Some(p) => axon_mesh::expand(&p),
-        None => Ok(env::current_dir()?.to_str().context("invalid cwd")?.into()),
-    }
-}
 fn rows(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
+
 fn field<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("-")
 }
+
+async fn resolve_target(api: &ApiClient, node: &str, raw: &str) -> Result<PaneKey> {
+    let topo = api.topology().await?;
+    resolve_pane_target(raw, node, &topo)
+}
+
 async fn run(cli: Cli) -> Result<()> {
     use Command::*;
     if let Setup(options) = cli.command {
@@ -276,19 +311,15 @@ async fn run(cli: Cli) -> Result<()> {
         })
         .await;
     }
-    let socket = match env::var("AXON_SOCK") {
-        Ok(sock) if !sock.is_empty() && cli.config.is_none() => sock,
-        _ => axon_mesh::load_config(cli.config.as_deref())?.0.unix_socket,
-    };
-    let api = Local(
-        Client::builder()
-            .unix_socket(socket.clone())
-            .timeout(Duration::from_secs(15))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?,
-    );
-    let node: String = serde_json::from_value(api.get("/internal/node").await?)?;
+
+    let endpoint = resolve_endpoint(
+        cli.url.as_deref(),
+        cli.token.as_deref(),
+        cli.quic_addr.as_deref(),
+        cli.config.as_deref(),
+    )?;
+    let api = ApiClient::new(endpoint)?;
+    let node = api.node_id().await?;
     let sender = || -> Result<Option<PaneKey>> {
         env::var("AXON_PANE_ID")
             .ok()
@@ -296,6 +327,7 @@ async fn run(cli: Cli) -> Result<()> {
             .map(|id| Ok(id.parse::<PaneTarget>()?.resolve(&node)?))
             .transpose()
     };
+
     match cli.command {
         Agent(cmd) => cmd.run(&api, &node).await?,
         Daemon | Shim | Hook { .. } | Setup(_) | Service(_) | Pair { .. } => unreachable!(),
@@ -319,45 +351,34 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Panes { host, json } => {
-            let mut views = api.get("/v1/panes").await?;
-            if let Some(host) = host {
-                views
-                    .as_array_mut()
-                    .context("missing hosts")?
-                    .retain(|p| p["nodeId"] == host);
-            }
             if json {
+                let mut views = api.get("/v1/panes").await?;
+                if let Some(host) = host {
+                    views
+                        .as_array_mut()
+                        .context("missing hosts")?
+                        .retain(|p| p["nodeId"] == host);
+                }
                 println!("{views}");
             } else {
-                for view in rows(&views) {
-                    let suffix = if view["snapshotComplete"] == true {
-                        ""
-                    } else {
-                        " (stale)"
-                    };
-                    for p in rows(&view["snapshot"]["workspace"]["paneInstances"]) {
-                        println!(
-                            "{}\t{}\t{}{suffix}",
-                            field(p, "paneKey"),
-                            field(p, "windowId"),
-                            field(p, "lifecycleState")
-                        );
-                    }
-                    for s in rows(&view["surfaces"]) {
-                        println!(
-                            "{}:local:{}{suffix}",
-                            field(view, "nodeId"),
-                            field(s, "surfaceId")
-                        );
-                    }
-                }
+                let topo = api.topology().await?;
+                let home = env::var("HOME").ok();
+                println!(
+                    "{}",
+                    format_panes_table(&topo, host.as_deref(), home.as_deref())
+                );
             }
         }
-        New { create, cmd } => println!("{}", api.create(create, cmd, None).await?),
-        Run { create, cmd } => {
-            let key = api.create(create, None, Some(cmd)).await?;
+        New { create, cmd } => println!("{}", api.create(&node, create, cmd, None).await?),
+        Run {
+            create,
+            detach_key,
+            cmd,
+        } => {
+            let detach = attach::parse_detach_key(&detach_key)?;
+            let key = api.create(&node, create, None, Some(cmd)).await?;
             eprintln!("{key}");
-            attach::attach(&socket, key).await?;
+            attach::attach(&api.attach_endpoint(), key, detach).await?;
         }
         Split {
             pane,
@@ -365,28 +386,91 @@ async fn run(cli: Cli) -> Result<()> {
             cwd: dir,
             cmd,
         } => {
-            let key = pane.resolve(&node)?;
-            let cwd = if key.node_id() == node {
+            let key = resolve_target(&api, &node, &pane).await?;
+            let cwd = if key.node_id() == node && !api.is_remote() {
                 dir.map(|d| axon_mesh::expand(&d)).transpose()?
             } else {
                 dir
             };
             let request = json!({"axis":axis, "cwd":cwd, "command":cmd});
             let data = api
-                .post(&format!("/internal/cli/panes/{key}/split"), request)
+                .control_request(Method::POST, &format!("/panes/{key}/split"), request)
                 .await?;
             println!("{}", field(&data, "paneKey"));
         }
-        Attach { target } => attach::attach(&socket, target.resolve(&node)?).await?,
+        Attach { target, detach_key } => {
+            let detach = attach::parse_detach_key(&detach_key)?;
+            let key = resolve_target(&api, &node, &target).await?;
+            attach::attach(&api.attach_endpoint(), key, detach).await?;
+        }
         Kill { target } => {
+            let key = resolve_target(&api, &node, &target).await?;
             let report = api
-                .request(
+                .control_request(
                     Method::DELETE,
-                    &format!("/internal/cli/panes/{}", target.resolve(&node)?),
+                    &format!("/panes/{key}"),
                     json!({"killTree":true}),
                 )
                 .await?;
             ensure!(report["partial"] == false, "incomplete shutdown: {report}");
+        }
+        Peek {
+            target,
+            lines,
+            ansi,
+        } => {
+            ensure!((1..=2000).contains(&lines), "--lines must be in 1..=2000");
+            let key = resolve_target(&api, &node, &target).await?;
+            let ansi_flag = u8::from(ansi);
+            let data = api
+                .control_request(
+                    Method::GET,
+                    &format!("/panes/{key}/peek?lines={lines}&ansi={ansi_flag}"),
+                    Value::Null,
+                )
+                .await?;
+            let text = data["text"].as_str().context("missing peek text")?;
+            print!("{text}");
+            if !text.is_empty() && !text.ends_with('\n') {
+                println!();
+            }
+        }
+        Interrupt { target, kind } => {
+            let key = resolve_target(&api, &node, &target).await?;
+            api.control_request(
+                Method::POST,
+                &format!("/panes/{key}/interrupt"),
+                json!({"kind": kind}),
+            )
+            .await?;
+        }
+        RenameSession {
+            host,
+            session,
+            new_name,
+        } => {
+            let topo = api.topology().await?;
+            let (host, session_id) =
+                resolve_session_target(host.as_deref(), &session, &node, &topo)?;
+            let data = api
+                .control_request(
+                    Method::PATCH,
+                    &format!("/machines/{host}/sessions/{session_id}"),
+                    json!({"name": new_name}),
+                )
+                .await?;
+            println!("{}", field(&data, "name"));
+        }
+        RenameWindow { target, new_name } => {
+            let key = resolve_target(&api, &node, &target).await?;
+            let data = api
+                .control_request(
+                    Method::PATCH,
+                    &format!("/panes/{key}"),
+                    json!({"windowName": new_name}),
+                )
+                .await?;
+            println!("{}", field(&data, "windowName"));
         }
         Dispatch {
             target,
@@ -399,9 +483,10 @@ async fn run(cli: Cli) -> Result<()> {
             dispatch_id,
         } => {
             let id = dispatch_id.unwrap_or_else(Uuid::new_v4).to_string();
+            let key = resolve_target(&api, &node, &target).await?;
             let req = DispatchRequest {
                 dispatch_id: id.clone(),
-                target: target.resolve(&node)?,
+                target: key,
                 round: None,
                 channel_id: None,
                 doc_path: Some(axon_mesh::expand(&doc_path)?),
@@ -431,7 +516,7 @@ async fn run(cli: Cli) -> Result<()> {
             let target = if target == "-" {
                 None
             } else {
-                Some(target.parse::<PaneTarget>()?.resolve(&node)?)
+                Some(resolve_target(&api, &node, &target).await?)
             };
             let mut req = json!({
                 "target": target, "senderPaneKey": sender()?,

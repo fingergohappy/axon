@@ -1,6 +1,6 @@
-use super::Local;
+use crate::{client::ApiClient, target::resolve_pane_target};
 use anyhow::{Context, Result, ensure};
-use axon_proto::address::{PaneBackend, PaneTarget};
+use axon_proto::address::PaneBackend;
 use clap::{Args, Subcommand};
 use reqwest::multipart::{Form, Part};
 use serde_json::json;
@@ -8,9 +8,9 @@ use std::{env, path::PathBuf};
 
 #[derive(Args)]
 pub(super) struct Target {
-    /// Native pane. Defaults to AXON_PANE_ID.
+    /// Native pane (supports exact key, unique prefix, or [host:]session/window). Defaults to AXON_PANE_ID.
     #[arg(long)]
-    pane: Option<PaneTarget>,
+    pane: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -31,7 +31,7 @@ pub(super) enum Action {
         #[command(flatten)]
         target: Target,
     },
-    /// Rename the agent session in the workbench.
+    /// Rename the SiliGo workbench display title for an agent (use rename-session / rename-window for workspace names).
     Rename {
         name: String,
         #[arg(long)]
@@ -60,7 +60,7 @@ pub(super) enum Action {
 }
 
 impl Action {
-    pub(super) async fn run(self, api: &Local, node: &str) -> Result<()> {
+    pub(super) async fn run(self, api: &ApiClient, node: &str) -> Result<()> {
         let target = match &self {
             Self::Join { target, .. }
             | Self::Leave { target }
@@ -68,15 +68,15 @@ impl Action {
             | Self::Send { target, .. } => target,
         };
         let json = target.json;
-        let key = match &target.pane {
-            Some(p) => p.resolve(node)?,
+        let raw_pane = match &target.pane {
+            Some(p) => p.clone(),
             None => env::var("AXON_PANE_ID")
                 .ok()
                 .filter(|s| !s.is_empty())
-                .context("specify --pane outside an axon pane")?
-                .parse::<PaneTarget>()?
-                .resolve(node)?,
+                .context("specify --pane outside an axon pane")?,
         };
+        let topo = api.topology().await?;
+        let key = resolve_pane_target(&raw_pane, node, &topo)?;
         ensure!(
             key.backend() == PaneBackend::Native,
             "expected a native pane"
@@ -87,18 +87,12 @@ impl Action {
             })
         };
         let response = match self {
-            Self::Join { name, task, .. } => {
-                api.post("/internal/session", control("join", name, task))
-                    .await?
-            }
+            Self::Join { name, task, .. } => api.agent_session(control("join", name, task)).await?,
             Self::Rename { name, task, .. } => {
-                api.post("/internal/session", control("rename", Some(name), task))
+                api.agent_session(control("rename", Some(name), task))
                     .await?
             }
-            Self::Leave { .. } => {
-                api.post("/internal/session", control("leave", None, None))
-                    .await?
-            }
+            Self::Leave { .. } => api.agent_session(control("leave", None, None)).await?,
             Self::Send {
                 files,
                 text,
@@ -140,14 +134,7 @@ impl Action {
                     ensure!(total <= 64 << 20, "attachments exceed 64 MiB");
                     form = form.part("file", Part::file(path).await?);
                 }
-                let res = api
-                    .0
-                    .post("http://localhost/internal/send")
-                    .timeout(std::time::Duration::from_secs(60))
-                    .multipart(form)
-                    .send()
-                    .await?;
-                Local::response(res).await?
+                api.agent_send_multipart(form).await?
             }
         };
         if json {
@@ -170,7 +157,7 @@ async fn upload_preserves_non_json_error_status_and_body() {
         .status(413)
         .body("length limit exceeded")
         .unwrap();
-    let error = Local::response(response.into())
+    let error = ApiClient::response(response.into())
         .await
         .unwrap_err()
         .to_string();
