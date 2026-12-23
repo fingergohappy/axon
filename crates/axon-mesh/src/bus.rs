@@ -279,7 +279,7 @@ impl Mesh {
             return Ok(receipt);
         }
         self.notify.notify_one();
-        for _ in 0..20 {
+        for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(15)).await;
             let id = req.dispatch_id.clone();
             let r = self
@@ -391,7 +391,7 @@ pub(super) async fn reply(State(m): State<Mesh>, Json(req): Json<Reply>) -> Api<
         m.outbox_wake.notify_one();
         // Disconnect never cancels the RPC. Return a pending receipt if the
         // first attempt was slow or the owner has not confirmed it yet.
-        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
             while let Ok((channel, section)) = results.recv().await {
                 if channel == id && section == report.section_id {
                     break;
