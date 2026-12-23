@@ -1229,7 +1229,13 @@ fn check_run(node: &Node) {
     let attrs = || unsafe {
         let mut t = std::mem::zeroed();
         assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut t), 0);
-        (t.c_lflag, t.c_iflag, t.c_oflag, t.c_cflag, t.c_cc)
+        (
+            t.c_lflag & !libc::PENDIN,
+            t.c_iflag,
+            t.c_oflag,
+            t.c_cflag,
+            t.c_cc,
+        )
     };
     let before = attrs();
     let mut start = node.command();

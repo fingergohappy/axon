@@ -321,8 +321,12 @@ impl ProcessSnapshot {
     /// tree with reparented processes in the pane's own private session.
     pub(crate) fn pane(&self, root_pid: u32, tty: &str) -> Vec<&ProcessInfo> {
         let mut rows = self.subtree(root_pid);
+        // On Darwin, getsid() fails once a session leader turns zombie even while
+        // reparented descendants still report getsid(p.pid) == root_pid below.
+        let private_session = in_session(root_pid, root_pid)
+            || identity(root_pid).is_some_and(|info| info.zombie && info.pgid == root_pid);
         if let Some(root) = rows.first()
-            && in_session(root_pid, root_pid)
+            && private_session
         {
             let name = tty_name(tty).or_else(|| tty_name(&root.tty));
             let members: HashSet<_> = rows.iter().map(|p| p.pid).collect();
