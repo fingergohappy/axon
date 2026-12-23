@@ -89,12 +89,40 @@ fn emit_remove(tx: &Transaction<'_>, id: &str) -> Result<()> {
     emit_session(tx, "session.remove", Some(id), json!({"sessionId":id}))
 }
 
+fn default_short_title(session: &AgentSession) -> String {
+    if let Some(name) = std::path::Path::new(&session.cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    use axon_proto::v1::ProviderId::*;
+    match session.provider {
+        Agy => "agy",
+        Claude => "cld",
+        Codex => "cdx",
+        Pi => "pi",
+        OpenCode => "oc",
+    }
+    .to_owned()
+}
+
+fn format_session_title(short: &str, task: &str) -> String {
+    [short, task]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// Mirror pane changes into the active SiliGo snapshot in the caller's
 /// transaction. Reading an old completion cannot dismiss a new prompt.
 pub(crate) fn sync_pane(
     tx: &Transaction<'_>,
     key: &PaneKey,
     pinned: Option<bool>,
+    custom_name: Option<Option<&str>>,
     read_done: bool,
 ) -> Result<()> {
     let Some(record) = records(tx, "pane_key=? AND active=1", [key.to_string()], 1)?.pop() else {
@@ -107,9 +135,38 @@ pub(crate) fn sync_pane(
     } else {
         session.unread_count
     };
-    if (session.pinned, session.unread_count) != (next_pin, next_count) {
+    let (next_short, next_title) = match custom_name {
+        Some(Some(name)) => {
+            if session.title == name {
+                (session.short_title.clone(), session.title.clone())
+            } else {
+                let short = name.to_owned();
+                let title = format_session_title(&short, &session.task_title);
+                (short, title)
+            }
+        }
+        Some(None) => {
+            let short = default_short_title(&session);
+            let title = format_session_title(&short, &session.task_title);
+            (short, title)
+        }
+        None => (session.short_title.clone(), session.title.clone()),
+    };
+    if (
+        session.pinned,
+        session.unread_count,
+        session.short_title.as_str(),
+        session.title.as_str(),
+    ) != (
+        next_pin,
+        next_count,
+        next_short.as_str(),
+        next_title.as_str(),
+    ) {
         session.pinned = next_pin;
         session.unread_count = next_count;
+        session.short_title = next_short;
+        session.title = next_title;
         session.updated_at = chrono::Utc::now();
         tx.execute(
             "UPDATE sessions SET session_json=? WHERE id=?",

@@ -243,9 +243,10 @@ fn update(
     }
     emit(tx, kind, payload)?;
     let pin = (old.pin_version != m.pin_version).then_some(m.pinned);
+    let custom_name = (old.name_version != m.name_version).then_some(m.custom_name.as_deref());
     let read_done = through.is_some() && !m.unread_done();
-    if pin.is_some() || read_done {
-        crate::session::sync_pane(tx, key, pin, read_done)?;
+    if pin.is_some() || custom_name.is_some() || read_done {
+        crate::session::sync_pane(tx, key, pin, custom_name, read_done)?;
     }
     Ok(m)
 }

@@ -554,3 +554,92 @@ fn daemon_startup_only_expires_abandoned_prompt_claims() -> Result<()> {
     assert_eq!(store.cursor()?, cursor);
     Ok(())
 }
+
+#[test]
+fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
+    use crate::read_state::{Change, MetaPatch, PaneEdits};
+    use axon_proto::address::PaneKey;
+
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    record.session.cwd = "/home/user/proj".into();
+    record.session.task_title = "v2".into();
+    let sessions = SessionService::new(store.clone());
+    sessions.upsert(&record)?;
+
+    let key: PaneKey = "node:p".parse()?;
+    let reads = ReadStateService::new(store.clone());
+
+    // macOS / Nekox sets displayName -> mirrors into SiliGo short_title & title and emits session.upsert.
+    let seq1 = store.cursor()?.seq;
+    reads.patch(
+        &key,
+        MetaPatch {
+            pinned: None,
+            custom_name: Some(Change {
+                expected_version: 0,
+                value: Some("Auth".into()),
+            }),
+        },
+    )?;
+    let updated = sessions.get("node:s")?.unwrap().session;
+    assert_eq!(updated.short_title, "Auth");
+    assert_eq!(updated.title, "Auth · v2");
+    let events1 = store.events_after(seq1, 10)?.events;
+    assert_eq!(
+        events1
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        ["pane.meta", "session.upsert"]
+    );
+
+    // Clearing displayName resets short_title to cwd basename and rebuilds title.
+    let seq2 = store.cursor()?.seq;
+    reads.patch(
+        &key,
+        MetaPatch {
+            pinned: None,
+            custom_name: Some(Change {
+                expected_version: 1,
+                value: None,
+            }),
+        },
+    )?;
+    let cleared = sessions.get("node:s")?.unwrap().session;
+    assert_eq!(cleared.short_title, "proj");
+    assert_eq!(cleared.title, "proj · v2");
+    let events2 = store.events_after(seq2, 10)?.events;
+    assert_eq!(
+        events2
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        ["pane.meta", "session.upsert"]
+    );
+
+    // iOS / SiliGo rename mirrors into pane_meta without emitting a duplicate session.upsert.
+    let seq3 = store.cursor()?.seq;
+    let mut rec3 = sessions.get("node:s")?.unwrap();
+    rec3.session.short_title = "Ship".into();
+    rec3.session.title = "Ship · v2".into();
+    sessions.edit(
+        &rec3,
+        PaneEdits {
+            pin: false,
+            rename: true,
+            mark_read: false,
+        },
+        None,
+    )?;
+    assert_eq!(reads.get(&key)?.custom_name.as_deref(), Some("Ship · v2"));
+    let events3 = store.events_after(seq3, 10)?.events;
+    assert_eq!(
+        events3
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        ["session.upsert", "pane.meta"]
+    );
+    Ok(())
+}
