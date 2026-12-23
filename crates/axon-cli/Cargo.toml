@@ -8,6 +8,9 @@ license.workspace = true
 name = "axon"
 path = "src/main.rs"
 
+[features]
+quic = ["axon-mesh/quic"]
+
 [dependencies]
 axon-proto = { path = "../axon-proto" }
 axon-mux = { path = "../axon-mux" }

@@ -34,7 +34,7 @@ use tokio_tungstenite::Connector;
     deprecated,
     reason = "M8 shares the ring provider with reqwest for musl builds"
 )]
-fn provider() -> CryptoProvider {
+pub(super) fn provider() -> CryptoProvider {
     ring::default_provider()
 }
 
@@ -97,7 +97,7 @@ struct Refresh {
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
-struct CertReloader {
+pub(super) struct CertReloader {
     files: Identity,
     state: Arc<tokio::sync::Mutex<Refresh>>,
     current: Mutex<Arc<CertifiedKey>>,
@@ -121,7 +121,7 @@ impl CertReloader {
         })
     }
 
-    async fn refresh(self: &Arc<Self>) {
+    pub(super) async fn refresh(self: &Arc<Self>) {
         let mut state = self.state.clone().lock_owned().await;
         if state.retry_at.is_some_and(|at| Instant::now() < at) {
             return;
@@ -164,7 +164,7 @@ impl ResolvesServerCert for CertReloader {
 #[derive(Clone)]
 pub(super) struct Acceptor {
     tls: TlsAcceptor,
-    reloader: Arc<CertReloader>,
+    pub(super) reloader: Arc<CertReloader>,
 }
 
 pub(super) fn acceptor(config: &NodeConfig) -> Result<Option<Acceptor>> {
@@ -262,6 +262,10 @@ pub(super) fn ws_connector() -> Result<Option<Connector>> {
     if roots.is_empty() {
         return Ok(None);
     }
+    Ok(Some(Connector::Rustls(Arc::new(client_config(roots)?))))
+}
+
+fn client_config(roots: Vec<CertificateDer<'static>>) -> Result<ClientConfig> {
     let mut store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for root in roots {
         store.add(root)?;
@@ -270,7 +274,12 @@ pub(super) fn ws_connector() -> Result<Option<Connector>> {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(store)
         .with_no_client_auth();
-    Ok(Some(Connector::Rustls(Arc::new(config))))
+    Ok(config)
+}
+
+#[cfg(feature = "quic")]
+pub(super) fn quic_client_config() -> Result<ClientConfig> {
+    client_config(extra_roots()?)
 }
 
 #[cfg(test)]

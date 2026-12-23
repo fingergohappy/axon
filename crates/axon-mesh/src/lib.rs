@@ -13,6 +13,8 @@ mod panes;
 mod peers;
 mod projection;
 mod push;
+#[cfg(feature = "quic")]
+pub mod quic;
 mod rest;
 mod runtime;
 mod term;
@@ -26,7 +28,7 @@ use axon_dispatch::{ChannelService, Store, WorkspaceTreeService};
 use axon_mux::{Mux, NativePtyBackend};
 use axon_proto::{
     address::ChannelId,
-    config::{NodeConfig, PeersConfig},
+    config::{NodeConfig, PeerEntry, PeersConfig},
     v1::HealthResponse,
 };
 use axum::{
@@ -128,7 +130,7 @@ impl Deref for Mesh {
 }
 struct Inner {
     config: NodeConfig,
-    peers: HashMap<String, String>,
+    peers: HashMap<String, PeerEntry>,
     store: Store,
     stop: tokio::sync::watch::Receiver<bool>,
     database: Arc<tokio::sync::Semaphore>,
@@ -253,7 +255,7 @@ async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
 impl Mesh {
     fn new(
         config: NodeConfig,
-        peers: HashMap<String, String>,
+        peers: HashMap<String, PeerEntry>,
         store: Store,
         channels: ChannelService,
         mux: NativePtyBackend,
@@ -415,9 +417,14 @@ pub async fn serve(
 ) -> Result<()> {
     config.validate()?;
     inventory.validate()?;
+    #[cfg(not(feature = "quic"))]
+    ensure!(
+        config.quic_listen.is_empty(),
+        "quic_listen requires building with --features quic"
+    );
     let mut peers = HashMap::new();
     let mut urls = std::collections::HashSet::new();
-    for p in inventory.peers {
+    for mut p in inventory.peers {
         let url = url::Url::parse(&p.url)?;
         ensure!(urls.insert(url.clone()), "duplicate peer URL");
         if p.id != config.node_id {
@@ -431,8 +438,15 @@ pub async fn serve(
                     .is_none_or(|(h, p)| format!("{h}:{p}") != config.listen),
                 "peer aliases local listener"
             );
-            peers.insert(p.id, url.as_str().trim_end_matches('/').into());
+            p.url = url.as_str().trim_end_matches('/').into();
+            peers.insert(p.id.clone(), p);
         }
+    }
+    #[cfg(not(feature = "quic"))]
+    if peers.values().any(|peer| !peer.quic_addr.is_empty()) {
+        tracing::warn!(
+            "peer quic_addr configured without --features quic, falling back to WebSocket (WSS for HTTPS peers)"
+        );
     }
     let tcp = TcpListener::bind(config.listen.trim()).await?;
     ensure!(
@@ -472,6 +486,8 @@ pub async fn serve(
         .await??;
     let (stop, wait) = tokio::sync::watch::channel(false);
     let (mesh, worker) = Mesh::new(config, peers, store, channels, mux, wait.clone(), observer)?;
+    #[cfg(feature = "quic")]
+    let udp = quic::Server::bind(&mesh.config, acceptor.as_ref()).await?;
     mesh.startup().await?;
     {
         let wait_for_stop = move || {
@@ -494,6 +510,9 @@ pub async fn serve(
             }
         };
         let servers = async {
+            #[cfg(feature = "quic")]
+            let public =
+                async { tokio::try_join!(public, quic::serve(udp, mesh.clone())).map(|_| ()) };
             tokio::try_join!(
                 public,
                 axum::serve(uds, mesh.routes(true)).with_graceful_shutdown(wait_for_stop())
@@ -526,6 +545,24 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "quic"))]
+    #[tokio::test]
+    async fn rejects_quic_listener_before_opening_sockets_or_tls_files() {
+        let config = super::NodeConfig {
+            quic_listen: "127.0.0.1:7421".into(),
+            tls_cert: "unused.crt".into(),
+            tls_key: "unused.key".into(),
+            ..Default::default()
+        };
+        let err = super::serve(config, Default::default(), None, async {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "quic_listen requires building with --features quic"
+        );
+    }
+
     #[test]
     fn smoke() {
         assert_eq!(super::crate_name(), "axon-mesh");

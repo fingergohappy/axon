@@ -1,6 +1,7 @@
 //! One owner subscription per stream. The shim owns lease arbitration, the
 //! snapshot cut and lag recovery. Never reconnect and replay interactive input.
 pub(crate) mod legacy;
+pub(crate) mod link;
 use crate::{Mesh, Private};
 use anyhow::{Result, bail, ensure};
 use axon_mux::{Mux, MuxError};
@@ -20,7 +21,7 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use http::{Method, StatusCode, header};
+use http::{StatusCode, header};
 use hyper_util::rt::TokioIo;
 pub(crate) use legacy::resolve;
 use std::{
@@ -37,16 +38,11 @@ use tokio::{
     task::{AbortHandle, JoinSet},
     time::{Instant, interval_at, sleep_until, timeout},
 };
-use tokio_tungstenite::{
-    connect_async_tls_with_config,
-    tungstenite::{Message as PeerMessage, client::IntoClientRequest, protocol::WebSocketConfig},
-};
-
 const MAX_FRAME: usize = HEADER_LEN + MAX_PAYLOAD_LEN;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_IDLE: Duration = Duration::from_secs(45);
-const MAX_STREAMS: usize = 64;
+pub(crate) const MAX_STREAMS: usize = 64;
 
 pub(crate) async fn client(State(mesh): State<Mesh>, mut request: Request) -> Response {
     if request.extensions().get::<Private>().is_some()
@@ -96,17 +92,38 @@ type Raw = TokioIo<hyper::upgrade::Upgraded>;
 
 enum Reader {
     Raw(ReadHalf<Raw>),
+    #[cfg(feature = "quic")]
+    Quic {
+        rx: quinn::RecvStream,
+        first: Option<TermFrame>,
+        id: u32,
+    },
     Ws(SplitStream<WebSocket>),
 }
 
 enum Writer {
     Raw(WriteHalf<Raw>),
+    #[cfg(feature = "quic")]
+    Quic(quinn::SendStream, bool),
     Ws(SplitSink<WebSocket, Message>),
 }
 
 impl Reader {
     async fn read(&mut self) -> Result<TermFrame> {
         match self {
+            #[cfg(feature = "quic")]
+            Reader::Quic { rx, first, id } => {
+                if let Some(frame) = first.take() {
+                    return Ok(frame);
+                }
+                // Only server output can be compressed. Never decompress input.
+                let frame = crate::quic::codec::read(rx, false).await?;
+                ensure!(
+                    frame.stream_id == *id && !matches!(frame.payload, Payload::Subscribe(_)),
+                    "tab binding changed"
+                );
+                Ok(frame)
+            }
             Reader::Raw(rx) => {
                 let mut header = [0; HEADER_LEN];
                 rx.read_exact(&mut header).await?;
@@ -131,10 +148,15 @@ impl Reader {
 }
 
 impl Writer {
-    async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+    async fn write(&mut self, frame: &TermFrame) -> Result<()> {
         match self {
-            Writer::Raw(tx) => tx.write_all(&bytes).await?,
-            Writer::Ws(tx) => tx.send(Message::Binary(bytes.into())).await?,
+            #[cfg(feature = "quic")]
+            Writer::Quic(tx, zstd) => {
+                tx.write_all(&crate::quic::codec::encode(frame, *zstd)?)
+                    .await?
+            }
+            Writer::Raw(tx) => tx.write_all(&frame.encode()?).await?,
+            Writer::Ws(tx) => tx.send(Message::Binary(frame.encode()?.into())).await?,
         }
         Ok(())
     }
@@ -159,6 +181,29 @@ struct Route {
 
 type Output = mpsc::Sender<(TermFrame, Option<Grant>)>;
 
+#[cfg(feature = "quic")]
+pub(crate) async fn serve_tab(
+    mesh: Mesh,
+    local_only: bool,
+    first: TermFrame,
+    rx: quinn::RecvStream,
+    tx: quinn::SendStream,
+    zstd: bool,
+) -> Result<()> {
+    let id = first.stream_id;
+    serve(
+        mesh,
+        local_only,
+        Reader::Quic {
+            rx,
+            first: Some(first),
+            id,
+        },
+        Writer::Quic(tx, zstd),
+    )
+    .await
+}
+
 async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> Result<()> {
     let (out, mut frames) = mpsc::channel::<(TermFrame, Option<Grant>)>(4);
     // Independent read/write futures keep a partial UDS read intact while
@@ -180,7 +225,14 @@ async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> 
                     None => return Ok::<_, anyhow::Error>(tx),
                 }
             };
-            timeout(WRITE_TIMEOUT, tx.write(frame.encode()?)).await??;
+            timeout(WRITE_TIMEOUT, tx.write(&frame)).await??;
+            #[cfg(feature = "quic")]
+            if matches!(tx, Writer::Quic(..))
+                && (matches!(&frame.payload, Payload::StreamState(s) if s.state != StreamStatus::Connected)
+                    || matches!(&frame.payload, Payload::Error(e) if e.code != "lease_required"))
+            {
+                return Ok(tx);
+            }
             if let (Payload::StreamState(state), Some(grant)) = (frame.payload, grant) {
                 grant.store(generation(&state), Ordering::Release);
             }
@@ -236,6 +288,10 @@ async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> 
                     );
                 }
                 Payload::Unsubscribe => {
+                    #[cfg(feature = "quic")]
+                    if matches!(rx, Reader::Quic { .. }) {
+                        return Ok(());
+                    }
                     if let Some(route) = streams.remove(&id) {
                         route.task.abort();
                     }
@@ -304,14 +360,19 @@ async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> 
                 flags: 0,
                 payload: Payload::StreamState(reconnecting(route.key, "daemon stopping")),
             };
-            tx.write(frame.encode()?).await?;
+            tx.write(&frame).await?;
+        }
+        #[cfg(feature = "quic")]
+        if let Writer::Quic(mut stream, _) = tx {
+            stream.finish()?;
+            stream.stopped().await?;
         }
         Ok(())
     })
     .await?
 }
 
-fn reconnecting(key: PaneKey, reason: &str) -> StreamState {
+pub(crate) fn reconnecting(key: PaneKey, reason: &str) -> StreamState {
     StreamState {
         state: StreamStatus::Reconnecting,
         pane_key: Some(key),
@@ -349,7 +410,7 @@ async fn error(out: &Output, id: u32, code: &str) -> Result<()> {
 
 // Bind the proxy stream to one launch for its entire lifetime. In
 // particular, a stale ACK after a restart cannot authorize old input.
-fn peer_generation(
+pub(crate) fn peer_generation(
     sub: &Subscribe,
     instance: &mut Option<InstanceId>,
     state: &StreamState,
@@ -482,46 +543,26 @@ impl Stream {
     }
 
     async fn proxy(&mut self, mesh: Mesh, sub: Subscribe) -> Result<()> {
-        let (url, headers) =
-            mesh.signed_request(sub.pane_key.node_id(), Method::GET, "/peer/v1/term", &[])?;
-        let mut request = url.replacen("http", "ws", 1).into_client_request()?;
-        request.headers_mut().extend(headers);
-        let config = WebSocketConfig::default()
-            .max_frame_size(Some(MAX_FRAME))
-            .max_message_size(Some(MAX_FRAME));
-        let (mut ws, _) = timeout(
-            Duration::from_secs(4),
-            connect_async_tls_with_config(request, Some(config), true, mesh.ws_connector.clone()),
-        )
-        .await??;
-        let encode = |payload| {
-            TermFrame {
-                stream_id: self.id,
-                flags: 0,
-                payload,
-            }
-            .encode()
-            .map(|v| PeerMessage::Binary(v.into()))
+        let mut link = link::Link::peer(&mesh, sub.pane_key.node_id()).await?;
+        let frame = |payload| TermFrame {
+            stream_id: self.id,
+            flags: 0,
+            payload,
         };
         let mut instance = None;
         timeout(
             WRITE_TIMEOUT,
-            ws.send(encode(Payload::Subscribe(sub.clone()))?),
+            link.send(&frame(Payload::Subscribe(sub.clone()))),
         )
         .await??;
         let mut active = 0;
         let mut deadline = Instant::now() + WS_IDLE;
         loop {
             tokio::select! {
-                _ = sleep_until(deadline) => bail!("peer websocket timed out"),
-                message = ws.next() => {
+                _ = sleep_until(deadline), if link.is_ws() => bail!("peer websocket timed out"),
+                message = link.next() => {
                     deadline = Instant::now() + WS_IDLE;
-                    let bytes = match message {
-                        Some(Ok(PeerMessage::Binary(bytes))) => bytes,
-                        Some(Ok(PeerMessage::Ping(_) | PeerMessage::Pong(_))) => continue,
-                        _ => bail!("peer disconnected"),
-                    };
-                    let frame = TermFrame::decode(&bytes)?;
+                    let Some(frame) = message? else {continue};
                     ensure!(frame.stream_id == self.id, "unexpected peer stream");
                     let done = match &frame.payload {
                         Payload::StreamState(state) => {
@@ -545,7 +586,7 @@ impl Stream {
                         error(&self.out, self.id, "lease_required").await?;
                         continue;
                     }
-                    timeout(WRITE_TIMEOUT, ws.send(encode(cmd.payload)?)).await??;
+                    timeout(WRITE_TIMEOUT, link.send(&frame(cmd.payload))).await??;
                 }
             }
         }

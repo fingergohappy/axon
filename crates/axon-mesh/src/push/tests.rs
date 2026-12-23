@@ -29,7 +29,14 @@ fn node(
     )?;
     Mesh::new(
         config,
-        HashMap::from([(peer.into(), format!("http://{address}"))]),
+        HashMap::from([(
+            peer.into(),
+            crate::PeerEntry {
+                id: peer.into(),
+                url: format!("http://{address}"),
+                quic_addr: String::new(),
+            },
+        )]),
         store,
         channels,
         mux,
@@ -446,7 +453,11 @@ async fn stalled_peer_cannot_delay_healthy_presence_or_withdrawal() -> Result<()
     )?;
     Arc::get_mut(&mut mesh.0).unwrap().peers.insert(
         "stalled".into(),
-        format!("http://{}", stalled.local_addr()?),
+        crate::PeerEntry {
+            id: "stalled".into(),
+            url: format!("http://{}", stalled.local_addr()?),
+            quic_addr: String::new(),
+        },
     );
     let (tx, mut snapshots) = mpsc::unbounded_channel();
     let receiver = Router::new().route(

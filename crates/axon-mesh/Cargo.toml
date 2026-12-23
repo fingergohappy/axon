@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+quic = ["dep:quinn", "dep:zstd"]
+
 [dependencies]
+quinn = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 axon-proto = { path = "../axon-proto" }
 axon-mux = { path = "../axon-mux" }
 axon-dispatch = { path = "../axon-dispatch" }

@@ -33,12 +33,18 @@ pub enum ConfigError {
     EmptyDbPath,
     #[error("tls_cert and tls_key must be configured together")]
     IncompleteTls,
+    #[error("quic_listen requires TLS (tls_cert and tls_key)")]
+    QuicRequiresTls,
+    #[error("quic_listen must be a host:port address")]
+    InvalidQuicListen,
     #[error("question_answer_mode must be tui, chat, native or escape")]
     InvalidAnswerMode,
     #[error("duplicate peer ID {0}")]
     DuplicatePeer(String),
     #[error("peer {0} requires an HTTP(S) URL without credentials, query or fragment")]
     InvalidPeerUrl(String),
+    #[error("peer {0} requires a host:port quic_addr with a nonzero port")]
+    InvalidPeerQuicAddr(String),
 }
 
 impl From<toml::de::Error> for ConfigError {
@@ -90,12 +96,40 @@ fn is_loopback_listen(listen: &str) -> bool {
     }
 }
 
+// Validate MagicDNS names without resolving them at configuration load time.
+// SocketAddr handles IP literals, including the required brackets around IPv6.
+fn quic_port(address: &str) -> Option<u16> {
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Some(addr.port());
+    }
+    let (host, port) = address.split_once(':')?;
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.len() > 253
+        || host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || !host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || !port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    port.parse().ok()
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NodeConfig {
     #[serde(deserialize_with = "deserialize_node_id")]
     pub node_id: String,
     pub listen: String,
+    /// Optional UDP listener. An empty address disables QUIC.
+    #[serde(default)]
+    pub quic_listen: String,
     pub unix_socket: String,
     pub db_path: String,
     pub auth_token: String,
@@ -144,6 +178,7 @@ impl Default for NodeConfig {
         Self {
             node_id: default_node_id(&hostname.to_string_lossy()),
             listen: "127.0.0.1:7420".into(),
+            quic_listen: String::new(),
             unix_socket: "~/.local/state/axon/axon.sock".into(),
             db_path: "~/.local/state/axon/axon.db".into(),
             auth_token: String::new(),
@@ -195,6 +230,17 @@ impl NodeConfig {
         if self.tls_cert.trim().is_empty() != self.tls_key.trim().is_empty() {
             return Err(ConfigError::IncompleteTls);
         }
+        if !self.quic_listen.is_empty() {
+            if !self.tls_enabled() {
+                return Err(ConfigError::QuicRequiresTls);
+            }
+            if quic_port(&self.quic_listen).is_none() {
+                return Err(ConfigError::InvalidQuicListen);
+            }
+            if self.auth_token.is_empty() && !is_loopback_listen(&self.quic_listen) {
+                return Err(ConfigError::EmptyAuthTokenForRemoteListen);
+            }
+        }
         if !matches!(
             self.question_answer_mode.as_str(),
             "native" | "escape" | "tui" | "chat"
@@ -229,12 +275,24 @@ impl NodeConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerEntry {
     #[serde(deserialize_with = "deserialize_node_id")]
     pub id: String,
     pub url: String,
+    /// Optional QUIC endpoint, independent of the HTTP(S) URL.
+    #[serde(default)]
+    pub quic_addr: String,
+}
+
+impl fmt::Debug for PeerEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Even invalid, unvalidated endpoints can contain credentials.
+        f.debug_struct("PeerEntry")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PeerEntry {
@@ -257,6 +315,9 @@ impl PeerEntry {
         });
         if !valid {
             return Err(ConfigError::InvalidPeerUrl(self.id.clone()));
+        }
+        if !self.quic_addr.is_empty() && matches!(quic_port(&self.quic_addr), None | Some(0)) {
+            return Err(ConfigError::InvalidPeerQuicAddr(self.id.clone()));
         }
         Ok(())
     }
@@ -294,6 +355,106 @@ impl PeersConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_is_opt_in_for_nodes_and_peers() {
+        let node: NodeConfig = "listen='127.0.0.1:7420'".parse().unwrap();
+        assert!(node.quic_listen.is_empty());
+        let legacy = "[[peers]]\nid='edge'\nurl='https://edge.example'";
+        let peers: PeersConfig = legacy.parse().unwrap();
+        assert!(peers.peers[0].quic_addr.is_empty());
+        for addr in [
+            "edge-1.tailnet.ts.net:7421",
+            "edge:7421",
+            "[::1]:7421",
+            "100.64.0.1:7421",
+        ] {
+            let peers: PeersConfig = format!("{legacy}\nquic_addr='{addr}'").parse().unwrap();
+            assert_eq!(peers.peers[0].quic_addr, addr);
+            assert_eq!(
+                toml::to_string(&peers)
+                    .unwrap()
+                    .parse::<PeersConfig>()
+                    .unwrap(),
+                peers
+            );
+        }
+        assert!(
+            format!("{legacy}\nquic_addr='edge:0'")
+                .parse::<PeersConfig>()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn quic_requires_tls_and_checks_its_own_listener_for_auth() {
+        let tls = "node_id='edge'\ntls_cert='cert.pem'\ntls_key='key.pem'";
+        for addr in ["127.0.0.1:0", "[::1]:7421", "LOCALHOST:7421"] {
+            let listen = format!("quic_listen='{addr}'");
+            assert_eq!(
+                listen.parse::<NodeConfig>(),
+                Err(ConfigError::QuicRequiresTls)
+            );
+            let node: NodeConfig = format!("{listen}\n{tls}").parse().unwrap();
+            assert_eq!(node.quic_listen, addr);
+        }
+        for addr in [
+            "100.64.0.1:7421",
+            "[::]:7421",
+            "localhost.example:7421",
+            "[::ffff:127.0.0.1]:7421",
+        ] {
+            let base = format!("{tls}\nquic_listen='{addr}'");
+            assert_eq!(
+                base.parse::<NodeConfig>(),
+                Err(ConfigError::EmptyAuthTokenForRemoteListen),
+                "{addr}"
+            );
+            let node: NodeConfig = format!("{base}\nauth_token='secret'").parse().unwrap();
+            assert!(!format!("{node:?}").contains("secret"));
+        }
+    }
+
+    #[test]
+    fn invalid_quic_endpoints_are_rejected_without_logging_credentials() {
+        for addr in [
+            " ",
+            ":7421",
+            "peer",
+            "peer:+1",
+            "peer:65536",
+            "peer..example:7421",
+            "999.0.0.1:7421",
+            "::1:7421",
+            "user:secret@host:7421",
+            "https://host:7421",
+            "host:7421/path",
+        ] {
+            let node = NodeConfig {
+                tls_cert: "cert.pem".into(),
+                tls_key: "key.pem".into(),
+                auth_token: "secret".into(),
+                quic_listen: addr.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                node.validate(),
+                Err(ConfigError::InvalidQuicListen),
+                "{addr}"
+            );
+            let peer = PeerEntry {
+                id: "edge".into(),
+                url: "https://peer.example".into(),
+                quic_addr: addr.into(),
+            };
+            assert_eq!(
+                peer.validate(),
+                Err(ConfigError::InvalidPeerQuicAddr("edge".into())),
+                "{addr}"
+            );
+            assert!(!format!("{peer:?}").contains("secret"));
+        }
+    }
 
     #[test]
     fn defaults_allow_loopback_without_pairing() {
@@ -416,6 +577,7 @@ mod tests {
             let peer = PeerEntry {
                 id: id.into(),
                 url: "https://peer.example".into(),
+                quic_addr: String::new(),
             };
             let invalid = || ConfigError::InvalidNodeId(AddressError::InvalidNode);
             assert_eq!(node.validate(), Err(invalid()), "{id}");
@@ -440,6 +602,7 @@ mod tests {
             let peer = PeerEntry {
                 id: id.into(),
                 url: "https://peer.example".into(),
+                quic_addr: String::new(),
             };
             assert_eq!(peer.validate(), Err(reserved()));
         }
@@ -563,6 +726,7 @@ mod tests {
             let peer = PeerEntry {
                 id: "edge".into(),
                 url: url.into(),
+                quic_addr: String::new(),
             };
             assert_eq!(
                 peer.validate(),

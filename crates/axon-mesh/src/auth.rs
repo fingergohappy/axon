@@ -47,7 +47,10 @@ pub(super) async fn client(
 }
 
 fn purpose(path: &str) -> &'static str {
-    if path.split('?').next() == Some("/peer/v1/term") {
+    if matches!(
+        path.split('?').next(),
+        Some("/peer/v1/term" | "/peer/v1/quic/term")
+    ) {
         PEER_AUTH_PURPOSE_STREAM
     } else {
         PEER_AUTH_PURPOSE_RPC
@@ -91,7 +94,7 @@ async fn read_peer_body(
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
 }
 
-fn remember_nonce(
+pub(super) fn remember_nonce(
     seen: &mut HashMap<(String, String), i64>,
     node: &str,
     nonce: &str,
@@ -183,7 +186,7 @@ impl Mesh {
         path: &str,
         body: &[u8],
     ) -> Result<(String, HeaderMap)> {
-        let base = self.peers.get(node).context("unknown peer")?;
+        let base = &self.peers.get(node).context("unknown peer")?.url;
         let ts = Utc::now().timestamp().to_string();
         let nonce = Uuid::new_v4().to_string();
         let msg = canonical_peer_message(

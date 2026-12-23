@@ -1,6 +1,9 @@
 # ~/.config/axon/config.toml (mode 0600)
 node_id = "alpha"
 listen = "127.0.0.1:7420"
+# Optional direct UDP (build with --features quic). Requires tls_cert + tls_key.
+# Use auth_token for any non-loopback bind. See QUIC.md for peers and WSS.
+# quic_listen = "100.64.0.10:7421"
 unix_socket = "~/.local/state/axon/axon.sock"
 db_path = "~/.local/state/axon/axon.db"
 # Generate distinct secrets locally. Set auth_token before pairing or remote use.

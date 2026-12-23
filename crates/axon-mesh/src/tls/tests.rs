@@ -268,7 +268,15 @@ async fn peers() -> Result<()> {
         let mux = NativePtyBackend::new(id, dir.join("shims"), dir.join("socket"), "unused")?;
         let (mesh, _) = Mesh::new(
             config,
-            [(peer.to_owned(), format!("https://{addr}"))].into(),
+            [(
+                peer.to_owned(),
+                crate::PeerEntry {
+                    id: peer.into(),
+                    url: format!("https://{addr}"),
+                    quic_addr: String::new(),
+                },
+            )]
+            .into(),
             store,
             channels,
             mux,

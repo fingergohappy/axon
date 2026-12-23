@@ -182,6 +182,7 @@ fn main() -> Result<()> {
         axon_proto::config::PeerEntry {
             id: config.node_id.clone(),
             url: config.public_url.clone(),
+            quic_addr: String::new(),
         }
         .validate()
         .context("invalid public_url or --url")?;
