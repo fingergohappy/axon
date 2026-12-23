@@ -1,16 +1,448 @@
-//! Decentralized peer-to-peer mesh routing, HMAC auth, and local bridges.
+//! Owner-directed Phase 1 gateway. All database operations return owned data
+//! before a network or physical mux operation starts.
+mod adapter;
+mod auth;
+mod bus;
+mod origins;
+mod panes;
+mod peers;
+mod term;
+mod workers;
 
-/// Returns the crate identifier for smoke testing the workspace scaffold.
+pub use workers::Observer;
+
+use anyhow::{Context, Result, ensure};
+use axon_dispatch::{ChannelService, Store, WorkspaceTreeService};
+use axon_mux::{Mux, NativePtyBackend};
+use axon_proto::{
+    address::ChannelId,
+    config::{NodeConfig, PeersConfig},
+    v1::HealthResponse,
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, State},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    serve::Listener,
+};
+use http::StatusCode;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    env, fs, io,
+    ops::Deref,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, UnixListener, UnixStream},
+    sync::Notify,
+};
+
 pub fn crate_name() -> &'static str {
     "axon-mesh"
 }
 
+pub fn expand(path: &str) -> Result<String> {
+    ensure!(!path.trim().is_empty(), "missing path");
+    let p = if path == "~" || path.starts_with("~/") {
+        format!("{}{}", env::var("HOME")?, &path[1..])
+    } else {
+        path.to_string()
+    };
+    Ok(std::path::absolute(p)?
+        .to_str()
+        .context("invalid path")?
+        .into())
+}
+
+pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
+    let explicit = path
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("AXON_CONFIG").map(PathBuf::from));
+    let path = match &explicit {
+        Some(p) => PathBuf::from(expand(p.to_str().context("invalid config path")?)?),
+        None => expand("~/.config/axon/config.toml")?.into(),
+    };
+    let read = |path: &Path, required: bool| -> io::Result<String> {
+        match fs::read_to_string(path) {
+            Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            other => other,
+        }
+    };
+    let raw = read(&path, explicit.is_some())?;
+    let table = read(&path.with_file_name("peers.toml"), false)?;
+    let mut node: NodeConfig = raw.parse()?;
+    let peers: PeersConfig = table.parse()?;
+    // The shared inventory may list the exact local ID. Normalizing another
+    // spelling to it must never silently remove a different host.
+    let literal = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
+    let local = literal(&raw);
+    let local = local
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&node.node_id);
+    if let Some(entries) = literal(&table).get("peers").and_then(|v| v.as_array()) {
+        for (p, entry) in peers.peers.iter().zip(entries) {
+            if p.id == node.node_id {
+                ensure!(
+                    entry["id"].as_str() == Some(local),
+                    "ambiguous local node alias"
+                );
+            }
+        }
+    }
+    node.unix_socket = expand(&node.unix_socket)?;
+    node.db_path = expand(&node.db_path)?;
+    for root in &mut node.allowed_workspaces {
+        *root = expand(root)?;
+    }
+    Ok((node, peers))
+}
+
+#[derive(Clone)]
+struct Mesh(Arc<Inner>);
+impl Deref for Mesh {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+struct Inner {
+    config: NodeConfig,
+    peers: HashMap<String, String>,
+    store: Store,
+    stop: tokio::sync::watch::Receiver<bool>,
+    database: Arc<tokio::sync::Semaphore>,
+    channels: ChannelService,
+    mux: Arc<NativePtyBackend>,
+    http: reqwest::Client,
+    nonces: Mutex<HashMap<(String, String), i64>>,
+    dispatch_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    views: Mutex<HashMap<String, Value>>,
+    adapters: Mutex<adapter::Registry>,
+    notify: Notify,
+    outbox_wake: Notify,
+    outbox_result: tokio::sync::broadcast::Sender<(ChannelId, String)>,
+    lifecycle: tokio::sync::Mutex<()>,
+    observer: Option<Arc<dyn Observer>>,
+}
+
+struct ApiError(anyhow::Error);
+type Api<T> = Result<Json<T>, ApiError>;
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        use axon_dispatch::Error::*;
+        let status = match self.0.downcast_ref::<axon_dispatch::Error>() {
+            Some(NotFound) => StatusCode::NOT_FOUND,
+            Some(Forbidden) => StatusCode::FORBIDDEN,
+            Some(Conflict(_) | RevisionConflict) => StatusCode::CONFLICT,
+            Some(Sql(_) | Io(_) | Poisoned) => StatusCode::INTERNAL_SERVER_ERROR,
+            _ if self.0.is::<reqwest::Error>() => self
+                .0
+                .downcast_ref::<reqwest::Error>()
+                .and_then(|e| e.status())
+                .unwrap_or(StatusCode::BAD_GATEWAY),
+            _ => StatusCode::BAD_REQUEST,
+        };
+        let msg = if status.is_server_error() || self.0.is::<reqwest::Error>() {
+            status
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_owned()
+        } else {
+            self.0.to_string()
+        };
+        (status, axum::Json(json!({"error":msg}))).into_response()
+    }
+}
+
+#[derive(Clone)]
+struct Private;
+struct Local(UnixListener);
+impl Listener for Local {
+    type Io = UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (s, addr) = Listener::accept(&mut self.0).await;
+            if s.peer_cred()
+                .is_ok_and(|c| c.uid() == unsafe { libc::geteuid() })
+            {
+                return (s, addr);
+            }
+        }
+    }
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+struct SocketGuard(PathBuf, fs::File);
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = self.1.unlock();
+    }
+}
+fn bind_local(path: &Path) -> Result<(Local, SocketGuard)> {
+    let parent = path.parent().context("missing socket directory")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let meta = fs::symlink_metadata(parent)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o7777 == 0o700,
+        "unix_socket requires a private directory (0700) owned by the daemon user"
+    );
+    let lock = fs::File::open(parent)?;
+    lock.try_lock()
+        .context("runtime directory already in use")?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(
+            meta.file_type().is_socket(),
+            "refusing to replace non-socket"
+        );
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    let guard = SocketGuard(path.into(), lock);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok((Local(listener), guard))
+}
+
+async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
+    Ok(Json(HealthResponse {
+        ok: true,
+        version: env!("CARGO_PKG_VERSION").into(),
+        protocol_version: 1,
+        latest_seq: m.db(|m| Ok(m.store.cursor()?.seq)).await?,
+    }))
+}
+impl Mesh {
+    /// The Store has a single synchronous WAL connection. Queue on an
+    /// asynchronous permit before taking a blocking thread. Cancellation
+    /// keeps the permit with the actual operation until it has returned.
+    async fn db<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Mesh) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self.database.clone().acquire_owned().await?;
+        let m = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f(&m)
+        })
+        .await?
+    }
+
+    fn routes(&self, private: bool) -> Router {
+        let clients = Router::new()
+            .route("/v1/peers", get(peers::list))
+            .route("/v1/panes", get(peers::panes).post(panes::create))
+            .route("/v1/panes/{key}/split", post(panes::split))
+            .route("/v1/panes/{key}", delete(panes::kill))
+            .route("/v1/panes/{key}/read", post(panes::read))
+            .route("/v1/dispatch", post(bus::dispatch))
+            .route("/v1/reply", post(bus::reply))
+            .route("/v1/channels", post(bus::create))
+            .route("/v1/channels/{owner}/{id}", get(bus::read))
+            .route("/v1/channels/{owner}/{id}/append", post(bus::append))
+            .route("/v1/ws/term", get(term::client));
+        let clients = if private {
+            clients
+                .route(
+                    "/internal/node",
+                    get(|State(m): State<Mesh>| async move { Json(m.config.node_id.clone()) }),
+                )
+                .route("/internal/adapter", get(adapter::upgrade))
+                .layer(Extension(Private))
+        } else {
+            clients.route_layer(middleware::from_fn_with_state(self.clone(), auth::client))
+        };
+        let peers = Router::new()
+            .route("/peer/v1/health", get(peers::health))
+            .route("/peer/v1/snapshot", get(peers::snapshot))
+            .route("/peer/v1/events", get(peers::events))
+            .route("/peer/v1/dispatch", post(bus::receive))
+            .route("/peer/v1/receipts", get(bus::receipts))
+            .route("/peer/v1/notify", post(bus::notify_sender))
+            .route("/peer/v1/channels/{owner}/{id}", get(bus::read))
+            .route("/peer/v1/channels/{owner}/{id}/append", post(bus::append))
+            .route("/peer/v1/watchdog/alert", post(bus::push))
+            .route("/peer/v1/term", get(term::peer))
+            .route("/peer/v1/panes/{key}/split", post(panes::split))
+            .route("/peer/v1/panes/{key}", delete(panes::kill))
+            .route("/peer/v1/panes/{key}/read", post(panes::read))
+            .route_layer(middleware::from_fn_with_state(self.clone(), auth::peer));
+        clients
+            .merge(peers)
+            .route("/v1/health", get(health))
+            .layer(DefaultBodyLimit::max(auth::MAX_BODY))
+            .with_state(self.clone())
+    }
+
+    async fn startup(&self) -> Result<()> {
+        let report = self.mux.reconcile_shims().await?;
+        // M3 performs recover_applying atomically inside reconcile_startup.
+        let actions = self
+            .db(move |m| {
+                Ok(WorkspaceTreeService::new(m.store.clone())
+                    .reconcile_startup(&report.live, &report.exits)?)
+            })
+            .await?;
+        for exit in actions.ack_exits {
+            self.mux
+                .ack_exit_record(&exit.pane_id, &exit.instance_id)
+                .await?;
+        }
+        for pane in actions.retry_close {
+            if let Err(e) = self
+                .mux
+                .kill_pane_tree(
+                    pane.pane_key.pane_id(),
+                    &pane.instance_id,
+                    Duration::from_millis(500),
+                )
+                .await
+            {
+                tracing::warn!("retry close: {e}");
+            }
+        }
+        tracing::info!(
+            recovered = actions.recovered_applying,
+            isolated = report.isolated.len(),
+            unverified = actions.unverified.len(),
+            "startup reconciliation"
+        );
+        self.db(|m| Ok(m.channels.recover_pending()?)).await?;
+        Ok(())
+    }
+}
+
+pub async fn serve(
+    config: NodeConfig,
+    inventory: PeersConfig,
+    observer: Option<Arc<dyn Observer>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    config.validate()?;
+    inventory.validate()?;
+    ensure!(
+        !config.tls_enabled(),
+        "native TLS requires M8; use a trusted TLS proxy"
+    );
+    let mut peers = HashMap::new();
+    let mut urls = std::collections::HashSet::new();
+    for p in inventory.peers {
+        let url = url::Url::parse(&p.url)?;
+        ensure!(urls.insert(url.clone()), "duplicate peer URL");
+        if p.id != config.node_id {
+            ensure!(
+                !config.cluster_secret.trim().is_empty(),
+                "peers require cluster_secret"
+            );
+            ensure!(
+                url.host_str()
+                    .zip(url.port_or_known_default())
+                    .is_none_or(|(h, p)| format!("{h}:{p}") != config.listen),
+                "peer aliases local listener"
+            );
+            peers.insert(p.id, url.as_str().trim_end_matches('/').into());
+        }
+    }
+    let tcp = TcpListener::bind(config.listen.trim()).await?;
+    ensure!(
+        !config.auth_token.is_empty() || tcp.local_addr()?.ip().is_loopback(),
+        "unsafe listener"
+    );
+    let socket = Path::new(&config.unix_socket);
+    let (uds, _guard) = bind_local(socket)?;
+    let mux = NativePtyBackend::new(
+        &config.node_id,
+        socket.parent().unwrap().join("shims"),
+        socket,
+        env::current_exe()?,
+    )?;
+    let (config, store, channels) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let store = Store::open(&config.db_path, &config.node_id)?;
+        let channels = ChannelService::new(store.clone(), &config.allowed_workspaces)?;
+        Ok((config, store, channels))
+    })
+    .await??;
+    let (stop, wait) = tokio::sync::watch::channel(false);
+    let mesh = Mesh(Arc::new(Inner {
+        config,
+        stop: wait.clone(),
+        database: Arc::new(tokio::sync::Semaphore::new(1)),
+        peers,
+        store,
+        channels,
+        mux: Arc::new(mux),
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()?,
+        nonces: Mutex::default(),
+        dispatch_locks: Mutex::default(),
+        views: Mutex::default(),
+        adapters: Mutex::default(),
+        notify: Notify::new(),
+        outbox_wake: Notify::new(),
+        outbox_result: tokio::sync::broadcast::channel(128).0,
+        lifecycle: tokio::sync::Mutex::default(),
+        observer,
+    }));
+    mesh.startup().await?;
+    {
+        let wait_for_stop = move || {
+            let mut rx = wait.clone();
+            async move {
+                let _ = rx.changed().await;
+            }
+        };
+        let servers = async {
+            tokio::try_join!(
+                axum::serve(tcp, mesh.routes(false)).with_graceful_shutdown(wait_for_stop()),
+                axum::serve(uds, mesh.routes(true)).with_graceful_shutdown(wait_for_stop())
+            )
+        };
+        tokio::pin!(servers);
+        tokio::select! {
+            result = &mut servers => { result?; }
+            _ = shutdown => {
+                stop.send_replace(true);
+                if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), servers).await {
+                    result?;
+                }
+            }
+            _ = mesh.workers() => anyhow::bail!("delivery workers stopped"),
+            _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
+            _ = mesh.outbox() => anyhow::bail!("outbox stopped"),
+        }
+    }
+    // Hyper may finish the HTTP handshake before the upgraded task exits.
+    // Keep the runtime alive long enough for the final stream-state frames.
+    drop(mesh);
+    let _ = tokio::time::timeout(Duration::from_secs(1), stop.closed()).await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn smoke() {
-        assert_eq!(crate_name(), "axon-mesh");
+        assert_eq!(super::crate_name(), "axon-mesh");
     }
 }

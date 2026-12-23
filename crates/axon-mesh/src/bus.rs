@@ -1,0 +1,679 @@
+//! Peer handlers do not forward. The replying node owns both retries.
+use crate::{Api, Mesh, auth::Sender, origins::Origin};
+use anyhow::{Context, Result, ensure};
+use axon_dispatch::{
+    DispatchService, Error, OutboxService, WatchdogService, outbox::PendingReply,
+    watchdog::ReplyConfirmation,
+};
+use axon_proto::{
+    address::{ChannelId, PaneKey},
+    auth::sha256_hex,
+    v2::{
+        ChannelAppendRequest, ChannelMeta, DispatchDeliveryMode, DispatchReceipt, DispatchRequest,
+        DispatchStatus as Status, WatchdogPushEvent,
+    },
+};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+};
+use chrono::Utc;
+use futures_util::{StreamExt, stream};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Create {
+    doc_path: String,
+    task: Option<String>,
+}
+pub(super) async fn create(State(m): State<Mesh>, Json(req): Json<Create>) -> Api<ChannelMeta> {
+    Ok(Json(
+        m.db(move |m| {
+            Ok(match req.task {
+                Some(task) => m.channels.create(req.doc_path, &task)?,
+                None => m.channels.register(req.doc_path)?,
+            })
+        })
+        .await?,
+    ))
+}
+fn channel(m: &Mesh, path: (String, String), peer: Option<Extension<Sender>>) -> Result<ChannelId> {
+    let id = ChannelId::new(path.0, path.1)?;
+    if peer.is_some() && id.owner_node_id() != m.store.owner() {
+        return Err(Error::Forbidden.into());
+    }
+    Ok(id)
+}
+pub(super) async fn read(
+    State(m): State<Mesh>,
+    Path(path): Path<(String, String)>,
+    peer: Option<Extension<Sender>>,
+) -> Api<String> {
+    let id = channel(&m, path, peer)?;
+    Ok(Json(if id.owner_node_id() == m.store.owner() {
+        m.db(move |m| Ok(m.channels.read(&id)?)).await?
+    } else {
+        m.get(id.owner_node_id(), &format!("/peer/v1/channels/{id}"))
+            .await?
+    }))
+}
+pub(super) async fn append(
+    State(m): State<Mesh>,
+    Path(path): Path<(String, String)>,
+    peer: Option<Extension<Sender>>,
+    Json(req): Json<ChannelAppendRequest>,
+) -> Api<Value> {
+    let id = channel(&m, path, peer)?;
+    m.append(&id, &req).await?;
+    Ok(Json(json!({"ok":true})))
+}
+pub(super) async fn push(
+    State(m): State<Mesh>,
+    Extension(Sender(node)): Extension<Sender>,
+    Json(push): Json<WatchdogPushEvent>,
+) -> Api<Value> {
+    m.db(move |m| m.origins().receive_push(&node, &push))
+        .await?;
+    m.notify.notify_one();
+    Ok(Json(json!({"ok":true})))
+}
+#[derive(Serialize, Deserialize)]
+pub(super) struct PeerReceipt {
+    #[serde(flatten)]
+    receipt: DispatchReceipt,
+    #[serde(rename = "bootId", default)]
+    boot_id: String,
+}
+pub(super) async fn receive(
+    State(m): State<Mesh>,
+    Extension(Sender(node)): Extension<Sender>,
+    Json(req): Json<DispatchRequest>,
+) -> Api<PeerReceipt> {
+    req.validate_for_peer()?;
+    if req.sender_node_id != node || req.dispatch_id.starts_with("reply-") {
+        return Err(Error::Forbidden.into());
+    }
+    Ok(Json(PeerReceipt {
+        receipt: m.submit(&req).await?,
+        boot_id: axon_mux::boot_id(),
+    }))
+}
+pub(super) async fn dispatch(
+    State(m): State<Mesh>,
+    Json(req): Json<DispatchRequest>,
+) -> Api<DispatchReceipt> {
+    if req.dispatch_id.starts_with("reply-") {
+        return Err(Error::Forbidden.into());
+    }
+    // Serialize only calls sharing a dispatch UUID. Otherwise two concurrent
+    // submissions could both reach different targets before either receipt
+    // has been committed. Never hold a connection or SQLite lock over RPC.
+    let lock = {
+        let mut locks = m.dispatch_locks.lock().unwrap();
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let weak = locks.entry(req.dispatch_id.clone()).or_default();
+        let lock = weak.upgrade().unwrap_or_default();
+        *weak = std::sync::Arc::downgrade(&lock);
+        lock
+    };
+    let _guard = lock.lock().await;
+    let (req, sender, old) = m
+        .db(move |m| {
+            let req = m.channels.prepare_dispatch(req)?;
+            let service = DispatchService::new(m.store.clone());
+            // Check the stored fingerprint before forwarding any retry.
+            let old = if req.target.node_id() != m.store.owner() {
+                match service.receipt(&req.dispatch_id) {
+                    Ok(previous) => Some(service.record_remote(&req, &previous, now())?),
+                    Err(Error::NotFound) => None,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                None
+            };
+            let sender = if old.is_none() {
+                req.sender_pane_key
+                    .as_ref()
+                    .map(|key| m.lookup(key).map(|p| p.instance_id))
+                    .transpose()?
+            } else {
+                None
+            };
+            Ok((req, sender, old))
+        })
+        .await?;
+    let node = req.target.node_id();
+    let result = if node == m.store.owner() {
+        let result = m.submit(&req).await?;
+        if let Some(sender) = sender
+            && matches!(result.status, Status::Queued | Status::Delivered)
+        {
+            m.db(move |m| {
+                WatchdogService::new(m.store.clone()).watch_sender(&req.dispatch_id, &sender)?;
+                Ok(())
+            })
+            .await?;
+        }
+        result
+    } else {
+        let (receipt, boot_id) = match m.post::<PeerReceipt>(node, "/peer/v1/dispatch", &req).await
+        {
+            Ok(r) => (r.receipt, r.boot_id),
+            Err(e)
+                if e.downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.status().is_some()) =>
+            {
+                return Err(e.into());
+            }
+            Err(_) if old.is_some() => return Ok(Json(old.unwrap())),
+            Err(e) => {
+                // A failed connect proves no acceptance. A lost response
+                // after sending must retain the original launch for recovery.
+                let offline = e
+                    .downcast_ref::<reqwest::Error>()
+                    .is_none_or(|e| e.is_connect());
+                let r = DispatchReceipt {
+                    dispatch_id: req.dispatch_id.clone(),
+                    status: if offline {
+                        Status::PeerOffline
+                    } else {
+                        Status::Unknown
+                    },
+                    target_instance_id: None,
+                    target_gate: None,
+                };
+                if offline {
+                    return Ok(Json(r));
+                }
+                (r, String::new())
+            }
+        };
+        m.db(move |m| {
+            m.origins().record(
+                &req,
+                &receipt,
+                old.is_none().then_some(Origin { sender, boot_id }),
+            )
+        })
+        .await?
+    };
+    Ok(Json(result))
+}
+
+fn now() -> i64 {
+    Utc::now().timestamp()
+}
+
+type Updates = Vec<(DispatchRequest, DispatchReceipt)>;
+pub(super) async fn receipts(
+    State(m): State<Mesh>,
+    Extension(Sender(peer)): Extension<Sender>,
+) -> Api<Updates> {
+    Ok(Json(
+        m.db(move |m| {
+            let service = DispatchService::new(m.store.clone());
+            let mut result = vec![];
+            for (r, _) in WatchdogService::new(m.store.clone()).active_dispatches()? {
+                if r.sender_node_id == peer
+                    && r.target.node_id() == m.store.owner()
+                    && !r.dispatch_id.starts_with("reply-")
+                {
+                    let receipt = service.receipt(&r.dispatch_id)?;
+                    result.push((r, receipt));
+                }
+            }
+            Ok(result)
+        })
+        .await?,
+    ))
+}
+impl Mesh {
+    pub(super) async fn refresh_receipts(&self, node: &str) -> Result<()> {
+        let updates: Vec<Value> = self.get(node, "/peer/v1/receipts").await?;
+        let node = node.to_owned();
+        self.db(move |m| {
+            m.origins().reconcile(&node, updates);
+            Ok(())
+        })
+        .await
+    }
+    async fn append(&self, id: &ChannelId, req: &ChannelAppendRequest) -> Result<()> {
+        if id.owner_node_id() == self.store.owner() {
+            let (id, req) = (id.clone(), req.clone());
+            self.db(move |m| {
+                m.channels.append(&id, &req)?;
+                Ok(())
+            })
+            .await?;
+        } else {
+            let ack: Value = self
+                .post(
+                    id.owner_node_id(),
+                    &format!("/peer/v1/channels/{id}/append"),
+                    req,
+                )
+                .await?;
+            ensure!(ack["ok"] == true, "missing append ACK");
+        }
+        Ok(())
+    }
+    async fn submit(&self, req: &DispatchRequest) -> Result<DispatchReceipt> {
+        req.validate_for_peer()?;
+        ensure!(
+            req.target.node_id() == self.store.owner() && req.headline.len() <= 65536,
+            "wrong target or oversized headline"
+        );
+        let gate = match self.live_pane(&req.target).await {
+            Ok(p) => Some(self.gate(&req.target, &p.instance_id).await),
+            Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::NotFound)) => None,
+            Err(e) => return Err(e),
+        };
+        let request = req.clone();
+        let receipt = self
+            .db(move |m| Ok(DispatchService::new(m.store.clone()).submit(&request, gate.as_ref())?))
+            .await?;
+        if receipt.status != Status::Queued {
+            return Ok(receipt);
+        }
+        self.notify.notify_one();
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let id = req.dispatch_id.clone();
+            let r = self
+                .db(move |m| Ok(DispatchService::new(m.store.clone()).receipt(&id)?))
+                .await?;
+            if r.status != Status::Queued {
+                return Ok(r);
+            }
+        }
+        Ok(receipt)
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Reply {
+    target: Option<PaneKey>,
+    channel_id: Option<ChannelId>,
+    doc_path: Option<String>,
+    sender_pane_key: Option<PaneKey>,
+    report: Report,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Report {
+    dispatch_id: Option<String>,
+    round: Option<u32>,
+    section_id: Option<String>,
+    kind: axon_proto::v2::ChannelAppendKind,
+    heading: String,
+    body: String,
+    status_line: Option<String>,
+}
+pub(super) async fn reply(State(m): State<Mesh>, Json(req): Json<Reply>) -> Api<DispatchReceipt> {
+    let mut results = m.outbox_result.subscribe();
+    let (id, report, target, mut status) = m
+        .db(move |m| {
+            let id = match (req.channel_id, req.doc_path) {
+                (Some(id), None) => id,
+                (None, Some(path)) => m.channels.register(path)?.channel_id,
+                _ => return Err(Error::Invalid("expected channelId or local docPath").into()),
+            };
+            let mut report = req.report;
+            let matches = |(r, _): &(DispatchRequest, axon_proto::address::InstanceId)| {
+                r.channel_id.as_ref() == Some(&id)
+                    && !r.dispatch_id.starts_with("reply-")
+                    && r.target.node_id() == m.store.owner()
+                    && req.sender_pane_key.as_ref().is_none_or(|p| p == &r.target)
+                    && report
+                        .dispatch_id
+                        .as_ref()
+                        .is_none_or(|d| d == &r.dispatch_id)
+                    && report.round.is_none_or(|n| Some(n) == r.round)
+                    && r.sender_pane_key == req.target
+            };
+            let mut tasks = WatchdogService::new(m.store.clone())
+                .active_dispatches()?
+                .into_iter()
+                .filter(matches)
+                .peekable();
+            if tasks.peek().is_none() {
+                tasks = DispatchService::new(m.store.clone())
+                    .delivered()?
+                    .into_iter()
+                    .filter(matches)
+                    .peekable();
+            }
+            let task = tasks.next();
+            if tasks.next().is_some() {
+                return Err(Error::Conflict("ambiguous task, supply dispatchId").into());
+            }
+            if let Some((r, _)) = task {
+                report.dispatch_id = Some(r.dispatch_id);
+                report.round = r.round;
+            } else if report.dispatch_id.is_some() || id.owner_node_id() != m.store.owner() {
+                return Err(Error::Invalid("no matching delivered dispatch").into());
+            }
+            let section_id = match report.section_id {
+                Some(section) => section,
+                None => sha256_hex(serde_json::to_vec(&(
+                    &id,
+                    &req.target,
+                    &report.dispatch_id,
+                    report.round,
+                    &report.kind,
+                    &report.heading,
+                    &report.body,
+                    &report.status_line,
+                ))?),
+            };
+            let report = ChannelAppendRequest {
+                dispatch_id: report.dispatch_id,
+                round: report.round,
+                section_id,
+                kind: report.kind,
+                heading: report.heading,
+                body: report.body,
+                status_line: report.status_line,
+            };
+            let status = OutboxService::new(m.store.clone()).enqueue(
+                &id,
+                &report,
+                req.target.as_ref(),
+                now(),
+            )?;
+            Ok((id, report, req.target, status))
+        })
+        .await?;
+    if status == Status::PendingOwner {
+        m.outbox_wake.notify_one();
+        // Disconnect never cancels the RPC. Return a pending receipt if the
+        // first attempt was slow or the owner has not confirmed it yet.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Ok((channel, section)) = results.recv().await {
+                if channel == id && section == report.section_id {
+                    break;
+                }
+            }
+        })
+        .await;
+        let copy = report.clone();
+        status = m
+            .db(move |m| {
+                Ok(OutboxService::new(m.store.clone()).enqueue(
+                    &id,
+                    &copy,
+                    target.as_ref(),
+                    now(),
+                )?)
+            })
+            .await?;
+    }
+    Ok(Json(DispatchReceipt {
+        dispatch_id: report.dispatch_id.unwrap_or(report.section_id),
+        status,
+        target_gate: None,
+        target_instance_id: None,
+    }))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Notice {
+    task: Option<(DispatchRequest, DispatchReceipt)>,
+    notification: Option<DispatchRequest>,
+}
+pub(super) async fn notify_sender(
+    State(m): State<Mesh>,
+    Extension(Sender(node)): Extension<Sender>,
+    Json(notice): Json<Notice>,
+) -> Api<DispatchReceipt> {
+    Ok(Json(m.receive_notice(&node, &notice).await?))
+}
+impl Mesh {
+    fn confirm(
+        &self,
+        r: &DispatchRequest,
+        receipt: &DispatchReceipt,
+        what: ReplyConfirmation,
+    ) -> Result<()> {
+        let instance = receipt
+            .target_instance_id
+            .as_ref()
+            .context("missing launch")?;
+        WatchdogService::new(self.store.clone()).confirm_reply(
+            &r.dispatch_id,
+            instance,
+            r.round,
+            what,
+        )?;
+        Ok(())
+    }
+    async fn receive_notice(&self, node: &str, notice: &Notice) -> Result<DispatchReceipt> {
+        if let Some(n) = &notice.notification {
+            ensure!(
+                n.sender_node_id == node
+                    && n.dispatch_id.starts_with("reply-")
+                    && n.delivery_mode == DispatchDeliveryMode::Queue
+                    && n.sender_pane_key.is_none(),
+                "invalid notification"
+            );
+        }
+        if let Some((req, receipt)) = &notice.task {
+            ensure!(
+                req.target.node_id() == node
+                    && req.sender_node_id == self.store.owner()
+                    && req.sender_pane_key.as_ref()
+                        == notice.notification.as_ref().map(|n| &n.target)
+                    && notice
+                        .notification
+                        .as_ref()
+                        .is_none_or(|n| req.channel_id == n.channel_id)
+                    && receipt.status == Status::Delivered,
+                "wrong notification target"
+            );
+            let (request, proof) = (req.clone(), receipt.clone());
+            self.db(move |m| {
+                if request.target.node_id() != m.store.owner() {
+                    DispatchService::new(m.store.clone()).receipt(&request.dispatch_id)?;
+                    m.origins().record(&request, &proof, None)?;
+                }
+                m.confirm(&request, &proof, ReplyConfirmation::ReportStored)?;
+                if request.sender_pane_key.is_none() {
+                    // For an external sender this authenticated receipt is
+                    // the entire notification. There is no PTY to enqueue.
+                    m.confirm(&request, &proof, ReplyConfirmation::NotificationDelivered)?;
+                }
+                Ok(())
+            })
+            .await?;
+            if notice.notification.is_none() {
+                return Ok(receipt.clone());
+            }
+        } else {
+            ensure!(node == self.store.owner(), "missing task");
+        }
+        let n = notice
+            .notification
+            .as_ref()
+            .context("missing notification")?;
+        let r = self.submit(n).await?;
+        if r.status == Status::Delivered {
+            let (n, r, task) = (n.clone(), r.clone(), notice.task.clone());
+            self.db(move |m| {
+                m.confirm(&n, &r, ReplyConfirmation::ReportStored)?;
+                m.confirm(&n, &r, ReplyConfirmation::NotificationDelivered)?;
+                if let Some((req, receipt)) = task {
+                    m.confirm(&req, &receipt, ReplyConfirmation::NotificationDelivered)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(r)
+    }
+
+    async fn send_reply(&self, item: &PendingReply) -> Result<()> {
+        self.append(&item.channel_id, &item.report).await?;
+        let task = if let Some(id) = item.report.dispatch_id.clone() {
+            Some(
+                self.db(move |m| {
+                    let service = DispatchService::new(m.store.clone());
+                    let (r, _) = service
+                        .delivered()?
+                        .into_iter()
+                        .find(|(r, _)| r.dispatch_id == id)
+                        .context("missing dispatch")?;
+                    let receipt = service.receipt(&id)?;
+                    m.confirm(&r, &receipt, ReplyConfirmation::ReportStored)?;
+                    Ok((r, receipt))
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
+        let notification = item.notify.as_ref().map(|target| {
+            let digest = sha256_hex(format!("{}:{}", item.channel_id, item.report.section_id));
+            DispatchRequest {
+                dispatch_id: format!("reply-{}", &digest[..48]),
+                target: target.clone(),
+                round: item.report.round,
+                channel_id: Some(item.channel_id.clone()),
+                doc_path: None,
+                headline: format!("{} | axon channel read {}", item.headline, item.channel_id),
+                delivery_mode: DispatchDeliveryMode::Queue,
+                stall_timeout_sec: 300,
+                max_timeout_sec: None,
+                idle_grace_sec: 30,
+                sender_node_id: self.config.node_id.clone(),
+                sender_pane_key: None,
+            }
+        });
+        let notice = Notice { task, notification };
+        let (node, expected) = match (&notice.notification, &notice.task) {
+            (Some(n), _) => (n.target.node_id(), &n.dispatch_id),
+            (None, Some((req, _))) => (req.sender_node_id.as_str(), &req.dispatch_id),
+            (None, None) => return Ok(()),
+        };
+        let receipt = if node == self.store.owner() {
+            self.receive_notice(node, &notice).await?
+        } else {
+            self.post(node, "/peer/v1/notify", &notice).await?
+        };
+        ensure!(
+            &receipt.dispatch_id == expected,
+            "wrong notification receipt"
+        );
+        confirm_notification(receipt.status)?;
+        if let Some((r, receipt)) = notice.task {
+            self.db(move |m| m.confirm(&r, &receipt, ReplyConfirmation::NotificationDelivered))
+                .await?;
+        }
+        Ok(())
+    }
+    async fn deliver_reply(&self, item: PendingReply) -> Result<()> {
+        let result = self.send_reply(&item).await;
+        let key = (item.channel_id.clone(), item.report.section_id.clone());
+        self.db(move |m| {
+            let out = OutboxService::new(m.store.clone());
+            match result {
+                Ok(()) => out.mark_acked(item.id, now())?,
+                Err(error) if error.is::<PermanentNotice>() => {
+                    out.mark_failed(&item, now(), &error.to_string())?
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<reqwest::Error>()
+                        .and_then(|e| e.status())
+                        .is_some_and(|s| matches!(s.as_u16(), 400 | 403 | 404 | 409 | 422))
+                        || matches!(
+                            error.downcast_ref::<Error>(),
+                            Some(
+                                Error::Invalid(_)
+                                    | Error::Conflict(_)
+                                    | Error::Forbidden
+                                    | Error::NotFound
+                            )
+                        ) =>
+                {
+                    out.mark_failed(&item, now(), "owner or sender rejected reply")?
+                }
+                Err(_) => out.retry(&item, now(), "pending owner or notification ACK")?,
+            }
+            Ok(())
+        })
+        .await?;
+        let _ = self.outbox_result.send(key);
+        Ok(())
+    }
+
+    pub(super) async fn outbox(&self) {
+        loop {
+            match self
+                .db(|m| Ok(OutboxService::new(m.store.clone()).due(now(), 64)?))
+                .await
+            {
+                Ok(items) => {
+                    stream::iter(items)
+                        .for_each_concurrent(16, |item| async move {
+                            if let Err(e) = self.deliver_reply(item).await {
+                                tracing::warn!("outbox update: {e}");
+                            }
+                        })
+                        .await
+                }
+                Err(e) => tracing::warn!("outbox scan: {e}"),
+            }
+            tokio::select! {
+                _ = self.outbox_wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PermanentNotice(Status);
+impl std::fmt::Display for PermanentNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "report stored, notification rejected: {:?}", self.0)
+    }
+}
+impl std::error::Error for PermanentNotice {}
+
+fn confirm_notification(status: Status) -> Result<()> {
+    match status {
+        Status::Delivered => Ok(()),
+        Status::Queued | Status::BlockedWaiting => anyhow::bail!("notification pending"),
+        terminal => Err(PermanentNotice(terminal).into()),
+    }
+}
+
+#[test]
+fn notification_receipts_distinguish_waiting_from_rejection() {
+    use Status::*;
+    assert!(confirm_notification(Delivered).is_ok());
+    for pending in [Queued, BlockedWaiting] {
+        assert!(
+            !confirm_notification(pending)
+                .unwrap_err()
+                .is::<PermanentNotice>()
+        );
+    }
+    for rejected in [
+        PaneNotFound,
+        RejectedSelf,
+        Unknown,
+        PeerOffline,
+        PendingOwner,
+    ] {
+        assert!(
+            confirm_notification(rejected)
+                .unwrap_err()
+                .is::<PermanentNotice>()
+        );
+    }
+}

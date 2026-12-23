@@ -1,0 +1,457 @@
+//! Durable queues own the work. Dropping these loops on shutdown cannot leave
+//! detached PTY writers behind. M3 fences interrupted attempts on restart.
+#[path = "gate.rs"]
+mod gate;
+pub use gate::Observer;
+
+use std::{collections::HashMap, time::Duration};
+
+use anyhow::{Context, Result};
+use axon_dispatch::{
+    DispatchService, WatchdogService, WorkspaceTreeService,
+    dispatch::{Delivery, WriteOutcome},
+    watchdog::{AlertDelivery, TargetObservation, TargetState},
+};
+use axon_mux::Mux;
+use axon_proto::{
+    address::{InstanceId, PaneBackend, PaneKey},
+    v1::PromptDeliveryMode,
+    v2::{DispatchDeliveryMode, DispatchRequest, GateState, PaneLifecycleState},
+};
+use chrono::Utc;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, MissedTickBehavior, interval};
+use tracing::warn;
+
+use crate::Mesh;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Destination {
+    Pane(PaneKey),
+    // Push sequence numbers are ordered within a dispatch at the receiver.
+    Push(String),
+}
+
+impl Mesh {
+    pub(crate) async fn workers(&self) {
+        tokio::join!(self.drain(), self.supervise());
+    }
+
+    fn pending_work(&self) -> Result<HashMap<Destination, Vec<AlertDelivery>>> {
+        let mut work = HashMap::new();
+        for alert in WatchdogService::new(self.store.clone()).pending()? {
+            if alert.in_flight {
+                continue;
+            }
+            let dest = if alert.sender_node_id != self.store.owner() {
+                Destination::Push(alert.alert.dispatch_id.clone())
+            } else if let Some(key) = alert.sender_pane_key.clone() {
+                Destination::Pane(key)
+            } else {
+                // External senders have no PTY. Keep the inbox durable.
+                continue;
+            };
+            work.entry(dest).or_insert_with(Vec::new).push(alert);
+        }
+        for key in DispatchService::new(self.store.clone()).pending_panes()? {
+            work.entry(Destination::Pane(key)).or_default();
+        }
+        Ok(work)
+    }
+
+    async fn drain(&self) {
+        let mut tick = interval(Duration::from_millis(400));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // A pending job can be first in line for the database permit.
+        // Keep polling it independently when the next scan queues behind it.
+        // Dropping the JoinSet on shutdown also aborts its PTY writers.
+        let mut jobs = JoinSet::new();
+        let mut busy = HashMap::new();
+        let mut retry = HashMap::new();
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.notify.notified() => {}
+                Some(joined) = jobs.join_next() => {
+                    match joined {
+                        Ok((dest, result, backoff)) => {
+                            busy.remove(&dest);
+                            match result {
+                                Ok(true) => self.notify.notify_one(),
+                                Ok(false) => {},
+                                Err(error) => {
+                                    warn!(%error, "delivery worker failed");
+                                    retry.insert(dest, Instant::now() + backoff);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            busy.retain(|_, id| *id != error.id());
+                            warn!(%error, "delivery task stopped");
+                        }
+                    }
+                    continue;
+                }
+            }
+            let work = match self.db(Mesh::pending_work).await {
+                Ok(work) => work,
+                Err(error) => {
+                    warn!(%error, "cannot scan delivery queues");
+                    continue;
+                }
+            };
+            retry.retain(|_, until| *until > Instant::now());
+            for (dest, alerts) in work {
+                if !retry.contains_key(&dest) && !busy.contains_key(&dest) {
+                    let mesh = self.clone();
+                    let key = dest.clone();
+                    let job = jobs.spawn(async move { mesh.deliver(dest, alerts).await });
+                    busy.insert(key, job.id());
+                }
+            }
+        }
+    }
+
+    async fn deliver(
+        &self,
+        dest: Destination,
+        alerts: Vec<AlertDelivery>,
+    ) -> (Destination, Result<bool>, Duration) {
+        let mut backoff = Duration::from_secs(1);
+        let result = match &dest {
+            Destination::Pane(key) => self.deliver_pane(key, &alerts).await,
+            Destination::Push(_) => {
+                for alert in &alerts {
+                    if let Err(error) = self.push_alert(alert).await {
+                        backoff = Duration::from_secs(1 << alert.attempts.min(5));
+                        return (dest, Err(error), backoff);
+                    }
+                }
+                Ok(false)
+            }
+        };
+        (dest, result, backoff)
+    }
+
+    async fn push_alert(&self, alert: &AlertDelivery) -> Result<()> {
+        let id = alert.alert.dispatch_id.clone();
+        let kind = alert.alert.kind;
+        let Some(push) = self
+            .db(move |m| Ok(WatchdogService::new(m.store.clone()).begin_push(&id, kind)?))
+            .await?
+        else {
+            return Ok(());
+        };
+        let response = self
+            .post::<serde_json::Value>(&alert.sender_node_id, "/peer/v1/watchdog/alert", &push)
+            .await;
+        let failed = match response {
+            Ok(ack) => {
+                anyhow::ensure!(ack["ok"] == true, "missing watchdog ACK");
+                false
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(|e| e.status())
+                    .is_some_and(|s| permanent_push(s.as_u16(), alert.attempts)) =>
+            {
+                warn!(%error, dispatch = %push.alert.dispatch_id, "watchdog push rejected");
+                true
+            }
+            Err(error) => return Err(error),
+        };
+        self.db(move |m| {
+            let watchdog = WatchdogService::new(m.store.clone());
+            let id = &push.alert.dispatch_id;
+            if failed {
+                watchdog.mark_push_failed(id, kind)?;
+            } else {
+                watchdog.mark_acked(id, kind, Utc::now().timestamp())?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn deliver_pane(&self, key: &PaneKey, alerts: &[AlertDelivery]) -> Result<bool> {
+        if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
+            return Ok(false);
+        }
+        let Ok(physical) = self.mux.observe_gate(key.pane_id()).await else {
+            return Ok(false);
+        };
+        let pane = key.clone();
+        // pending_panes also lists quarantined writes. Do not poll the
+        // physical process or try to drain them until explicitly resolved.
+        if self
+            .db(move |m| Ok(DispatchService::new(m.store.clone()).unknown(&pane)?))
+            .await?
+            .iter()
+            .any(|claim| claim.item().instance_id == physical.instance_id)
+        {
+            return Ok(false);
+        }
+        let gate = self.gate(key, &physical.instance_id).await;
+        if matches!(gate.state, GateState::Unknown | GateState::Waiting) {
+            return Ok(false);
+        }
+        // A stale sender launch must not block the current launch.
+        for alert in alerts {
+            let id = alert.alert.dispatch_id.clone();
+            let kind = alert.alert.kind;
+            let observed = gate.clone();
+            if let Some(claim) = self
+                .db(move |m| {
+                    Ok(WatchdogService::new(m.store.clone()).claim_inbox(
+                        &id,
+                        kind,
+                        Some(&observed),
+                        Utc::now().timestamp(),
+                    )?)
+                })
+                .await?
+            {
+                let outcome = self
+                    .inject(key, &gate, &claim.pointer, DispatchDeliveryMode::Safe)
+                    .await;
+                let id = alert.alert.dispatch_id.clone();
+                self.db(move |m| {
+                    let watchdog = WatchdogService::new(m.store.clone());
+                    watchdog.finish_inbox(&id, kind, claim.attempt, outcome)?;
+                    if outcome == WriteOutcome::Delivered {
+                        watchdog.mark_acked(&id, kind, Utc::now().timestamp())?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Ok(outcome == WriteOutcome::Delivered);
+            }
+        }
+        let pane = key.clone();
+        let observed = gate.clone();
+        if let Some(claim) = self
+            .db(move |m| Ok(DispatchService::new(m.store.clone()).claim(&pane, &observed)?))
+            .await?
+        {
+            let pointer = pointer(&claim.item().delivery);
+            let outcome = match &pointer {
+                Ok((text, mode)) => self.inject(key, &gate, text, *mode).await,
+                Err(_) => WriteOutcome::ZeroWritten,
+            };
+            self.db(move |m| {
+                DispatchService::new(m.store.clone()).finish(
+                    &claim,
+                    outcome,
+                    Utc::now().timestamp(),
+                )?;
+                Ok(())
+            })
+            .await?;
+            pointer?;
+            return Ok(outcome == WriteOutcome::Delivered);
+        }
+        Ok(false)
+    }
+
+    async fn supervise(&self) {
+        let mut tick = interval(Duration::from_millis(300));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut previous = HashMap::new();
+        loop {
+            tick.tick().await;
+            let watermarks = match self.reconcile_runtime().await {
+                Ok(live) => live,
+                Err(error) => {
+                    warn!(%error, "cannot refresh shim watermarks");
+                    HashMap::new()
+                }
+            };
+            if let Err(error) = self.observe_targets(&watermarks, &mut previous).await {
+                warn!(%error, "watchdog scan failed");
+            }
+        }
+    }
+
+    // Startup recovery would invalidate active claims. During normal operation
+    // accept only individual matching records, never infer death from absence.
+    async fn reconcile_runtime(&self) -> Result<HashMap<InstanceId, u64>> {
+        let _guard = self.lifecycle.lock().await;
+        let report = self.mux.reconcile_shims().await?;
+        let (live, exits) = self
+            .db(move |m| {
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                let mut live = HashMap::new();
+                let mut counts = HashMap::new();
+                for id in report
+                    .live
+                    .iter()
+                    .map(|h| &h.instance_id)
+                    .chain(report.exits.iter().map(|e| &e.instance_id))
+                {
+                    *counts.entry(id).or_insert(0) += 1;
+                }
+                for hello in &report.live {
+                    if counts[&hello.instance_id] == 1 && tree.mark_live(hello).is_ok() {
+                        live.insert(hello.instance_id.clone(), hello.output_offset);
+                    }
+                }
+                let mut exits = vec![];
+                for exit in &report.exits {
+                    if counts[&exit.instance_id] != 1 {
+                        continue;
+                    }
+                    if tree.record_exit(exit).is_ok() {
+                        exits.push(exit.clone());
+                    }
+                }
+                Ok((live, exits))
+            })
+            .await?;
+        for exit in exits {
+            if let Err(error) = self
+                .mux
+                .ack_exit_record(&exit.pane_id, &exit.instance_id)
+                .await
+            {
+                warn!(%error, "cannot acknowledge shim exit");
+            }
+        }
+        Ok(live)
+    }
+
+    async fn observe_targets(
+        &self,
+        live: &HashMap<InstanceId, u64>,
+        previous: &mut HashMap<InstanceId, u64>,
+    ) -> Result<()> {
+        let mut targets: HashMap<InstanceId, Vec<_>> = HashMap::new();
+        for (req, instance) in self
+            .db(|m| Ok(WatchdogService::new(m.store.clone()).active_dispatches()?))
+            .await?
+        {
+            if req.target.node_id() == self.store.owner() && !req.dispatch_id.starts_with("reply-")
+            {
+                targets.entry(instance).or_default().push(req);
+            }
+        }
+        previous.retain(|id, _| targets.contains_key(id));
+        let mut samples = JoinSet::new();
+        for (id, requests) in targets {
+            let activity = live.get(&id).is_some_and(|&offset| {
+                previous
+                    .insert(id.clone(), offset)
+                    .is_some_and(|last| last < offset)
+            });
+            let instance = id.clone();
+            let Ok(pane) = self
+                .db(move |m| Ok(WorkspaceTreeService::new(m.store.clone()).instance(&instance)?))
+                .await
+            else {
+                continue;
+            };
+            let mesh = self.clone();
+            let connected = live.contains_key(&id);
+            samples.spawn(async move {
+                let state = if pane.lifecycle_state == PaneLifecycleState::Exited {
+                    TargetState::Exited
+                } else if connected {
+                    let gate = mesh.gate(&pane.pane_key, &id).await;
+                    if gate.source.eq_ignore_ascii_case("shell") {
+                        TargetState::Shell
+                    } else {
+                        TargetState::Gate(gate.state)
+                    }
+                } else {
+                    TargetState::Gate(GateState::Unknown)
+                };
+                (id, state, activity, requests)
+            });
+        }
+        while let Some(sample) = samples.join_next().await {
+            let (id, state, activity, requests) = sample?;
+            self.db(move |m| {
+                let watchdog = WatchdogService::new(m.store.clone());
+                for task in requests {
+                    let observation = TargetObservation {
+                        instance_id: &id,
+                        round: task.round,
+                        observed_at: Utc::now().timestamp(),
+                        state,
+                        activity,
+                        // No permission to export terminal history in Phase 1.
+                        tail_lines: &[],
+                    };
+                    match watchdog.observe_target(&task.dispatch_id, &observation) {
+                        Ok(alerts) if !alerts.is_empty() => m.notify.notify_one(),
+                        Ok(_) => {}
+                        Err(error) => warn!(%error, "cannot persist watchdog observation"),
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+fn pointer(delivery: &Delivery) -> Result<(String, DispatchDeliveryMode)> {
+    use DispatchDeliveryMode::*;
+    match delivery {
+        Delivery::Prompt(prompt) => {
+            let mode = match prompt.delivery_mode {
+                PromptDeliveryMode::Auto => Auto,
+                PromptDeliveryMode::Queue => Queue,
+                PromptDeliveryMode::CutIn => CutIn,
+                PromptDeliveryMode::Interrupt => Interrupt,
+            };
+            Ok((prompt.text.clone(), mode))
+        }
+        Delivery::Dispatch(req) => Ok((dispatch_pointer(req)?, req.delivery_mode)),
+    }
+}
+
+fn dispatch_pointer(req: &DispatchRequest) -> Result<String> {
+    if req.dispatch_id.starts_with("reply-") {
+        return Ok(req.headline.clone());
+    }
+    let channel = req.channel_id.as_ref().context("missing channel")?;
+    let sender = req
+        .sender_pane_key
+        .as_ref()
+        .map_or_else(|| req.sender_node_id.clone(), |key| key.to_string());
+    let mut text = format!(
+        "[axon] dispatch={} from={sender} | axon channel read {channel}",
+        req.dispatch_id
+    );
+    let destination = if req.sender_pane_key.is_some() {
+        sender.as_str()
+    } else {
+        "-"
+    };
+    text.push_str(&format!(
+        r#" | axon reply {destination} {channel} "DONE: ..." --dispatch-id {}"#,
+        req.dispatch_id
+    ));
+    text.push_str(" | ");
+    text.push_str(&req.headline);
+    Ok(text)
+}
+
+// A fast alert can beat the initial sender-side receipt. The first three
+// backoffs total at least seven seconds, beyond the three-second RPC timeout.
+fn permanent_push(code: u16, attempts: u64) -> bool {
+    matches!(code, 400 | 403 | 409 | 422) || (code == 404 && attempts >= 3)
+}
+
+#[test]
+fn push_rejections_allow_receipt_race() {
+    for code in [400, 403, 409, 422] {
+        assert!(permanent_push(code, 0));
+    }
+    assert!(!permanent_push(404, 2));
+    assert!(permanent_push(404, 3));
+    assert!(!permanent_push(503, 10));
+}

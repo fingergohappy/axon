@@ -14,3 +14,18 @@ axon-mux = { path = "../axon-mux" }
 axon-providers = { path = "../axon-providers" }
 axon-dispatch = { path = "../axon-dispatch" }
 axon-mesh = { path = "../axon-mesh" }
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+rusqlite.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

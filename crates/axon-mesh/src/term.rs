@@ -1,0 +1,494 @@
+//! One owner subscription per stream. The shim owns lease arbitration, the
+//! snapshot cut and lag recovery. Never reconnect and replay interactive input.
+use crate::{Mesh, Private};
+use anyhow::{Result, bail, ensure};
+use axon_mux::{Mux, MuxError};
+use axon_proto::address::{PaneBackend, PaneKey};
+use axon_proto::term_frame::{
+    FrameHeader, HEADER_LEN, MAX_PAYLOAD_LEN, Payload, StreamError, StreamState, StreamStatus,
+    Subscribe, TermFrame,
+};
+use axum::{
+    extract::{
+        FromRequestParts, Request, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    response::{IntoResponse, Response},
+};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use http::{Method, StatusCode, header};
+use hyper_util::rt::TokioIo;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    task::{AbortHandle, JoinSet},
+    time::{Instant, interval_at, sleep_until, timeout},
+};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Message as PeerMessage, client::IntoClientRequest, protocol::WebSocketConfig},
+};
+
+const MAX_FRAME: usize = HEADER_LEN + MAX_PAYLOAD_LEN;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_IDLE: Duration = Duration::from_secs(45);
+const MAX_STREAMS: usize = 64;
+
+pub(crate) async fn client(State(mesh): State<Mesh>, mut request: Request) -> Response {
+    if request.extensions().get::<Private>().is_some()
+        && request
+            .headers()
+            .get(header::UPGRADE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"axon-term"))
+    {
+        let upgrade = hyper::upgrade::on(&mut request);
+        tokio::spawn(async move {
+            if let Ok(io) = upgrade.await {
+                let (rx, tx) = tokio::io::split(TokioIo::new(io));
+                let _ = serve(mesh, false, Reader::Raw(rx), Writer::Raw(tx)).await;
+            }
+        });
+        return (
+            StatusCode::SWITCHING_PROTOCOLS,
+            [
+                (header::CONNECTION, "Upgrade"),
+                (header::UPGRADE, "axon-term"),
+            ],
+        )
+            .into_response();
+    }
+    websocket(mesh, request, false).await
+}
+
+pub(crate) async fn peer(State(mesh): State<Mesh>, request: Request) -> Response {
+    websocket(mesh, request, true).await
+}
+
+async fn websocket(mesh: Mesh, request: Request, local_only: bool) -> Response {
+    let (mut parts, _) = request.into_parts();
+    match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws
+            .max_frame_size(MAX_FRAME)
+            .max_message_size(MAX_FRAME)
+            .on_upgrade(move |socket| async move {
+                let (tx, rx) = socket.split();
+                let _ = serve(mesh, local_only, Reader::Ws(rx), Writer::Ws(tx)).await;
+            }),
+        Err(err) => err.into_response(),
+    }
+}
+
+type Raw = TokioIo<hyper::upgrade::Upgraded>;
+
+enum Reader {
+    Raw(ReadHalf<Raw>),
+    Ws(SplitStream<WebSocket>),
+}
+
+enum Writer {
+    Raw(WriteHalf<Raw>),
+    Ws(SplitSink<WebSocket, Message>),
+}
+
+impl Reader {
+    async fn read(&mut self) -> Result<TermFrame> {
+        match self {
+            Reader::Raw(rx) => {
+                let mut header = [0; HEADER_LEN];
+                rx.read_exact(&mut header).await?;
+                let FrameHeader { payload_len, .. } = TermFrame::decode_header(&header)?;
+                let mut bytes = header.to_vec();
+                bytes.resize(HEADER_LEN + payload_len as usize, 0);
+                rx.read_exact(&mut bytes[HEADER_LEN..]).await?;
+                Ok(TermFrame::decode(&bytes)?)
+            }
+            Reader::Ws(rx) => {
+                while let Some(message) = timeout(WS_IDLE, rx.next()).await? {
+                    match message? {
+                        Message::Binary(bytes) => return Ok(TermFrame::decode(&bytes)?),
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        _ => break,
+                    }
+                }
+                bail!("terminal websocket closed")
+            }
+        }
+    }
+}
+
+impl Writer {
+    async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+        match self {
+            Writer::Raw(tx) => tx.write_all(&bytes).await?,
+            Writer::Ws(tx) => tx.send(Message::Binary(bytes.into())).await?,
+        }
+        Ok(())
+    }
+}
+
+// Sample the acknowledged generation at ingress, before queueing input. An
+// input queued before a Resume ACK must not acquire the later lease.
+type Grant = Arc<AtomicU64>;
+
+struct Command {
+    payload: Payload,
+    generation: u64,
+    _budget: OwnedSemaphorePermit,
+}
+
+struct Route {
+    key: PaneKey,
+    commands: mpsc::Sender<Command>,
+    grant: Grant,
+    task: AbortHandle,
+}
+
+type Output = mpsc::Sender<(TermFrame, Option<Grant>)>;
+
+async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> Result<()> {
+    let (out, mut frames) = mpsc::channel::<(TermFrame, Option<Grant>)>(4);
+    // Independent read/write futures keep a partial UDS read intact while
+    // output arrives. Dropping the connection cancels every subscription.
+    let writer = async move {
+        // An idle pane can legitimately emit no output for hours. Detect
+        // a blackholed WS link with control frames, not PTY activity.
+        let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        loop {
+            let (frame, grant) = tokio::select! {
+                _ = ping.tick(), if matches!(tx, Writer::Ws(_)) => {
+                    if let Writer::Ws(ws) = &mut tx {
+                        timeout(WRITE_TIMEOUT, ws.send(Message::Ping(Default::default()))).await??;
+                    }
+                    continue;
+                }
+                frame = frames.recv() => match frame {
+                    Some(frame) => frame,
+                    None => return Ok::<_, anyhow::Error>(tx),
+                }
+            };
+            timeout(WRITE_TIMEOUT, tx.write(frame.encode()?)).await??;
+            if let (Payload::StreamState(state), Some(grant)) = (frame.payload, grant) {
+                grant.store(generation(&state), Ordering::Release);
+            }
+        }
+    };
+    let mut streams = HashMap::<u32, Route>::new();
+    let mut tasks = JoinSet::new();
+    let reader = async {
+        let budget = Arc::new(Semaphore::new(2 * MAX_PAYLOAD_LEN));
+        let mut last = 0;
+        loop {
+            let frame = rx.read().await?;
+            let id = frame.stream_id;
+            while tasks.try_join_next().is_some() {}
+            match frame.payload {
+                Payload::Subscribe(sub) => {
+                    streams.retain(|_, route| !route.commands.is_closed());
+                    if id <= last {
+                        error(&out, id, "invalid_stream_id").await?;
+                        continue;
+                    }
+                    last = id;
+                    if streams.len() >= MAX_STREAMS {
+                        error(&out, id, "too_many_streams").await?;
+                        continue;
+                    }
+                    if local_only && sub.pane_key.node_id() != mesh.config.node_id {
+                        error(&out, id, "wrong_owner").await?;
+                        continue;
+                    }
+                    if sub.pane_key.backend() != PaneBackend::Native {
+                        error(&out, id, "unsupported_backend").await?;
+                        continue;
+                    }
+                    let (commands, rx) = mpsc::channel(64);
+                    let grant = Grant::default();
+                    let stream = Stream {
+                        id,
+                        grant: grant.clone(),
+                        out: out.clone(),
+                        rx,
+                    };
+                    let key = sub.pane_key.clone();
+                    let task = tasks.spawn(stream.run(mesh.clone(), sub));
+                    streams.insert(
+                        id,
+                        Route {
+                            key,
+                            commands,
+                            grant,
+                            task,
+                        },
+                    );
+                }
+                Payload::Unsubscribe => {
+                    if let Some(route) = streams.remove(&id) {
+                        route.task.abort();
+                    }
+                }
+                payload @ (Payload::Input(_)
+                | Payload::Resize { .. }
+                | Payload::Pause
+                | Payload::Resume) => {
+                    let Some(route) = streams.get(&id) else {
+                        error(&out, id, "unknown_stream").await?;
+                        continue;
+                    };
+                    let generation = route.grant.load(Ordering::Acquire);
+                    if matches!(payload, Payload::Pause | Payload::Resume) {
+                        route.grant.store(0, Ordering::Release);
+                    } else if generation == 0 {
+                        error(&out, id, "lease_required").await?;
+                        continue;
+                    }
+                    let len = match &payload {
+                        Payload::Input(bytes) => bytes.len(),
+                        _ => 0,
+                    };
+                    let permit = budget.clone().try_acquire_many_owned(len as u32);
+                    if let Ok(permit) = permit
+                        && route
+                            .commands
+                            .try_send(Command {
+                                payload,
+                                generation,
+                                _budget: permit,
+                            })
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    // A dropped input would silently corrupt the command.
+                    // Stop only this stream, letting other panes continue.
+                    route.task.abort();
+                    streams.remove(&id);
+                    error(&out, id, "stream_unavailable").await?;
+                }
+                _ => error(&out, id, "unexpected_frame").await?,
+            }
+        }
+    };
+    let mut stop = mesh.stop.clone();
+    tokio::pin!(writer);
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|v| *v) => {}
+        result = &mut writer => return result.map(|_| ()),
+        result = reader => return result,
+    }
+
+    // Stop accepting input and release shim leases. Finish any partial UDS
+    // frame before appending shutdown notifications on the same connection.
+    streams.retain(|_, route| !route.commands.is_closed());
+    tasks.abort_all();
+    drop(out);
+    timeout(Duration::from_millis(500), async {
+        let mut tx = writer.await?;
+        for (stream_id, route) in streams {
+            let frame = TermFrame {
+                stream_id,
+                flags: 0,
+                payload: Payload::StreamState(reconnecting(route.key, "daemon stopping")),
+            };
+            tx.write(frame.encode()?).await?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+fn reconnecting(key: PaneKey, reason: &str) -> StreamState {
+    StreamState {
+        state: StreamStatus::Reconnecting,
+        pane_key: Some(key),
+        instance_id: None,
+        lease_granted: Some(false),
+        lease_gen: None,
+        reason: Some(reason.into()),
+    }
+}
+
+fn generation(state: &StreamState) -> u64 {
+    if state.state == StreamStatus::Connected && state.lease_granted == Some(true) {
+        state.lease_gen.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+async fn error(out: &Output, id: u32, code: &str) -> Result<()> {
+    let payload = Payload::Error(StreamError {
+        code: code.into(),
+        message: code.replace('_', " "),
+    });
+    out.send((
+        TermFrame {
+            stream_id: id,
+            flags: 0,
+            payload,
+        },
+        None,
+    ))
+    .await?;
+    Ok(())
+}
+
+struct Stream {
+    id: u32,
+    grant: Grant,
+    out: Output,
+    rx: mpsc::Receiver<Command>,
+}
+
+impl Stream {
+    async fn send(&self, frame: TermFrame) -> Result<()> {
+        self.out.send((frame, Some(self.grant.clone()))).await?;
+        Ok(())
+    }
+
+    async fn state(&self, state: StreamState) -> Result<()> {
+        self.send(TermFrame {
+            stream_id: self.id,
+            flags: 0,
+            payload: Payload::StreamState(state),
+        })
+        .await
+    }
+
+    async fn run(mut self, mesh: Mesh, sub: Subscribe) {
+        let key = sub.pane_key.clone();
+        let result = if key.node_id() == mesh.config.node_id {
+            self.local(mesh, sub).await
+        } else {
+            self.proxy(mesh, sub).await
+        };
+        if result.is_err() {
+            self.grant.store(0, Ordering::Release);
+            let _ = self
+                .state(reconnecting(key, "terminal connection lost"))
+                .await;
+        }
+    }
+
+    async fn local(&mut self, mesh: Mesh, sub: Subscribe) -> Result<()> {
+        // A physical socket alone is not proof of workspace membership.
+        let Ok(pane) = mesh.live_pane(&sub.pane_key).await else {
+            return error(&self.out, self.id, "pane_not_found").await;
+        };
+        let mut stream = match mesh.mux.subscribe_stream(self.id, sub).await {
+            Ok(stream) => stream,
+            Err(MuxError::Rejected(_)) => {
+                return error(&self.out, self.id, "pane_not_found").await;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        ensure!(
+            stream.ack.instance_id.as_ref() == Some(&pane.instance_id),
+            "unverified launch"
+        );
+        self.state(stream.ack.clone()).await?;
+        loop {
+            tokio::select! {
+                result = stream.recv() => {
+                    let frame = result?.frame;
+                    let exited = matches!(&frame.payload, Payload::StreamState(s) if s.state == StreamStatus::Exited);
+                    self.send(frame).await?;
+                    if exited { return Ok(()); }
+                }
+                Some(cmd) = self.rx.recv() => {
+                    match cmd.payload {
+                        Payload::Pause => self.state(stream.pause().await?).await?,
+                        Payload::Resume => self.state(stream.resume().await?).await?,
+                        payload => {
+                            let Some(lease) = stream.lease().filter(|l| l.lease_gen == cmd.generation) else {
+                                error(&self.out, self.id, "lease_required").await?;
+                                continue;
+                            };
+                            match payload {
+                                Payload::Input(bytes) => stream.input(&lease, &bytes).await?,
+                                Payload::Resize {cols, rows} => stream.resize_with_lease(&lease, cols, rows).await?,
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn proxy(&mut self, mesh: Mesh, sub: Subscribe) -> Result<()> {
+        let (url, headers) =
+            mesh.signed_request(sub.pane_key.node_id(), Method::GET, "/peer/v1/term", &[])?;
+        let mut request = url.replacen("http", "ws", 1).into_client_request()?;
+        request.headers_mut().extend(headers);
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(MAX_FRAME))
+            .max_message_size(Some(MAX_FRAME));
+        let (mut ws, _) = timeout(
+            Duration::from_secs(4),
+            connect_async_with_config(request, Some(config), true),
+        )
+        .await??;
+        let encode = |payload| {
+            TermFrame {
+                stream_id: self.id,
+                flags: 0,
+                payload,
+            }
+            .encode()
+            .map(|v| PeerMessage::Binary(v.into()))
+        };
+        let key = sub.pane_key.clone();
+        timeout(WRITE_TIMEOUT, ws.send(encode(Payload::Subscribe(sub))?)).await??;
+        let mut active = 0;
+        let mut deadline = Instant::now() + WS_IDLE;
+        loop {
+            tokio::select! {
+                _ = sleep_until(deadline) => bail!("peer websocket timed out"),
+                message = ws.next() => {
+                    deadline = Instant::now() + WS_IDLE;
+                    let bytes = match message {
+                        Some(Ok(PeerMessage::Binary(bytes))) => bytes,
+                        Some(Ok(PeerMessage::Ping(_) | PeerMessage::Pong(_))) => continue,
+                        _ => bail!("peer disconnected"),
+                    };
+                    let frame = TermFrame::decode(&bytes)?;
+                    ensure!(frame.stream_id == self.id, "unexpected peer stream");
+                    let done = match &frame.payload {
+                        Payload::StreamState(state) => {
+                            ensure!(state.pane_key.as_ref().is_none_or(|id| id == &key), "unexpected peer pane");
+                            active = generation(state);
+                            state.state != StreamStatus::Connected
+                        }
+                        Payload::Error(_) => true,
+                        Payload::Output(_) | Payload::HydrateSnapshot { .. } => false,
+                        _ => bail!("unexpected peer frame"),
+                    };
+                    self.send(frame).await?;
+                    if done { return Ok(()); }
+                }
+                Some(cmd) = self.rx.recv() => {
+                    if matches!(cmd.payload, Payload::Pause | Payload::Resume) {
+                        active = 0;
+                    } else if active != cmd.generation {
+                        error(&self.out, self.id, "lease_required").await?;
+                        continue;
+                    }
+                    timeout(WRITE_TIMEOUT, ws.send(encode(cmd.payload)?)).await??;
+                }
+            }
+        }
+    }
+}
