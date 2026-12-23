@@ -157,7 +157,9 @@ impl Mesh {
                 host.snapshot_complete = false;
                 host.error.clone_from(&h.error);
             }
-            m.store.cache_peer(&h, cursor.map(|c| (c.seq as u64, c)))?;
+            if m.store.cache_peer(&h, cursor.map(|c| (c.seq as u64, c)))? {
+                m.presence.peer_rebooted(node, &h.boot_id);
+            }
             let watchdog = WatchdogService::new(m.store.clone());
             let now = Utc::now().timestamp();
             for (task, id) in watchdog.active_dispatches()? {

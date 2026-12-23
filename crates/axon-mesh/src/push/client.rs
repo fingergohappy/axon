@@ -1,0 +1,289 @@
+//! Per-node push transports. Keep credentials, notification bodies and URLs
+//! (including reqwest errors that can contain them) out of diagnostics.
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use axon_proto::{config::NodeConfig, v1::DeviceRecord};
+use http::StatusCode;
+use reqwest::{Client, RequestBuilder, Url};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+mod apns;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Notification {
+    pub category: String,
+    pub title: String,
+    pub body: String,
+    pub event: String,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub perm_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ask_id: String,
+    pub machine_id: String,
+    pub provider: String,
+    pub seq: i64,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LiveActivityUpdate {
+    pub session_id: String,
+    pub status: String,
+    pub step_text: String,
+    pub ctx_pct: i64,
+    pub elapsed_sec: i64,
+    pub pending_action: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub event: String,
+}
+
+#[derive(Clone, Copy)]
+enum Message<'a> {
+    Alert(&'a Notification),
+    Live(&'a LiveActivityUpdate),
+}
+
+#[derive(Default)]
+pub(super) struct InvalidTokens {
+    pub apns: bool,
+    pub live: bool,
+}
+
+pub(super) struct PushClient {
+    apns: Option<apns::Apns>,
+    sandbox: bool,
+    http: Client,
+    relay: Option<Url>,
+    relay_token: String,
+    bark: Option<Url>,
+}
+
+fn endpoint(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw.trim()).map_err(|_| anyhow::anyhow!("invalid push URL"))?;
+    let local = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    ensure!(
+        (url.scheme() == "https" || (url.scheme() == "http" && local))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none(),
+        "push URL requires HTTPS (or loopback HTTP) without userinfo or fragment"
+    );
+    Ok(url)
+}
+
+fn builder() -> Result<reqwest::ClientBuilder> {
+    Ok(crate::tls::http_client_builder()?
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8)))
+}
+
+impl PushClient {
+    pub(super) fn new(cfg: &NodeConfig) -> Result<Self> {
+        let relay = if cfg.push_relay_url.trim().is_empty() {
+            None
+        } else {
+            let mut url = endpoint(&cfg.push_relay_url)?;
+            ensure!(url.query().is_none(), "unexpected relay URL query");
+            url.path_segments_mut()
+                .unwrap()
+                .pop_if_empty()
+                .extend(["v1", "notify"]);
+            Some(url)
+        };
+        Ok(Self {
+            apns: apns::Apns::load(cfg)?,
+            sandbox: cfg.apns_sandbox,
+            http: builder()?.build()?,
+            relay,
+            relay_token: cfg.push_relay_token.trim().to_owned(),
+            bark: (!cfg.bark_url.trim().is_empty())
+                .then(|| endpoint(&cfg.bark_url))
+                .transpose()?,
+        })
+    }
+
+    pub(super) fn has_bark(&self) -> bool {
+        self.bark.is_some()
+    }
+
+    // Only the node operator can select an outbound Bark endpoint.
+    pub(super) async fn bark(&self, n: &Notification) {
+        let Some(url) = &self.bark else { return };
+        let response = self
+            .http
+            .post(url.clone())
+            .timeout(Duration::from_secs(6))
+            .json(&json!({
+                "title": n.title, "body": n.body, "group": "SiliGo",
+                "url": format!("siligo://session/{}", n.session_id),
+            }))
+            .send()
+            .await;
+        if !response.is_ok_and(|r| r.status().is_success()) {
+            tracing::warn!("Bark notification failed");
+        }
+    }
+
+    fn environment(&self, device: &DeviceRecord) -> Option<&'static str> {
+        let env = device.environment.trim();
+        if env.eq_ignore_ascii_case("sandbox") || (env.is_empty() && self.sandbox) {
+            Some("sandbox")
+        } else if env.is_empty() || env.eq_ignore_ascii_case("production") {
+            Some("production")
+        } else {
+            // Guessing the wrong environment can cause a false BadDeviceToken.
+            None
+        }
+    }
+
+    pub(super) fn has_device_backend(&self) -> bool {
+        self.apns.is_some() || self.relay.is_some()
+    }
+
+    pub(super) fn can_send(&self, device: &DeviceRecord, session_id: &str) -> bool {
+        self.has_device_backend()
+            && self.environment(device).is_some()
+            && (!device.apns_token.is_empty() || has_activity(device, session_id))
+    }
+
+    pub(super) async fn send(
+        &self,
+        device: &DeviceRecord,
+        n: &Notification,
+        live: Option<&LiveActivityUpdate>,
+    ) -> InvalidTokens {
+        let Some(env) = self.environment(device) else {
+            return InvalidTokens::default();
+        };
+        let (apns, live) = tokio::join!(
+            self.deliver(&device.apns_token, env, Message::Alert(n)),
+            async {
+                match live {
+                    Some(update) if has_activity(device, &update.session_id) => {
+                        self.deliver(&device.live_activity_token, env, Message::Live(update))
+                            .await
+                    }
+                    _ => false,
+                }
+            }
+        );
+        InvalidTokens { apns, live }
+    }
+
+    async fn deliver(&self, token: &str, env: &str, message: Message<'_>) -> bool {
+        // Device registrations are external input. Never accept path syntax
+        // for a token, whether we or the relay construct the APNs request.
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+        let (direct, relay) = tokio::join!(
+            async {
+                match &self.apns {
+                    Some(apns) => apns.send(token, env, message).await,
+                    None => Outcome::Skipped,
+                }
+            },
+            self.relay(token, env, message)
+        );
+        // A success on either path contradicts a permanent rejection.
+        !matches!(direct, Outcome::Accepted)
+            && !matches!(relay, Outcome::Accepted)
+            && (matches!(direct, Outcome::Invalid) || matches!(relay, Outcome::Invalid))
+    }
+
+    async fn relay(&self, token: &str, env: &str, message: Message<'_>) -> Outcome {
+        let Some(url) = &self.relay else {
+            return Outcome::Skipped;
+        };
+        let body = match message {
+            Message::Alert(n) => json!({
+                "kind": "alert", "environment": env, "apnsToken": token, "notification": n,
+            }),
+            Message::Live(u) => json!({
+                "kind": "liveactivity", "environment": env, "liveActivityToken": token, "update": u,
+            }),
+        };
+        let mut request = self.http.post(url.clone()).json(&body);
+        if !self.relay_token.is_empty() {
+            request = request.bearer_auth(&self.relay_token);
+        }
+        post(request, true).await
+    }
+}
+
+fn has_activity(device: &DeviceRecord, session_id: &str) -> bool {
+    !device.live_activity_token.is_empty()
+        && (device.session_id.is_empty() || device.session_id == session_id)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Skipped,
+    Accepted,
+    Invalid,
+    Failed,
+}
+
+async fn post(request: RequestBuilder, relay: bool) -> Outcome {
+    let Ok(mut response) = request.send().await else {
+        tracing::warn!(relay, "push transport failed");
+        return Outcome::Failed;
+    };
+    let status = response.status();
+    if status.is_success() {
+        return Outcome::Accepted;
+    }
+    // A redirect body is not a device rejection, even if it resembles one.
+    if status.is_redirection() {
+        tracing::warn!(relay, %status, "push redirect refused");
+        return Outcome::Failed;
+    }
+    if status == StatusCode::GONE {
+        return Outcome::Invalid;
+    }
+    // Bound untrusted rejection details, including chunked replies.
+    let mut body = Vec::new();
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => return Outcome::Failed,
+        };
+        if body.len() + chunk.len() > 4096 {
+            return Outcome::Failed;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if let Ok(error) = serde_json::from_slice::<Value>(&body) {
+        let reason = error["reason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| if relay { error["error"].as_str() } else { None });
+        if (relay && (error["invalidToken"] == true || error["apnsStatus"] == 410))
+            || ((status == StatusCode::BAD_REQUEST || relay)
+                && matches!(
+                    reason,
+                    Some("Unregistered" | "BadDeviceToken" | "DeviceTokenNotForTopic")
+                ))
+        {
+            return Outcome::Invalid;
+        }
+    }
+    tracing::warn!(relay, %status, "push rejected");
+    Outcome::Failed
+}

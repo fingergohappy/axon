@@ -103,6 +103,24 @@ pub struct NodeConfig {
     pub hook_secret: String,
     pub tls_cert: String,
     pub tls_key: String,
+    #[serde(default)]
+    pub apns_key_path: String,
+    #[serde(default)]
+    pub apns_key_id: String,
+    #[serde(default)]
+    pub apns_team_id: String,
+    #[serde(default)]
+    pub apns_bundle_id: String,
+    #[serde(default)]
+    pub apns_sandbox: bool,
+    #[serde(default)]
+    pub apns_endpoint: String,
+    #[serde(default)]
+    pub push_relay_url: String,
+    #[serde(default)]
+    pub push_relay_token: String,
+    #[serde(default)]
+    pub bark_url: String,
     pub public_url: String,
     pub question_answer_mode: String,
     /// Local roots authorized for channel documents. An empty list grants no access.
@@ -133,6 +151,15 @@ impl Default for NodeConfig {
             hook_secret: String::new(),
             tls_cert: String::new(),
             tls_key: String::new(),
+            apns_key_path: String::new(),
+            apns_key_id: String::new(),
+            apns_team_id: String::new(),
+            apns_bundle_id: String::new(),
+            apns_sandbox: false,
+            apns_endpoint: String::new(),
+            push_relay_url: String::new(),
+            push_relay_token: String::new(),
+            bark_url: String::new(),
             public_url: String::new(),
             question_answer_mode: "native".into(),
             allowed_workspaces: Vec::new(),
@@ -315,6 +342,10 @@ mod tests {
             hook_secret = "sample-hook"
             tls_cert = "cert.pem"
             tls_key = "key.pem"
+            apns_key_path = "private.p8"
+            apns_endpoint = "https://push.example/private"
+            push_relay_token = "private-relay-token"
+            bark_url = "https://example.org/private-key"
             question_answer_mode = "escape"
         "#
         .parse()
@@ -330,7 +361,15 @@ mod tests {
             cfg.pairing_uri(),
             "siligo://pair?url=https%3A%2F%2Fproxy.example%2Fpath&token=demo%2B%26+%3D&name=edge-1"
         );
-        for secret in [&cfg.auth_token, &cfg.cluster_secret, &cfg.hook_secret] {
+        for secret in [
+            &cfg.auth_token,
+            &cfg.cluster_secret,
+            &cfg.hook_secret,
+            &cfg.apns_key_path,
+            &cfg.apns_endpoint,
+            &cfg.push_relay_token,
+            &cfg.bark_url,
+        ] {
             assert!(!format!("{cfg:?}").contains(secret));
         }
     }

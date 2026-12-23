@@ -133,11 +133,22 @@ impl Mesh {
             }
             request_id = Some(id);
         }
+        let kind = event.event_type;
         let done = apply_hook(&mut record, &event);
         let prompt = request_id
             .map(|id| Self::request_input(&record, event, &payload, id))
             .transpose()?;
-        self.publish_session(&mut record, done, prompt.as_slice())?;
+        let (rev, seq) = self.publish_session(&mut record, done, prompt.as_slice())?;
+        use crate::push::Notice;
+        if let Some(a) = prompt.as_ref().and_then(|i| i.approval.as_ref()) {
+            self.enqueue(&record, Notice::Approval(&a.perm_id, seq));
+        } else if let Some(q) = prompt.as_ref().and_then(|i| i.question.as_ref()) {
+            self.enqueue(&record, Notice::Question(&q.ask_id, seq));
+        } else if kind == Event::Error {
+            self.enqueue(&record, Notice::Error(seq));
+        } else if done {
+            self.enqueue(&record, Notice::Done(rev, seq));
+        }
         Ok(true)
     }
 

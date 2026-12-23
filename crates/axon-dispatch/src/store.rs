@@ -36,7 +36,6 @@ CREATE TABLE peers_cache (
 ";
 
 // One entry per user_version, applied in order in a single IMMEDIATE transaction.
-// Append M8 push_dedup (session, event, device) here.
 const MIGRATIONS: &[&[&str]] = &[
     &[
         CORE,
@@ -56,6 +55,7 @@ const MIGRATIONS: &[&[&str]] = &[
         crate::prompts::SCHEMA,
         crate::registry::SCHEMA,
     ],
+    &[crate::push_dedup::SCHEMA],
 ];
 
 #[derive(Clone)]
@@ -316,11 +316,12 @@ impl Store {
 
     /// A failed heartbeat invalidates completeness but retains the last known
     /// boot and watermark. Only a complete snapshot advances the cursor.
+    /// Returns true only for an accepted transition between two known boots.
     pub fn cache_peer(
         &self,
         health: &PeerHealth,
         snapshot: Option<(u64, HostCursor)>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         validate_node_name(&health.node_id)?;
         if health.node_id == self.owner()
             || snapshot.is_some_and(|(_, c)| !health.online || c.seq < 0 || c.log_epoch == 0)
@@ -362,14 +363,17 @@ impl Store {
                 // Compare the effective values after SQL has preserved the
                 // last known boot ID. RTT and cursor updates are cache-only.
                 let host = cached_peer(tx, &health.node_id)?.ok_or(Error::NotFound)?;
+                let rebooted = health.online && !host.boot_id.is_empty() && previous.as_ref()
+                    .is_some_and(|old| !old.boot_id.is_empty() && old.boot_id != host.boot_id);
                 if previous.is_none_or(|old| {
                     (old.online, old.snapshot_complete, &old.boot_id, &old.error)
                         != (host.online, host.snapshot_complete, &host.boot_id, &host.error)
                 }) {
                     emit(tx, "host.status", json!(HostStatusEvent::from(&host)))?;
                 }
+                return Ok(rebooted);
             }
-            Ok(())
+            Ok(false)
         })
     }
 
@@ -408,7 +412,7 @@ fn timestamp(seconds: i64) -> Result<chrono::DateTime<Utc>> {
     chrono::DateTime::from_timestamp(seconds, 0).ok_or(Error::Invalid("timestamp"))
 }
 
-fn cursor(tx: &Transaction<'_>) -> Result<HostCursor> {
+pub(crate) fn cursor(tx: &Transaction<'_>) -> Result<HostCursor> {
     Ok(
         tx.query_row("SELECT log_epoch,latest_seq FROM meta", [], |r| {
             Ok(HostCursor {

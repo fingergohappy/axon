@@ -1,0 +1,16 @@
+# axon managed service
+[Unit]
+Description=Axon daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart="/usr/local/bin/axon" daemon
+KillMode=process
+OOMScoreAdjust=0
+OOMPolicy=continue
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

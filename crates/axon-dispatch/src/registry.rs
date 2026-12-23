@@ -71,6 +71,17 @@ impl DeviceService {
     pub fn new(store: Store) -> Self {
         Self(store)
     }
+    /// Delivery enumerates identities only. Read current credentials and
+    /// eligibility immediately before claiming each push.
+    pub fn ids(&self) -> Result<Vec<String>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare("SELECT device_id FROM devices ORDER BY device_id")?;
+            Ok(stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn list(&self) -> Result<Vec<DeviceRecord>> {
         self.0.read(|tx| {
             let mut stmt = tx.prepare("SELECT data_json FROM devices ORDER BY device_id")?;

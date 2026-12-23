@@ -1,0 +1,26 @@
+# ~/.config/axon/config.toml (mode 0600)
+node_id = "alpha"
+listen = "127.0.0.1:7420"
+unix_socket = "~/.local/state/axon/axon.sock"
+db_path = "~/.local/state/axon/axon.db"
+# Generate distinct secrets locally. Set auth_token before pairing or remote use.
+auth_token = ""
+cluster_secret = ""
+hook_secret = ""
+tls_cert = ""
+tls_key = ""
+public_url = ""
+question_answer_mode = "native"
+allowed_workspaces = []
+
+# Optional push credentials. Keep private key files outside the repository.
+apns_key_path = ""
+apns_key_id = ""
+apns_team_id = ""
+apns_bundle_id = ""
+apns_sandbox = false
+# Leave empty for Apple's API. Override only in isolated tests.
+apns_endpoint = ""
+push_relay_url = ""
+push_relay_token = ""
+bark_url = ""

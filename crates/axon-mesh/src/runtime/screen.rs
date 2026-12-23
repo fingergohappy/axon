@@ -175,7 +175,10 @@ impl Mesh {
                 });
             }
             if before.as_ref() != Some(&record) {
-                m.publish_session(&mut record, done, &[])?;
+                let (rev, seq) = m.publish_session(&mut record, done, &[])?;
+                if done {
+                    m.enqueue(&record, crate::push::Notice::Done(rev, seq));
+                }
             }
             Ok(())
         })

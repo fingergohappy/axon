@@ -170,12 +170,13 @@ impl Providers {
 }
 
 impl Mesh {
+    /// Returns (done revision, committed session or prompt event sequence).
     pub(crate) fn publish_session(
         &self,
         record: &mut SessionRecord,
         done: bool,
         items: &[axon_proto::v1::TimelineItem],
-    ) -> Result<()> {
+    ) -> Result<(u64, i64)> {
         let key: PaneKey = record.pane_key.parse()?;
         let read = ReadStateService::new(self.store.clone());
         let meta = read.get(&key)?;
@@ -207,9 +208,9 @@ impl Mesh {
             updated_at: session.updated_at,
         };
         let sessions = SessionService::new(self.store.clone());
-        sessions.ingest(record, &event, done, items)?;
+        let seq = sessions.ingest(record, &event, done, items)?;
         self.notify.notify_one();
-        Ok(())
+        Ok((meta.done_rev + u64::from(done), seq))
     }
 }
 

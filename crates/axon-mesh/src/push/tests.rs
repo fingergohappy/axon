@@ -1,0 +1,478 @@
+use super::*;
+use crate::{ChannelService, NativePtyBackend, Store, WorkspaceTreeService};
+use axum::{Json, Router, routing::post};
+use http::{StatusCode, Uri, Version};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use tempfile::TempDir;
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    time::{sleep, timeout},
+};
+
+fn node(
+    root: &TempDir,
+    config: NodeConfig,
+    peer: &str,
+    address: &str,
+    stop: watch::Receiver<bool>,
+) -> Result<(Mesh, Option<Worker>)> {
+    let dir = root.path().join(&config.node_id);
+    let store = Store::open(dir.join("axon.db"), &config.node_id)?;
+    let channels = ChannelService::new(store.clone(), &[])?;
+    let mux = NativePtyBackend::new(
+        &config.node_id,
+        dir.join("shims"),
+        dir.join("socket"),
+        "unused",
+    )?;
+    Mesh::new(
+        config,
+        HashMap::from([(peer.into(), format!("http://{address}"))]),
+        store,
+        channels,
+        mux,
+        stop,
+        None,
+    )
+}
+
+#[tokio::test]
+async fn owner_dispatch_lease_recovery_and_token_tombstones() -> Result<()> {
+    timeout(Duration::from_secs(12), exercise()).await?
+}
+
+async fn exercise() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (stop, wait) = watch::channel(false);
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let mock = Router::new().fallback(post(
+        move |uri: Uri, version: Version, Json(body): Json<Value>| async move {
+            tx.send((uri.path().to_owned(), version, body)).unwrap();
+            match uri.path() {
+                "/3/device/expired" => (StatusCode::GONE, Json(json!({"reason":"Unregistered"}))),
+                "/3/device/wrong" => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"reason":"DeviceTokenNotForTopic"})),
+                ),
+                _ => (StatusCode::OK, Json(json!({}))),
+            }
+        },
+    ));
+    let endpoint = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", endpoint.local_addr()?);
+    let owner_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let peer_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let a = owner_tcp.local_addr()?.to_string();
+    let b = peer_tcp.local_addr()?.to_string();
+    let key_path = tmp.path().join("push.p8");
+    std::fs::write(
+        &key_path,
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_pem(),
+    )?;
+    let config = NodeConfig {
+        node_id: "node".into(),
+        cluster_secret: "test".into(),
+        auth_token: "token".into(),
+        apns_key_path: key_path.to_string_lossy().into(),
+        apns_key_id: "key".into(),
+        apns_team_id: "team".into(),
+        apns_bundle_id: "bundle".into(),
+        apns_endpoint: base.clone(),
+        bark_url: format!("{base}/bark"),
+        ..Default::default()
+    };
+    let (owner, worker) = node(&tmp, config.clone(), "gateway", &b, wait.clone())?;
+    let (peer, peer_worker) = node(
+        &tmp,
+        NodeConfig {
+            node_id: "gateway".into(),
+            ..config
+        },
+        "node",
+        &a,
+        wait,
+    )?;
+    let mut worker = worker.unwrap();
+    let mut peer_worker = peer_worker.unwrap();
+    let tree = WorkspaceTreeService::new(owner.store.clone());
+    let pane = tree.create_initial_window("s", Some("test"), "w", "test", "p1", (80, 24))?;
+    let mut record = owner
+        .providers
+        .new_session(&pane, axon_proto::v1::ProviderId::Claude)?;
+    let sessions = SessionService::new(owner.store.clone());
+    sessions.upsert(&record)?;
+    let id = record.session.id.clone();
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let send = |extra: Value| {
+        let mut body = json!({"sessionId":id,"text":"done"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client
+            .post(format!("http://{b}/v1/agent/send"))
+            .bearer_auth("token")
+            .json(&body)
+            .send()
+    };
+    let verify = async {
+        let registry = DeviceService::new(owner.store.clone());
+        let replica = DeviceService::new(peer.store.clone());
+        client.post(format!("http://{b}/v1/devices/apns")).bearer_auth("token")
+            .json(&json!({"deviceId":"phone","apnsToken":"expired","liveActivityToken":"wrong","sessionId":id}))
+            .send().await?.error_for_status()?;
+        while registry.get("phone")?.is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let original = registry.get("phone")?.unwrap();
+
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{b}/v1/ws?token=token&device_id=phone"))
+                .await?;
+        while !owner.presence.active(Some("phone")) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        for flags in [json!({"notify":false}), json!({"silent":true})] {
+            send(flags).await?.error_for_status()?;
+            assert!(worker.jobs.try_recv().is_err());
+        }
+        record.session.muted = true;
+        sessions.upsert(&record)?;
+        send(json!({})).await?.error_for_status()?;
+        assert!(worker.jobs.try_recv().is_err());
+        record.session.muted = false;
+        sessions.upsert(&record)?;
+        send(json!({})).await?.error_for_status()?;
+        assert!(peer_worker.jobs.try_recv().is_err());
+        let job = worker.jobs.try_recv()?;
+        assert_eq!(job.notification.category, "SILIGO_TURN_DONE");
+        let seq = job.notification.seq;
+        assert!(seq > 0);
+        let logged = &owner.store.events_after(seq - 1, 1)?.events[0];
+        assert_eq!(logged.seq, seq);
+        assert_eq!(logged.event_type, "timeline.append");
+        assert_eq!(logged.session_id.as_ref(), Some(&id));
+        owner.deliver_push(&worker.client, &job).await?;
+        assert!(requests.try_recv().is_err());
+
+        // Simulate losing the gateway without a final disconnect snapshot.
+        owner.presence.expire("gateway");
+        owner.deliver_push(&worker.client, &job).await?;
+        let mut paths = vec![];
+        for _ in 0..3 {
+            let (path, version, _) = requests.try_recv()?;
+            if path.starts_with("/3/") {
+                assert_eq!(version, Version::HTTP_2);
+            }
+            paths.push(path);
+        }
+        paths.sort();
+        assert_eq!(paths, ["/3/device/expired", "/3/device/wrong", "/bark"]);
+        for devices in [&registry, &replica] {
+            loop {
+                let device = devices.get("phone")?.unwrap();
+                if device.apns_token.is_empty() && device.live_activity_token.is_empty() {
+                    assert_eq!(device.session_id, id);
+                    assert_eq!(device.field_versions, original.field_versions);
+                    assert!(devices.merge(&original)?.apns_token.is_empty());
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let mut fresh = original.clone();
+        fresh.apns_token = "fresh".into();
+        fresh.field_versions.apns_token += 1;
+        let updated = registry.merge(&fresh)?;
+        clear_invalid(
+            &registry,
+            original,
+            InvalidTokens {
+                apns: true,
+                live: false,
+            },
+        )?;
+        assert_eq!(registry.get("phone")?.unwrap(), updated);
+        owner.deliver_push(&worker.client, &job).await?;
+        assert!(
+            requests.try_recv().is_err(),
+            "same event reached a backend twice"
+        );
+        ws.close(None).await?;
+        stop.send_replace(true);
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::select! {
+        r = verify => r,
+        _ = axum::serve(endpoint, mock) => anyhow::bail!("mock stopped"),
+        _ = axum::serve(owner_tcp, owner.routes(false)) => anyhow::bail!("owner stopped"),
+        _ = axum::serve(peer_tcp, peer.routes(false)) => anyhow::bail!("gateway stopped"),
+        _ = peer.sync_presence() => anyhow::bail!("presence stopped"),
+    }
+}
+
+#[tokio::test]
+async fn private_hooks_drive_the_background_relay_worker() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (stop, wait) = watch::channel(false);
+    let endpoint = TcpListener::bind("127.0.0.1:0").await?;
+    let config = NodeConfig {
+        node_id: "node".into(),
+        db_path: tmp.path().join("node/axon.db").to_string_lossy().into(),
+        push_relay_url: format!("http://{}", endpoint.local_addr()?),
+        push_relay_token: "test".into(),
+        ..Default::default()
+    };
+    let (mesh, worker) = node(&tmp, config, "offline", "127.0.0.1:0", wait)?;
+    let pane = WorkspaceTreeService::new(mesh.store.clone()).create_initial_window(
+        "s",
+        Some("test"),
+        "w",
+        "test",
+        "p1",
+        (80, 24),
+    )?;
+    let path = tmp.path().join("socket");
+    let uds = tokio::net::UnixListener::bind(&path)?;
+    let cli = reqwest::Client::builder().unix_socket(path).build()?;
+    let hook = |payload: Value| {
+        cli.post("http://localhost/internal/hook")
+        .json(&json!({"provider":"claude","paneId":"p1","instanceId":pane.instance_id,"payload":payload})).send()
+    };
+
+    let (tx, mut deliveries) = mpsc::unbounded_channel();
+    let relay = Router::new().route(
+        "/v1/notify",
+        post(move |Json(body): Json<Value>| async move {
+            tx.send(body["notification"].clone()).unwrap();
+            if body["notification"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("second")
+            {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"reason":"BadDeviceToken"})),
+                )
+            } else {
+                (StatusCode::OK, Json(json!({})))
+            }
+        }),
+    );
+    let verify = async {
+        cli.post("http://localhost/v1/devices/apns")
+            .json(&json!({"deviceId":"phone","apnsToken":"expired"}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let approval = json!({"hook_event_name":"Notification","notification_type":"permission_prompt","permission_id":"perm"});
+        hook(approval.clone()).await?.error_for_status()?;
+        let rejected = hook(approval)
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(rejected["accepted"], false);
+        hook(
+            json!({"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"ask",
+            "tool_input":{"questions":[{"question":"Mode?","options":["yes","no"]}]}}),
+        )
+        .await?
+        .error_for_status()?;
+        hook(json!({"hook_event_name":"Stop"}))
+            .await?
+            .error_for_status()?;
+        let read = axon_dispatch::ReadStateService::new(mesh.store.clone());
+        let rev = read.get(&pane.pane_key)?.done_rev;
+        assert!(rev > 0);
+        for error in ["first", "second"] {
+            hook(json!({"hook_event_name":"StopFailure","error":error}))
+                .await?
+                .error_for_status()?;
+            assert_eq!(read.get(&pane.pane_key)?.done_rev, rev);
+        }
+        let mut previous = 0;
+        for category in [
+            "SILIGO_APPROVAL",
+            "SILIGO_QUESTION",
+            "SILIGO_TURN_DONE",
+            "SILIGO_ERROR",
+            "SILIGO_ERROR",
+        ] {
+            let n = deliveries.recv().await.unwrap();
+            assert_eq!(n["category"], category);
+            let seq = n["seq"].as_i64().unwrap();
+            assert!(seq > previous);
+            previous = seq;
+            let event = &mesh.store.events_after(seq - 1, 1)?.events[0];
+            assert_eq!(event.seq, seq);
+            assert_eq!(event.event_type, n["event"]);
+            assert_eq!(event.session_id.as_deref(), n["sessionId"].as_str());
+            match category {
+                "SILIGO_APPROVAL" => assert_eq!(n["permId"], "perm"),
+                "SILIGO_QUESTION" => assert_eq!(n["askId"], "ask"),
+                _ => {}
+            }
+        }
+        let devices = DeviceService::new(mesh.store.clone());
+        while !devices.get("phone")?.unwrap().apns_token.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        stop.send_replace(true);
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::select! {
+        result = timeout(Duration::from_secs(10), verify) => result?,
+        _ = axum::serve(uds, mesh.routes(true)) => anyhow::bail!("UDS stopped"),
+        _ = axum::serve(endpoint, relay) => anyhow::bail!("relay stopped"),
+        _ = mesh.collect_providers() => anyhow::bail!("watcher stopped"),
+        _ = mesh.pushes(worker) => anyhow::bail!("push worker stopped"),
+    }
+}
+
+#[tokio::test]
+async fn claim_uses_devices_updated_while_first_batch_is_in_flight() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (_stop, wait) = watch::channel(false);
+    let endpoint = TcpListener::bind("127.0.0.1:0").await?;
+    let config = NodeConfig {
+        node_id: "node".into(),
+        push_relay_url: format!("http://{}", endpoint.local_addr()?),
+        ..Default::default()
+    };
+    let (mesh, worker) = node(&tmp, config, "offline", "127.0.0.1:0", wait)?;
+    let mut worker = worker.unwrap();
+    let pane = WorkspaceTreeService::new(mesh.store.clone()).create_initial_window(
+        "s",
+        Some("test"),
+        "w",
+        "test",
+        "p1",
+        (80, 24),
+    )?;
+    let record = mesh
+        .providers
+        .new_session(&pane, axon_proto::v1::ProviderId::Claude)?;
+    SessionService::new(mesh.store.clone()).upsert(&record)?;
+    mesh.enqueue(&record, Notice::Done(1, mesh.store.cursor()?.seq));
+    let job = worker.jobs.try_recv()?;
+    let devices = DeviceService::new(mesh.store.clone());
+    let register = |id: &str, token: &str, version| {
+        let mut d = DeviceRecord {
+            device_id: id.into(),
+            apns_token: token.into(),
+            updated_at: Utc::now(),
+            ..Default::default()
+        };
+        d.field_versions.apns_token = version;
+        devices.merge(&d)
+    };
+    for i in 0..10 {
+        register(&format!("d{i}"), &format!("token{i}"), 1)?;
+    }
+
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let relay = Router::new().route(
+        "/v1/notify",
+        post(move |Json(body): Json<Value>| async move {
+            let token = body["apnsToken"].as_str().unwrap();
+            tx.send(token.to_owned()).unwrap();
+            if token == "token0" {
+                gate.notified().await;
+            }
+            if token == "replacement" {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"reason":"BadDeviceToken"})),
+                )
+            } else {
+                (StatusCode::OK, Json(json!({})))
+            }
+        }),
+    );
+    let verify = async {
+        let update = async {
+            for _ in 0..8 {
+                assert!(requests.recv().await.unwrap().starts_with("token"));
+            }
+            register("d8", "replacement", 2)?;
+            devices.revoke("d9", 2, Utc::now())?;
+            release.notify_one();
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(mesh.deliver_push(&worker.client, &job), update)?;
+        assert_eq!(requests.try_recv()?, "replacement");
+        assert!(requests.try_recv().is_err());
+        assert!(devices.get("d8")?.unwrap().apns_token.is_empty());
+        // Revoked destinations must not consume the dedup claim.
+        register("d9", "returned", 3)?;
+        mesh.deliver_push(&worker.client, &job).await?;
+        assert_eq!(requests.try_recv()?, "returned");
+        assert!(requests.try_recv().is_err());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = timeout(Duration::from_secs(5), verify) => result?,
+        _ = axum::serve(endpoint, relay) => anyhow::bail!("relay stopped"),
+    }
+}
+
+#[tokio::test]
+async fn stalled_peer_cannot_delay_healthy_presence_or_withdrawal() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (_stop, wait) = watch::channel(false);
+    let healthy = TcpListener::bind("127.0.0.1:0").await?;
+    let stalled = TcpListener::bind("127.0.0.1:0").await?;
+    let public = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!(
+        "ws://{}/v1/ws?token=token&device_id=phone",
+        public.local_addr()?
+    );
+    let config = NodeConfig {
+        node_id: "gateway".into(),
+        cluster_secret: "test".into(),
+        auth_token: "token".into(),
+        ..Default::default()
+    };
+    let (mut mesh, _) = node(
+        &tmp,
+        config,
+        "healthy",
+        &healthy.local_addr()?.to_string(),
+        wait,
+    )?;
+    Arc::get_mut(&mut mesh.0).unwrap().peers.insert(
+        "stalled".into(),
+        format!("http://{}", stalled.local_addr()?),
+    );
+    let (tx, mut snapshots) = mpsc::unbounded_channel();
+    let receiver = Router::new().route(
+        "/peer/v1/presence",
+        post(move |Json(list): Json<Value>| async move {
+            tx.send(list).unwrap();
+            Json(json!({"ok":true}))
+        }),
+    );
+    let verify = async {
+        // Accept the first request but never respond to it.
+        let (_socket, _) = stalled.accept().await?;
+        assert_eq!(snapshots.recv().await, Some(json!([])));
+        timeout(Duration::from_millis(750), async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
+            assert_eq!(snapshots.recv().await, Some(json!(["phone"])));
+            ws.close(None).await?;
+            assert_eq!(snapshots.recv().await, Some(json!([])));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    };
+    tokio::select! {
+        result = timeout(Duration::from_secs(5), verify) => result?,
+        _ = axum::serve(healthy, receiver) => anyhow::bail!("receiver stopped"),
+        _ = axum::serve(public, mesh.routes(false)) => anyhow::bail!("gateway stopped"),
+        _ = mesh.sync_presence() => anyhow::bail!("presence stopped"),
+    }
+}

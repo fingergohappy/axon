@@ -1110,7 +1110,18 @@ fn three_node_mesh() {
 
     let offline = Task::dispatch(&a, &b, &sender, &target, "offline");
     remote.expect(&offline.channel);
+    // Service restart signals only the daemon. Check the shim itself as
+    // well as its PTY child, even while the daemon is offline.
+    let (old_id, old_pid, old_start, old_gen) = a.pane(&sender);
+    let shim_pid = || {
+        let processes = axon_mux::proc::ProcessSnapshot::capture().unwrap();
+        processes.get(old_pid).unwrap().ppid
+    };
+    let shim = shim_pid();
+    let shim_start = read_start_time(shim).unwrap();
     a.stop(false);
+    assert_eq!(shim_pid(), shim);
+    assert_eq!(read_start_time(shim), Some(shim_start));
     remote.reconnecting(&target);
     local.reconnecting(&sender);
     drop((remote, local));
@@ -1134,6 +1145,12 @@ fn three_node_mesh() {
     b.stop(true);
     assert_eq!(read_start_time(pid), Some(stamp));
     a.start();
+    let (id, child, start, next) = a.pane(&sender);
+    assert_eq!((id, child, start), (old_id, old_pid, old_start));
+    assert_eq!(shim_pid(), shim);
+    assert_eq!(read_start_time(shim), Some(shim_start));
+    assert!(next > old_gen);
+    eprintln!("SIGTERM restart retained shim {shim}, control_gen {old_gen} -> {next}");
     let (mut local, _) = Terminal::open(&a, &sender);
     b.start();
     let (resumed, child, start, next) = b.pane(&target);

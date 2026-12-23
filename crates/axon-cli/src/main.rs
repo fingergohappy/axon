@@ -1,6 +1,7 @@
 mod agent;
 mod attach;
 mod hook;
+mod service;
 mod setup;
 
 use anyhow::{Context, Result, ensure};
@@ -39,6 +40,18 @@ enum Command {
     #[command(hide = true)]
     Shim,
     Daemon,
+    /// Manage the user service for this daemon.
+    #[command(subcommand)]
+    Service(service::Action),
+    /// Print a credential-bearing pairing URI. Keep this output private.
+    Pair {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Forward a provider hook from stdin over the private daemon socket.
     Hook {
         #[arg(long,value_parser=["agy","claude","codex","pi","opencode"])]
@@ -151,6 +164,44 @@ fn main() -> Result<()> {
         hook::deliver(cli.config, provider);
         return Ok(());
     }
+    if let Command::Service(action) = cli.command {
+        return service::run(action, cli.config);
+    }
+    if let Command::Pair { url, name, json } = cli.command {
+        let (mut config, _) = axon_mesh::load_config(cli.config.as_deref())?;
+        ensure!(!config.auth_token.is_empty(), "pair requires auth_token");
+        config.public_url = url
+            .unwrap_or(config.public_url)
+            .trim()
+            .trim_end_matches('/')
+            .into();
+        ensure!(
+            !config.public_url.is_empty(),
+            "pair requires public_url or --url"
+        );
+        axon_proto::config::PeerEntry {
+            id: config.node_id.clone(),
+            url: config.public_url.clone(),
+        }
+        .validate()
+        .context("invalid public_url or --url")?;
+        // pairing_uri uses the node ID only as the display label.
+        if let Some(label) = name {
+            let label = label.trim();
+            ensure!(!label.is_empty(), "empty --name");
+            config.node_id = label.into();
+        }
+        let uri = config.pairing_uri();
+        if json {
+            println!(
+                "{}",
+                json!({"uri": uri, "url": config.public_url, "name": config.node_id})
+            );
+        } else {
+            println!("{uri}");
+        }
+        return Ok(());
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -246,7 +297,7 @@ async fn run(cli: Cli) -> Result<()> {
     };
     match cli.command {
         Agent(cmd) => cmd.run(&api, &node).await?,
-        Daemon | Shim | Hook { .. } | Setup(_) => unreachable!(),
+        Daemon | Shim | Hook { .. } | Setup(_) | Service(_) | Pair { .. } => unreachable!(),
         Peers { json } => {
             let peers = api.get("/v1/peers").await?;
             if json {

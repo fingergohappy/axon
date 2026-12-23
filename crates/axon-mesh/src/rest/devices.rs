@@ -100,6 +100,11 @@ pub(super) async fn register(m: &Mesh, body: Value, peer: bool) -> Result<Respon
     let req = serde_json::from_value(body)?;
     let device = m.db(move |m| update(m, req)).await?;
     let response = json!({"ok":true,"deviceId":device.device_id,"updatedAt":device.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)});
+    replicate(m, device);
+    Ok(Json(response).into_response())
+}
+
+pub(crate) fn replicate(m: &Mesh, device: DeviceRecord) {
     let mesh = m.clone();
     tokio::spawn(async move {
         join_all(
@@ -109,7 +114,6 @@ pub(super) async fn register(m: &Mesh, body: Value, peer: bool) -> Result<Respon
         )
         .await;
     });
-    Ok(Json(response).into_response())
 }
 
 async fn send(m: &Mesh, node: &str, records: &[DeviceRecord]) {

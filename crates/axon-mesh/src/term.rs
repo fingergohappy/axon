@@ -38,7 +38,7 @@ use tokio::{
     time::{Instant, interval_at, sleep_until, timeout},
 };
 use tokio_tungstenite::{
-    connect_async_with_config,
+    connect_async_tls_with_config,
     tungstenite::{Message as PeerMessage, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
@@ -491,7 +491,7 @@ impl Stream {
             .max_message_size(Some(MAX_FRAME));
         let (mut ws, _) = timeout(
             Duration::from_secs(4),
-            connect_async_with_config(request, Some(config), true),
+            connect_async_tls_with_config(request, Some(config), true, mesh.ws_connector.clone()),
         )
         .await??;
         let encode = |payload| {

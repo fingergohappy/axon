@@ -1,6 +1,6 @@
 //! A broadcast is only a wakeup. The WAL is the single ordered queue for
 //! both replay and live delivery, including events imported by this gateway.
-use crate::{ApiError, Mesh, rest};
+use crate::{ApiError, Mesh, auth, rest};
 use anyhow::Result;
 use axon_dispatch::resync_event;
 use axon_proto::{
@@ -21,7 +21,7 @@ use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -109,13 +109,132 @@ fn device_id(headers: &HeaderMap, query: &str) -> axon_dispatch::Result<String> 
 /// Count foreground connections by device. A stale disconnect must not
 /// remove a newer subscription for the same phone.
 #[derive(Clone, Default)]
-pub(super) struct Presence(Arc<Mutex<HashMap<String, usize>>>);
+pub(super) struct Presence {
+    local: Arc<Mutex<HashMap<String, usize>>>,
+    changed: tokio::sync::watch::Sender<()>,
+    peers: Arc<Mutex<HashMap<String, Lease>>>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct PresenceSource {
+    #[serde(default)]
+    boot_id: String,
+}
+
+struct Lease {
+    boot_id: String,
+    until: Instant,
+    devices: HashSet<String>,
+}
+
+const LEASE_TTL: Duration = Duration::from_secs(45);
+
+/// Each authenticated source replaces only its own snapshot. Never relay
+/// learned leases: even a partitioned cluster must forget lost clients.
+pub(super) async fn presence(
+    State(m): State<Mesh>,
+    axum::Extension(auth::Sender(node)): axum::Extension<auth::Sender>,
+    Query(source): Query<PresenceSource>,
+    Json(devices): Json<HashSet<String>>,
+) -> crate::Api<Value> {
+    for id in &devices {
+        if id.is_empty() || device_id(&HeaderMap::new(), id)? != *id {
+            return Err(axon_dispatch::Error::Invalid("invalid device_id").into());
+        }
+    }
+    m.presence.replace(node, source.boot_id, devices);
+    Ok(Json(json!({"ok":true})))
+}
+
+impl Mesh {
+    pub(super) async fn sync_presence(&self) {
+        if self.peers.is_empty() {
+            return std::future::pending().await;
+        }
+        // Each destination has one ordered sender. A stalled request can only
+        // coalesce that peer's updates, never delay another peer's withdrawal.
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("boot_id", &axon_mux::boot_id())
+            .finish();
+        let path = format!("/peer/v1/presence?{query}");
+        futures_util::future::join_all(
+            self.peers
+                .keys()
+                .map(|node| self.sync_presence_to(node, &path)),
+        )
+        .await;
+    }
+
+    async fn sync_presence_to(&self, node: &str, path: &str) {
+        let mut changed = self.presence.changed.subscribe();
+        let mut refresh = tokio::time::interval(LEASE_TTL / 3);
+        loop {
+            tokio::select! {
+                _ = refresh.tick() => {},
+                _ = changed.changed() => {},
+            }
+            let local: Vec<_> = self
+                .presence
+                .local
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            let _ = timeout(
+                Duration::from_secs(1),
+                self.post::<Value>(node, path, &local),
+            )
+            .await;
+        }
+    }
+}
+
 struct Client {
     presence: Presence,
     device: String,
     foreground: bool,
 }
 impl Presence {
+    #[cfg(test)]
+    pub(super) fn expire(&self, node: &str) {
+        self.peers.lock().unwrap().get_mut(node).unwrap().until = Instant::now();
+    }
+
+    pub(super) fn peer_rebooted(&self, node: &str, boot_id: &str) {
+        // A signed snapshot from the new boot may precede its heartbeat.
+        // Old senders without a boot ID are invalidated on a known reboot.
+        let mut peers = self.peers.lock().unwrap();
+        if peers.get(node).is_some_and(|l| l.boot_id != boot_id) {
+            peers.remove(node);
+        }
+    }
+
+    fn replace(&self, node: String, boot_id: String, devices: HashSet<String>) {
+        self.peers.lock().unwrap().insert(
+            node,
+            Lease {
+                boot_id,
+                devices,
+                until: Instant::now() + LEASE_TTL,
+            },
+        );
+    }
+
+    /// A node-wide Bark endpoint has no device binding. Suppress it while
+    /// any client is in the foreground.
+    pub(super) fn active(&self, device: Option<&str>) -> bool {
+        let local = self.local.lock().unwrap();
+        if device.map_or_else(|| !local.is_empty(), |id| local.contains_key(id)) {
+            return true;
+        }
+        let now = Instant::now();
+        self.peers.lock().unwrap().values().any(|l| {
+            now < l.until
+                && device.map_or_else(|| !l.devices.is_empty(), |id| l.devices.contains(id))
+        })
+    }
+
     fn connect(&self, device: String) -> Client {
         let mut client = Client {
             presence: self.clone(),
@@ -133,7 +252,8 @@ impl Client {
             return;
         }
         self.foreground = active;
-        let mut devices = self.presence.0.lock().unwrap();
+        let mut devices = self.presence.local.lock().unwrap();
+        self.presence.changed.send_replace(());
         let n = devices.entry(self.device.clone()).or_default();
         if active {
             *n += 1
@@ -335,15 +455,52 @@ mod tests {
         let first = presence.connect("phone".into());
         let mut second = presence.connect("phone".into());
         second.foreground(true);
-        assert_eq!(presence.0.lock().unwrap()["phone"], 2);
+        assert_eq!(presence.local.lock().unwrap()["phone"], 2);
         second.foreground(false);
         second.foreground(false);
-        assert_eq!(presence.0.lock().unwrap()["phone"], 1);
+        assert_eq!(presence.local.lock().unwrap()["phone"], 1);
         second.foreground(true);
         drop(first);
-        assert_eq!(presence.0.lock().unwrap()["phone"], 1);
+        assert_eq!(presence.local.lock().unwrap()["phone"], 1);
         drop(second);
-        assert!(presence.0.lock().unwrap().is_empty());
+        assert!(presence.local.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_leases_expire_and_withdraw_independently() {
+        let p = Presence::default();
+        for node in ["one", "two"] {
+            p.replace(node.into(), "first".into(), HashSet::from(["phone".into()]));
+        }
+        p.replace("one".into(), "first".into(), HashSet::new());
+        assert!(p.active(Some("phone")));
+        assert!(!p.active(Some("other")));
+        assert!(p.active(None));
+        tokio::time::advance(Duration::from_secs(44)).await;
+        assert!(p.active(Some("phone")));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!p.active(Some("phone")));
+        assert!(!p.active(None));
+    }
+
+    #[test]
+    fn reboot_drops_only_old_or_unversioned_leases_of_that_peer() {
+        let p = Presence::default();
+        p.replace(
+            "other".into(),
+            "old".into(),
+            HashSet::from(["tablet".into()]),
+        );
+        for boot in ["", "old", "new"] {
+            p.replace(
+                "gateway".into(),
+                boot.into(),
+                HashSet::from(["phone".into()]),
+            );
+            p.peer_rebooted("gateway", "new");
+            assert_eq!(p.active(Some("phone")), boot == "new");
+            assert!(p.active(Some("tablet")));
+        }
     }
 
     #[test]

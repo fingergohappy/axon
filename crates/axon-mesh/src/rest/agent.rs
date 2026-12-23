@@ -17,6 +17,7 @@ struct Agent {
     text: String,
     auto_attach: Option<bool>,
     notify: Option<bool>,
+    silent: bool,
     name: Option<String>,
     title: Option<String>,
     task_title: Option<String>,
@@ -110,7 +111,7 @@ pub(super) async fn run(m: &Mesh, req: Request, send: bool) -> Result<Response> 
         )
         .await?;
         let mut body = json!(fields);
-        for k in ["autoAttach", "notify"] {
+        for k in ["autoAttach", "notify", "silent"] {
             if let Some(v) = body[k].as_str() {
                 body[k] = json!(!matches!(
                     v.trim().to_ascii_lowercase().as_str(),
@@ -207,7 +208,11 @@ pub(super) async fn run(m: &Mesh, req: Request, send: bool) -> Result<Response> 
                 ts: Utc::now(),
                 ..Default::default()
             };
-            service.edit(&r, edits, Some((&item, input.notify.unwrap_or(true))))?;
+            let notify = !input.silent && input.notify.unwrap_or(true);
+            let seq = service.edit(&r, edits, Some((&item, notify)))?;
+            if notify {
+                m.enqueue(&r, crate::push::Notice::Message(&item.id, seq));
+            }
             Ok(json!({
                 "ok":true, "sessionId":id, "session":r.session,
                 "item":item, "attachments":item.attachments

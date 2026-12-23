@@ -8,7 +8,10 @@ use axon_proto::{
 use rusqlite::{Transaction, params};
 use serde_json::{Value, json};
 
-use crate::{Error, Result, Store, prompts, store::emit_session};
+use crate::{
+    Error, Result, Store, prompts,
+    store::{cursor, emit_session},
+};
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE sessions (
@@ -180,12 +183,13 @@ impl SessionService {
 
     /// Save the final projection first, so mirrored pane metadata and read
     /// receipts cannot publish intermediate session snapshots.
+    /// Return the committed watermark (timeline.append for a new message).
     pub fn edit(
         &self,
         record: &SessionRecord,
         edits: crate::read_state::PaneEdits,
         message: Option<(&TimelineItem, bool)>,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         self.0.write(|tx| {
             self.save(tx, record)?;
             edits.apply(tx, &record.pane_key.parse()?, &record.session)?;
@@ -197,7 +201,7 @@ impl SessionService {
                     json!({"item":item,"notify":notify}),
                 )?;
             }
-            Ok(())
+            Ok(cursor(tx)?.seq)
         })
     }
 
@@ -217,13 +221,16 @@ impl SessionService {
 
     /// A hook or transcript batch is one observation. Never publish waiting
     /// without its prompt, or advance done_rev without the matching session.
+    /// Capture the seq of the event the client should open, before later
+    /// timeline/pane events advance the cursor. Store::write only returns
+    /// it on commit, so a concurrent writer cannot change this association.
     pub fn ingest(
         &self,
         record: &SessionRecord,
         state: &PaneStateEvent,
         done: bool,
         items: &[TimelineItem],
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let id = &record.session.id;
         let run = &record.run_id;
         if state.pane_key.to_string() != record.pane_key {
@@ -231,6 +238,7 @@ impl SessionService {
         }
         self.0.write(|tx| {
             self.save(tx, record)?;
+            let mut seq = cursor(tx)?.seq; // session.upsert (or removal)
             if done {
                 crate::read_state::mark_done(tx, &state.pane_key)?;
             }
@@ -249,9 +257,13 @@ impl SessionService {
                 {
                     return Err(Error::Conflict("invalid or duplicate question"));
                 }
+                if item.approval.is_some() || item.question.is_some() {
+                    seq = cursor(tx)?.seq; // approval.requested or question.requested
+                }
                 TimelineService::insert(tx, id, item)?;
             }
-            emit_session(tx, "pane.state", Some(id), serde_json::to_value(state)?)
+            emit_session(tx, "pane.state", Some(id), serde_json::to_value(state)?)?;
+            Ok(seq)
         })
     }
 

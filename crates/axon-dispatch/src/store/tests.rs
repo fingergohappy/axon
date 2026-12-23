@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 3),
+            ("user_version", 4),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -166,7 +166,7 @@ fn offline_cache_is_incomplete_and_preserves_last_watermark() -> Result<()> {
     )?;
     assert_eq!(db.peers()?[0].latest_seq, 18);
     health.boot_id.clear();
-    db.cache_peer(&health, Some((8, cursor)))?;
+    assert!(!db.cache_peer(&health, Some((8, cursor)))?);
     assert_eq!(db.peers()?[0].snapshot_rev, 9);
     health.online = false;
     health.error = "timeout".into();
@@ -224,8 +224,8 @@ fn heartbeats_update_cache_without_repeating_host_status() -> Result<()> {
     assert!(wake.try_recv().is_err());
 
     health.boot_id = "second".into();
-    db.cache_peer(&health, Some((10, cursor)))?;
-    db.cache_peer(&health, None)?;
+    assert!(db.cache_peer(&health, Some((10, cursor)))?);
+    assert!(!db.cache_peer(&health, None)?);
     health.online = false;
     health.boot_id.clear();
     db.cache_peer(&health, None)?;
@@ -344,9 +344,10 @@ fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
     store.read(|tx| {
         assert_eq!(
             tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            3
+            4
         );
         for table in [
+            "push_dedup",
             "sessions",
             "timeline_items",
             "approvals",

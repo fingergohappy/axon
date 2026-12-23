@@ -12,9 +12,11 @@ mod origins;
 mod panes;
 mod peers;
 mod projection;
+mod push;
 mod rest;
 mod runtime;
 mod term;
+mod tls;
 mod workers;
 
 pub use workers::Observer;
@@ -68,10 +70,14 @@ pub fn expand(path: &str) -> Result<String> {
         .into())
 }
 
-pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
-    let explicit = path
+pub fn config_from_env() -> Option<PathBuf> {
+    env::var_os("AXON_CONFIG")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("AXON_CONFIG").map(PathBuf::from));
+}
+
+pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
+    let explicit = path.map(PathBuf::from).or_else(config_from_env);
     let path = match &explicit {
         Some(p) => PathBuf::from(expand(p.to_str().context("invalid config path")?)?),
         None => expand("~/.config/axon/config.toml")?.into(),
@@ -129,12 +135,14 @@ struct Inner {
     channels: ChannelService,
     mux: Arc<NativePtyBackend>,
     http: reqwest::Client,
+    ws_connector: Option<tokio_tungstenite::Connector>,
     nonces: Mutex<HashMap<(String, String), i64>>,
     dispatch_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
     presence: events::Presence,
+    push: Option<push::Queue>,
     bootstraps: Mutex<HashMap<String, axon_proto::v1::BootstrapResponse>>,
     views: Mutex<HashMap<String, Value>>,
     adapters: Mutex<adapter::Registry>,
@@ -243,6 +251,49 @@ async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
     }))
 }
 impl Mesh {
+    fn new(
+        config: NodeConfig,
+        peers: HashMap<String, String>,
+        store: Store,
+        channels: ChannelService,
+        mux: NativePtyBackend,
+        stop: tokio::sync::watch::Receiver<bool>,
+        observer: Option<Arc<dyn Observer>>,
+    ) -> Result<(Self, Option<push::Worker>)> {
+        let (push, worker) = push::setup(&config)?;
+        let mesh = Mesh(Arc::new(Inner {
+            config,
+            stop,
+            database: Arc::new(tokio::sync::Semaphore::new(1)),
+            peers,
+            store,
+            channels,
+            mux: Arc::new(mux),
+            ws_connector: tls::ws_connector()?,
+            http: tls::http_client_builder()?
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(3))
+                .build()?,
+            nonces: Mutex::default(),
+            dispatch_locks: Mutex::default(),
+            providers: runtime::Providers::default(),
+            topologies: Mutex::default(),
+            attachments: Mutex::default(),
+            presence: events::Presence::default(),
+            push,
+            bootstraps: Mutex::default(),
+            views: Mutex::default(),
+            adapters: Mutex::default(),
+            notify: Notify::new(),
+            outbox_wake: Notify::new(),
+            outbox_result: tokio::sync::broadcast::channel(128).0,
+            lifecycle: tokio::sync::Mutex::default(),
+            observer,
+        }));
+        Ok((mesh, worker))
+    }
+
     /// The Store has a single synchronous WAL connection. Queue on an
     /// asynchronous permit before taking a blocking thread. Cancellation
     /// keeps the permit with the actual operation until it has returned.
@@ -298,6 +349,7 @@ impl Mesh {
             .nest("/peer/v1", control::routes().merge(rest::routes()))
             .route("/peer/v1/terminal/{id}", get(term::resolve))
             .route("/peer/v1/devices/sync", post(rest::devices::sync))
+            .route("/peer/v1/presence", post(events::presence))
             .route("/peer/v1/health", get(peers::health))
             .route("/peer/v1/snapshot", get(peers::snapshot))
             .route("/peer/v1/events", get(peers::events))
@@ -363,10 +415,6 @@ pub async fn serve(
 ) -> Result<()> {
     config.validate()?;
     inventory.validate()?;
-    ensure!(
-        !config.tls_enabled(),
-        "native TLS requires M8; use a trusted TLS proxy"
-    );
     let mut peers = HashMap::new();
     let mut urls = std::collections::HashSet::new();
     for p in inventory.peers {
@@ -391,8 +439,9 @@ pub async fn serve(
         !config.auth_token.is_empty() || tcp.local_addr()?.ip().is_loopback(),
         "unsafe listener"
     );
-    let (config, store, channels, mux, uds, _guard) =
+    let (config, store, channels, mux, uds, _guard, acceptor) =
         tokio::task::spawn_blocking(move || -> Result<_> {
+            let acceptor = tls::acceptor(&config)?;
             // Cache the OS boot identifier here before any heartbeat or topology reads.
             axon_mux::boot_id();
             let socket = Path::new(&config.unix_socket);
@@ -418,38 +467,11 @@ pub async fn serve(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let channels = ChannelService::new(store.clone(), &roots)?;
-            Ok((config, store, channels, mux, uds, _guard))
+            Ok((config, store, channels, mux, uds, _guard, acceptor))
         })
         .await??;
     let (stop, wait) = tokio::sync::watch::channel(false);
-    let mesh = Mesh(Arc::new(Inner {
-        config,
-        stop: wait.clone(),
-        database: Arc::new(tokio::sync::Semaphore::new(1)),
-        peers,
-        store,
-        channels,
-        mux: Arc::new(mux),
-        http: reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(3))
-            .build()?,
-        nonces: Mutex::default(),
-        dispatch_locks: Mutex::default(),
-        providers: runtime::Providers::default(),
-        topologies: Mutex::default(),
-        attachments: Mutex::default(),
-        presence: events::Presence::default(),
-        bootstraps: Mutex::default(),
-        views: Mutex::default(),
-        adapters: Mutex::default(),
-        notify: Notify::new(),
-        outbox_wake: Notify::new(),
-        outbox_result: tokio::sync::broadcast::channel(128).0,
-        lifecycle: tokio::sync::Mutex::default(),
-        observer,
-    }));
+    let (mesh, worker) = Mesh::new(config, peers, store, channels, mux, wait.clone(), observer)?;
     mesh.startup().await?;
     {
         let wait_for_stop = move || {
@@ -458,9 +480,22 @@ pub async fn serve(
                 let _ = rx.changed().await;
             }
         };
+        let public = async {
+            let routes = mesh.routes(false);
+            let stopped = wait_for_stop();
+            if let Some(acceptor) = acceptor {
+                axum::serve(tls::TlsListener::new(tcp, acceptor), routes)
+                    .with_graceful_shutdown(stopped)
+                    .await
+            } else {
+                axum::serve(tcp, routes)
+                    .with_graceful_shutdown(stopped)
+                    .await
+            }
+        };
         let servers = async {
             tokio::try_join!(
-                axum::serve(tcp, mesh.routes(false)).with_graceful_shutdown(wait_for_stop()),
+                public,
                 axum::serve(uds, mesh.routes(true)).with_graceful_shutdown(wait_for_stop())
             )
         };
@@ -477,6 +512,8 @@ pub async fn serve(
             _ = mesh.project() => anyhow::bail!("event projection stopped"),
             _ = mesh.workers() => anyhow::bail!("delivery workers stopped"),
             _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
+            _ = mesh.pushes(worker) => anyhow::bail!("push worker stopped"),
+            _ = mesh.sync_presence() => anyhow::bail!("presence sync stopped"),
             _ = mesh.outbox() => anyhow::bail!("outbox stopped"),
         }
     }

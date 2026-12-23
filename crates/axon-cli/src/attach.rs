@@ -9,6 +9,8 @@ use axon_proto::{
 use std::{
     io::{self, Write},
     os::fd::{AsFd, AsRawFd, OwnedFd},
+    panic,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -166,7 +168,7 @@ async fn receive(rx: &mut tokio::net::unix::ReadHalf<'_>) -> Result<Payload> {
     Ok(TermFrame::decode(&frame)?.payload)
 }
 
-struct RawTerminal(libc::termios);
+struct RawTerminal(Arc<libc::termios>);
 
 impl RawTerminal {
     fn enter() -> io::Result<Self> {
@@ -183,22 +185,38 @@ impl RawTerminal {
             // file-description flags or leaving a blocking stdin thread.
             raw.c_cc[libc::VMIN] = 0;
             raw.c_cc[libc::VTIME] = 0;
+            // Release panics abort without running Drop. Install before setting
+            // raw mode. The CLI attaches once, and the weak reference expires
+            // on detach or if tcsetattr fails, leaving only the prior behavior.
+            let original = Arc::new(original);
+            let active = Arc::downgrade(&original);
+            let previous = panic::take_hook();
+            panic::set_hook(Box::new(move |info| {
+                if let Some(saved) = active.upgrade() {
+                    Self::restore(&saved);
+                }
+                previous(info);
+            }));
             if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(Self(original))
         }
     }
-}
 
-impl Drop for RawTerminal {
-    fn drop(&mut self) {
-        // SAFETY: self.0 is the saved terminal state, still valid on unwind.
-        while unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) } < 0 {
+    fn restore(original: &libc::termios) {
+        // SAFETY: original points to a copy initialized by tcgetattr.
+        while unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, original) } < 0 {
             if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }
         }
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        Self::restore(&self.0);
         let _ = io::stdout().write_all(b"\x1b[?2026l\x1b[?1049l\x1b[?1l\x1b[?2004l\x1b[?9;1000;1002;1003;1005;1006l\x1b[?25h\x1b[0m");
         let _ = io::stdout().flush();
     }
@@ -246,4 +264,60 @@ fn dimensions() -> io::Result<(u16, u16)> {
             size.ws_row.min(MAX_ROWS)
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, process::Command};
+
+    #[test]
+    fn panic_restores_terminal_before_drop() {
+        // Keep the process-wide panic hook and stdin changes private to this test.
+        const CHILD: &str = "AXON_TEST_TERMINAL_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "attach::tests::panic_restores_terminal_before_drop",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty initializes both descriptors. The child owns stdin
+        // and retains the master until the test process exits.
+        unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast()),
+                0
+            );
+            assert_eq!(libc::dup2(slave, libc::STDIN_FILENO), libc::STDIN_FILENO);
+        }
+        let attrs = || unsafe {
+            // SAFETY: tcgetattr initializes this termios on success.
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave, &mut t), 0);
+            (t.c_lflag, t.c_iflag, t.c_oflag, t.c_cflag, t.c_cc)
+        };
+        let before = attrs();
+        let raw = RawTerminal::enter().unwrap();
+        assert_ne!(attrs(), before);
+        // Hold the guard outside catch_unwind so Drop cannot mask a missing hook.
+        assert!(panic::catch_unwind(|| panic!("simulate attach failure")).is_err());
+        assert_eq!(attrs(), before);
+        drop(raw);
+    }
 }

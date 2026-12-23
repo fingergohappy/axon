@@ -1,0 +1,9 @@
+# Optional ~/.config/axon/peers.toml for nodes sharing a cluster_secret.
+# Replace the example hostnames before enabling the mesh.
+[[peers]]
+id = "alpha"
+url = "https://alpha.example.org:7420"
+
+[[peers]]
+id = "beta"
+url = "https://beta.example.org:7420"

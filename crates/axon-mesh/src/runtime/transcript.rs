@@ -234,7 +234,11 @@ impl Mesh {
             }
             timeline.push(timeline_item(entry)?);
         }
-        self.publish_session(&mut record, completed, &timeline)
+        let (rev, seq) = self.publish_session(&mut record, completed, &timeline)?;
+        if completed {
+            self.enqueue(&record, crate::push::Notice::Done(rev, seq));
+        }
+        Ok(())
     }
 }
 
