@@ -243,7 +243,10 @@ impl ApiClient {
     ) -> Result<Value> {
         match &self.endpoint {
             Endpoint::Remote { .. } => self.request(method, &format!("/v1{sub_path}"), data).await,
-            Endpoint::Local { fallback_token, .. } => {
+            Endpoint::Local {
+                socket,
+                fallback_token,
+            } => {
                 let mut req =
                     self.build_request(method.clone(), &format!("/internal/cli{sub_path}"), None)?;
                 if !data.is_null() {
@@ -251,11 +254,16 @@ impl ApiClient {
                 }
                 let res = req.send().await.map_err(sanitize_reqwest_error)?;
                 if res.status() == StatusCode::NOT_FOUND {
-                    let mut fallback = self.build_request(
-                        method,
-                        &format!("/v1{sub_path}"),
-                        fallback_token.as_deref(),
-                    )?;
+                    let lazy_token;
+                    let token = match fallback_token.as_deref() {
+                        Some(tok) => Some(tok),
+                        None => {
+                            lazy_token = fallback_token_for_socket(socket);
+                            lazy_token.as_deref()
+                        }
+                    };
+                    let mut fallback =
+                        self.build_request(method, &format!("/v1{sub_path}"), token)?;
                     if !data.is_null() {
                         fallback = fallback.json(&data);
                     }
@@ -379,6 +387,35 @@ impl ApiClient {
             .await?;
         Ok(serde_json::from_value(pane["paneKey"].clone())?)
     }
+}
+
+fn same_socket_path(a: &str, b: &str) -> bool {
+    let ea = axon_mesh::expand(a).unwrap_or_else(|_| a.to_owned());
+    let eb = axon_mesh::expand(b).unwrap_or_else(|_| b.to_owned());
+    if ea == eb {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(&ea), std::fs::canonicalize(&eb)),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
+}
+
+fn fallback_token_for_socket_with<F>(socket: &str, load: F) -> Option<String>
+where
+    F: FnOnce() -> Result<(String, Option<String>)>,
+{
+    let (cfg_sock, tok) = load().ok()?;
+    let tok = tok.filter(|t| !t.is_empty())?;
+    same_socket_path(&cfg_sock, socket).then_some(tok)
+}
+
+fn fallback_token_for_socket(socket: &str) -> Option<String> {
+    fallback_token_for_socket_with(socket, || {
+        let (cfg, _) = axon_mesh::load_config(None)?;
+        let tok = (!cfg.auth_token.is_empty()).then_some(cfg.auth_token);
+        Ok((cfg.unix_socket, tok))
+    })
 }
 
 fn sanitize_reqwest_error(err: reqwest::Error) -> anyhow::Error {
@@ -630,5 +667,26 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("s-1") && err.contains("s-2"), "{err}");
+    }
+
+    #[test]
+    fn axonsock_lazy_fallback_token_matches_only_configured_socket() {
+        let matched = fallback_token_for_socket_with("/tmp/real.sock", || {
+            Ok(("/tmp/real.sock".into(), Some("local-secret".into())))
+        });
+        assert_eq!(matched.as_deref(), Some("local-secret"));
+
+        let mismatched = fallback_token_for_socket_with("/tmp/other.sock", || {
+            Ok(("/tmp/real.sock".into(), Some("local-secret".into())))
+        });
+        assert_eq!(mismatched, None);
+
+        let empty = fallback_token_for_socket_with("/tmp/real.sock", || {
+            Ok(("/tmp/real.sock".into(), Some(String::new())))
+        });
+        assert_eq!(empty, None);
+
+        let missing = fallback_token_for_socket_with("/tmp/real.sock", || bail!("missing config"));
+        assert_eq!(missing, None);
     }
 }
