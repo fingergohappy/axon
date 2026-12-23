@@ -473,6 +473,7 @@ fn at_shim(
             };
             let mut shim = UnixStream::connect(&real).unwrap();
             for socket in [&client, &shim] {
+                socket.set_nonblocking(false).unwrap();
                 socket.set_read_timeout(Some(WAIT)).unwrap();
                 socket.set_write_timeout(Some(WAIT)).unwrap();
             }
