@@ -1,0 +1,342 @@
+use std::{fs, io::Read, os::unix::fs::symlink, path::PathBuf};
+
+use axon_proto::v2::ChannelAppendKind;
+use tempfile::{TempDir, tempdir};
+
+use super::*;
+
+const DOC: &str = "docs/tmux-channel/exchange.md";
+const TASK: &str = "# Test\n\n## Task — sender → target\n\nbrief";
+
+fn report() -> ChannelAppendRequest {
+    ChannelAppendRequest {
+        dispatch_id: None,
+        round: None,
+        section_id: "s1".into(),
+        kind: ChannelAppendKind::Report,
+        heading: "## Report".into(),
+        body: "details".into(),
+        status_line: Some("DONE: ok".into()),
+    }
+}
+
+fn fixture() -> (TempDir, PathBuf, ChannelService) {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let store = Store::open(":memory:", "origin").unwrap();
+    let svc = ChannelService::new(store, &[root.display().to_string()]).unwrap();
+    (temp, root, svc)
+}
+
+#[test]
+fn fail_closed_and_confined_to_authorized_documents() {
+    let (_temp, root, svc) = fixture();
+    let denied = ChannelService::new(svc.store.clone(), &[]).unwrap();
+    let path = root.join(DOC);
+    assert!(matches!(denied.create(&path, TASK), Err(Error::Forbidden)));
+    for invalid in [
+        "../docs/tmux-channel/escape.md",
+        "docs/tmux-channel/../tmux-channel/escape.md",
+        "docs/tmux-channel/a/b.md",
+        "docs/tmux-channel/.md",
+        "docs/tmux-channel/a.txt",
+        "docs/tmux-channel/a.md/",
+        "docs/tmux-channel/a.md/.",
+        "docs/tmux-channel/a.md\0",
+    ] {
+        assert!(svc.create(invalid, TASK).is_err(), "{invalid:?}");
+    }
+    assert!(svc.create(root.join("other").join(DOC), TASK).is_err());
+    assert!(!root.join("docs").exists());
+    let id = svc.create(&path, TASK).unwrap().channel_id;
+    assert!(denied.read(&id).is_err());
+    assert!(denied.append(&id, &report()).is_err());
+    assert!(svc.read(&ChannelId::new("peer", id.id()).unwrap()).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), TASK);
+}
+
+#[test]
+fn intermediate_and_leaf_links_special_files_and_workspace_replacement() {
+    let (_temp, root, svc) = fixture();
+    let external = root.join("other");
+    fs::create_dir(&external).unwrap();
+    let docs = root.join("docs");
+    let alias = root.join("alias");
+    symlink(&root, &alias).unwrap();
+    assert!(ChannelService::new(svc.store.clone(), &[alias.display().to_string()]).is_err());
+    symlink(&external, &docs).unwrap();
+    assert!(svc.create(DOC, TASK).is_err());
+    fs::remove_file(&docs).unwrap();
+    fs::create_dir(&docs).unwrap();
+    let dir = docs.join("tmux-channel");
+    symlink(&external, &dir).unwrap();
+    assert!(svc.create(DOC, TASK).is_err());
+    fs::remove_file(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let path = root.join(DOC);
+    let victim = external.join("victim.md");
+    fs::write(&victim, TASK).unwrap();
+    symlink(&victim, &path).unwrap();
+    assert!(svc.register(DOC).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&victim, &path).unwrap();
+    assert!(svc.register(DOC).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(svc.register(DOC).is_err());
+    fs::remove_dir(&path).unwrap();
+    let id = svc.create(DOC, TASK).unwrap().channel_id;
+    fs::remove_file(&path).unwrap();
+    symlink(&victim, &path).unwrap();
+    assert!(svc.append(&id, &report()).is_err());
+    assert_eq!(fs::read_to_string(victim).unwrap(), TASK);
+    let pinned = ChannelService::new(svc.store.clone(), &[external.display().to_string()]).unwrap();
+    fs::rename(&external, root.join("moved")).unwrap();
+    fs::create_dir(&external).unwrap();
+    assert!(pinned.create(DOC, TASK).is_err());
+}
+
+#[test]
+fn report_headings_status_and_fences() {
+    for status in ["DONE: ok", "QUESTION: what?", "BLOCKED: help"] {
+        let mut req = report();
+        req.status_line = Some(status.into());
+        req.heading = "## 回报 — target".into();
+        assert_eq!(validate_report(&req).unwrap(), status);
+    }
+    for status in [
+        None,
+        Some("ready"),
+        Some("DONE:"),
+        Some("done: ok"),
+        Some("other DONE: ok"),
+    ] {
+        let mut req = report();
+        req.status_line = status.map(str::to_string);
+        assert!(validate_report(&req).is_err());
+    }
+    for heading in [
+        "Report",
+        "## Reporter",
+        "## 回报表",
+        "## Follow-up",
+        "## Report — x\n## Task",
+    ] {
+        let mut req = report();
+        req.heading = heading.into();
+        assert!(validate_report(&req).is_err());
+    }
+    let mut req = report();
+    req.status_line = Some(format!("DONE: a\r\nb\t\x1b[201~ {}", "测".repeat(200)));
+    let line = validate_report(&req).unwrap();
+    assert_eq!(line.chars().count(), 160);
+    assert!(line.starts_with("DONE: a b [201~ "));
+    for body in [
+        "## Follow-up",
+        "evidence\r  ## Task",
+        "~~~rust\n## Follow-up",
+        "\n##\tReport",
+    ] {
+        req.body = body.into();
+        assert!(validate_report(&req).is_err());
+    }
+    req.body = "````md\n```\n## Report\n````\n~~~\n## Task\n~~~".into();
+    assert!(validate_report(&req).is_ok());
+    assert!(markdown::validate_initial("```md\n## Task\n```").is_err());
+    assert!(markdown::validate_initial("## Task\n## Report\nno status").is_err());
+    req.kind = ChannelAppendKind::FollowUp;
+    assert!(markdown::section(&req).is_err());
+    req.heading = "## Follow-up".into();
+    assert!(markdown::section(&req).is_err());
+    req.status_line = None;
+    assert!(markdown::section(&req).is_ok());
+    req.dispatch_id = Some("../bad".into());
+    assert!(markdown::section(&req).is_err());
+}
+
+#[test]
+fn atomic_import_append_retry_and_external_edit_conflicts() {
+    let (_temp, root, svc) = fixture();
+    let path = root.join(DOC);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, TASK).unwrap();
+    let mut before = fs::File::open(&path).unwrap();
+    let id = svc.register(&path).unwrap().channel_id;
+    assert_eq!(svc.create(DOC, TASK).unwrap().channel_id, id);
+    let mut req = report();
+    svc.append(&id, &req).unwrap();
+    svc.append(&id, &req).unwrap();
+    let mut original = String::new();
+    before.read_to_string(&mut original).unwrap();
+    assert_eq!(original, TASK);
+    let expected = format!("{TASK}\n\n## Report\n\nDONE: ok\ndetails\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    assert_eq!(svc.read(&id).unwrap(), expected);
+    assert_eq!(svc.store.cursor().unwrap().seq, 2);
+    req.round = Some(1);
+    assert!(matches!(svc.append(&id, &req), Err(Error::Conflict(_))));
+    req.round = None;
+    req.body.push('!');
+    assert!(matches!(svc.append(&id, &req), Err(Error::Conflict(_))));
+    fs::write(&path, "external").unwrap();
+    req.section_id = "s2".into();
+    assert!(matches!(svc.append(&id, &req), Err(Error::Conflict(_))));
+    assert!(svc.register(DOC).is_err());
+    assert!(svc.read(&id).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "external");
+    assert_eq!(svc.store.cursor().unwrap().seq, 2);
+}
+
+#[test]
+fn pending_projection_recovers_before_and_after_rename() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let open = || {
+        ChannelService::new(
+            Store::open(root.join("test.db"), "origin").unwrap(),
+            &[root.display().to_string()],
+        )
+        .unwrap()
+    };
+    let svc = open();
+    let id = svc.create(DOC, TASK).unwrap().channel_id;
+    let mut req = report();
+    svc.record(&id, &req).unwrap();
+    drop(svc);
+    assert_eq!(fs::read_to_string(root.join(DOC)).unwrap(), TASK);
+    let svc = open();
+    assert_eq!(svc.recover_pending().unwrap(), 1);
+    req.section_id = "s2".into();
+    svc.record(&id, &req).unwrap();
+    let interrupted: Result<()> = svc.store.write(|tx| {
+        svc.project(tx, &id)?;
+        Err(Error::Invalid("simulate crash before SQLite commit"))
+    });
+    assert!(matches!(interrupted, Err(Error::Invalid(_))));
+    drop(svc);
+    let svc = open();
+    assert_eq!(svc.recover_pending().unwrap(), 1);
+    assert_eq!(svc.recover_pending().unwrap(), 0);
+    svc.append(&id, &req).unwrap();
+    assert_eq!(svc.read(&id).unwrap().matches("## Report").count(), 2);
+    req.section_id = "s3".into();
+    svc.record(&id, &req).unwrap();
+    fs::write(root.join(DOC), "external").unwrap();
+    let other = "docs/tmux-channel/second.md";
+    let other_id = svc.create(other, TASK).unwrap().channel_id;
+    svc.record(&other_id, &req).unwrap();
+    assert!(svc.recover_pending().is_err());
+    assert_eq!(fs::read_to_string(root.join(DOC)).unwrap(), "external");
+    assert!(
+        fs::read_to_string(root.join(other))
+            .unwrap()
+            .contains("DONE: ok")
+    );
+}
+
+#[test]
+fn concurrent_appends_materialize_latest_log_once() {
+    let (_temp, root, svc) = fixture();
+    let id = svc.create(DOC, TASK).unwrap().channel_id;
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let (id, svc) = (id.clone(), svc.clone());
+            scope.spawn(move || {
+                let mut req = report();
+                req.section_id = format!("s{}", i % 4);
+                req.body = format!("result {}", i % 4);
+                svc.append(&id, &req).unwrap();
+            });
+        }
+    });
+    let text = svc.read(&id).unwrap();
+    for i in 0..4 {
+        assert_eq!(text.matches(&format!("result {i}")).count(), 1);
+    }
+    assert_eq!(fs::read_to_string(root.join(DOC)).unwrap(), text);
+    assert_eq!(svc.store.cursor().unwrap().seq, 5);
+}
+
+#[test]
+fn oversized_create_and_import_never_enter_the_log() {
+    let (_temp, root, svc) = fixture();
+    let path = root.join(DOC);
+    let mut task = TASK.to_owned();
+    task.push_str(&"x".repeat(MAX_DOCUMENT_BYTES + 1 - TASK.len()));
+    assert!(matches!(
+        svc.create(DOC, &task),
+        Err(Error::Invalid("channel document exceeds 8 MiB"))
+    ));
+    assert!(!path.exists());
+
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, TASK).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(MAX_DOCUMENT_BYTES as u64 + 1)
+        .unwrap();
+    assert!(matches!(
+        svc.register(DOC),
+        Err(Error::Invalid("channel document exceeds 8 MiB"))
+    ));
+    assert_eq!(svc.store.cursor().unwrap().seq, 0);
+    assert_eq!(svc.recover_pending().unwrap(), 0);
+}
+
+#[test]
+fn append_checks_final_byte_size_before_commit_and_retries_at_limit() {
+    let (_temp, root, svc) = fixture();
+    let id = svc.create(DOC, TASK).unwrap().channel_id;
+    let mut req = report();
+    let overhead = format!("{TASK}\n\n## Report\n\nDONE: ok\n\n").len();
+    req.body = "x".repeat(MAX_DOCUMENT_BYTES - overhead - "测".len());
+    req.body.push_str("测!");
+    assert!(matches!(
+        svc.append(&id, &req),
+        Err(Error::Invalid("channel document exceeds 8 MiB"))
+    ));
+    assert_eq!(svc.store.cursor().unwrap().seq, 1);
+    assert_eq!(svc.recover_pending().unwrap(), 0);
+    assert_eq!(svc.read(&id).unwrap(), TASK);
+
+    // The failed request must not reserve its section ID.
+    req.body.pop();
+    svc.append(&id, &req).unwrap();
+    svc.append(&id, &req).unwrap();
+    assert_eq!(svc.store.cursor().unwrap().seq, 2);
+    assert_eq!(
+        fs::metadata(root.join(DOC)).unwrap().len(),
+        MAX_DOCUMENT_BYTES as u64
+    );
+}
+
+#[test]
+fn registration_recovers_same_file_by_stamp_without_case_folding() {
+    let (_temp, root, svc) = fixture();
+    let id = svc.create(DOC, TASK).unwrap().channel_id;
+    svc.append(&id, &report()).unwrap();
+    let alias = root.join("docs/tmux-channel/Exchange.md");
+    if alias.exists() {
+        // Actual case-insensitive filesystem.
+        assert_eq!(svc.register(&alias).unwrap().channel_id, id);
+    } else {
+        // On a case-sensitive filesystem exercise the same lookup miss using
+        // a redundant separator in the stored absolute path.
+        let spelling = format!("{}//{DOC}", root.display());
+        svc.store
+            .write(|tx| {
+                tx.execute("UPDATE channels SET doc_path=?", [&spelling])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(svc.register(DOC).unwrap().channel_id, id);
+        assert_ne!(svc.create(&alias, TASK).unwrap().channel_id, id);
+    }
+    assert_eq!(svc.create(DOC, TASK).unwrap().channel_id, id);
+    assert!(matches!(
+        svc.create(DOC, "## Task\nnew"),
+        Err(Error::Conflict(_))
+    ));
+}

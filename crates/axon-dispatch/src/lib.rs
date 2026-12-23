@@ -1,16 +1,53 @@
-//! Cross-host task dispatch bus, channel document hosting, and delivery queue.
+//! Owner-local state. Clone a single Store across services. All public methods
+//! are synchronous and return owned values after the transaction has ended.
+//! Run startup reconciliation before starting delivery workers.
+pub mod channel;
+pub mod dispatch;
+pub mod outbox;
+pub mod read_state;
+mod store;
+pub mod tree;
+pub mod watchdog;
 
-/// Returns the crate identifier for smoke testing the workspace scaffold.
+pub use channel::ChannelService;
+pub use dispatch::DispatchService;
+pub use outbox::OutboxService;
+pub use read_state::ReadStateService;
+use store::emit;
+pub use store::{Snapshot, Store, resync_event};
+pub use tree::WorkspaceTreeService;
+pub use watchdog::WatchdogService;
+
 pub fn crate_name() -> &'static str {
     "axon-dispatch"
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub type Result<T> = std::result::Result<T, Error>;
 
-    #[test]
-    fn smoke() {
-        assert_eq!(crate_name(), "axon-dispatch");
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Sql(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Address(#[from] axon_proto::address::AddressError),
+    #[error(transparent)]
+    Dispatch(#[from] axon_proto::v2::DispatchError),
+    #[error(transparent)]
+    Layout(#[from] axon_proto::layout::LayoutError),
+    #[error("not found")]
+    NotFound,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("invalid input: {0}")]
+    Invalid(&'static str),
+    #[error("conflict: {0}")]
+    Conflict(&'static str),
+    #[error("stale window revision")]
+    RevisionConflict,
+    #[error("database connection poisoned")]
+    Poisoned,
 }

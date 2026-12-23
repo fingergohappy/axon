@@ -1,0 +1,584 @@
+//! Owner-local native workspace. Creation and close methods only commit intent.
+//! The caller spawns or kills *after* commit, then supplies evidence from the mux.
+//! A logical close detaches the leaf, but its instance remains addressable and
+//! reserves the pane ID until the corresponding exit record has been committed.
+
+use axon_proto::{
+    address::{InstanceId, PaneKey, validate_id},
+    layout::{LayoutError, SplitAxis, SplitTree},
+    topology::{PaneBackend, SessionSummary, WindowSummary},
+    v2::PaneLifecycleState,
+};
+use rusqlite::{Row, Transaction, params};
+use serde::Serialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{Error, Result, Store, emit};
+
+mod reconcile;
+pub use reconcile::ReconcileReport;
+#[cfg(test)]
+mod tests;
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE workspace_sessions (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    host_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(session_id, host_id)
+) STRICT;
+CREATE TABLE windows (
+    window_id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    window_index INTEGER NOT NULL,
+    window_name TEXT NOT NULL,
+    split_tree_json TEXT NOT NULL,
+    window_width INTEGER NOT NULL DEFAULT 0,
+    window_height INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+    closed_at INTEGER,
+    FOREIGN KEY (session_id, host_id) REFERENCES workspace_sessions(session_id, host_id),
+    UNIQUE(session_id, window_index)
+) STRICT;
+CREATE TABLE pane_instances (
+    instance_id TEXT PRIMARY KEY NOT NULL,
+    pane_id TEXT NOT NULL,
+    pane_key TEXT NOT NULL,
+    window_id TEXT NOT NULL REFERENCES windows(window_id),
+    pane_index INTEGER NOT NULL,
+    backend TEXT NOT NULL CHECK(backend = 'native'),
+    lifecycle_state TEXT NOT NULL CHECK(lifecycle_state IN ('creating','live','closing','exited')),
+    operation_id TEXT NOT NULL,
+    boot_id TEXT,
+    child_pid INTEGER,
+    child_start_time INTEGER,
+    control_gen INTEGER,
+    exit_code INTEGER,
+    exit_reason TEXT,
+    final_offset INTEGER,
+    exited_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX current_pane ON pane_instances(pane_id) WHERE lifecycle_state <> 'exited';
+CREATE INDEX window_instances ON pane_instances(window_id, lifecycle_state);
+";
+
+#[derive(Clone)]
+pub struct WorkspaceTreeService {
+    store: Store,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshot {
+    pub sessions: Vec<SessionSummary>,
+    pub windows: Vec<WindowRecord>,
+    /// Includes detached closing instances. Exited history is accessed by instance ID.
+    pub pane_instances: Vec<PaneInstance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WindowRecord {
+    #[serde(flatten)]
+    pub summary: WindowSummary,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneInstance {
+    pub pane_key: PaneKey,
+    pub instance_id: InstanceId,
+    pub window_id: String,
+    pub pane_index: u32,
+    pub lifecycle_state: PaneLifecycleState,
+    pub operation_id: String,
+    pub boot_id: Option<String>,
+    pub child_pid: Option<u32>,
+    pub child_start_time: Option<u64>,
+    pub control_gen: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub exit_reason: Option<String>,
+    pub final_offset: Option<u64>,
+    pub exited_at: Option<i64>,
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(Error::Invalid("invalid workspace name"));
+    }
+    Ok(())
+}
+
+impl WorkspaceTreeService {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    pub fn snapshot(&self) -> Result<WorkspaceSnapshot> {
+        self.store.read(snapshot)
+    }
+
+    pub fn instance(&self, id: &InstanceId) -> Result<PaneInstance> {
+        self.store
+            .read(|tx| load_instance(tx, id)?.ok_or(Error::NotFound))
+    }
+
+    pub fn create_session(&self, session_id: &str, name: &str) -> Result<()> {
+        validate_id(session_id)?;
+        check_name(name)?;
+        self.store.write(|tx| {
+            if tx.execute(
+                "INSERT INTO workspace_sessions(session_id,host_id,name,created_at,updated_at)
+                 VALUES (?1,?2,?3,unixepoch(),unixepoch()) ON CONFLICT DO NOTHING",
+                params![session_id, self.store.owner(), name],
+            )? == 0
+            {
+                return Err(Error::Conflict("session already exists"));
+            }
+            emit(
+                tx,
+                "session.created",
+                json!({"sessionId":session_id,"hostId":self.store.owner(),"name":name}),
+            )
+        })
+    }
+
+    pub fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
+        validate_id(session_id)?;
+        check_name(name)?;
+        self.store.write(|tx| {
+            if tx.execute(
+                "UPDATE workspace_sessions SET name=?2,updated_at=unixepoch() WHERE session_id=?1",
+                [session_id, name],
+            )? == 0
+            {
+                return Err(Error::NotFound);
+            }
+            emit(
+                tx,
+                "session.renamed",
+                json!({"sessionId":session_id,"name":name}),
+            )
+        })
+    }
+
+    /// The first revision is 1. Dimensions are unknown until the first resize.
+    pub fn create_window(
+        &self,
+        session_id: &str,
+        window_id: &str,
+        name: &str,
+        pane_id: &str,
+    ) -> Result<PaneInstance> {
+        validate_id(session_id)?;
+        validate_id(window_id)?;
+        check_name(name)?;
+        let key = PaneKey::new(self.store.owner(), PaneBackend::Native, pane_id)?;
+        let layout = serde_json::to_string(&SplitTree::new(pane_id.to_owned()))?;
+        self.store.write(|tx| {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_sessions WHERE session_id=?1)",
+                [session_id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(Error::NotFound);
+            }
+            if tx.execute(
+                "INSERT INTO windows(window_id,session_id,host_id,
+                                     window_index,window_name,split_tree_json)
+                 VALUES (?1,?2,?3,(SELECT coalesce(max(window_index)+1,0)
+                                    FROM windows WHERE session_id=?2),?4,?5)
+                 ON CONFLICT(window_id) DO NOTHING",
+                params![window_id, session_id, self.store.owner(), name, layout],
+            )? == 0
+            {
+                return Err(Error::Conflict("window ID already used"));
+            }
+            let pane = reserve(tx, &key, window_id)?;
+            emit_layout(tx, &load_window(tx, window_id, None)?)?;
+            Ok(pane)
+        })
+    }
+
+    pub fn split_pane(
+        &self,
+        window_id: &str,
+        revision: u64,
+        target: &str,
+        new_id: &str,
+        axis: SplitAxis,
+        ratio: f64,
+    ) -> Result<PaneInstance> {
+        let key = PaneKey::new(self.store.owner(), PaneBackend::Native, new_id)?;
+        self.store.write(|tx| {
+            let mut window = load_window(tx, window_id, Some(revision))?;
+            window.split(target, new_id, axis, ratio)?;
+            let pane = reserve(tx, &key, window_id)?;
+            save_window(tx, window)?;
+            load_instance(tx, &pane.instance_id)?.ok_or(Error::NotFound)
+        })
+    }
+
+    pub fn focus_pane(
+        &self,
+        window_id: &str,
+        revision: u64,
+        pane_id: &str,
+    ) -> Result<WindowRecord> {
+        validate_id(pane_id)?;
+        self.store.write(|tx| {
+            let mut window = load_window(tx, window_id, Some(revision))?;
+            if !window.summary.split_tree.focus(pane_id) {
+                return Err(Error::NotFound);
+            }
+            save_window(tx, window)
+        })
+    }
+
+    pub fn rename_window(
+        &self,
+        window_id: &str,
+        revision: u64,
+        name: &str,
+    ) -> Result<WindowRecord> {
+        check_name(name)?;
+        self.store.write(|tx| {
+            let mut window = load_window(tx, window_id, Some(revision))?;
+            window.summary.window_name = name.into();
+            save_window(tx, window)
+        })
+    }
+
+    pub fn resize_window(
+        &self,
+        window_id: &str,
+        revision: u64,
+        width: u16,
+        height: u16,
+    ) -> Result<WindowRecord> {
+        if width == 0 || height == 0 {
+            return Err(Error::Invalid("expected positive dimensions"));
+        }
+        self.store.write(|tx| {
+            let mut window = load_window(tx, window_id, Some(revision))?;
+            window.summary.window_width = width;
+            window.summary.window_height = height;
+            save_window(tx, window)
+        })
+    }
+
+    /// Both window IDs and their observed revisions are required. Moving within
+    /// a window advances its revision only once. A source must retain a leaf.
+    pub fn move_pane(
+        &self,
+        source: (&str, u64),
+        destination: (&str, u64),
+        pane_id: &str,
+        target: &str,
+        axis: SplitAxis,
+        ratio: f64,
+    ) -> Result<()> {
+        validate_id(pane_id)?;
+        self.store.write(|tx| {
+            let mut src = load_window(tx, source.0, Some(source.1))?;
+            src.remove(pane_id)?;
+            if source.0 == destination.0 {
+                if source.1 != destination.1 {
+                    return Err(Error::RevisionConflict);
+                }
+                src.split(target, pane_id, axis, ratio)?;
+                save_window(tx, src)?;
+            } else {
+                let mut dst = load_window(tx, destination.0, Some(destination.1))?;
+                dst.split(target, pane_id, axis, ratio)?;
+                if tx.execute(
+                    "UPDATE pane_instances SET window_id=?1,updated_at=unixepoch()
+                     WHERE pane_id=?2 AND window_id=?3 AND lifecycle_state IN ('creating','live')",
+                    params![destination.0, pane_id, source.0],
+                )? != 1
+                {
+                    return Err(Error::NotFound);
+                }
+                save_window(tx, src)?;
+                save_window(tx, dst)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn close_pane(
+        &self,
+        window_id: &str,
+        revision: u64,
+        pane_id: &str,
+    ) -> Result<PaneInstance> {
+        validate_id(pane_id)?;
+        self.store.write(|tx| {
+            let mut window = load_window(tx, window_id, Some(revision))?;
+            window.remove(pane_id)?;
+            let pane = begin_close(tx, window_id, pane_id)?;
+            save_window(tx, window)?;
+            Ok(pane)
+        })
+    }
+
+    /// Commits one closing intent per remaining leaf and retires the window.
+    pub fn close_window(&self, window_id: &str, revision: u64) -> Result<Vec<PaneInstance>> {
+        self.store.write(|tx| {
+            let window = load_window(tx, window_id, Some(revision))?;
+            let panes = window
+                .summary
+                .split_tree
+                .pane_ids()
+                .iter()
+                .map(|id| begin_close(tx, window_id, id))
+                .collect::<Result<_>>()?;
+            retire_window(tx, &window)?;
+            Ok(panes)
+        })
+    }
+}
+
+impl WindowRecord {
+    fn split(&mut self, target: &str, new_id: &str, axis: SplitAxis, ratio: f64) -> Result<()> {
+        validate_id(target)?;
+        let layout = &mut self.summary.split_tree;
+        if !layout.contains(target) {
+            return Err(Error::NotFound);
+        }
+        if !layout.split(target, new_id.into(), axis, ratio) {
+            return Err(Error::Conflict("duplicate pane or split limit reached"));
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, id: &str) -> Result<()> {
+        let layout = &mut self.summary.split_tree;
+        if !layout.contains(id) {
+            return Err(Error::NotFound);
+        }
+        if !layout.remove(id) {
+            return Err(Error::Conflict("last pane requires close_window"));
+        }
+        Ok(())
+    }
+
+    fn refresh_layout(&mut self) -> Result<()> {
+        let w = &mut self.summary;
+        w.active_pane_id = w.split_tree.focused_pane_id.clone();
+        w.pane_rects = match w.split_tree.compute_rects(w.window_width, w.window_height) {
+            Ok(rects) => rects,
+            Err(LayoutError::EmptyPane) => Vec::new(),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(())
+    }
+}
+
+fn window_row(r: &Row<'_>) -> Result<WindowRecord> {
+    let mut record = WindowRecord {
+        revision: r.get("revision")?,
+        summary: WindowSummary {
+            window_id: r.get("window_id")?,
+            host_id: r.get("host_id")?,
+            session_id: r.get("session_id")?,
+            window_name: r.get("window_name")?,
+            window_index: r.get("window_index")?,
+            window_width: r.get("window_width")?,
+            window_height: r.get("window_height")?,
+            split_tree: serde_json::from_str(&r.get::<_, String>("split_tree_json")?)?,
+            pane_rects: Vec::new(),
+            active_pane_id: String::new(),
+        },
+    };
+    record.refresh_layout()?;
+    Ok(record)
+}
+
+fn load_window(tx: &Transaction<'_>, id: &str, expected: Option<u64>) -> Result<WindowRecord> {
+    validate_id(id)?;
+    let mut stmt = tx.prepare("SELECT * FROM windows WHERE window_id=?1")?;
+    let mut rows = stmt.query([id])?;
+    let row = rows.next()?.ok_or(Error::NotFound)?;
+    let revision: u64 = row.get("revision")?;
+    if expected.is_some_and(|value| value != revision) {
+        return Err(Error::RevisionConflict);
+    }
+    if row.get::<_, Option<i64>>("closed_at")?.is_some() {
+        return Err(Error::NotFound);
+    }
+    window_row(row)
+}
+
+fn emit_layout(tx: &Transaction<'_>, window: &WindowRecord) -> Result<()> {
+    emit(tx, "pane.layout", serde_json::to_value(window)?)
+}
+
+fn save_window(tx: &Transaction<'_>, mut window: WindowRecord) -> Result<WindowRecord> {
+    window.refresh_layout()?;
+    let w = &window.summary;
+    if tx.execute(
+        "UPDATE windows SET window_name=?1,window_width=?2,window_height=?3,
+         split_tree_json=?4,revision=revision+1
+         WHERE window_id=?5 AND revision=?6 AND closed_at IS NULL",
+        params![
+            w.window_name,
+            w.window_width,
+            w.window_height,
+            serde_json::to_string(&w.split_tree)?,
+            w.window_id,
+            window.revision
+        ],
+    )? != 1
+    {
+        return Err(Error::RevisionConflict);
+    }
+    window.revision += 1;
+    tx.execute(
+        "UPDATE pane_instances SET pane_index=leaf.key,updated_at=unixepoch()
+         FROM json_each(?1) AS leaf WHERE window_id=?2 AND pane_id=leaf.value
+         AND lifecycle_state IN ('creating','live') AND pane_index<>leaf.key",
+        params![
+            serde_json::to_string(&w.split_tree.pane_ids())?,
+            w.window_id
+        ],
+    )?;
+    emit_layout(tx, &window)?;
+    Ok(window)
+}
+
+fn retire_window(tx: &Transaction<'_>, window: &WindowRecord) -> Result<()> {
+    let id = &window.summary.window_id;
+    if tx.execute(
+        "UPDATE windows SET closed_at=unixepoch(),revision=revision+1
+                   WHERE window_id=?1 AND revision=?2 AND closed_at IS NULL",
+        params![id, window.revision],
+    )? != 1
+    {
+        return Err(Error::RevisionConflict);
+    }
+    emit(
+        tx,
+        "window.closed",
+        json!({"windowId":id,"revision":window.revision+1}),
+    )
+}
+
+fn reserve(tx: &Transaction<'_>, key: &PaneKey, window_id: &str) -> Result<PaneInstance> {
+    let id = InstanceId::fresh();
+    if tx.execute(
+        "INSERT INTO pane_instances(instance_id,pane_id,pane_key,window_id,pane_index,backend,lifecycle_state,
+         operation_id,created_at,updated_at) VALUES (?1,?2,?3,?4,0,'native','creating',?5,unixepoch(),unixepoch())
+         ON CONFLICT DO NOTHING",
+        params![id.as_str(),key.pane_id(),key.to_string(),window_id,Uuid::new_v4().to_string()],
+    )? == 0 {
+        return Err(Error::Conflict("pane ID still in use"));
+    }
+    let pane = load_instance(tx, &id)?.ok_or(Error::NotFound)?;
+    emit_lifecycle(tx, &pane)?;
+    Ok(pane)
+}
+
+fn begin_close(tx: &Transaction<'_>, window_id: &str, pane_id: &str) -> Result<PaneInstance> {
+    let mut stmt = tx.prepare("UPDATE pane_instances SET lifecycle_state='closing',operation_id=?1,updated_at=unixepoch()
+                      WHERE window_id=?2 AND pane_id=?3 AND lifecycle_state IN ('creating','live') RETURNING *")?;
+    let mut rows = stmt.query(params![Uuid::new_v4().to_string(), window_id, pane_id])?;
+    let pane = instance_row(rows.next()?.ok_or(Error::NotFound)?)?;
+    drop(rows);
+    emit_lifecycle(tx, &pane)?;
+    Ok(pane)
+}
+
+fn emit_lifecycle(tx: &Transaction<'_>, pane: &PaneInstance) -> Result<()> {
+    emit(
+        tx,
+        "pane.lifecycle",
+        json!({"paneKey":pane.pane_key,"instanceId":pane.instance_id,
+          "operationId":pane.operation_id,"lifecycleState":pane.lifecycle_state,"windowId":pane.window_id}),
+    )
+}
+
+fn instance_row(r: &Row<'_>) -> Result<PaneInstance> {
+    let state = r.get::<_, String>("lifecycle_state")?;
+    Ok(PaneInstance {
+        pane_key: r.get::<_, String>("pane_key")?.parse()?,
+        instance_id: InstanceId::new(r.get::<_, String>("instance_id")?)?,
+        window_id: r.get("window_id")?,
+        pane_index: r.get("pane_index")?,
+        lifecycle_state: serde_json::from_value(state.into())?,
+        operation_id: r.get("operation_id")?,
+        child_pid: r.get("child_pid")?,
+        child_start_time: r.get("child_start_time")?,
+        control_gen: r.get("control_gen")?,
+        boot_id: r.get("boot_id")?,
+        exit_code: r.get("exit_code")?,
+        exit_reason: r.get("exit_reason")?,
+        final_offset: r.get("final_offset")?,
+        exited_at: r.get("exited_at")?,
+    })
+}
+
+fn load_instance(tx: &Transaction<'_>, id: &InstanceId) -> Result<Option<PaneInstance>> {
+    let mut stmt = tx.prepare("SELECT * FROM pane_instances WHERE instance_id=?1")?;
+    let mut rows = stmt.query([id.as_str()])?;
+    rows.next()?.map(instance_row).transpose()
+}
+
+/// M4 supplies authenticated observations for external surfaces. Where the
+/// tree has evidence, neither another launch nor a non-live instance may write.
+pub(crate) fn allows_delivery(
+    tx: &Transaction<'_>,
+    key: &PaneKey,
+    instance: &InstanceId,
+) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM pane_instances WHERE instance_id=?1
+            AND (pane_key<>?2 OR lifecycle_state<>'live')
+        ) AND NOT EXISTS(
+            SELECT 1 FROM pane_instances WHERE pane_id=?3 AND pane_key=?2
+            AND lifecycle_state<>'exited' AND instance_id<>?1
+        )",
+        params![instance.as_str(), key.to_string(), key.pane_id()],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn snapshot(tx: &Transaction<'_>) -> Result<WorkspaceSnapshot> {
+    let mut result = WorkspaceSnapshot::default();
+    let mut stmt = tx.prepare("SELECT s.*,count(w.window_id) AS window_count FROM workspace_sessions s
+                               LEFT JOIN windows w ON w.session_id=s.session_id AND w.closed_at IS NULL
+                               GROUP BY s.session_id ORDER BY s.session_id")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        result.sessions.push(SessionSummary {
+            session_id: row.get("session_id")?,
+            host_id: row.get("host_id")?,
+            name: row.get("name")?,
+            window_count: row.get("window_count")?,
+        });
+    }
+    let mut stmt = tx.prepare(
+        "SELECT * FROM windows WHERE closed_at IS NULL ORDER BY session_id,window_index",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        result.windows.push(window_row(row)?);
+    }
+    let mut stmt = tx.prepare(
+        "SELECT * FROM pane_instances WHERE lifecycle_state <> 'exited'
+                               ORDER BY window_id,pane_index,pane_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        result.pane_instances.push(instance_row(row)?);
+    }
+    Ok(result)
+}

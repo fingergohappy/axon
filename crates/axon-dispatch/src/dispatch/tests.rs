@@ -1,0 +1,400 @@
+use super::*;
+
+fn request(id: &str) -> DispatchRequest {
+    serde_json::from_value(
+        json!({"dispatchId":id,"target":"worker:p","channelId":"sender/task",
+        "headline":"check","senderNodeId":"sender","senderPaneKey":"sender:s"}),
+    )
+    .unwrap()
+}
+
+fn gate(state: GateState) -> GateObservation {
+    GateObservation {
+        instance_id: "i1".parse().unwrap(),
+        source: "hook".into(),
+        state,
+        run_id: None,
+        observed_at: Utc::now(),
+    }
+}
+
+#[test]
+fn request_id_fences_payload_instance_and_retries_after_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("state.db");
+    let req = request("d");
+    let idle = gate(GateState::Idle);
+    let svc = DispatchService::new(Store::open(&file, "worker")?);
+    let receipt = svc.submit(&req, Some(&idle))?;
+    assert_eq!(receipt.status, Status::Queued);
+    assert_eq!(svc.submit(&req, None)?, receipt);
+    let mut changed = req.clone();
+    changed.stall_timeout_sec += 1;
+    assert!(matches!(
+        svc.submit(&changed, Some(&idle)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(svc.pending(&req.target)?.len(), 1);
+    let claim = svc.claim(&req.target, &idle)?.unwrap();
+    assert_eq!(svc.submit(&req, Some(&idle))?, receipt);
+    svc.finish(&claim, WriteOutcome::Delivered, 100)?;
+    drop(svc);
+    let svc = DispatchService::new(Store::open(&file, "worker")?);
+    let mut replacement = idle.clone();
+    replacement.instance_id = InstanceId::fresh();
+    let replay = svc.submit(&req, Some(&replacement))?;
+    assert_eq!(replay.status, Status::Delivered);
+    assert_eq!(replay.target_instance_id, Some(idle.instance_id));
+    assert_eq!(svc.delivered()?.len(), 1);
+    assert!(svc.claim(&req.target, &replacement)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn reject_self_unsafe_missing_and_nonlocal_routes() -> Result<()> {
+    let svc = DispatchService::new(Store::open(":memory:", "worker")?);
+    let mut req = request("self");
+    req.sender_node_id = "worker".into();
+    req.sender_pane_key = Some(req.target.clone());
+    assert_eq!(svc.submit(&req, None)?.status, Status::RejectedSelf);
+    assert_eq!(
+        svc.submit(&request("missing"), None)?.status,
+        Status::PaneNotFound
+    );
+    let mut stale = gate(GateState::Idle);
+    stale.observed_at -= chrono::Duration::seconds(60);
+    let mut shell = gate(GateState::Idle);
+    shell.source = "shell".into();
+    for (i, g) in [
+        gate(GateState::Waiting),
+        gate(GateState::Unknown),
+        stale,
+        shell,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let answer = svc.submit(&request(&format!("d{i}")), Some(g))?;
+        assert_eq!(answer.status, Status::BlockedWaiting);
+    }
+    assert!(svc.pending(&req.target)?.is_empty());
+    req.target = "third:p".parse()?;
+    assert!(matches!(svc.submit(&req, None), Err(Error::Forbidden)));
+    req.channel_id = None;
+    req.doc_path = Some("docs/tmux-channel/test.md".into());
+    assert!(matches!(svc.submit(&req, None), Err(Error::Dispatch(_))));
+    Ok(())
+}
+
+#[test]
+fn v1_prompt_and_v2_dispatch_keep_separate_defaults_and_share_order() -> Result<()> {
+    let svc = DispatchService::new(Store::open(":memory:", "worker")?);
+    let req = request("d");
+    let prompt: Prompt = serde_json::from_value(json!({"text":"hello"}))?;
+    assert!(
+        serde_json::from_value::<Prompt>(json!({"text":"hello","deliveryMode":"safe"})).is_err()
+    );
+    assert_eq!(prompt.delivery_mode, PromptDeliveryMode::Auto);
+    assert_eq!(req.delivery_mode, DispatchDeliveryMode::Safe);
+    let running = gate(GateState::Running);
+    let idle = gate(GateState::Idle);
+    assert_eq!(
+        prompt_decision(prompt.delivery_mode, idle.state),
+        Decision::Deliver
+    );
+    let (decision, id) = svc.submit_prompt(&req.target, &prompt, &running)?;
+    assert_eq!(decision, Decision::Queue);
+    svc.submit(&req, Some(&running))?;
+    assert!(svc.claim(&req.target, &running)?.is_none());
+    let pending = svc.pending(&req.target)?;
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].id, id.unwrap());
+    svc.pause(&req.target)?;
+    svc.promote(&req.target, pending[1].id)?;
+    assert!(svc.claim(&req.target, &idle)?.is_none());
+    svc.resume(&req.target)?;
+    let claim = svc.claim(&req.target, &idle)?.unwrap();
+    assert!(matches!(claim.item().delivery, Delivery::Dispatch(_)));
+    assert!(svc.claim(&req.target, &idle)?.is_none());
+    assert_eq!(svc.clear(&req.target)?, 1);
+    svc.finish(&claim, WriteOutcome::Delivered, 100)?;
+    assert!(svc.pending(&req.target)?.is_empty());
+    assert_eq!(
+        svc.submit_prompt(&req.target, &prompt, &idle)?.0,
+        Decision::Deliver
+    );
+    let second = svc.claim(&req.target, &idle)?.unwrap();
+    assert!(matches!(second.item().delivery, Delivery::Prompt(_)));
+    svc.finish(&second, WriteOutcome::Delivered, 101)?;
+    Ok(())
+}
+
+#[test]
+fn late_result_cannot_steal_requeued_claim_and_partial_is_quarantined() -> Result<()> {
+    let svc = DispatchService::new(Store::open(":memory:", "worker")?);
+    let req = request("partial");
+    let idle = gate(GateState::Idle);
+    svc.submit(&req, Some(&idle))?;
+    assert!(svc.claim(&req.target, &gate(GateState::Waiting))?.is_none());
+    let first = svc.claim(&req.target, &idle)?.unwrap();
+    assert_eq!(
+        svc.finish(&first, WriteOutcome::ZeroWritten, 1)?,
+        Status::Queued
+    );
+    let second = svc.claim(&req.target, &idle)?.unwrap();
+    assert!(matches!(
+        svc.finish(&first, WriteOutcome::Delivered, 2),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        svc.finish(&second, WriteOutcome::UnknownPartialWrite, 3)?,
+        Status::Unknown
+    );
+    assert_eq!(svc.submit(&req, Some(&idle))?.status, Status::Unknown);
+    assert!(svc.claim(&req.target, &idle)?.is_none());
+    svc.submit(&request("blocked"), Some(&idle))?;
+    assert!(svc.claim(&req.target, &idle)?.is_none());
+    assert_eq!(svc.pending(&req.target)?.len(), 1);
+    svc.reconcile_unknown(&second, WriteOutcome::Delivered, 4)?;
+    let blocked = svc.claim(&req.target, &idle)?.unwrap();
+    assert_eq!(
+        svc.finish(&blocked, WriteOutcome::BlockedWaiting, 4)?,
+        Status::BlockedWaiting
+    );
+    assert!(svc.claim(&req.target, &idle)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn running_allows_cut_in_and_interrupt_ahead_of_normal_work() -> Result<()> {
+    let svc = DispatchService::new(Store::open(":memory:", "worker")?);
+    let safe = request("safe");
+    let running = gate(GateState::Running);
+    svc.submit(&safe, Some(&running))?;
+    let queue = Prompt {
+        text: "later".into(),
+        delivery_mode: PromptDeliveryMode::Queue,
+    };
+    let (_, id) = svc.submit_prompt(&safe.target, &queue, &running)?;
+    svc.promote(&safe.target, id.unwrap())?;
+    assert!(svc.claim(&safe.target, &running)?.is_none());
+
+    for (index, mode) in [PromptDeliveryMode::CutIn, PromptDeliveryMode::Interrupt]
+        .into_iter()
+        .enumerate()
+    {
+        let prompt = Prompt {
+            text: "now".into(),
+            delivery_mode: mode,
+        };
+        let (decision, id) = svc.submit_prompt(&safe.target, &prompt, &running)?;
+        assert_eq!(decision, Decision::Deliver);
+        let immediate = svc.claim(&safe.target, &running)?.unwrap();
+        assert_eq!(Some(immediate.item().id), id);
+        svc.finish(&immediate, WriteOutcome::Delivered, 10)?;
+        let mut urgent = request(&format!("urgent{index}"));
+        urgent.delivery_mode = if mode == PromptDeliveryMode::CutIn {
+            DispatchDeliveryMode::CutIn
+        } else {
+            DispatchDeliveryMode::Interrupt
+        };
+        svc.submit(&urgent, Some(&running))?;
+        let immediate = svc.claim(&safe.target, &running)?.unwrap();
+        assert!(
+            matches!(&immediate.item().delivery, Delivery::Dispatch(req) if req.dispatch_id==urgent.dispatch_id)
+        );
+        svc.finish(&immediate, WriteOutcome::Delivered, 11)?;
+    }
+    let pending = svc.pending(&safe.target)?;
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].id, id.unwrap());
+    assert!(svc.claim(&safe.target, &running)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn replacement_skips_all_stale_heads_and_leaves_old_unknown_for_review() -> Result<()> {
+    let svc = DispatchService::new(Store::open(":memory:", "worker")?);
+    let idle = gate(GateState::Idle);
+    let first = request("partial");
+    svc.submit(&first, Some(&idle))?;
+    let claim = svc.claim(&first.target, &idle)?.unwrap();
+    svc.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
+    for id in ["old1", "old2"] {
+        svc.submit(&request(id), Some(&idle))?;
+    }
+    let replacement = GateObservation {
+        instance_id: InstanceId::fresh(),
+        ..idle
+    };
+    let fresh = request("fresh");
+    svc.submit(&fresh, Some(&replacement))?;
+    let claim = svc.claim(&first.target, &replacement)?.unwrap();
+    assert_eq!(claim.item().instance_id, replacement.instance_id);
+    svc.finish(&claim, WriteOutcome::Delivered, 2)?;
+    assert_eq!(svc.receipt("fresh")?.status, Status::Delivered);
+    for id in ["old1", "old2"] {
+        assert_eq!(svc.receipt(id)?.status, Status::PaneNotFound);
+    }
+    assert_eq!(svc.unknown(&first.target)?.len(), 1);
+    assert_eq!(svc.receipt("partial")?.status, Status::Unknown);
+    Ok(())
+}
+
+#[test]
+fn restart_counts_prompts_and_dispatches_and_discovers_adapter_queues() -> Result<()> {
+    let store = Store::open(":memory:", "worker")?;
+    let svc = DispatchService::new(store.clone());
+    let req = request("dispatch");
+    let idle = gate(GateState::Idle);
+    let local: PaneKey = "worker:local:surface".parse()?;
+    let observation = GateObservation {
+        instance_id: InstanceId::fresh(),
+        ..gate(GateState::Idle)
+    };
+    let prompt = Prompt {
+        text: "hello".into(),
+        delivery_mode: PromptDeliveryMode::Auto,
+    };
+    svc.submit(&req, Some(&idle))?;
+    svc.submit_prompt(&local, &prompt, &observation)?;
+    let targets = [local.clone(), req.target.clone()];
+    assert_eq!(svc.pending_panes()?, targets);
+    assert!(svc.claim(&local, &observation)?.is_some());
+    assert!(svc.claim(&req.target, &idle)?.is_some());
+    assert!(svc.pending_panes()?.is_empty());
+    let tree = crate::WorkspaceTreeService::new(store);
+    assert_eq!(tree.reconcile_startup(&[], &[])?.recovered_applying, 2);
+    assert_eq!(tree.reconcile_startup(&[], &[])?.recovered_applying, 0);
+    assert_eq!(svc.pending_panes()?, targets);
+    svc.submit_prompt(&local, &prompt, &observation)?;
+    assert_eq!(svc.pending_panes()?, targets);
+    assert!(svc.claim(&local, &observation)?.is_none());
+    for target in &targets {
+        let unknown = svc.unknown(target)?.pop().unwrap();
+        svc.reconcile_unknown(&unknown, WriteOutcome::Delivered, 10)?;
+    }
+    assert!(svc.claim(&local, &observation)?.is_some());
+    assert!(svc.pending_panes()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn replacement_does_not_inherit_work_and_clear_is_not_replayed() -> Result<()> {
+    let svc = DispatchService::new(Store::open(":memory:", "worker")?);
+    let req = request("d");
+    let idle = gate(GateState::Idle);
+    svc.submit(&req, Some(&idle))?;
+    let mut replacement = idle.clone();
+    replacement.instance_id = InstanceId::fresh();
+    let mut expired = replacement.clone();
+    expired.observed_at -= chrono::Duration::seconds(60);
+    assert!(svc.claim(&req.target, &expired)?.is_none());
+    assert_eq!(svc.pending(&req.target)?.len(), 1);
+    assert!(svc.claim(&req.target, &replacement)?.is_none());
+    assert_eq!(svc.receipt("d")?.status, Status::PaneNotFound);
+    let canceled = request("canceled");
+    svc.submit(&canceled, Some(&idle))?;
+    assert_eq!(svc.clear(&req.target)?, 1);
+    svc.submit(&canceled, Some(&idle))?;
+    assert!(svc.claim(&req.target, &idle)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn unknown_resolution_must_match_the_exact_interrupted_claim() -> Result<()> {
+    let svc = DispatchService::new(Store::open(":memory:", "worker")?);
+    let req = request("retry");
+    let idle = gate(GateState::Idle);
+    svc.submit(&req, Some(&idle))?;
+    let first = svc.claim(&req.target, &idle)?.unwrap();
+    svc.finish(&first, WriteOutcome::UnknownPartialWrite, 10)?;
+    let proof = svc.unknown(&req.target)?.pop().unwrap();
+    assert!(svc.finish(&proof, WriteOutcome::Delivered, 11).is_err());
+    svc.reconcile_unknown(&proof, WriteOutcome::ZeroWritten, 11)?;
+    let next = svc.claim(&req.target, &idle)?.unwrap();
+    svc.finish(&next, WriteOutcome::UnknownPartialWrite, 12)?;
+    assert!(
+        svc.reconcile_unknown(&proof, WriteOutcome::ZeroWritten, 13)
+            .is_err()
+    );
+    assert!(svc.claim(&req.target, &idle)?.is_none());
+    let proof = svc.unknown(&req.target)?.pop().unwrap();
+    svc.reconcile_unknown(&proof, WriteOutcome::Delivered, 14)?;
+    assert!(svc.unknown(&req.target)?.is_empty());
+    assert_eq!(svc.receipt("retry")?.status, Status::Delivered);
+    Ok(())
+}
+
+#[test]
+fn stale_gate_cannot_discard_a_queue_or_override_a_close() -> Result<()> {
+    let store = Store::open(":memory:", "worker")?;
+    let tree = crate::WorkspaceTreeService::new(store.clone());
+    tree.create_session("s", "test")?;
+    let pane = tree.create_window("s", "w", "test", "p")?;
+    let mut idle = gate(GateState::Idle);
+    idle.instance_id = pane.instance_id;
+    let req = request("close");
+    let svc = DispatchService::new(store);
+    svc.submit(&req, Some(&idle))?;
+    let mut stale = gate(GateState::Idle);
+    stale.observed_at -= chrono::Duration::seconds(60);
+    assert!(svc.claim(&req.target, &stale)?.is_none());
+    // A recently sampled gate for another incarnation cannot discard work
+    // when SQLite already tracks the requested pane under a different ID.
+    assert!(svc.claim(&req.target, &gate(GateState::Idle))?.is_none());
+    assert_eq!(svc.pending(&req.target)?.len(), 1);
+    tree.close_window("w", 1)?;
+    assert!(svc.claim(&req.target, &idle)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn path_stays_on_owner_and_lost_reply_ack_does_not_duplicate_report() -> Result<()> {
+    use crate::{ChannelService, OutboxService};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let path = root.join("docs/tmux-channel/test.md");
+    let owner = Store::open(":memory:", "sender")?;
+    let channels = ChannelService::new(owner.clone(), &[root.display().to_string()])?;
+    let meta = channels.create(&path, "## Task\n\nreview")?;
+    let worker = Store::open(":memory:", "worker")?;
+    let svc = DispatchService::new(worker.clone());
+    let mut local = request("d1");
+    local.channel_id = None;
+    local.doc_path = Some(path.display().to_string());
+    assert!(svc.submit(&local, None).is_err());
+    let req = channels.prepare_dispatch(local)?;
+    assert_eq!(req.channel_id.as_ref(), Some(&meta.channel_id));
+    assert!(req.doc_path.is_none());
+    let idle = gate(GateState::Idle);
+    let sender = DispatchService::new(owner.clone());
+    sender.record_remote(&req, &svc.submit(&req, Some(&idle))?, 1)?;
+    assert!(sender.pending(&req.target)?.is_empty());
+    let claim = svc.claim(&req.target, &idle)?.unwrap();
+    svc.finish(&claim, WriteOutcome::Delivered, 2)?;
+    sender.record_remote(&req, &svc.receipt("d1")?, 2)?;
+    assert_eq!(sender.delivered()?.len(), 1);
+    let report = serde_json::from_value(json!({"dispatchId":"d1","sectionId":"result",
+        "kind":"report","heading":"## Report","body":"evidence","statusLine":"DONE: reviewed"}))?;
+    let outbox = OutboxService::new(worker);
+    outbox.enqueue(&meta.channel_id, &report, req.sender_pane_key.as_ref(), 3)?;
+    let item = outbox.due(3, 10)?.pop().unwrap();
+    channels.append(&item.channel_id, &item.report)?;
+    let committed = owner.cursor()?;
+    outbox.retry(&item, 3, "lost ACK")?;
+    let retry = outbox.due(4, 10)?.pop().unwrap();
+    channels.append(&retry.channel_id, &retry.report)?;
+    outbox.mark_acked(retry.id, 4)?;
+    assert_eq!(owner.cursor()?, committed);
+    assert_eq!(
+        std::fs::read_to_string(&path)?.matches("## Report").count(),
+        1
+    );
+    assert!(outbox.due(5, 10)?.is_empty());
+    assert!(
+        !serde_json::to_string(&owner.events_since("sender", committed.log_epoch, 0, 100)?)?
+            .contains("docs/tmux-channel")
+    );
+    Ok(())
+}

@@ -3,3 +3,16 @@ name = "axon-dispatch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+axon-proto = { path = "../axon-proto" }
+chrono.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

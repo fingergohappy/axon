@@ -1,0 +1,656 @@
+use axon_proto::v2::{DispatchReceipt, DispatchStatus, GateObservation};
+use chrono::Utc;
+use tempfile::tempdir;
+
+use super::*;
+use crate::dispatch::{DispatchService, WriteOutcome};
+use GateState::*;
+use PeerReconciliation::*;
+use ReplyConfirmation::*;
+use TargetState::*;
+
+const START: i64 = 1_800_000_000;
+
+fn gate(id: &str, state: GateState) -> GateObservation {
+    GateObservation {
+        instance_id: id.parse().unwrap(),
+        run_id: Some("run".into()),
+        state,
+        source: "hook".into(),
+        observed_at: Utc::now(),
+    }
+}
+
+fn request() -> DispatchRequest {
+    serde_json::from_value(json!({
+        "dispatchId":"d1", "target":"edge:target", "round":2, "channelId":"origin/task",
+        "headline":"review", "senderNodeId":"origin", "senderPaneKey":"origin:sender",
+        "maxTimeoutSec":600
+    }))
+    .unwrap()
+}
+
+fn deliver(store: &Store, req: &DispatchRequest) -> Result<()> {
+    let service = DispatchService::new(store.clone());
+    let gate = gate("targetInstance", Idle);
+    service.submit(req, Some(&gate))?;
+    let claim = service.claim(&req.target, &gate)?.unwrap();
+    service.finish(&claim, WriteOutcome::Delivered, START)?;
+    Ok(())
+}
+
+fn target() -> Result<WatchdogService> {
+    let store = Store::open(":memory:", "edge")?;
+    deliver(&store, &request())?;
+    Ok(WatchdogService::new(store))
+}
+
+fn register(store: &Store, req: &DispatchRequest) -> Result<()> {
+    DispatchService::new(store.clone()).record_remote(
+        req,
+        &DispatchReceipt {
+            dispatch_id: req.dispatch_id.clone(),
+            target_instance_id: Some("targetInstance".parse()?),
+            status: DispatchStatus::Delivered,
+            target_gate: Some(Idle),
+        },
+        START,
+    )?;
+    Ok(())
+}
+
+fn origin() -> Result<WatchdogService> {
+    let store = Store::open(":memory:", "origin")?;
+    register(&store, &request())?;
+    Ok(WatchdogService::new(store))
+}
+
+fn tick(svc: &WatchdogService, t: i64, state: TargetState, activity: bool) -> Result<Vec<Kind>> {
+    let alerts = svc.observe_target(
+        "d1",
+        &TargetObservation {
+            instance_id: &"targetInstance".parse()?,
+            round: Some(2),
+            observed_at: START + t,
+            state,
+            activity,
+            tail_lines: &[],
+        },
+    )?;
+    Ok(alerts.into_iter().map(|alert| alert.kind).collect())
+}
+
+#[test]
+fn only_delivered_tasks_and_matching_launch_round_are_observed() -> Result<()> {
+    let store = Store::open(":memory:", "edge")?;
+    let dispatch = DispatchService::new(store.clone());
+    let gate = gate("targetInstance", Idle);
+    let req = request();
+    dispatch.submit(&req, Some(&gate))?;
+    let svc = WatchdogService::new(store);
+    assert!(matches!(
+        tick(&svc, 500, Exited, false),
+        Err(Error::NotFound)
+    ));
+    let claim = dispatch.claim(&req.target, &gate)?.unwrap();
+    assert!(matches!(
+        tick(&svc, 500, Exited, false),
+        Err(Error::NotFound)
+    ));
+    dispatch.finish(&claim, WriteOutcome::Delivered, START)?;
+    for (instance, round) in [("wrong", Some(2)), ("targetInstance", None)] {
+        assert!(matches!(
+            svc.observe_target(
+                "d1",
+                &TargetObservation {
+                    instance_id: &instance.parse()?,
+                    round,
+                    observed_at: START + 1,
+                    state: Exited,
+                    activity: false,
+                    tail_lines: &[]
+                }
+            ),
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert!(tick(&svc, -1, Exited, false)?.is_empty());
+    assert!(svc.pending()?.is_empty());
+    assert_eq!(tick(&svc, 0, Exited, false)?, [Kind::ProcessExited]);
+    assert!(tick(&svc, 601, Gate(Running), false)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn shell_must_persist_and_exit_is_immediate() -> Result<()> {
+    let svc = target()?;
+    assert!(tick(&svc, 0, Shell, false)?.is_empty());
+    assert!(tick(&svc, 4, Gate(Running), true)?.is_empty());
+    assert!(tick(&svc, 6, Shell, false)?.is_empty());
+    assert!(tick(&svc, 10, Shell, false)?.is_empty());
+    assert_eq!(tick(&svc, 11, Shell, false)?, [Kind::BackToShell]);
+    assert_eq!(tick(&svc, 12, Exited, false)?, [Kind::ProcessExited]);
+    assert!(tick(&svc, 13, Exited, false)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn idle_needs_running_and_both_round_specific_confirmations() -> Result<()> {
+    for first in [ReportStored, NotificationDelivered] {
+        let svc = target()?;
+        let instance = "targetInstance".parse()?;
+        assert!(tick(&svc, 0, Gate(Idle), false)?.is_empty());
+        assert!(tick(&svc, 45, Gate(Idle), false)?.is_empty());
+        tick(&svc, 46, Gate(Running), true)?;
+        svc.confirm_reply("d1", &instance, Some(2), first)?;
+        assert!(
+            svc.confirm_reply("d1", &instance, Some(1), ReportStored)
+                .is_err()
+        );
+        assert!(tick(&svc, 50, Gate(Done), false)?.is_empty());
+        assert!(tick(&svc, 79, Gate(Idle), false)?.is_empty());
+        assert!(tick(&svc, 60, Gate(Running), true)?.is_empty());
+        assert_eq!(
+            tick(&svc, 80, Gate(Idle), false)?,
+            [Kind::IdleWithoutReport]
+        );
+    }
+    let svc = target()?;
+    tick(&svc, 1, Gate(Running), true)?;
+    tick(&svc, 2, Gate(Done), false)?;
+    for confirmation in [NotificationDelivered, ReportStored] {
+        svc.confirm_reply("d1", &"targetInstance".parse()?, Some(2), confirmation)?;
+    }
+    assert!(tick(&svc, 602, Gate(Done), false)?.is_empty());
+    assert!(tick(&svc, 700, Exited, false)?.is_empty());
+    assert!(svc.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn output_renews_only_stall_timeout() -> Result<()> {
+    let svc = target()?;
+    for t in [1, 299, 598, 599] {
+        assert!(tick(&svc, t, Gate(Running), true)?.is_empty());
+    }
+    assert_eq!(tick(&svc, 600, Gate(Running), true)?, [Kind::MaxTimeout]);
+    let svc = target()?;
+    tick(&svc, 10, Gate(Running), true)?;
+    assert!(tick(&svc, 309, Gate(Unknown), false)?.is_empty());
+    assert_eq!(tick(&svc, 310, Gate(Unknown), false)?, [Kind::Stalled]);
+    Ok(())
+}
+
+#[test]
+fn waiting_stall_waiting_preserves_timers_and_dedup_across_restart() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("target.db");
+    {
+        let store = Store::open(&path, "edge")?;
+        deliver(&store, &request())?;
+        let svc = WatchdogService::new(store);
+        assert!(tick(&svc, 5, Gate(Waiting), false)?.is_empty());
+        assert!(tick(&svc, 184, Gate(Waiting), false)?.is_empty());
+    }
+    {
+        let svc = WatchdogService::new(Store::open(&path, "edge")?);
+        assert_eq!(
+            tick(&svc, 185, Gate(Waiting), false)?,
+            [Kind::WaitingTimeout]
+        );
+        assert_eq!(tick(&svc, 300, Gate(Running), false)?, [Kind::Stalled]);
+        assert!(svc.begin_push("d1", Kind::Stalled)?.is_none());
+        assert_eq!(svc.begin_push("d1", Kind::WaitingTimeout)?.unwrap().seq, 1);
+    }
+    let svc = WatchdogService::new(Store::open(&path, "edge")?);
+    assert_eq!(svc.begin_push("d1", Kind::WaitingTimeout)?.unwrap().seq, 1);
+    assert_eq!(svc.pending()?[0].attempts, 2);
+    svc.mark_acked("d1", Kind::WaitingTimeout, START + 301)?;
+    assert_eq!(svc.begin_push("d1", Kind::Stalled)?.unwrap().seq, 2);
+    tick(&svc, 310, Gate(Waiting), false)?;
+    assert!(tick(&svc, 490, Gate(Waiting), false)?.is_empty());
+    assert_eq!(svc.pending()?.len(), 1);
+    Ok(())
+}
+
+fn health(t: i64, online: bool, boot: &str) -> PeerHealth {
+    PeerHealth {
+        node_id: "edge".into(),
+        online,
+        boot_id: boot.into(),
+        version: String::new(),
+        error: String::new(),
+        updated_at: DateTime::from_timestamp(START + t, 0).unwrap(),
+        rtt_ms: 0,
+    }
+}
+
+#[test]
+fn disconnected_peer_needs_authoritative_reconciliation() -> Result<()> {
+    let svc = origin()?;
+    assert!(
+        svc.observe_peer("d1", &health(0, true, "bootA"), InstanceLive, START)?
+            .is_none()
+    );
+    assert!(
+        svc.observe_peer("d1", &health(1, false, ""), InstanceMissing, START + 1)?
+            .is_none()
+    );
+    assert!(svc.peer_unreachable("d1")?);
+    assert!(
+        svc.observe_peer("d1", &health(2, true, "bootA"), Pending, START + 2)?
+            .is_none()
+    );
+    assert!(
+        svc.observe_peer("d1", &health(3, true, "bootA"), InstanceLive, START + 3)?
+            .is_none()
+    );
+    assert!(!svc.peer_unreachable("d1")?);
+    svc.observe_peer("d1", &health(4, false, ""), Pending, START + 4)?;
+    assert!(
+        svc.observe_peer("d1", &health(2, true, "bootA"), InstanceMissing, START + 2)?
+            .is_none()
+    );
+    assert_eq!(
+        svc.observe_peer("d1", &health(5, true, "bootA"), InstanceMissing, START + 5)?
+            .unwrap()
+            .kind,
+        Kind::PeerOffline
+    );
+    assert!(
+        svc.observe_peer("d1", &health(6, true, "bootB"), Pending, START + 6)?
+            .is_none()
+    );
+    assert_eq!(
+        svc.observe_peer("d1", &health(7, true, "bootB"), InstanceMissing, START + 7)?
+            .unwrap()
+            .kind,
+        Kind::BootIdChanged
+    );
+    assert!(!svc.peer_unreachable("d1")?);
+    assert_eq!(svc.pending()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn push_validates_route_and_persists_per_dispatch_watermark() -> Result<()> {
+    let target = target()?;
+    tick(&target, 1, Exited, false)?;
+    let mut push = target.begin_push("d1", Kind::ProcessExited)?.unwrap();
+    push.seq = 10;
+    let dir = tempdir()?;
+    let path = dir.path().join("sender.db");
+    {
+        let store = Store::open(&path, "origin")?;
+        register(&store, &request())?;
+        register(
+            &store,
+            &DispatchRequest {
+                dispatch_id: "d2".into(),
+                ..request()
+            },
+        )?;
+        let svc = WatchdogService::new(store);
+        assert!(svc.receive_push("other", &push).is_err());
+        let mut bad = push.clone();
+        bad.round = None;
+        assert!(svc.receive_push("edge", &bad).is_err());
+        bad = push.clone();
+        bad.instance_id = "wrong".parse()?;
+        assert!(svc.receive_push("edge", &bad).is_err());
+        bad = push.clone();
+        bad.alert.pane_key = "edge:other".parse()?;
+        assert!(svc.receive_push("edge", &bad).is_err());
+        assert!(svc.receive_push("edge", &push)?);
+    }
+    let svc = WatchdogService::new(Store::open(&path, "origin")?);
+    assert!(!svc.receive_push("edge", &push)?);
+    push.alert.dispatch_id = "d2".into();
+    push.seq = 9;
+    push.alert.tail_lines = vec!["error TOKEN=fakeSecret".into()];
+    assert!(svc.receive_push("edge", &push)?);
+    let pending = svc.pending()?;
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[1].alert.tail_lines, ["error TOKEN=[redacted]"]);
+    Ok(())
+}
+
+#[test]
+fn inbox_defers_until_safe_and_quarantines_uncertain_write() -> Result<()> {
+    let target = target()?;
+    tick(&target, 1, Exited, false)?;
+    let cause = Kind::ProcessExited;
+    let push = target.begin_push("d1", cause)?.unwrap();
+    let svc = origin()?;
+    svc.receive_push("edge", &push)?;
+    target.mark_acked("d1", cause, START + 2)?;
+    assert!(target.pending()?.is_empty());
+    let idle = gate("senderInstance", Idle);
+    let claim = |gate: Option<&GateObservation>| {
+        svc.claim_inbox("d1", cause, gate, idle.observed_at.timestamp())
+    };
+    assert!(claim(Some(&idle))?.is_none());
+    svc.watch_sender("d1", &idle.instance_id)?;
+    assert!(claim(None)?.is_none());
+    for state in [Waiting, Running, Unknown] {
+        assert!(claim(Some(&gate("senderInstance", state)))?.is_none());
+    }
+    assert!(claim(Some(&gate("replacement", Idle)))?.is_none());
+    assert!(svc.watch_sender("d1", &"replacement".parse()?).is_err());
+    assert!(
+        svc.claim_inbox("d1", cause, Some(&idle), idle.observed_at.timestamp() + 60)?
+            .is_none()
+    );
+    assert_eq!(svc.pending()?[0].attempts, 0);
+    assert!(svc.mark_acked("d1", cause, START + 2).is_err());
+    let one = claim(Some(&idle))?.unwrap();
+    assert_eq!(one.pointer, "BLOCKED: [watchdog] processExited dispatch=d1");
+    assert!(claim(Some(&idle))?.is_none());
+    svc.finish_inbox("d1", cause, one.attempt, WriteOutcome::ZeroWritten)?;
+    let two = claim(Some(&idle))?.unwrap();
+    assert!(
+        svc.finish_inbox("d1", cause, one.attempt, WriteOutcome::Delivered)
+            .is_err()
+    );
+    svc.finish_inbox("d1", cause, two.attempt, WriteOutcome::UnknownPartialWrite)?;
+    assert!(svc.pending()?[0].in_flight);
+    assert!(claim(Some(&idle))?.is_none());
+    svc.finish_inbox("d1", cause, two.attempt, WriteOutcome::Delivered)?;
+    assert!(svc.pending()?.is_empty());
+    svc.mark_acked("d1", cause, START + 4)?;
+    let before = svc.store.cursor()?;
+    svc.mark_acked("d1", cause, START + 5)?;
+    assert!(!svc.receive_push("edge", &push)?);
+    assert_eq!(svc.store.cursor()?, before);
+    svc.store.read(|tx| {
+        let (status, at, attempts, dispatches): (String, i64, u64, u64) = tx.query_row(
+            "SELECT delivery_status,acked_at,attempts,(SELECT count(*) FROM dispatches) FROM watchdog_dedup",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!((status, at, attempts, dispatches), ("acked".to_owned(), START + 4, 2, 1));
+        Ok(())
+    })
+}
+
+#[test]
+fn local_alert_tail_is_bounded_redacted_and_absent_from_events() -> Result<()> {
+    let store = Store::open(":memory:", "edge")?;
+    let req = DispatchRequest {
+        sender_node_id: "edge".into(),
+        sender_pane_key: Some("edge:sender".parse()?),
+        channel_id: Some("edge/task".parse()?),
+        ..request()
+    };
+    deliver(&store, &req)?;
+    let svc = WatchdogService::new(store);
+    let mut lines = vec!["failed".to_owned(); 21];
+    lines[0] = "passed".to_owned();
+    lines[20] = format!("error password=secret\x1b[201~\r\n {}", "x ".repeat(5000));
+    let alerts = svc.observe_target(
+        "d1",
+        &TargetObservation {
+            instance_id: &"targetInstance".parse()?,
+            round: Some(2),
+            observed_at: START,
+            state: Exited,
+            activity: false,
+            tail_lines: &lines,
+        },
+    )?;
+    let tail = &alerts[0].tail_lines;
+    assert_eq!(tail.len(), 20);
+    assert_eq!(tail[0], "failed");
+    assert!(tail[19].len() <= 160 && tail[19].starts_with("error password=[redacted]"));
+    assert!(!tail[19].contains("secret"));
+    assert!(svc.begin_push("d1", Kind::ProcessExited).is_err());
+    svc.store.read(|tx| {
+        let leaks: i64 = tx.query_row(
+            "SELECT count(*) FROM events WHERE payload_json LIKE '%tailLines%'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(leaks, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn queued_sender_binding_and_interrupted_claim_survive_restart() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("inbox.db");
+    let sender = gate("senderInstance", Idle);
+    let now = sender.observed_at.timestamp();
+    let cause = Kind::ProcessExited;
+    {
+        let store = Store::open(&path, "origin")?;
+        let req = request();
+        DispatchService::new(store.clone()).record_remote(
+            &req,
+            &DispatchReceipt {
+                dispatch_id: req.dispatch_id.clone(),
+                target_instance_id: Some("targetInstance".parse()?),
+                status: DispatchStatus::Queued,
+                target_gate: Some(Running),
+            },
+            START - 1,
+        )?;
+        let svc = WatchdogService::new(store);
+        svc.watch_sender("d1", &sender.instance_id)?;
+        register(&svc.store, &req)?;
+        let target = target()?;
+        tick(&target, 1, Exited, false)?;
+        svc.receive_push("edge", &target.begin_push("d1", cause)?.unwrap())?;
+        assert!(svc.claim_inbox("d1", cause, Some(&sender), now)?.is_some());
+    }
+    let svc = WatchdogService::new(Store::open(path, "origin")?);
+    let interrupted = &svc.pending()?[0];
+    assert!(interrupted.in_flight);
+    assert!(svc.claim_inbox("d1", cause, Some(&sender), now)?.is_none());
+    svc.finish_inbox(
+        "d1",
+        cause,
+        interrupted.attempts,
+        WriteOutcome::BlockedWaiting,
+    )?;
+    assert!(svc.claim_inbox("d1", cause, Some(&sender), now)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn queued_push_is_authenticated_and_advances_receipt_atomically() -> Result<()> {
+    let target = target()?;
+    tick(&target, 1, Exited, false)?;
+    let push = target.begin_push("d1", Kind::ProcessExited)?.unwrap();
+    let store = Store::open(":memory:", "origin")?;
+    let sender = DispatchService::new(store.clone());
+    let receipt = DispatchReceipt {
+        dispatch_id: "d1".into(),
+        status: DispatchStatus::Queued,
+        target_instance_id: Some(push.instance_id.clone()),
+        target_gate: Some(Running),
+    };
+    sender.record_remote(&request(), &receipt, START)?;
+    let svc = WatchdogService::new(store.clone());
+    let before = store.cursor()?;
+    assert!(svc.receive_push("other", &push).is_err());
+    let mut wrong = push.clone();
+    wrong.round = None;
+    assert!(svc.receive_push("edge", &wrong).is_err());
+    wrong = push.clone();
+    wrong.instance_id = InstanceId::fresh();
+    assert!(svc.receive_push("edge", &wrong).is_err());
+    wrong = push.clone();
+    wrong.alert.pane_key = "edge:other".parse()?;
+    assert!(svc.receive_push("edge", &wrong).is_err());
+    assert_eq!(sender.receipt("d1")?, receipt);
+    assert_eq!(store.cursor()?, before);
+
+    store.write(|tx| Ok(tx.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON watchdog_dedup BEGIN SELECT RAISE(ABORT,'injected'); END;")?))?;
+    assert!(svc.receive_push("edge", &push).is_err());
+    assert_eq!(sender.receipt("d1")?, receipt);
+    assert_eq!(store.cursor()?, before);
+    assert!(svc.alerts("d1")?.is_empty());
+    store.write(|tx| Ok(tx.execute_batch("DROP TRIGGER fail")?))?;
+    assert!(svc.receive_push("edge", &push)?);
+    assert_eq!(sender.receipt("d1")?.status, DispatchStatus::Delivered);
+    assert_eq!(sender.delivered()?.len(), 1);
+    assert!(svc.active_dispatches()?.is_empty());
+    assert!(store.read(|tx| Ok(tx.query_row(
+        "SELECT delivered_at IS NOT NULL AND last_activity_at=delivered_at FROM dispatches WHERE dispatch_id='d1'",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?))?);
+    assert!(!svc.receive_push("edge", &push)?);
+    assert_eq!(svc.alerts("d1")?, [push.alert]);
+    Ok(())
+}
+
+#[test]
+fn unacked_push_does_not_block_another_dispatch_and_abandonment_is_terminal() -> Result<()> {
+    let target = target()?;
+    let req = DispatchRequest {
+        dispatch_id: "d2".into(),
+        ..request()
+    };
+    deliver(&target.store, &req)?;
+    tick(&target, 300, Gate(Running), false)?;
+    tick(&target, 310, Exited, false)?;
+    let first = target.begin_push("d1", Kind::Stalled)?.unwrap();
+    assert!(target.begin_push("d1", Kind::ProcessExited)?.is_none());
+    target.observe_target(
+        "d2",
+        &TargetObservation {
+            instance_id: &first.instance_id,
+            round: req.round,
+            observed_at: START + 320,
+            state: Exited,
+            activity: false,
+            tail_lines: &[],
+        },
+    )?;
+    let later = target.begin_push("d2", Kind::ProcessExited)?.unwrap();
+    assert!(later.seq > first.seq);
+    let sender = origin()?;
+    register(&sender.store, &req)?;
+    assert!(sender.receive_push("edge", &later)?);
+    assert!(sender.receive_push("edge", &first)?);
+    let mut stale = first.clone();
+    stale.alert.kind = Kind::WaitingTimeout;
+    assert!(!sender.receive_push("edge", &stale)?);
+    assert_eq!(sender.alerts("d1")?, [first.alert]);
+    target.mark_push_failed("d1", Kind::Stalled)?;
+    let cursor = target.store.cursor()?;
+    target.mark_push_failed("d1", Kind::Stalled)?;
+    assert_eq!(target.store.cursor()?, cursor);
+    assert!(target.mark_acked("d1", Kind::Stalled, START + 330).is_err());
+    assert!(target.begin_push("d1", Kind::Stalled)?.is_none());
+    assert!(target.begin_push("d1", Kind::ProcessExited)?.is_some());
+    assert_eq!(target.alerts("d1")?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn active_dispatches_omit_only_closed_supervision() -> Result<()> {
+    let svc = target()?;
+    let req = DispatchRequest {
+        dispatch_id: "d2".into(),
+        ..request()
+    };
+    deliver(&svc.store, &req)?;
+    let instance = "targetInstance".parse()?;
+    svc.confirm_reply("d2", &instance, Some(2), ReportStored)?;
+    assert_eq!(svc.active_dispatches()?.len(), 2);
+    tick(&svc, 1, Exited, false)?;
+    assert_eq!(svc.active_dispatches()?, [(req, instance.clone())]);
+    svc.confirm_reply("d2", &instance, Some(2), NotificationDelivered)?;
+    assert!(svc.active_dispatches()?.is_empty());
+    assert_eq!(svc.pending()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn local_observation_clock_controls_peer_reconciliation() -> Result<()> {
+    let sender = origin()?;
+    sender.observe_peer("d1", &health(-3600, true, "a"), InstanceLive, START)?;
+    sender.observe_peer("d1", &health(3600, false, ""), Pending, START + 1)?;
+    let alert = sender
+        .observe_peer("d1", &health(-7200, true, "b"), InstanceMissing, START + 2)?
+        .unwrap();
+    assert_eq!(alert.kind, Kind::BootIdChanged);
+    assert_eq!(alert.timestamp.timestamp(), START + 2);
+    Ok(())
+}
+
+#[test]
+fn remote_receipts_can_recover_after_an_offline_or_uncertain_send() -> Result<()> {
+    for old in [DispatchStatus::PeerOffline, DispatchStatus::Unknown] {
+        for next in [DispatchStatus::Queued, DispatchStatus::Delivered] {
+            let store = Store::open(":memory:", "origin")?;
+            let sender = DispatchService::new(store.clone());
+            let instance: InstanceId = "targetInstance".parse()?;
+            let mut receipt = DispatchReceipt {
+                dispatch_id: "d1".into(),
+                status: old,
+                target_gate: None,
+                target_instance_id: (old == DispatchStatus::Unknown).then_some(instance.clone()),
+            };
+            sender.record_remote(&request(), &receipt, START)?;
+            receipt.status = next;
+            receipt.target_instance_id = Some(instance.clone());
+            let changed = DispatchRequest {
+                headline: "changed".into(),
+                ..request()
+            };
+            assert!(sender.record_remote(&changed, &receipt, START + 1).is_err());
+            assert_eq!(
+                sender.record_remote(&request(), &receipt, START + 1)?,
+                receipt
+            );
+            let wrong = DispatchReceipt {
+                target_instance_id: Some(InstanceId::fresh()),
+                status: DispatchStatus::Delivered,
+                ..receipt.clone()
+            };
+            assert!(sender.record_remote(&request(), &wrong, START + 2).is_err());
+            register(&store, &request())?;
+            assert_eq!(
+                WatchdogService::new(store).active_dispatches()?,
+                [(request(), instance)]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_writes_and_watchdog_share_the_partial_write_fence() -> Result<()> {
+    let source = target()?;
+    tick(&source, 2, Exited, false)?;
+    let kind = Kind::ProcessExited;
+    let sender = origin()?;
+    let dispatch = DispatchService::new(sender.store.clone());
+    let idle = gate("senderInstance", Idle);
+    let pane = "origin:sender".parse()?;
+    let now = idle.observed_at.timestamp();
+    let prompt = crate::dispatch::Prompt {
+        text: "hello".into(),
+        delivery_mode: Default::default(),
+    };
+    sender.watch_sender("d1", &idle.instance_id)?;
+    sender.receive_push("edge", &source.begin_push("d1", kind)?.unwrap())?;
+    let claim = || sender.claim_inbox("d1", kind, Some(&idle), now);
+    dispatch.submit_prompt(&pane, &prompt, &idle)?;
+    let first = dispatch.claim(&pane, &idle)?.unwrap();
+    assert!(claim()?.is_none());
+    dispatch.finish(&first, WriteOutcome::UnknownPartialWrite, now)?;
+    assert!(claim()?.is_none());
+    dispatch.reconcile_unknown(&first, WriteOutcome::Delivered, now)?;
+    let alert = claim()?.unwrap();
+    sender.finish_inbox("d1", kind, alert.attempt, WriteOutcome::UnknownPartialWrite)?;
+    dispatch.submit_prompt(&pane, &prompt, &idle)?;
+    assert!(dispatch.claim(&pane, &idle)?.is_none());
+    sender.finish_inbox("d1", kind, alert.attempt, WriteOutcome::Delivered)?;
+    assert!(dispatch.claim(&pane, &idle)?.is_some());
+    Ok(())
+}

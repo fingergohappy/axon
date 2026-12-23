@@ -1,0 +1,551 @@
+//! Durable supervision of delivered v2 requests. Observations, RPCs and PTY
+//! writes belong to the caller. Alerts never enter the dispatch queue.
+use axon_proto::{
+    address::InstanceId,
+    v2::{
+        DispatchRequest, GateState, PeerHealth, WatchdogAlert, WatchdogAlertKind as Kind,
+        WatchdogPushEvent,
+    },
+};
+use chrono::DateTime;
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::{Error, Result, Store, dispatch, emit};
+mod redaction;
+use redaction::redact;
+
+mod delivery;
+pub use delivery::{AlertDelivery, InboxClaim};
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE watchdog_state (
+    dispatch_id TEXT PRIMARY KEY NOT NULL REFERENCES dispatches(dispatch_id),
+    state_json TEXT NOT NULL
+) STRICT;
+CREATE TABLE watchdog_dedup (
+    dispatch_id TEXT NOT NULL REFERENCES dispatches(dispatch_id),
+    alert_kind TEXT NOT NULL,
+    alert_json TEXT NOT NULL,
+    delivery_status TEXT NOT NULL DEFAULT 'pending_inbox'
+        CHECK(delivery_status IN ('pending_inbox','delivered','acked')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    in_flight INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    acked_at INTEGER,
+    push_seq INTEGER,
+    PRIMARY KEY(dispatch_id, alert_kind)
+) STRICT;
+CREATE INDEX watchdog_pending ON watchdog_dedup(delivery_status, created_at);
+CREATE TABLE watchdog_sequence (
+    node_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY(node_id, instance_id)
+) STRICT;
+";
+
+// Existing pending attempts and per-instance outbound sequence numbers
+// survive the upgrade. The partial index contains only ongoing supervision.
+pub(crate) const PUSH_LIFECYCLE: &str = "
+ALTER TABLE watchdog_dedup RENAME TO watchdog_dedup_v1;
+CREATE TABLE watchdog_dedup (
+    dispatch_id TEXT NOT NULL REFERENCES dispatches(dispatch_id),
+    alert_kind TEXT NOT NULL,
+    alert_json TEXT NOT NULL,
+    delivery_status TEXT NOT NULL DEFAULT 'pending_inbox'
+        CHECK(delivery_status IN ('pending_inbox','delivered','acked','failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    in_flight INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    acked_at INTEGER,
+    push_seq INTEGER,
+    PRIMARY KEY(dispatch_id, alert_kind)
+) STRICT;
+INSERT INTO watchdog_dedup(rowid, dispatch_id,alert_kind,alert_json,delivery_status,
+    attempts,in_flight,created_at,acked_at,push_seq)
+    SELECT rowid,* FROM watchdog_dedup_v1;
+DROP TABLE watchdog_dedup_v1;
+CREATE INDEX watchdog_pending ON watchdog_dedup(delivery_status, created_at);
+CREATE INDEX watchdog_writers ON watchdog_dedup(dispatch_id) WHERE in_flight=1;
+ALTER TABLE dispatches ADD COLUMN watch_closed INTEGER NOT NULL DEFAULT 0;
+UPDATE dispatches SET watch_closed=1 WHERE dispatch_id IN (
+    SELECT dispatch_id FROM watchdog_state WHERE json_extract(state_json,'$.exited')
+        OR (json_extract(state_json,'$.report_stored') AND json_extract(state_json,'$.notification_delivered'))
+    UNION SELECT dispatch_id FROM watchdog_dedup WHERE alert_kind='processExited'
+);
+CREATE INDEX active_dispatches ON dispatches(delivered_at,dispatch_id)
+    WHERE status='delivered' AND watch_closed=0;
+";
+
+const WAITING_TIMEOUT_SEC: u64 = 180;
+const SHELL_CONFIRM_SEC: u64 = 5;
+
+#[derive(Clone)]
+pub struct WatchdogService {
+    store: Store,
+}
+
+/// A bare shell is provisional. Exited denotes a verified process exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetState {
+    Gate(GateState),
+    Shell,
+    Exited,
+}
+
+pub struct TargetObservation<'a> {
+    pub instance_id: &'a InstanceId,
+    pub round: Option<u32>,
+    pub observed_at: i64,
+    pub state: TargetState,
+    /// True only on new PTY bytes or transcript writes for this task.
+    pub activity: bool,
+    /// Supply an empty slice unless capture is authorized.
+    pub tail_lines: &'a [String],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyConfirmation {
+    ReportStored,
+    NotificationDelivered,
+}
+
+/// Only a complete, authoritative reconciliation can confirm absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerReconciliation {
+    Pending,
+    InstanceLive,
+    InstanceMissing,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    last_observed: Option<i64>,
+    waiting_since: Option<i64>,
+    idle_since: Option<i64>,
+    shell_since: Option<i64>,
+    ran: bool,
+    exited: bool,
+    report_stored: bool,
+    notification_delivered: bool,
+    peer_observed: Option<i64>,
+    peer_unreachable: bool,
+    boot_id: Option<String>,
+    sender_instance: Option<InstanceId>,
+}
+
+impl State {
+    fn decode(json: Option<String>) -> Result<Self> {
+        Ok(json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    fn completed(&self) -> bool {
+        self.report_stored && self.notification_delivered
+    }
+
+    fn save(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
+        let changed = tx.execute(
+            "INSERT INTO watchdog_state(dispatch_id, state_json) VALUES(?1, ?2)
+             ON CONFLICT(dispatch_id) DO UPDATE SET state_json=excluded.state_json
+             WHERE state_json<>excluded.state_json",
+            params![id, serde_json::to_string(self)?],
+        )?;
+        if changed > 0 {
+            if self.completed() || self.exited {
+                tx.execute(
+                    "UPDATE dispatches SET watch_closed=1 WHERE dispatch_id=?",
+                    [id],
+                )?;
+            }
+            emit(
+                tx,
+                "watchdog.state",
+                json!({
+                    "dispatchId": id, "peerUnreachable": self.peer_unreachable,
+                    "reportStored": self.report_stored, "notificationDelivered": self.notification_delivered
+                }),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct Task {
+    request: DispatchRequest,
+    instance: InstanceId,
+    delivered_at: i64,
+    last_activity: i64,
+    state: State,
+}
+
+impl Task {
+    fn load(tx: &Transaction<'_>, id: &str) -> Result<Self> {
+        Ok(Self::load_task(tx, id, false)?.0)
+    }
+
+    // Only an authenticated target push may prove delivery ahead of the
+    // receipt. Do not persist the transition until all identities match.
+    fn load_task(tx: &Transaction<'_>, id: &str, allow_queued: bool) -> Result<(Self, bool)> {
+        let mut stmt = tx.prepare(
+            "SELECT request_json, target_instance_id, coalesce(delivered_at,unixepoch()),
+                    last_activity_at, state_json, status='queued'
+             FROM dispatches LEFT JOIN watchdog_state USING(dispatch_id)
+             WHERE dispatch_id=? AND ((status='delivered' AND delivered_at IS NOT NULL)
+                                      OR (? AND status='queued'))",
+        )?;
+        let mut rows = stmt.query(params![id, allow_queued])?;
+        let row = rows.next()?.ok_or(Error::NotFound)?;
+        let delivered_at = row.get(2)?;
+        Ok((
+            Self {
+                request: serde_json::from_str(&row.get::<_, String>(0)?)?,
+                instance: InstanceId::new(row.get::<_, String>(1)?)?,
+                delivered_at,
+                last_activity: row.get::<_, Option<i64>>(3)?.unwrap_or(delivered_at),
+                state: State::decode(row.get(4)?)?,
+            },
+            row.get(5)?,
+        ))
+    }
+
+    fn check(&self, instance: &InstanceId, round: Option<u32>) -> Result<()> {
+        if instance != &self.instance || round != self.request.round {
+            return Err(Error::Conflict("wrong watchdog instance or round"));
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, observation: &TargetObservation<'_>) -> Vec<Kind> {
+        let now = observation.observed_at;
+        let state = &mut self.state;
+        state.last_observed = Some(now);
+        if observation.activity {
+            self.last_activity = now;
+        }
+        let elapsed = |since: i64, timeout| now >= since && now.abs_diff(since) >= timeout;
+        let mut alerts = Vec::new();
+        let gate = observation.state;
+        if gate != TargetState::Shell {
+            state.shell_since = None;
+        }
+        if gate != TargetState::Gate(GateState::Waiting) {
+            state.waiting_since = None;
+        }
+        if !matches!(gate, TargetState::Gate(GateState::Idle | GateState::Done)) {
+            state.idle_since = None;
+        }
+        match gate {
+            TargetState::Exited => {
+                state.exited = true;
+                return vec![Kind::ProcessExited];
+            }
+            TargetState::Shell => {
+                if elapsed(*state.shell_since.get_or_insert(now), SHELL_CONFIRM_SEC) {
+                    alerts.push(Kind::BackToShell);
+                }
+            }
+            TargetState::Gate(GateState::Waiting) => {
+                if elapsed(*state.waiting_since.get_or_insert(now), WAITING_TIMEOUT_SEC) {
+                    alerts.push(Kind::WaitingTimeout);
+                }
+            }
+            TargetState::Gate(GateState::Idle | GateState::Done) if state.ran => {
+                if elapsed(
+                    *state.idle_since.get_or_insert(now),
+                    self.request.idle_grace_sec,
+                ) {
+                    alerts.push(Kind::IdleWithoutReport);
+                }
+            }
+            _ => {
+                state.ran |= gate == TargetState::Gate(GateState::Running);
+                if elapsed(self.last_activity, self.request.stall_timeout_sec) {
+                    alerts.push(Kind::Stalled);
+                }
+            }
+        }
+        if self
+            .request
+            .max_timeout_sec
+            .is_some_and(|max| elapsed(self.delivered_at, max))
+        {
+            alerts.push(Kind::MaxTimeout);
+        }
+        alerts
+    }
+
+    fn alert(&self, kind: Kind, now: i64, tail: &[String]) -> Result<WatchdogAlert> {
+        Ok(WatchdogAlert {
+            dispatch_id: self.request.dispatch_id.clone(),
+            pane_key: self.request.target.clone(),
+            kind,
+            tail_lines: redact(tail),
+            timestamp: DateTime::from_timestamp(now, 0).ok_or(Error::Invalid("watchdog time"))?,
+        })
+    }
+
+    // Allocate wire sequences per target instance. Inbound watermarks are per dispatch.
+    fn sequence(&self, tx: &Transaction<'_>) -> Result<u64> {
+        Ok(tx
+            .query_row(
+                "SELECT seq FROM watchdog_sequence WHERE node_id=? AND instance_id=?",
+                params![self.request.target.node_id(), self.instance.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        alert: &WatchdogAlert,
+        seq: Option<u64>,
+    ) -> Result<bool> {
+        let changed = tx.execute(
+            "INSERT INTO watchdog_dedup(dispatch_id,alert_kind,alert_json,created_at,push_seq)
+             VALUES(?,?,?,?,?) ON CONFLICT(dispatch_id,alert_kind) DO NOTHING",
+            params![
+                alert.dispatch_id,
+                kind_key(alert.kind)?,
+                serde_json::to_string(alert)?,
+                alert.timestamp.timestamp(),
+                seq
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        // A generic event consumer has no permission to see captured terminal data.
+        emit(
+            tx,
+            "watchdog.alert",
+            json!({
+                "dispatchId": alert.dispatch_id, "kind": alert.kind, "paneKey": alert.pane_key
+            }),
+        )?;
+        Ok(true)
+    }
+}
+
+impl WatchdogService {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    /// Watchdog workers only need delivered tasks without a confirmed exit
+    /// or both reply confirmations. Pending alerts have a separate lifecycle.
+    pub fn active_dispatches(&self) -> Result<Vec<(DispatchRequest, InstanceId)>> {
+        self.store.read(|tx| dispatch::list_delivered(tx, true))
+    }
+
+    /// Returns newly persisted alerts only. Drain pending work after a restart.
+    pub fn observe_target(
+        &self,
+        id: &str,
+        observation: &TargetObservation<'_>,
+    ) -> Result<Vec<WatchdogAlert>> {
+        self.store.write(|tx| {
+            let mut task = Task::load(tx, id)?;
+            task.check(observation.instance_id, observation.round)?;
+            if task.request.target.node_id() != self.store.owner() {
+                return Err(Error::Forbidden);
+            }
+            let now = observation.observed_at;
+            if task.state.completed()
+                || task.state.exited
+                || now < task.delivered_at
+                || task.state.last_observed.is_some_and(|last| last > now)
+            {
+                return Ok(Vec::new());
+            }
+            let previous_activity = task.last_activity;
+            let causes = task.observe(observation);
+            task.state.save(tx, id)?;
+            if previous_activity != task.last_activity {
+                tx.execute(
+                    "UPDATE dispatches SET last_activity_at=?1, updated_at=max(updated_at,?1)
+                     WHERE dispatch_id=?2",
+                    params![now, id],
+                )?;
+                emit(
+                    tx,
+                    "watchdog.activity",
+                    json!({"dispatchId":id,"lastActivityAt":now}),
+                )?;
+            }
+            let mut alerts = Vec::new();
+            for kind in causes {
+                let alert = task.alert(kind, now, observation.tail_lines)?;
+                let seq = if task.request.sender_node_id != self.store.owner() {
+                    Some(task.sequence(tx)? + 1)
+                } else {
+                    None
+                };
+                if task.insert(tx, &alert, seq)? {
+                    if let Some(seq) = seq {
+                        tx.execute(
+                            "INSERT INTO watchdog_sequence(node_id,instance_id,seq) VALUES(?,?,?)
+                             ON CONFLICT(node_id,instance_id) DO UPDATE SET seq=excluded.seq",
+                            params![task.request.target.node_id(), task.instance.as_str(), seq],
+                        )?;
+                    }
+                    alerts.push(alert);
+                }
+            }
+            Ok(alerts)
+        })
+    }
+
+    /// Both confirmations are sticky and scoped to this exact round.
+    pub fn confirm_reply(
+        &self,
+        id: &str,
+        instance: &InstanceId,
+        round: Option<u32>,
+        confirmation: ReplyConfirmation,
+    ) -> Result<()> {
+        self.store.write(|tx| {
+            let mut task = Task::load(tx, id)?;
+            task.check(instance, round)?;
+            match confirmation {
+                ReplyConfirmation::ReportStored => task.state.report_stored = true,
+                ReplyConfirmation::NotificationDelivered => {
+                    task.state.notification_delivered = true
+                }
+            }
+            task.state.save(tx, id)
+        })
+    }
+
+    /// A later dispatch can arrive first on the same instance. Only compare
+    /// inbound sequence numbers within the authenticated dispatch.
+    pub fn receive_push(&self, peer: &str, push: &WatchdogPushEvent) -> Result<bool> {
+        self.store.write(|tx| {
+            let alert = &push.alert;
+            let id = &alert.dispatch_id;
+            let (mut task, queued) = Task::load_task(tx, id, true)?;
+            if task.request.sender_node_id != self.store.owner()
+                || peer == self.store.owner()
+                || peer != task.request.target.node_id()
+                || alert.pane_key != task.request.target
+                || matches!(alert.kind, Kind::PeerOffline | Kind::BootIdChanged)
+            {
+                return Err(Error::Forbidden);
+            }
+            task.check(&push.instance_id, push.round)?;
+            let last: u64 = tx.query_row(
+                "SELECT coalesce(max(push_seq),0) FROM watchdog_dedup WHERE dispatch_id=?",
+                [id],
+                |row| row.get(0),
+            )?;
+            if task.state.completed() || task.state.exited || push.seq <= last {
+                return Ok(false);
+            }
+            if queued {
+                let mut receipt = dispatch::cached(tx, id, None)?.ok_or(Error::NotFound)?;
+                receipt.status = axon_proto::v2::DispatchStatus::Delivered;
+                dispatch::save_receipt(tx, &receipt, task.delivered_at)?;
+            }
+            if alert.kind == Kind::ProcessExited {
+                task.state.exited = true;
+                task.state.save(tx, id)?;
+            }
+            let clean = WatchdogAlert {
+                dispatch_id: alert.dispatch_id.clone(),
+                pane_key: alert.pane_key.clone(),
+                kind: alert.kind,
+                timestamp: alert.timestamp,
+                tail_lines: redact(&alert.tail_lines),
+            };
+            task.insert(tx, &clean, Some(push.seq))
+        })
+    }
+
+    pub fn peer_unreachable(&self, id: &str) -> Result<bool> {
+        self.store
+            .read(|tx| Ok(Task::load(tx, id)?.state.peer_unreachable))
+    }
+
+    /// Feed the initial health at dispatch time to establish the boot ID.
+    /// observed_at is the sender's local Unix time in seconds, independent
+    /// of the peer's wall clock. Offline or incomplete data cannot prove loss.
+    pub fn observe_peer(
+        &self,
+        id: &str,
+        peer: &PeerHealth,
+        reconciliation: PeerReconciliation,
+        observed_at: i64,
+    ) -> Result<Option<WatchdogAlert>> {
+        self.store.write(|tx| {
+            let mut task = Task::load(tx, id)?;
+            if task.request.sender_node_id != self.store.owner()
+                || peer.node_id != task.request.target.node_id()
+                || peer.node_id == self.store.owner()
+            {
+                return Err(Error::Forbidden);
+            }
+            let state = &mut task.state;
+            let now = observed_at;
+            if state.completed()
+                || state.exited
+                || now < task.delivered_at
+                || state.peer_observed.is_some_and(|last| last > now)
+            {
+                return Ok(None);
+            }
+            state.peer_observed = Some(now);
+            let boot = (!peer.boot_id.trim().is_empty()).then_some(&peer.boot_id);
+            let changed = state
+                .boot_id
+                .as_ref()
+                .zip(boot)
+                .is_some_and(|(old, new)| old != new);
+            let mut cause = None;
+            if !peer.online {
+                state.peer_unreachable = true;
+            } else if reconciliation == PeerReconciliation::Pending {
+                state.peer_unreachable |= changed;
+                if !state.peer_unreachable && state.boot_id.is_none() {
+                    state.boot_id = boot.cloned();
+                }
+            } else {
+                if changed {
+                    cause = Some(Kind::BootIdChanged);
+                } else if state.peer_unreachable
+                    && reconciliation == PeerReconciliation::InstanceMissing
+                {
+                    cause = Some(Kind::PeerOffline);
+                }
+                state.peer_unreachable = false;
+                if let Some(boot) = boot {
+                    state.boot_id = Some(boot.clone());
+                }
+            }
+            state.save(tx, id)?;
+            if let Some(kind) = cause {
+                let alert = task.alert(kind, now, &[])?;
+                if task.insert(tx, &alert, None)? {
+                    return Ok(Some(alert));
+                }
+            }
+            Ok(None)
+        })
+    }
+}
+
+fn kind_key(kind: Kind) -> Result<String> {
+    serde_json::to_value(kind)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(Error::Invalid("watchdog kind"))
+}

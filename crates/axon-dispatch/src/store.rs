@@ -1,0 +1,382 @@
+use std::{
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use axon_proto::{
+    address::validate_node_name,
+    topology::HostSummary,
+    v1::{EventEnvelope, EventsResponse, ResyncRequiredPayload},
+    v2::{HostCursor, PeerHealth},
+};
+use chrono::Utc;
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+
+use crate::{Error, Result, channel, dispatch, outbox, read_state, tree, watchdog};
+
+const CORE: &str = "
+CREATE TABLE meta (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    owner_node_id TEXT NOT NULL, log_epoch INTEGER NOT NULL CHECK(log_epoch>0),
+    latest_seq INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE events (
+    owner_node TEXT NOT NULL, log_epoch INTEGER NOT NULL, seq INTEGER NOT NULL,
+    ts INTEGER NOT NULL, type TEXT NOT NULL, session_id TEXT, payload_json TEXT NOT NULL,
+    PRIMARY KEY(owner_node,log_epoch,seq)
+) WITHOUT ROWID;
+CREATE TABLE peers_cache (
+    node_id TEXT PRIMARY KEY, online INTEGER NOT NULL, rtt_ms INTEGER NOT NULL,
+    boot_id TEXT NOT NULL, version TEXT NOT NULL, snapshot_complete INTEGER NOT NULL,
+    snapshot_rev INTEGER NOT NULL, log_epoch INTEGER NOT NULL, latest_seq INTEGER NOT NULL,
+    error TEXT NOT NULL, updated_at INTEGER NOT NULL
+) STRICT;
+";
+
+// One entry per user_version, applied in order in a single IMMEDIATE transaction.
+// Append M7 sessions/timeline_items/approvals (pending -> applying keyed by
+// session, run and permission)/questions/devices (field versions + revocation
+// tombstones)/media, then M8 push_dedup (session, event, device) here.
+const MIGRATIONS: &[&[&str]] = &[
+    &[
+        CORE,
+        tree::SCHEMA,
+        channel::SCHEMA,
+        dispatch::SCHEMA,
+        outbox::SCHEMA,
+        watchdog::SCHEMA,
+        read_state::SCHEMA,
+    ],
+    &[outbox::OPTIONAL_NOTIFY, watchdog::PUSH_LIFECYCLE],
+];
+
+#[derive(Clone)]
+pub struct Store {
+    owner: Arc<str>,
+    conn: Arc<Mutex<Connection>>,
+}
+
+/// Only local topology and read state, never a recursive peer projection.
+pub struct Snapshot {
+    pub cursor: HostCursor,
+    pub workspace: tree::WorkspaceSnapshot,
+    pub pane_meta: Vec<read_state::PaneMeta>,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>, owner: &str) -> Result<Self> {
+        validate_node_name(owner)?;
+        let path = path.as_ref();
+        // The database contains full task documents and offline replies. Limit
+        // access from creation without changing permissions on existing paths.
+        if path != Path::new(":memory:") {
+            if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Treat configuration as a literal file path, never a SQLite URI.
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?;
+        let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        if mode != "wal" && !(path == Path::new(":memory:") && mode == "memory") {
+            return Err(Error::Conflict("WAL unavailable"));
+        }
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > MIGRATIONS.len() {
+            return Err(Error::Conflict("unsupported schema version"));
+        }
+        for (index, migration) in MIGRATIONS.iter().enumerate().skip(version) {
+            for sql in *migration {
+                tx.execute_batch(sql)?;
+            }
+            tx.pragma_update(None, "user_version", index + 1)?;
+        }
+        if version == 0 {
+            // Seed new files independently of OS boot, so replacing a lost
+            // database does not routinely reuse the previous epoch.
+            tx.execute(
+                "INSERT INTO meta(singleton,owner_node_id,log_epoch) VALUES(1,?,?)",
+                params![owner, Utc::now().timestamp_micros()],
+            )?;
+        }
+        let stored: String = tx.query_row("SELECT owner_node_id FROM meta", [], |r| r.get(0))?;
+        if stored != owner {
+            return Err(Error::Conflict("database belongs to another owner"));
+        }
+        tx.commit()?;
+        Ok(Self {
+            owner: owner.into(),
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    fn transaction<T>(
+        &self,
+        behavior: TransactionBehavior,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.conn.lock().map_err(|_| Error::Poisoned)?;
+        let tx = conn.transaction_with_behavior(behavior)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.transaction(TransactionBehavior::Immediate, f)
+    }
+
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.transaction(TransactionBehavior::Deferred, f)
+    }
+
+    pub fn cursor(&self) -> Result<HostCursor> {
+        self.read(cursor)
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        self.read(|tx| {
+            Ok(Snapshot {
+                cursor: cursor(tx)?,
+                workspace: tree::snapshot(tx)?,
+                pane_meta: read_state::snapshot(tx)?,
+            })
+        })
+    }
+
+    pub fn rebuild_log(&self) -> Result<HostCursor> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM events", [])?;
+            tx.execute("UPDATE meta SET log_epoch=log_epoch+1,latest_seq=0", [])?;
+            cursor(tx)
+        })
+    }
+
+    pub fn prune_events(&self, keep_last: u32) -> Result<usize> {
+        if keep_last == 0 {
+            return Ok(0);
+        }
+        self.write(|tx| {
+            Ok(tx.execute(
+                "DELETE FROM events WHERE owner_node=? AND log_epoch=(SELECT log_epoch FROM meta)
+             AND seq <= (SELECT latest_seq FROM meta)-?",
+                params![self.owner(), keep_last],
+            )?)
+        })
+    }
+
+    /// Strict peer catch-up, including a cursor issued at an empty snapshot.
+    pub fn events_since(
+        &self,
+        owner_node: &str,
+        log_epoch: u64,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<EventsResponse> {
+        self.event_page(owner_node, Some(log_epoch), after_seq, limit)
+    }
+
+    /// On v1 only, zero requests the oldest available page, even after pruning.
+    pub fn v1_events_since(&self, after_seq: i64, limit: usize) -> Result<EventsResponse> {
+        self.event_page(self.owner(), None, after_seq, limit)
+    }
+
+    fn event_page(
+        &self,
+        owner_node: &str,
+        peer_epoch: Option<u64>,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<EventsResponse> {
+        if after_seq < 0 {
+            return Err(Error::Invalid("negative after_seq"));
+        }
+        if owner_node != self.owner() {
+            return Err(Error::Forbidden);
+        }
+        let limit = if limit == 0 { 200 } else { limit.min(1000) };
+        self.read(|tx| {
+            let current = cursor(tx)?;
+            let min: i64 = tx.query_row(
+                "SELECT coalesce(min(seq),0) FROM events WHERE owner_node=? AND log_epoch=?",
+                params![owner_node, current.log_epoch],
+                |r| r.get(0),
+            )?;
+            let log_epoch = peer_epoch.unwrap_or(current.log_epoch);
+            let mut page = EventsResponse {
+                latest_seq: current.seq,
+                min_retained_seq: min,
+                resync_required: log_epoch != current.log_epoch
+                    || after_seq > current.seq
+                    || (after_seq < min - 1 && !(peer_epoch.is_none() && after_seq == 0)),
+                ..Default::default()
+            };
+            if page.resync_required {
+                return Ok(page);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT seq,ts,type,session_id,payload_json FROM events
+                 WHERE owner_node=? AND log_epoch=? AND seq>? ORDER BY seq LIMIT ?",
+            )?;
+            let mut rows = stmt.query(params![owner_node, log_epoch, after_seq, limit + 1])?;
+            while let Some(row) = rows.next()? {
+                if page.events.len() == limit {
+                    page.has_more = true;
+                    break;
+                }
+                page.events.push(EventEnvelope {
+                    seq: row.get(0)?,
+                    ts: timestamp(row.get(1)?)?,
+                    event_type: row.get(2)?,
+                    session_id: row.get(3)?,
+                    payload: serde_json::from_str(&row.get::<_, String>(4)?)?,
+                });
+            }
+            Ok(page)
+        })
+    }
+
+    /// A failed heartbeat invalidates completeness but retains the last known
+    /// boot and watermark. Only a complete snapshot advances the cursor.
+    pub fn cache_peer(
+        &self,
+        health: &PeerHealth,
+        snapshot: Option<(u64, HostCursor)>,
+    ) -> Result<()> {
+        validate_node_name(&health.node_id)?;
+        if health.node_id == self.owner()
+            || snapshot.is_some_and(|(_, c)| !health.online || c.seq < 0 || c.log_epoch == 0)
+        {
+            return Err(Error::Invalid("peer snapshot"));
+        }
+        self.write(|tx| {
+            let (rev, mark) = snapshot.unwrap_or((0, HostCursor { log_epoch: 0, seq: 0 }));
+            let changed = tx.execute(
+                "INSERT INTO peers_cache(node_id,online,rtt_ms,boot_id,version,snapshot_complete,snapshot_rev,
+                    log_epoch,latest_seq,error,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(node_id) DO UPDATE SET online=excluded.online,rtt_ms=excluded.rtt_ms,
+                    boot_id=coalesce(nullif(excluded.boot_id,''),boot_id),version=excluded.version,
+                    snapshot_complete=excluded.snapshot_complete,
+                    snapshot_rev=CASE WHEN excluded.snapshot_complete THEN excluded.snapshot_rev ELSE snapshot_rev END,
+                    log_epoch=CASE WHEN excluded.snapshot_complete THEN excluded.log_epoch ELSE log_epoch END,
+                    latest_seq=CASE WHEN excluded.snapshot_complete THEN excluded.latest_seq ELSE latest_seq END,
+                    error=excluded.error,updated_at=excluded.updated_at
+                 WHERE updated_at<=excluded.updated_at AND
+                    (NOT excluded.snapshot_complete OR excluded.log_epoch>log_epoch
+                     OR (excluded.log_epoch=log_epoch AND excluded.latest_seq>=latest_seq
+                         AND (excluded.snapshot_rev>=snapshot_rev OR (excluded.boot_id<>'' AND excluded.boot_id<>boot_id))))",
+                params![
+                    health.node_id,
+                    health.online,
+                    health.rtt_ms,
+                    health.boot_id,
+                    health.version,
+                    snapshot.is_some(),
+                    rev,
+                    mark.log_epoch,
+                    mark.seq,
+                    health.error,
+                    health.updated_at.timestamp()
+                ],
+            )?;
+            if changed != 0 {
+                let mut stmt = tx.prepare("SELECT * FROM peers_cache WHERE node_id=?")?;
+                let mut rows = stmt.query([&health.node_id])?;
+                let host = decode_peer(rows.next()?.ok_or(Error::NotFound)?)?;
+                emit(tx, "host.status", serde_json::to_value(host)?)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn peers(&self) -> Result<Vec<HostSummary>> {
+        self.read(|tx| {
+            let mut stmt = tx.prepare("SELECT * FROM peers_cache ORDER BY node_id")?;
+            stmt.query([])?.and_then(decode_peer).collect()
+        })
+    }
+}
+
+fn decode_peer(r: &rusqlite::Row<'_>) -> Result<HostSummary> {
+    Ok(HostSummary {
+        id: r.get("node_id")?,
+        label: r.get("node_id")?,
+        os: String::new(),
+        online: r.get("online")?,
+        rtt_ms: r.get("rtt_ms")?,
+        boot_id: r.get("boot_id")?,
+        snapshot_complete: r.get("snapshot_complete")?,
+        snapshot_rev: r.get("snapshot_rev")?,
+        log_epoch: r.get("log_epoch")?,
+        latest_seq: r.get("latest_seq")?,
+        error: r.get("error")?,
+        updated_at: timestamp(r.get("updated_at")?)?,
+    })
+}
+
+fn timestamp(seconds: i64) -> Result<chrono::DateTime<Utc>> {
+    chrono::DateTime::from_timestamp(seconds, 0).ok_or(Error::Invalid("timestamp"))
+}
+
+fn cursor(tx: &Transaction<'_>) -> Result<HostCursor> {
+    Ok(
+        tx.query_row("SELECT log_epoch,latest_seq FROM meta", [], |r| {
+            Ok(HostCursor {
+                log_epoch: r.get(0)?,
+                seq: r.get(1)?,
+            })
+        })?,
+    )
+}
+
+pub(crate) fn emit(tx: &Transaction<'_>, kind: &str, payload: Value) -> Result<()> {
+    tx.execute("UPDATE meta SET latest_seq=latest_seq+1", [])?;
+    tx.execute(
+        "INSERT INTO events(owner_node,log_epoch,seq,ts,type,payload_json)
+        SELECT owner_node_id,log_epoch,latest_seq,unixepoch(),?,? FROM meta",
+        params![kind, serde_json::to_string(&payload)?],
+    )?;
+    Ok(())
+}
+
+pub fn resync_event(after_seq: i64, page: &EventsResponse) -> EventEnvelope {
+    EventEnvelope {
+        seq: 0,
+        ts: Utc::now(),
+        event_type: "resync.required".into(),
+        session_id: None,
+        payload: json!(ResyncRequiredPayload {
+            after_seq,
+            min_retained_seq: page.min_retained_seq,
+            latest_seq: page.latest_seq
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests;

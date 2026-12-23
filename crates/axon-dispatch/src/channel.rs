@@ -1,0 +1,334 @@
+//! The owner commits the append and its event before publishing the file.
+//! A pending projection can be retried after either side of the atomic rename.
+//! Only local file operations run inside the serialized writer transaction.
+
+mod document;
+mod markdown;
+#[cfg(test)]
+mod tests;
+
+use std::{path::Path, sync::Arc};
+
+use axon_proto::{
+    address::ChannelId,
+    v2::{ChannelAppendRequest, ChannelMeta, DispatchRequest},
+};
+use chrono::{DateTime, Utc};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{Error, Result, Store, emit};
+use document::{Document, Workspace};
+pub(crate) use markdown::validate_report;
+
+// Limit the complete UTF-8 projection, including separators and headings.
+const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+
+fn check_size(bytes: usize) -> Result<()> {
+    if bytes > MAX_DOCUMENT_BYTES {
+        return Err(Error::Invalid("channel document exceeds 8 MiB"));
+    }
+    Ok(())
+}
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE channels (
+    owner_node_id TEXT NOT NULL, channel_id TEXT NOT NULL, doc_path TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    pending INTEGER NOT NULL, disk_stamp TEXT UNIQUE,
+    PRIMARY KEY(owner_node_id, channel_id)
+) STRICT;
+CREATE TABLE channel_sections (
+    owner_node_id TEXT NOT NULL, channel_id TEXT NOT NULL, section_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL, dispatch_id TEXT, round INTEGER,
+    request_json TEXT, markdown TEXT NOT NULL,
+    PRIMARY KEY(owner_node_id, channel_id, section_id),
+    UNIQUE(owner_node_id, channel_id, ordinal),
+    FOREIGN KEY(owner_node_id, channel_id) REFERENCES channels(owner_node_id, channel_id)
+) STRICT;
+";
+
+#[derive(Clone)]
+pub struct ChannelService {
+    store: Store,
+    roots: Arc<[Workspace]>,
+}
+
+impl ChannelService {
+    /// Pin existing, absolute workspace roots. An empty list authorizes nothing.
+    pub fn new(store: Store, allowed_workspaces: &[String]) -> Result<Self> {
+        let roots = allowed_workspaces
+            .iter()
+            .map(|path| Workspace::new(path))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            store,
+            roots: roots.into(),
+        })
+    }
+
+    /// Local submissions only. Replace a workspace path with a stable opaque
+    /// ID before hashing or forwarding the request. Peer input must go directly
+    /// through DispatchRequest::validate_for_peer and never reach this method.
+    pub fn prepare_dispatch(&self, mut request: DispatchRequest) -> Result<DispatchRequest> {
+        request.validate()?;
+        if request.sender_node_id != self.store.owner() {
+            return Err(Error::Forbidden);
+        }
+        if let Some(path) = request.doc_path.take() {
+            request.channel_id = Some(self.register(path)?.channel_id);
+        }
+        request.validate_for_peer()?;
+        Ok(request)
+    }
+
+    /// With exactly one allowed workspace, the path can also be relative to it.
+    /// The task is a complete Markdown document containing a Task heading.
+    /// A channel may contain at most 8 MiB, including all appended sections.
+    pub fn create(&self, path: impl AsRef<Path>, task: &str) -> Result<ChannelMeta> {
+        check_size(task.len())?;
+        markdown::validate_initial(task)?;
+        self.host(path.as_ref(), Some(task))
+    }
+
+    /// Import an existing local task verbatim. Subsequent registrations verify
+    /// its projection instead of reimporting out-of-band edits.
+    pub fn register(&self, path: impl AsRef<Path>) -> Result<ChannelMeta> {
+        self.host(path.as_ref(), None)
+    }
+
+    fn host(&self, path: &Path, initial: Option<&str>) -> Result<ChannelMeta> {
+        let owner = self.store.owner();
+        let id = self.store.write(|tx| {
+            let file = Document::open(&self.roots, path, initial.is_some())?;
+            let path = file.path();
+            let mut existing: Option<String> = tx
+                .query_row(
+                    "SELECT channel_id FROM channels WHERE doc_path=?",
+                    [&path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            // APFS can resolve multiple spellings to the same file. Never
+            // case-fold paths on case-sensitive hosts or rebind the original
+            // name. project() still checks its authorization and disk stamp.
+            let mut disk = None;
+            if existing.is_none() {
+                disk = file.load()?;
+                if let Some(old) = &disk {
+                    existing = tx
+                        .query_row(
+                            "SELECT channel_id FROM channels WHERE disk_stamp=?",
+                            [&old.stamp],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                }
+            }
+            if let Some(id) = existing {
+                if let Some(task) = initial
+                    && !tx.query_row(
+                        "SELECT markdown=? FROM channel_sections
+                         WHERE owner_node_id=? AND channel_id=? AND ordinal=0",
+                        [task, owner, &id],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    return Err(Error::Conflict("different task registered at this path"));
+                }
+                return Ok(ChannelId::new(owner, id)?);
+            }
+            let task = match (initial, disk.as_ref()) {
+                (Some(text), Some(old)) if text != old.text => {
+                    return Err(Error::Conflict("document already exists"));
+                }
+                (Some(text), _) => text,
+                (None, Some(old)) => {
+                    markdown::validate_initial(&old.text)?;
+                    &old.text
+                }
+                (None, None) => return Err(Error::NotFound),
+            };
+            let id = ChannelId::new(owner, Uuid::new_v4().to_string())?;
+            let now = Utc::now().timestamp();
+            tx.execute(
+                "INSERT INTO channels(owner_node_id,channel_id,doc_path,
+                 created_at,updated_at,pending,disk_stamp) VALUES(?1,?2,?3,?4,?4,?5,?6)",
+                params![
+                    owner,
+                    id.id(),
+                    path,
+                    now,
+                    disk.is_none(),
+                    disk.as_ref().map(|d| &d.stamp)
+                ],
+            )?;
+            // Empty ID is reserved for the imported document. validate_id
+            // excludes it for every caller-provided section.
+            tx.execute(
+                "INSERT INTO channel_sections(owner_node_id,channel_id,section_id,ordinal,markdown)
+                 VALUES(?,?,'',0,?)",
+                params![owner, id.id(), task],
+            )?;
+            emit(tx, "channel.created", json!({"channelId": id}))?;
+            Ok(id)
+        })?;
+        self.store.write(|tx| Ok(self.project(tx, &id)?.0))
+    }
+
+    /// Peer reads return only the log contents, never local path metadata.
+    pub fn read(&self, id: &ChannelId) -> Result<String> {
+        self.store.write(|tx| Ok(self.project(tx, id)?.1))
+    }
+
+    /// Retry with the original request (including section_id) after any I/O
+    /// failure. Success confirms the log and its durable file projection.
+    pub fn append(&self, id: &ChannelId, req: &ChannelAppendRequest) -> Result<()> {
+        self.record(id, req)?;
+        self.read(id)?;
+        Ok(())
+    }
+
+    fn record(&self, id: &ChannelId, req: &ChannelAppendRequest) -> Result<()> {
+        let section = markdown::section(req)?;
+        let request = serde_json::to_string(req)?;
+        let owner = self.store.owner();
+        self.store.write(|tx| {
+            let (_, text) = self.project(tx, id)?;
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT request_json FROM channel_sections
+                     WHERE owner_node_id=? AND channel_id=? AND section_id=?",
+                    params![owner, id.id(), req.section_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(old) = old {
+                if old == request {
+                    return Ok(());
+                }
+                return Err(Error::Conflict("different request for section ID"));
+            }
+            let separator = if text.ends_with("\n\n") {
+                ""
+            } else if text.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            // Check after deduplication so a retry at the limit still succeeds.
+            // No oversized append or event may commit before projection.
+            check_size(text.len() + separator.len() + section.len())?;
+            tx.execute(
+                "INSERT INTO channel_sections(owner_node_id,channel_id,section_id,ordinal,
+                 dispatch_id,round,request_json,markdown)
+                 SELECT ?1,?2,?3,max(ordinal)+1,?4,?5,?6,?7
+                 FROM channel_sections WHERE owner_node_id=?1 AND channel_id=?2",
+                params![
+                    owner,
+                    id.id(),
+                    req.section_id,
+                    req.dispatch_id,
+                    req.round,
+                    request,
+                    format!("{separator}{section}")
+                ],
+            )?;
+            tx.execute(
+                "UPDATE channels SET pending=1,updated_at=? WHERE owner_node_id=? AND channel_id=?",
+                params![Utc::now().timestamp(), owner, id.id()],
+            )?;
+            emit(
+                tx,
+                "channel.appended",
+                json!({
+                    "channelId": id, "sectionId": req.section_id, "kind": req.kind,
+                    "dispatchId": req.dispatch_id, "round": req.round
+                }),
+            )
+        })
+    }
+
+    /// Attempt every pending file before returning the first error. Individual
+    /// reads and retries also repair their own file.
+    pub fn recover_pending(&self) -> Result<usize> {
+        let ids = self.store.read(|tx| {
+            let mut stmt = tx.prepare("SELECT channel_id FROM channels WHERE pending=1")?;
+            Ok(stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut failure = None;
+        for id in &ids {
+            if let Err(error) = self.read(&ChannelId::new(self.store.owner(), id)?) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(ids.len()), Err)
+    }
+
+    // Always reload the current log under BEGIN IMMEDIATE. A second caller may
+    // already have materialized this request and committed a newer section.
+    fn project(&self, tx: &Transaction<'_>, id: &ChannelId) -> Result<(ChannelMeta, String)> {
+        let owner = self.store.owner();
+        if id.owner_node_id() != owner {
+            return Err(Error::Forbidden);
+        }
+        let key = [owner, id.id()];
+        let (doc_path, created, updated, pending, stamp): (String, i64, i64, bool, Option<String>) =
+            tx.query_row(
+                "SELECT doc_path,created_at,updated_at,pending,disk_stamp FROM channels
+                 WHERE owner_node_id=? AND channel_id=?",
+                key,
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        let file = Document::open(&self.roots, Path::new(&doc_path), false)?;
+        let disk = file.load()?;
+        let mut stmt = tx.prepare(
+            "SELECT markdown FROM channel_sections WHERE owner_node_id=? AND channel_id=? ORDER BY ordinal"
+        )?;
+        let mut text = String::new();
+        let mut rows = stmt.query(key)?;
+        while let Some(row) = rows.next()? {
+            let section = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| Error::Invalid("channel markdown"))?;
+            check_size(text.len() + section.len())?;
+            text.push_str(section);
+        }
+        let actual = disk.as_ref().map(|d| d.stamp.as_str());
+        let matches_log = disk.as_ref().is_some_and(|v| v.text == text);
+        if !pending && (actual != stamp.as_deref() || !matches_log) {
+            return Err(Error::Conflict("external document edit"));
+        }
+        if pending {
+            let next = match disk.as_ref() {
+                Some(current) if matches_log => {
+                    // Rename succeeded before a crash or failed DB commit.
+                    file.sync()?;
+                    current.stamp.clone()
+                }
+                _ if actual == stamp.as_deref() => file.publish(&text, actual)?,
+                _ => return Err(Error::Conflict("external edit during channel projection")),
+            };
+            tx.execute(
+                "UPDATE channels SET disk_stamp=?, pending=0 WHERE owner_node_id=? AND channel_id=?",
+                params![next, owner, id.id()],
+            )?;
+        }
+        let meta = ChannelMeta {
+            channel_id: id.clone(),
+            owner_node_id: owner.to_owned(),
+            doc_path,
+            created_at: DateTime::from_timestamp(created, 0)
+                .ok_or(Error::Invalid("channel creation time"))?,
+            updated_at: DateTime::from_timestamp(updated, 0)
+                .ok_or(Error::Invalid("channel update time"))?,
+        };
+        Ok((meta, text))
+    }
+}

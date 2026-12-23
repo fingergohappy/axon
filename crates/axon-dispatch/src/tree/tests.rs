@@ -1,0 +1,268 @@
+use super::*;
+use SplitAxis::{Horizontal, Vertical};
+use axon_proto::{
+    address::ChannelId,
+    v2::{
+        DispatchDeliveryMode, DispatchRequest, DispatchStatus, GateObservation, GateState,
+        PaneLifecycleState::*, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake,
+    },
+};
+use chrono::Utc;
+
+fn workspace(store: Store) -> Result<(WorkspaceTreeService, PaneInstance)> {
+    let tree = WorkspaceTreeService::new(store);
+    tree.create_session("s", "Project")?;
+    let first = tree.create_window("s", "w", "Editor", "p")?;
+    Ok((tree, first))
+}
+
+fn handshake(pane: &PaneInstance) -> ShimHandshake {
+    ShimHandshake {
+        min_protocol_version: SHIM_PROTOCOL_VERSION,
+        max_protocol_version: SHIM_PROTOCOL_VERSION,
+        boot_id: "boot".into(),
+        pane_id: pane.pane_key.pane_id().into(),
+        instance_id: pane.instance_id.clone(),
+        child_pid: 123,
+        child_start_time: 999,
+        control_gen: 1,
+        output_offset: 0,
+    }
+}
+
+fn exit(pane: &PaneInstance) -> ShimExitRecord {
+    ShimExitRecord {
+        pane_id: pane.pane_key.pane_id().into(),
+        instance_id: pane.instance_id.clone(),
+        exit_code: Some(3),
+        exit_reason: "process exited".into(),
+        final_offset: 1234,
+        exited_at: Utc::now(),
+    }
+}
+
+#[test]
+fn optimistic_window_edits_move_atomically_and_keep_identity() -> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let (tree, first) = workspace(store.clone())?;
+    let before = store.cursor()?;
+    assert!(tree.create_window("s", "w2", "Duplicate", "p").is_err());
+    assert!(tree.create_window("s", "w2", "Unsafe", "../p").is_err());
+    assert!(matches!(
+        tree.rename_window("w", 0, "Stale"),
+        Err(Error::RevisionConflict)
+    ));
+    assert_eq!(store.cursor()?, before);
+
+    tree.create_window("s", "w2", "Shell", "p2")?;
+    let split = tree.split_pane("w", 1, "p", "side", Horizontal, 0.5)?;
+    assert_eq!(split.pane_index, 1);
+    let narrow = tree.resize_window("w", 2, 1, 1)?;
+    assert!(narrow.summary.pane_rects.is_empty());
+    let wide = tree.resize_window("w", 3, 80, 24)?;
+    assert_eq!(wide.summary.active_pane_id, "side");
+    assert_eq!(wide.summary.pane_rects[0].width, 40);
+    let focused = tree.focus_pane("w", 4, "p")?;
+    assert_eq!(focused.summary.active_pane_id, "p");
+
+    let stable = store.snapshot()?;
+    for (src, dst) in [(4, 1), (5, 2)] {
+        assert!(matches!(
+            tree.move_pane(("w", src), ("w2", dst), "p", "p2", Vertical, 0.5),
+            Err(Error::RevisionConflict)
+        ));
+    }
+    assert_eq!(store.cursor()?, stable.cursor);
+    assert_eq!(tree.snapshot()?, stable.workspace);
+    tree.move_pane(("w", 5), ("w2", 1), "p", "p2", Vertical, 0.5)?;
+    tree.rename_session("s", "Renamed")?;
+    tree.rename_window("w2", 2, "Work")?;
+    let state = tree.snapshot()?;
+    assert_eq!(state.sessions[0].name, "Renamed");
+    assert_eq!(state.sessions[0].window_count, 2);
+    assert_eq!(state.windows[0].revision, 6);
+    assert_eq!(state.windows[0].summary.active_pane_id, "side");
+    assert_eq!(state.windows[1].revision, 3);
+    assert_eq!(state.windows[1].summary.window_name, "Work");
+    assert_eq!(state.windows[1].summary.active_pane_id, "p");
+    for window in &state.windows {
+        window.summary.validate().unwrap();
+    }
+    let moved = tree.instance(&first.instance_id)?;
+    assert_eq!(moved.window_id, "w2");
+    assert_eq!(moved.operation_id, first.operation_id);
+    assert_eq!(moved.pane_index, 1);
+    assert_eq!(tree.instance(&split.instance_id)?.pane_index, 0);
+    tree.record_exit(&exit(&first))?;
+    assert_eq!(tree.snapshot()?.windows[1].summary.active_pane_id, "p2");
+    Ok(())
+}
+
+#[test]
+fn last_leaf_requires_explicit_window_close_and_exit_replay_is_fenced() -> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let (tree, first) = workspace(store.clone())?;
+    let before = store.cursor()?;
+    assert!(matches!(
+        tree.close_pane("w", 1, "p"),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(store.cursor()?, before);
+    let closing = tree.close_window("w", 1)?;
+    assert_eq!(closing[0].lifecycle_state, Closing);
+    assert_ne!(closing[0].operation_id, first.operation_id);
+    assert_eq!(tree.mark_live(&handshake(&first))?.lifecycle_state, Closing);
+    assert!(tree.snapshot()?.windows.is_empty());
+    assert!(tree.create_window("s", "w2", "Shell", "p").is_err());
+    let record = exit(&first);
+    tree.record_exit(&record)?;
+    let replacement = tree.create_window("s", "w2", "Shell", "p")?;
+    assert_ne!(replacement.instance_id, first.instance_id);
+    let cursor = store.cursor()?;
+    let report = tree.reconcile_startup(&[], std::slice::from_ref(&record))?;
+    assert_eq!(report.ack_exits.as_slice(), std::slice::from_ref(&record));
+    assert_eq!(report.unverified, [replacement]);
+    let changed = ShimExitRecord {
+        exit_code: None,
+        ..record
+    };
+    assert!(tree.record_exit(&changed).is_err());
+    assert!(tree.mark_live(&handshake(&first)).is_err());
+    assert_eq!(store.cursor()?, cursor);
+    assert_eq!(tree.snapshot()?.windows[0].summary.window_id, "w2");
+    Ok(())
+}
+
+#[test]
+fn startup_keeps_unverified_instances_and_quarantines_contradictions() -> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let (tree, first) = workspace(store.clone())?;
+    let hello = handshake(&first);
+    let live = tree.mark_live(&hello)?;
+    let mut stale = hello.clone();
+    stale.control_gen = 0;
+    let mut rebooted = hello.clone();
+    rebooted.boot_id = "another".into();
+    let mut reused = hello.clone();
+    reused.child_start_time += 1;
+    let mut incompatible = hello.clone();
+    incompatible.max_protocol_version += 1;
+    incompatible.min_protocol_version += 1;
+    let mut wrong = hello.clone();
+    wrong.pane_id = "other".into();
+    let mut orphan = hello.clone();
+    orphan.instance_id = InstanceId::fresh();
+    let cursor = store.cursor()?;
+    for suspect in [stale, rebooted, reused, incompatible, wrong, orphan] {
+        let report = tree.reconcile_startup(std::slice::from_ref(&suspect), &[])?;
+        assert_eq!(report.unmatched_handshakes, [suspect]);
+        assert_eq!(report.unverified.as_slice(), std::slice::from_ref(&live));
+    }
+    let report = tree.reconcile_startup(&[hello], &[exit(&first)])?;
+    assert_eq!(report.unmatched_handshakes.len(), 1);
+    assert_eq!(report.unmatched_exits.len(), 1);
+    assert!(report.ack_exits.is_empty());
+    assert_eq!(report.unverified, [live]);
+    assert_eq!(store.cursor()?, cursor);
+    assert_eq!(tree.snapshot()?.windows.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn restart_recovers_applying_reconnects_and_only_acks_matching_exits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.db");
+    let (first, side, closing) = {
+        let store = Store::open(&path, "owner")?;
+        let (tree, first) = workspace(store.clone())?;
+        let side = tree.split_pane("w", 1, "p", "side", Horizontal, 0.5)?;
+        tree.split_pane("w", 2, "side", "closing", Vertical, 0.5)?;
+        let closing = tree.close_pane("w", 3, "closing")?;
+        tree.mark_live(&handshake(&first))?;
+        let svc = crate::DispatchService::new(store);
+        let req = DispatchRequest {
+            dispatch_id: "d".into(),
+            target: first.pane_key.clone(),
+            round: None,
+            channel_id: Some(ChannelId::new("sender", "channel")?),
+            doc_path: None,
+            headline: "Check".into(),
+            delivery_mode: DispatchDeliveryMode::Safe,
+            stall_timeout_sec: 60,
+            max_timeout_sec: None,
+            idle_grace_sec: 30,
+            sender_node_id: "sender".into(),
+            sender_pane_key: None,
+        };
+        let gate = GateObservation {
+            instance_id: first.instance_id.clone(),
+            run_id: None,
+            state: GateState::Idle,
+            source: "test".into(),
+            observed_at: Utc::now(),
+        };
+        svc.submit(&req, Some(&gate))?;
+        assert!(svc.claim(&req.target, &gate)?.is_some());
+        (first, side, closing)
+    };
+    let store = Store::open(&path, "owner")?;
+    let tree = WorkspaceTreeService::new(store.clone());
+    let report = tree.reconcile_startup(&[], &[])?;
+    assert_eq!(report.recovered_applying, 1);
+    assert_eq!(report.unverified.len(), 3);
+    assert_eq!(
+        crate::DispatchService::new(store.clone())
+            .receipt("d")?
+            .status,
+        DispatchStatus::Unknown
+    );
+    let mut orphan = exit(&first);
+    orphan.instance_id = InstanceId::fresh();
+    let record = exit(&first);
+    let report = tree.reconcile_startup(
+        &[handshake(&side), handshake(&closing)],
+        &[record.clone(), orphan.clone()],
+    )?;
+    assert_eq!(report.recovered_applying, 0);
+    assert_eq!(report.live[0].lifecycle_state, Live);
+    assert_eq!(report.live[0].instance_id, side.instance_id);
+    assert_eq!(report.live[0].pane_index, 0);
+    assert_eq!(report.retry_close[0].operation_id, closing.operation_id);
+    assert_eq!(report.ack_exits, [record]);
+    assert_eq!(report.unmatched_exits, [orphan]);
+    assert!(report.unverified.is_empty());
+    let exited = tree.instance(&first.instance_id)?;
+    assert_eq!(exited.lifecycle_state, Exited);
+    assert_eq!(exited.final_offset, Some(1234));
+    assert_eq!(exited.exit_code, Some(3));
+    let snapshot = store.snapshot()?;
+    assert_eq!(snapshot.workspace.windows[0].summary.active_pane_id, "side");
+    tree.record_exit(&exit(&closing))?;
+    tree.record_exit(&exit(&side))?;
+    assert!(tree.snapshot()?.windows.is_empty());
+    assert_eq!(tree.snapshot()?.sessions[0].window_count, 0);
+    Ok(())
+}
+
+#[test]
+fn failed_layout_event_rolls_back_exit_and_window_revision() -> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let (tree, first) = workspace(store.clone())?;
+    let side = tree.split_pane("w", 1, "p", "side", Horizontal, 0.5)?;
+    let before = store.snapshot()?;
+    store.write(|tx| {
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER reject_layout BEFORE INSERT ON events
+             WHEN NEW.type='pane.layout' BEGIN SELECT RAISE(ABORT,'test'); END;",
+        )?;
+        Ok(())
+    })?;
+    assert!(matches!(
+        tree.reconcile_startup(&[handshake(&side)], &[exit(&first)]),
+        Err(Error::Sql(_))
+    ));
+    let after = store.snapshot()?;
+    assert_eq!(before.workspace, after.workspace);
+    assert_eq!(before.cursor, after.cursor);
+    Ok(())
+}
