@@ -1,10 +1,12 @@
-//! Panes table formatting and short/fuzzy target resolution.
+//! Panes table/tree formatting and short/fuzzy target resolution.
 use anyhow::{Result, bail, ensure};
 use axon_proto::{
     address::{PaneBackend, PaneKey, PaneTarget, validate_id, validate_node_name},
-    topology::{AgentState, PaneSummary, TopologyResponse},
+    topology::{
+        AgentState, HostSummary, PaneSummary, SessionSummary, TopologyResponse, WindowSummary,
+    },
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use unicode_width::UnicodeWidthStr;
 
 fn state_label(state: AgentState, unread_done: bool) -> String {
@@ -149,6 +151,279 @@ pub(crate) fn format_panes_table(
         lines.push(format_row(&refs));
     }
     lines.join("\n")
+}
+
+pub(crate) fn filter_topology_host(
+    topo: &TopologyResponse,
+    host_filter: Option<&str>,
+) -> TopologyResponse {
+    let Some(host) = host_filter
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+    else {
+        return topo.clone();
+    };
+    TopologyResponse {
+        latest_seq: topo.latest_seq,
+        cursors: topo
+            .cursors
+            .iter()
+            .filter(|(k, _)| k.as_str() == host)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect(),
+        hosts: topo
+            .hosts
+            .iter()
+            .filter(|h| h.id == host)
+            .cloned()
+            .collect(),
+        sessions: topo
+            .sessions
+            .iter()
+            .filter(|s| s.host_id == host)
+            .cloned()
+            .collect(),
+        windows: topo
+            .windows
+            .iter()
+            .filter(|w| w.host_id == host)
+            .cloned()
+            .collect(),
+        panes: topo
+            .panes
+            .iter()
+            .filter(|p| p.key.node_id() == host)
+            .cloned()
+            .collect(),
+    }
+}
+
+fn format_tree_pane(p: &PaneSummary, is_active: bool, home: Option<&str>) -> String {
+    let pane_id = match p.backend {
+        PaneBackend::Native => p.pane_id.clone(),
+        PaneBackend::Local => format!("local:{}", p.pane_id),
+    };
+    let mut line = format!(
+        "{pane_id}  {}  {}  {}",
+        p.provider.as_str(),
+        state_label(p.state, p.unread_done),
+        abbreviate_home(&p.cwd, home),
+    );
+    let mut flags = Vec::new();
+    if is_active {
+        flags.push("[active]");
+    }
+    if p.attached {
+        flags.push("[attached]");
+    }
+    if p.pinned {
+        flags.push("[pinned]");
+    }
+    if !flags.is_empty() {
+        line.push_str("  ");
+        line.push_str(&flags.join(" "));
+    }
+    line
+}
+
+pub(crate) fn format_topology_tree(
+    topo: &TopologyResponse,
+    host_filter: Option<&str>,
+    home: Option<&str>,
+) -> String {
+    let filtered = filter_topology_host(topo, host_filter);
+    let host_meta: HashMap<&str, &HostSummary> =
+        filtered.hosts.iter().map(|h| (h.id.as_str(), h)).collect();
+
+    let mut host_ids: BTreeSet<&str> = BTreeSet::new();
+    for h in &filtered.hosts {
+        host_ids.insert(h.id.as_str());
+    }
+    for s in &filtered.sessions {
+        host_ids.insert(s.host_id.as_str());
+    }
+    for w in &filtered.windows {
+        host_ids.insert(w.host_id.as_str());
+    }
+    for p in &filtered.panes {
+        host_ids.insert(p.key.node_id());
+    }
+
+    if host_ids.is_empty() {
+        return "(no hosts)".into();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for (host_idx, host_id) in host_ids.into_iter().enumerate() {
+        if host_idx > 0 {
+            out.push(String::new());
+        }
+        if let Some(h) = host_meta.get(host_id) {
+            let mut parts: Vec<String> = Vec::new();
+            parts.push(if h.online { "online" } else { "offline" }.into());
+            if !h.snapshot_complete {
+                parts.push("stale".into());
+            }
+            if !h.os.is_empty() {
+                parts.push(h.os.clone());
+            }
+            if h.rtt_ms > 0 {
+                parts.push(format!("{} ms", h.rtt_ms));
+            }
+            out.push(format!("{host_id} [{}]", parts.join(", ")));
+        } else {
+            out.push(format!("{host_id} [unknown]"));
+        }
+
+        let mut sessions: Vec<&SessionSummary> = filtered
+            .sessions
+            .iter()
+            .filter(|s| s.host_id == host_id)
+            .collect();
+        sessions.sort_by(|a, b| {
+            (a.name.as_str(), a.session_id.as_str()).cmp(&(b.name.as_str(), b.session_id.as_str()))
+        });
+
+        let mut name_counts: HashMap<&str, usize> = HashMap::new();
+        for s in &sessions {
+            *name_counts.entry(s.name.as_str()).or_insert(0) += 1;
+        }
+
+        let mut visited_panes: HashSet<&PaneKey> = HashSet::new();
+        let mut session_blocks = Vec::with_capacity(sessions.len());
+
+        for s in &sessions {
+            let mut windows: Vec<&WindowSummary> = filtered
+                .windows
+                .iter()
+                .filter(|w| w.host_id == host_id && w.session_id == s.session_id)
+                .collect();
+            windows.sort_by(|a, b| {
+                (a.window_index, a.window_name.as_str(), a.window_id.as_str()).cmp(&(
+                    b.window_index,
+                    b.window_name.as_str(),
+                    b.window_id.as_str(),
+                ))
+            });
+
+            let mut win_blocks = Vec::with_capacity(windows.len());
+            for w in windows {
+                let mut panes: Vec<&PaneSummary> = filtered
+                    .panes
+                    .iter()
+                    .filter(|p| p.key.node_id() == host_id && p.window_id == w.window_id)
+                    .collect();
+                panes.sort_by(|a, b| {
+                    (a.pane_index, a.pane_id.as_str()).cmp(&(b.pane_index, b.pane_id.as_str()))
+                });
+                for p in &panes {
+                    visited_panes.insert(&p.key);
+                }
+                win_blocks.push((w, panes));
+            }
+            session_blocks.push((*s, win_blocks));
+        }
+
+        let mut orphan_panes: Vec<&PaneSummary> = filtered
+            .panes
+            .iter()
+            .filter(|p| p.key.node_id() == host_id && !visited_panes.contains(&p.key))
+            .collect();
+        orphan_panes.sort_by(|a, b| {
+            (
+                a.session.as_str(),
+                a.window_index,
+                a.pane_index,
+                a.pane_id.as_str(),
+            )
+                .cmp(&(
+                    b.session.as_str(),
+                    b.window_index,
+                    b.pane_index,
+                    b.pane_id.as_str(),
+                ))
+        });
+
+        if session_blocks.is_empty() && orphan_panes.is_empty() {
+            out.push("└── (no sessions)".into());
+            continue;
+        }
+
+        let total_branches = session_blocks.len() + usize::from(!orphan_panes.is_empty());
+        for (s_idx, (session, win_blocks)) in session_blocks.into_iter().enumerate() {
+            let is_last_branch = s_idx + 1 == total_branches;
+            let s_branch = if is_last_branch {
+                "└── "
+            } else {
+                "├── "
+            };
+            let s_prefix = if is_last_branch { "    " } else { "│   " };
+            let s_name = non_empty_or_dash(&session.name);
+            let dup = name_counts.get(session.name.as_str()).copied().unwrap_or(0) > 1;
+            if dup {
+                out.push(format!("{s_branch}{s_name} [id: {}]", session.session_id));
+            } else {
+                out.push(format!("{s_branch}{s_name}"));
+            }
+
+            if win_blocks.is_empty() {
+                out.push(format!("{s_prefix}└── (no windows)"));
+                continue;
+            }
+            let win_count = win_blocks.len();
+            for (w_idx, (win, panes)) in win_blocks.into_iter().enumerate() {
+                let is_last_win = w_idx + 1 == win_count;
+                let w_branch = if is_last_win {
+                    "└── "
+                } else {
+                    "├── "
+                };
+                let w_prefix = if is_last_win { "    " } else { "│   " };
+                let w_name = non_empty_or_dash(&win.window_name);
+                let count_suffix = if panes.len() > 1 {
+                    format!(" ({} panes)", panes.len())
+                } else {
+                    String::new()
+                };
+                out.push(format!(
+                    "{s_prefix}{w_branch}[{}] {w_name}{count_suffix}",
+                    win.window_index
+                ));
+                let pane_count = panes.len();
+                for (p_idx, p) in panes.into_iter().enumerate() {
+                    let is_last_pane = p_idx + 1 == pane_count;
+                    let p_branch = if is_last_pane {
+                        "└── "
+                    } else {
+                        "├── "
+                    };
+                    let is_active = pane_count > 1 && p.pane_id == win.active_pane_id;
+                    out.push(format!(
+                        "{s_prefix}{w_prefix}{p_branch}{}",
+                        format_tree_pane(p, is_active, home)
+                    ));
+                }
+            }
+        }
+
+        if !orphan_panes.is_empty() {
+            out.push("└── local".into());
+            let orphan_count = orphan_panes.len();
+            for (p_idx, p) in orphan_panes.into_iter().enumerate() {
+                let p_branch = if p_idx + 1 == orphan_count {
+                    "└── "
+                } else {
+                    "├── "
+                };
+                out.push(format!(
+                    "    {p_branch}{}",
+                    format_tree_pane(p, false, home)
+                ));
+            }
+        }
+    }
+
+    out.join("\n")
 }
 
 fn format_candidates(raw: &str, matches: &[&PaneSummary]) -> String {
@@ -573,5 +848,162 @@ mod tests {
             ("ffl".into(), "uuid-1".into())
         );
         assert!(resolve_session_target(Some("ffl"), "mini:demo", "ffl", &topo).is_err());
+    }
+
+    #[test]
+    fn topology_tree_formats_hierarchy_flags_stale_orphans_and_host_filter() {
+        use axon_proto::layout::{SplitAxis, SplitTree};
+
+        let mut p1 = sample_pane(
+            "ffl:p-1111aaaa",
+            "dev",
+            "editor",
+            AgentProvider::Codex,
+            AgentState::Running,
+            false,
+            "/home/finger/code/axon",
+        );
+        p1.window_id = "w-split".into();
+        p1.pane_index = 0;
+        p1.window_pane_count = 2;
+        p1.attached = true;
+
+        let mut p2 = sample_pane(
+            "ffl:p-2222bbbb",
+            "dev",
+            "editor",
+            AgentProvider::Claude,
+            AgentState::Done,
+            true,
+            "/home/finger/code/axon",
+        );
+        p2.window_id = "w-split".into();
+        p2.pane_index = 1;
+        p2.window_pane_count = 2;
+        p2.pinned = true;
+
+        let mut p3 = sample_pane(
+            "ffl:p-3333cccc",
+            "dev",
+            "logs",
+            AgentProvider::Shell,
+            AgentState::Idle,
+            false,
+            "/home/finger",
+        );
+        p3.window_id = "w-dup".into();
+
+        let mut orphan = sample_pane(
+            "ffl:local:surf-1",
+            "",
+            "",
+            AgentProvider::Agy,
+            AgentState::Waiting,
+            false,
+            "/tmp/work",
+        );
+        orphan.window_id = "w-unlisted".into();
+
+        let mut split_tree = SplitTree::new("p-1111aaaa".into());
+        assert!(split_tree.split(
+            "p-1111aaaa",
+            "p-2222bbbb".into(),
+            SplitAxis::Horizontal,
+            0.5
+        ));
+        assert!(split_tree.focus("p-2222bbbb"));
+
+        let mut mini_host = sample_host("mini", false, false);
+        mini_host.os = "macos".into();
+        mini_host.rtt_ms = 0;
+
+        let topo = TopologyResponse {
+            hosts: vec![sample_host("ffl", true, true), mini_host],
+            sessions: vec![
+                SessionSummary {
+                    host_id: "ffl".into(),
+                    session_id: "s-1".into(),
+                    name: "dev".into(),
+                    window_count: 1,
+                },
+                SessionSummary {
+                    host_id: "ffl".into(),
+                    session_id: "s-2".into(),
+                    name: "dev".into(),
+                    window_count: 1,
+                },
+            ],
+            windows: vec![
+                WindowSummary {
+                    host_id: "ffl".into(),
+                    session_id: "s-1".into(),
+                    window_id: "w-split".into(),
+                    window_index: 0,
+                    window_name: "editor".into(),
+                    split_tree,
+                    pane_rects: vec![],
+                    active_pane_id: "p-2222bbbb".into(),
+                    window_width: 0,
+                    window_height: 0,
+                },
+                WindowSummary {
+                    host_id: "ffl".into(),
+                    session_id: "s-2".into(),
+                    window_id: "w-dup".into(),
+                    window_index: 0,
+                    window_name: "logs".into(),
+                    split_tree: SplitTree::new("p-3333cccc".into()),
+                    pane_rects: vec![],
+                    active_pane_id: "p-3333cccc".into(),
+                    window_width: 0,
+                    window_height: 0,
+                },
+            ],
+            panes: vec![p1, p2, p3, orphan],
+            ..Default::default()
+        };
+
+        let tree = format_topology_tree(&topo, None, Some("/home/finger"));
+        assert!(tree.contains("ffl [online, linux, 1 ms]"), "{tree}");
+        assert!(tree.contains("mini [offline, stale, macos]"), "{tree}");
+        assert!(tree.contains("dev [id: s-1]"), "{tree}");
+        assert!(tree.contains("dev [id: s-2]"), "{tree}");
+        assert!(tree.contains("[0] editor (2 panes)"), "{tree}");
+        assert!(
+            tree.contains("p-1111aaaa  codex  running  ~/code/axon  [attached]"),
+            "{tree}"
+        );
+        assert!(
+            tree.contains("p-2222bbbb  claude  done*  ~/code/axon  [active] [pinned]"),
+            "{tree}"
+        );
+        assert!(tree.contains("p-3333cccc  shell  idle  ~"), "{tree}");
+        assert!(tree.contains("└── local"), "{tree}");
+        assert!(
+            tree.contains("local:surf-1  agy  waiting  /tmp/work"),
+            "{tree}"
+        );
+        assert!(tree.contains("└── (no sessions)"), "{tree}");
+
+        // Host filter scopes both tree and JSON TopologyResponse.
+        let mini_only = format_topology_tree(&topo, Some("MINI"), Some("/home/finger"));
+        assert!(
+            mini_only.contains("mini [offline, stale, macos]"),
+            "{mini_only}"
+        );
+        assert!(!mini_only.contains("ffl ["), "{mini_only}");
+        assert!(!mini_only.contains("p-1111aaaa"), "{mini_only}");
+
+        let filtered = filter_topology_host(&topo, Some("ffl"));
+        assert_eq!(filtered.hosts.len(), 1);
+        assert_eq!(filtered.sessions.len(), 2);
+        assert_eq!(filtered.windows.len(), 2);
+        assert_eq!(filtered.panes.len(), 4);
+
+        // Empty topology renders cleanly.
+        assert_eq!(
+            format_topology_tree(&TopologyResponse::default(), None, None),
+            "(no hosts)"
+        );
     }
 }

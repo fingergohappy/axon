@@ -16,7 +16,10 @@ use client::{ApiClient, resolve_endpoint};
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::{env, path::PathBuf};
-use target::{format_panes_table, resolve_pane_target, resolve_session_target};
+use target::{
+    filter_topology_host, format_panes_table, format_topology_tree, resolve_pane_target,
+    resolve_session_target,
+};
 use tokio::signal::unix::{SignalKind, signal};
 use uuid::Uuid;
 
@@ -80,6 +83,13 @@ enum Command {
         json: bool,
     },
     Panes {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the Host -> Session -> Window -> Pane hierarchy as a tree.
+    Tree {
         #[arg(long)]
         host: Option<String>,
         #[arg(long)]
@@ -366,6 +376,19 @@ async fn run(cli: Cli) -> Result<()> {
                 println!(
                     "{}",
                     format_panes_table(&topo, host.as_deref(), home.as_deref())
+                );
+            }
+        }
+        Tree { host, json } => {
+            let topo = api.topology().await?;
+            if json {
+                let filtered = filter_topology_host(&topo, host.as_deref());
+                println!("{}", serde_json::to_string_pretty(&filtered)?);
+            } else {
+                let home = env::var("HOME").ok();
+                println!(
+                    "{}",
+                    format_topology_tree(&topo, host.as_deref(), home.as_deref())
                 );
             }
         }

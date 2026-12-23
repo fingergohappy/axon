@@ -333,6 +333,29 @@ fn cli_six_ergonomics_end_to_end() {
     let peek_renamed = a.cli(&["peek", "b:demo-v2/renamed-hi"]);
     assert!(peek_renamed.contains("REMOTE_HI_READY"), "{peek_renamed}");
 
+    // Verify `axon tree`, `axon tree --host b`, and `axon tree --json`.
+    let tree_all = a.cli(&["tree"]);
+    assert!(
+        tree_all.contains("a [online")
+            && tree_all.contains("b [online")
+            && tree_all.contains("demo-v2")
+            && tree_all.contains("renamed-hi")
+            && tree_all.contains("two")
+            && (tree_all.contains("├── ") || tree_all.contains("└── ")),
+        "{tree_all}"
+    );
+    let tree_b = a.cli(&["tree", "--host", "b"]);
+    assert!(
+        tree_b.contains("b [online") && tree_b.contains("demo-v2") && !tree_b.contains("a [online"),
+        "{tree_b}"
+    );
+    let tree_json_raw = a.cli(&["tree", "--host", "b", "--json"]);
+    let tree_json: Value = serde_json::from_str(&tree_json_raw).unwrap();
+    assert_eq!(tree_json["hosts"].as_array().unwrap().len(), 1);
+    assert!(!tree_json["sessions"].as_array().unwrap().is_empty());
+    assert!(tree_json["windows"].as_array().unwrap().len() >= 2);
+    assert!(tree_json["panes"].as_array().unwrap().len() >= 2);
+
     // Verify `axon rename --help` clarifies SiliGo workbench display title, and `axon attach --help` mentions Ctrl+] & --detach-key.
     let rename_help = String::from_utf8(
         Command::new(AXON)
