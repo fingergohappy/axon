@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{
     BackgroundTaskEvent as Event, BackgroundTaskKind as Kind, BackgroundTaskStatus as Status,
-    ChatEntry, DiffFile, DiffHunk, DiffLine, clip_line,
+    ChatEntry, DiffFile, clip_line,
+    turn_diff::{EditReplacement, build_edit_diff_file, build_write_diff_file},
 };
 use regex::Regex;
 use serde_json::Value;
@@ -47,83 +48,27 @@ fn diff(name: &str, input: &Value) -> Option<DiffFile> {
         .iter()
         .map(|key| field(input, key))
         .find(|s| !s.is_empty())?;
-    let write = name == "Write";
-    let edits = match name {
-        "Edit" | "MultiEdit" => input["edits"]
-            .as_array()
-            .filter(|v| !v.is_empty())
-            .map(Vec::as_slice)
-            .unwrap_or_else(|| std::slice::from_ref(input)),
-        "Write" => std::slice::from_ref(input),
-        _ => return None,
-    };
-    let mut file = DiffFile {
-        path: path.into(),
-        status: if write { "added" } else { "modified" }.into(),
-        ..Default::default()
-    };
-    let mut left = 120;
-    for edit in edits {
-        let old = if write {
-            ""
-        } else if let Some(old) = edit["old_string"].as_str() {
-            old
-        } else {
-            continue;
-        };
-        let new = edit[if write { "content" } else { "new_string" }]
-            .as_str()
-            .unwrap_or_default();
-        let common = old
-            .lines()
-            .zip(new.lines())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let (a, b) = (old.lines().count() - common, new.lines().count() - common);
-        let suffix = old
-            .lines()
-            .rev()
-            .zip(new.lines().rev())
-            .take(a.min(b))
-            .take_while(|(a, b)| a == b)
-            .count();
-        let (del, add) = (a - suffix, b - suffix);
-        file.deletions += del;
-        file.additions += add;
-        let old_lines = old
-            .lines()
-            .enumerate()
-            .skip(common)
-            .take(del)
-            .map(|(i, s)| DiffLine {
-                kind: "del".into(),
-                old_line: Some(i + 1),
-                new_line: None,
-                text: format!("-{s}"),
-            });
-        let new_lines = new
-            .lines()
-            .enumerate()
-            .skip(common)
-            .take(add)
-            .map(|(i, s)| DiffLine {
-                kind: "add".into(),
-                new_line: Some(i + 1),
-                old_line: None,
-                text: format!("+{s}"),
-            });
-        let lines: Vec<_> = old_lines.chain(new_lines).take(left).collect();
-        if !lines.is_empty() {
-            left -= lines.len();
-            let header = format!(
-                "@@ -{},{del} +{},{add} @@",
-                common + usize::from(del > 0),
-                common + usize::from(add > 0)
-            );
-            file.hunks.push(DiffHunk { header, lines });
+    match name {
+        "Edit" | "MultiEdit" => {
+            let edits = input["edits"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(input));
+            let changes = edits
+                .iter()
+                .filter_map(|edit| {
+                    Some(EditReplacement {
+                        old_text: edit["old_string"].as_str()?,
+                        new_text: edit["new_string"].as_str().unwrap_or_default(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            build_edit_diff_file(path, &changes)
         }
+        "Write" => build_write_diff_file(path, input["content"].as_str()?, false),
+        _ => None,
     }
-    (write || !file.hunks.is_empty()).then_some(file)
 }
 
 pub(super) fn call(block: &Value, ts: &str) -> ChatEntry {

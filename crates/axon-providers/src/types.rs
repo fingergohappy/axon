@@ -39,6 +39,13 @@ pub trait AgentProvider: Send + Sync {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<(Vec<ChatEntry>, String)>;
+    async fn fetch_background_tasks(
+        &self,
+        _transcript: &TranscriptRef,
+        _env: &EnvMap,
+    ) -> anyhow::Result<Vec<BackgroundTaskItem>> {
+        Ok(Vec::new())
+    }
     /// Prefer PID evidence. Only a caller explicitly requesting a fallback
     /// may select a transcript by the working directory alone.
     async fn resolve_native_session(

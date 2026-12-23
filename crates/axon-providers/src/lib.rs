@@ -1,18 +1,25 @@
 //! Provider adapters and foreground process recognition. Only the application
 //! captures the process environment. All provider lookups use the supplied map.
 pub mod agy;
+pub mod background_tasks;
 pub mod claude;
+pub mod codex;
 pub mod commands;
 pub mod detect;
 pub mod env;
 pub mod hook_fs;
+pub mod opencode;
+pub mod pi;
 pub mod questions;
 pub mod registry;
 pub mod shortcuts;
 pub mod transcript_io;
+pub mod turn_diff;
 pub mod types;
+pub mod usage;
 pub mod watcher;
 
+pub use background_tasks::BackgroundTaskTracker;
 pub use commands::clip_line;
 pub use detect::*;
 pub use env::*;
@@ -20,6 +27,7 @@ pub use questions::parse_ask_questions;
 pub use registry::{Registry, default_registry};
 pub use shortcuts::COMMON_NAV_SHORTCUTS;
 pub use transcript_io::StreamCursor;
+pub use turn_diff::TurnDiffAccumulator;
 pub use types::*;
 pub use watcher::TranscriptWatcher;
 

@@ -1,6 +1,6 @@
 use crate::{
     AgentProvider, DetectContext, DetectResult, ProviderId, agy::AgyProvider,
-    claude::ClaudeProvider,
+    claude::ClaudeProvider, codex::CodexProvider, opencode::OpenCodeProvider, pi::PiProvider,
 };
 use std::sync::Arc;
 
@@ -41,5 +41,8 @@ pub fn default_registry() -> Registry {
     let mut registry = Registry::new();
     registry.register(Arc::new(AgyProvider::default()));
     registry.register(Arc::new(ClaudeProvider));
+    registry.register(Arc::new(CodexProvider));
+    registry.register(Arc::new(PiProvider::default()));
+    registry.register(Arc::new(OpenCodeProvider));
     registry
 }

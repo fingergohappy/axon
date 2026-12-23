@@ -1,0 +1,174 @@
+use super::{field, first, home_dir};
+use crate::{EnvMap, NativeSession, TranscriptRef};
+use regex::Regex;
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+// A single Codex process can hold rollouts for both the main thread and its agents.
+struct Meta {
+    id: String,
+    cwd: String,
+    subagent: bool,
+}
+
+fn metadata(path: &Path) -> Option<Meta> {
+    let reader = BufReader::new(File::open(path).ok()?.take(1 << 20));
+    for line in reader.lines().map_while(Result::ok).take(16) {
+        let Ok(rec) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if rec["type"] == "session_meta" {
+            let p = &rec["payload"];
+            return Some(Meta {
+                id: first(p, &["id", "session_id"]).into(),
+                cwd: field(p, "cwd").into(),
+                subagent: !field(p, "parent_thread_id").is_empty()
+                    || p["source"].get("subagent").is_some(),
+            });
+        }
+    }
+    None
+}
+
+// Newest date directories first. Do not follow links when searching a profile.
+fn walk(dir: &Path, depth: u8, visit: &mut impl FnMut(PathBuf) -> bool) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+    for entry in entries {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() && depth > 0 {
+            if walk(&entry.path(), depth - 1, visit) {
+                return true;
+            }
+        } else if kind.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with("rollout-") && s.ends_with(".jsonl"))
+            && visit(entry.path())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn by_id(root: &Path, id: &str) -> Option<PathBuf> {
+    let suffix = format!("-{}.jsonl", id.to_ascii_lowercase());
+    let mut found = None;
+    walk(root, 4, &mut |path| {
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().ends_with(&suffix))
+            // A short suffix can also match the tail of an unrelated UUID.
+            && (id.len() == 36 || metadata(&path).is_some_and(|m| m.id.eq_ignore_ascii_case(id)))
+        {
+            found = Some(path);
+            return true;
+        }
+        false
+    });
+    found
+}
+
+fn by_cwd(root: &Path, cwd: &str) -> Option<(PathBuf, String)> {
+    if cwd.trim().is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    walk(root, 4, &mut |path| {
+        if let Ok(time) = path.metadata().and_then(|m| m.modified()) {
+            candidates.push((std::cmp::Reverse(time), path));
+        }
+        candidates.len() >= 400
+    });
+    candidates.sort_by_key(|c| c.0);
+    candidates.into_iter().find_map(|(_, path)| {
+        let meta = metadata(&path)?;
+        (!meta.subagent && meta.cwd == cwd).then_some((path, meta.id))
+    })
+}
+
+pub(super) fn resolve(r: &TranscriptRef, env: &EnvMap, strict: bool) -> Option<PathBuf> {
+    let path = Path::new(&r.transcript_path);
+    if path.is_file() {
+        return Some(path.to_owned());
+    }
+    let root = home_dir(env)?.join("sessions");
+    if !r.session_id.is_empty() {
+        return by_id(&root, &r.session_id);
+    }
+    if strict || !r.transcript_path.is_empty() {
+        return None;
+    }
+    by_cwd(&root, &r.cwd).map(|(p, _)| p)
+}
+
+pub(super) fn native(
+    files: Vec<PathBuf>,
+    cwd: &str,
+    fallback: bool,
+    env: &EnvMap,
+) -> Option<NativeSession> {
+    static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)/sessions/\d{4}/\d{2}/\d{2}/rollout-.*-([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$").unwrap()
+    });
+    static LOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)/thread-writer-locks/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.lock$")
+            .unwrap()
+    });
+    let mut lock = None;
+    let mut subagent = None;
+    for path in &files {
+        let Some(s) = path.to_str() else { continue };
+        if let Some(caps) = ROLLOUT.captures(s) {
+            if !path.is_file() {
+                continue;
+            }
+            let session = NativeSession {
+                session_id: caps[1].into(),
+                transcript_path: s.into(),
+            };
+            if metadata(path).is_some_and(|m| m.subagent) {
+                subagent.get_or_insert(session);
+            } else {
+                return Some(session);
+            }
+        } else if lock.is_none()
+            && let Some(caps) = LOCK.captures(s)
+        {
+            lock = Some((path, caps[1].to_owned()));
+        }
+    }
+    if let Some((path, session_id)) = lock {
+        // A profile inferred from the actual lock may differ from the daemon's.
+        let rollout = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|p| by_id(&p.join("sessions"), &session_id))
+            .or_else(|| by_id(&home_dir(env)?.join("sessions"), &session_id));
+        return Some(NativeSession {
+            session_id,
+            transcript_path: rollout.map(|p| p.display().to_string()).unwrap_or_default(),
+        });
+    }
+    if subagent.is_some() || !fallback {
+        return subagent;
+    }
+    let (path, session_id) = by_cwd(&home_dir(env)?.join("sessions"), cwd)?;
+    Some(NativeSession {
+        session_id,
+        transcript_path: path.display().to_string(),
+    })
+}

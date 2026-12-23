@@ -290,6 +290,10 @@ async fn background_starts_and_finishes() {
         Some(BackgroundTaskStatus::Error)
     );
     assert_eq!(e[1].background_events[0].detail, "exit 2 · 1s");
+    let tasks = p.fetch_background_tasks(&r, &env).await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].title, "checking");
+    assert_eq!(tasks[0].status, BackgroundTaskStatus::Error);
 }
 
 #[tokio::test]
@@ -474,7 +478,7 @@ fn restore_selects_needed_fields_and_only_complete_matching_rows() {
         writeln!(full,"{}",json!({"step_index":index,"content":format!("Task id \"{id}\" finished with result:\nCommand exited with code 9")})).unwrap();
     }
     write!(full, "{}", json!({"step_index":6,"content":"unfinished"})).unwrap();
-    let (entries, _) = history::fetch(path, 20).unwrap();
+    let (entries, _) = history::fetch(path, 20, "").unwrap();
     assert_eq!(
         entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
         [
@@ -502,6 +506,83 @@ fn restore_can_stop_before_an_oversized_trailing_history() {
     full.write_all(FULL.as_bytes()).unwrap();
     // Sparse suffix puts the requested record outside the former 32 MiB tail.
     full.set_len(33 << 20).unwrap();
-    let (entries, _) = history::fetch(path, 20).unwrap();
+    let (entries, _) = history::fetch(path, 20, "").unwrap();
     assert_eq!(entries.last().unwrap().text, "Done with both tasks.");
+}
+
+#[tokio::test]
+async fn restored_edit_and_quoted_write_are_counted_before_history_limit() {
+    let (tmp, env, mut r) = setup();
+    r.cwd = tmp.path().display().to_string();
+    let target = tmp.path().join("src/demo");
+    let compact = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":1,"truncated_fields":["tool_calls"],"tool_calls":[{"name":"edit_file","args":{"Path":"truncated"}}]});
+    let full = json!({"step_index":1,"tool_calls":[{"name":"edit_file","args":{"Path":target,"Edits":[{"Target":"keep\nold","Replacement":"keep\n  new\nmore"}]}}]});
+    let encoded = json!([{"Target":"foo","Replacement":"bar"}]).to_string();
+    let calls = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":2,"tool_calls":[
+        {"name":"write_file","args":{"Path":"\"out\"","Content":"\"a\\nb\\n\"","Append":"true"}},
+        {"name":"edit_file","args":{"Path":"out","Edits":encoded}},
+        {"name":"edit_file","args":{"Path":"out","Target":"gone","Replacement":""}}]});
+    let end = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":3,"content":"done"});
+    fs::write(
+        tmp.path().join("transcript_full.jsonl"),
+        format!("{full}\n"),
+    )
+    .unwrap();
+    fs::write(&r.transcript_path, format!("{compact}\n{calls}\n{end}\n")).unwrap();
+    let provider = AgyProvider::default();
+    let entries = provider
+        .poll_transcript(&r, Some(&StreamCursor::default()), &env)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(entries[0].tool_diffs[0].hunks[0].lines[2].text, "+  new");
+    assert_eq!(entries[1].tool_diffs[0].status, "modified");
+    assert_eq!(entries[1].tool_diffs[0].additions, 2);
+    let (history, _) = provider.fetch_history(&r, 1, &env).await.unwrap();
+    let summary = history[0].diff_summary.as_ref().unwrap();
+    assert_eq!(
+        (summary.file_count, summary.additions, summary.deletions),
+        (2, 5, 3)
+    );
+    assert_eq!(summary.files[0].path, "src/demo");
+    assert_eq!(summary.files[1].path, "out");
+}
+
+#[tokio::test]
+async fn restored_literal_quotes_and_missing_write_content() {
+    let (tmp, env, r) = setup();
+    let compact = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":1,"truncated_fields":["tool_calls"]});
+    let full = json!({"step_index":1,"tool_calls":[
+        {"name":"edit_file","args":{"Path":"src","Edits":[{"Target":"\"foo\"","Replacement":"foo"}]}},
+        {"name":"write_file","args":{"Path":"literal","Content":"\"foo\""}},
+        {"name":"write_file","args":{"Path":"missing"}},
+        {"name":"write_file","args":{"Path":"invalid","Content":false}},
+        {"name":"write_file","args":{"Path":"empty","Content":""}},
+        {"name":"edit_file","args":{"Path":"direct","Target":"\"foo\"","Replacement":"foo"}},
+        {"name":"edit_file","args":{"Path":"\"encoded\"","Target":"\"foo\"","Replacement":"\"bar\""}}
+    ]});
+    fs::write(
+        tmp.path().join("transcript_full.jsonl"),
+        format!("{full}\n"),
+    )
+    .unwrap();
+    fs::write(&r.transcript_path, format!("{compact}\n")).unwrap();
+    let (entries, _) = AgyProvider::default()
+        .fetch_history(&r, 0, &env)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 7);
+    assert_eq!(entries[0].tool_diffs.len(), 1);
+    let lines = &entries[0].tool_diffs[0].hunks[0].lines;
+    assert_eq!(lines[0].text, "-\"foo\"");
+    assert_eq!(lines[1].text, "+foo");
+    assert_eq!(entries[1].tool_diffs[0].hunks[0].lines[0].text, "+\"foo\"");
+    assert!(entries[2].tool_diffs.is_empty());
+    assert!(entries[3].tool_diffs.is_empty());
+    assert_eq!(entries[4].tool_diffs[0].additions, 0);
+    assert_eq!(entries[5].tool_diffs[0].hunks[0].lines, *lines);
+    let encoded = &entries[6].tool_diffs[0];
+    assert_eq!(encoded.path, "encoded");
+    assert_eq!(encoded.hunks[0].lines[0].text, "-foo");
+    assert_eq!(encoded.hunks[0].lines[1].text, "+bar");
 }

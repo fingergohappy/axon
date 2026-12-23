@@ -38,7 +38,23 @@ async fn anchor_append_partial_truncate_and_replay() {
         .await
         .unwrap();
     let (entries, source) = p.fetch_history(&r, 0, &env).await.unwrap();
-    assert_eq!(entries, polled.entries);
+    let mut replay = polled.entries.clone();
+    crate::turn_diff::attach_summaries(&mut replay, &r.cwd);
+    assert_eq!(entries, replay);
+    assert_eq!(
+        entries
+            .last()
+            .unwrap()
+            .diff_summary
+            .as_ref()
+            .unwrap()
+            .summary,
+        "demo.txt"
+    );
+    let tasks = p.fetch_background_tasks(&r, &env).await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].id, "sample");
+    assert_eq!(tasks[0].status, BackgroundTaskStatus::Done);
     assert_eq!(source, file.to_string_lossy());
     assert_eq!(
         entries.iter().map(|e| e.role.as_str()).collect::<Vec<_>>(),
@@ -283,4 +299,28 @@ async fn catalog_and_settings_fallback_screen_then_transcript() {
     );
     assert_eq!(p.build_switch_effort_command(" AUTO "), "/effort auto");
     assert_eq!(p.build_switch_effort_command("no"), "");
+}
+
+#[tokio::test]
+async fn multi_edit_and_write_share_the_final_turn_summary() {
+    let (tmp, env) = isolated();
+    let edits = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+        {"type":"tool_use","name":"MultiEdit","input":{"file_path":"a","edits":[{"old_string":"first","new_string":"  first"},{"old_string":"second","new_string":""}]}},
+        {"type":"tool_use","name":"Write","input":{"file_path":"b","content":"line one\nline two\n"}}
+    ]}});
+    let done =
+        json!({"type":"assistant","message":{"stop_reason":"end_turn","content":"finished"}});
+    let file = write(tmp.path(), "demo.jsonl", &format!("{edits}\n{done}\n"));
+    let r = TranscriptRef {
+        transcript_path: file.display().to_string(),
+        ..Default::default()
+    };
+    let (history, _) = ClaudeProvider.fetch_history(&r, 1, &env).await.unwrap();
+    let summary = history[0].diff_summary.as_ref().unwrap();
+    assert_eq!(
+        (summary.file_count, summary.additions, summary.deletions),
+        (2, 3, 2)
+    );
+    assert_eq!(summary.files[0].hunks.len(), 2);
+    assert_eq!(summary.files[1].status, "added");
 }

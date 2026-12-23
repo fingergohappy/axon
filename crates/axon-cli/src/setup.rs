@@ -22,14 +22,6 @@ pub(super) struct Setup {
 }
 
 const SCRIPT: &str = "#!/bin/sh\n# Managed by axon setup\nexec axon hook \"$@\"\n";
-const PROVIDERS: [ProviderId; 5] = [
-    ProviderId::Agy,
-    ProviderId::Claude,
-    ProviderId::Codex,
-    ProviderId::Pi,
-    ProviderId::OpenCode,
-];
-
 impl Setup {
     fn script_path(&self, env: &EnvMap) -> Result<PathBuf> {
         let home = user_home(env);
@@ -58,62 +50,59 @@ impl Setup {
 
     pub(super) fn run(self) -> Result<()> {
         let registry = default_registry();
-        let all = self.provider == "all";
-        let ids = if all {
-            PROVIDERS.to_vec()
+        let targets = if self.provider == "all" {
+            registry.all().to_vec()
         } else {
-            vec![serde_json::from_value(json!(self.provider))?]
+            let id = serde_json::from_value(json!(self.provider))?;
+            vec![registry.get(id).context("unregistered provider")?]
         };
-        let mut targets = Vec::new();
-        for id in ids {
-            if let Some(provider) = registry.get(id) {
-                targets.push(provider);
-            } else {
-                let note = "hook setup pending M6";
-                println!(
-                    "{}",
-                    json!({"provider":id,"action":"skipped","path":"","note":note})
-                );
-                ensure!(all, "{}: {note}", self.provider);
-            }
-        }
+        let active = targets.iter().any(|p| p.id() != ProviderId::OpenCode);
         let env: EnvMap = [
             "HOME",
             "AXON_STATE_DIR",
             "XDG_STATE_HOME",
             "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "PI_CODING_AGENT_DIR",
         ]
         .into_iter()
         .filter_map(|name| env::var(name).ok().map(|value| (name.into(), value)))
         .collect();
-        let path = self.script_path(&env)?;
+        let path = if active {
+            self.script_path(&env)?
+        } else {
+            PathBuf::new()
+        };
         let ctx = HookInstallContext {
             env,
             hook_script_path: path.to_str().context("non-UTF-8 hook script path")?.into(),
         };
-        if !self.uninstall {
+        if active && !self.uninstall {
             install_script(&path).with_context(|| format!("installing {}", path.display()))?;
         }
-        let mut failed = false;
+        let mut configured = Vec::new();
         for provider in targets {
             let reports = if self.uninstall {
                 provider.uninstall_hook(&ctx)
             } else {
                 provider.install_hook(&ctx)
             };
-            for r in reports {
-                failed |= r.action == "skipped";
+            for r in &reports {
                 println!(
                     "{}",
                     json!({"provider":r.provider_id,"action":r.action,"path":r.path,"note":r.note})
                 );
             }
+            configured.extend(reports);
+        }
+        if active && managed(&path)? {
+            hook_fs::update_profiles(&ctx, &configured)?;
         }
         ensure!(
-            !failed,
+            !configured.iter().any(|r| r.action == "skipped"),
             "some hook configurations were skipped, see reports"
         );
-        if self.uninstall && managed(&path)? && !hook_fs::script_in_use(&ctx) {
+        if active && self.uninstall && managed(&path)? && !hook_fs::script_in_use(&ctx) {
             fs::remove_file(path)?;
         }
         Ok(())

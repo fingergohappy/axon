@@ -174,6 +174,7 @@ impl CursorFile {
 struct Subscription {
     target: WatchTarget,
     awaiting_file: bool,
+    turn: crate::TurnDiffAccumulator,
 }
 
 struct State {
@@ -270,11 +271,20 @@ impl State {
                 if changed || awaiting_file {
                     self.dirty |= self.cursors.cursors.remove(&pane).is_some();
                 }
+                let turn = if !changed && !awaiting_file {
+                    self.targets
+                        .remove(&pane)
+                        .map(|s| s.turn)
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
                 self.targets.insert(
                     pane.clone(),
                     Subscription {
                         target,
                         awaiting_file,
+                        turn,
                     },
                 );
                 self.sync_watches();
@@ -299,7 +309,7 @@ impl State {
         };
         let prev = self.cursors.cursors.get(pane);
         let cursor = if sub.awaiting_file { Some(&zero) } else { prev };
-        let result = match provider.poll_transcript(reference, cursor, &self.env).await {
+        let mut result = match provider.poll_transcript(reference, cursor, &self.env).await {
             Ok(result) => result,
             Err(err) => {
                 tracing::debug!(%pane, %err, "transcript poll failed");
@@ -317,16 +327,30 @@ impl State {
             }
             return;
         };
-        if !result.entries.is_empty()
-            && self
-                .updates
-                .try_send(TranscriptUpdate {
-                    target: sub.target.clone(),
-                    entries: result.entries,
-                })
-                .is_err()
-        {
-            return;
+        if prev.is_some_and(|c| {
+            c.file != next.file
+                || c.offset > next.offset
+                || (c.offset == next.offset && c.fingerprint != next.fingerprint)
+                || c.last_step_index
+                    .zip(next.last_step_index)
+                    .is_some_and(|(old, new)| new < old)
+                || (c.inode != next.inode && next.last_step_index.is_none())
+        }) {
+            sub.turn.reset();
+        }
+        // Reserve before mutating the accumulator. A full channel retries
+        // this same byte range and must not count the edits twice.
+        if !result.entries.is_empty() {
+            let Ok(permit) = self.updates.try_reserve() else {
+                return;
+            };
+            for entry in &mut result.entries {
+                sub.turn.push(entry, &reference.cwd);
+            }
+            permit.send(TranscriptUpdate {
+                target: sub.target.clone(),
+                entries: result.entries,
+            });
         }
         sub.awaiting_file = false;
         if prev != Some(&next) {
@@ -685,6 +709,87 @@ mod tests {
         let (watcher, mut updates) = start(&home, SLOW);
         watcher.upsert_target(target(&path)).await.unwrap();
         receive(&mut updates, "retry").await;
+        watcher.stop().await.unwrap();
+    }
+
+    fn write_call(path: &str) -> String {
+        let call = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Write","input":{"file_path":path,"content":"x"}}]}});
+        format!("{call}\n")
+    }
+
+    #[tokio::test]
+    async fn same_size_in_place_rewrite_discards_previous_turn_edits() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        fs::write(&path, write_call("old")).unwrap();
+        watcher.upsert_target(target(&path)).await.unwrap();
+        let first = updates.try_recv().unwrap();
+        assert_eq!(first.entries[0].tool_diffs[0].path, "old");
+
+        // Keep both inode and offset stable, including between the two polls.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(write_call("new").as_bytes())
+            .unwrap();
+        watcher.upsert_target(target(&path)).await.unwrap();
+        let second = updates.try_recv().unwrap();
+        assert_eq!(second.entries[0].tool_diffs[0].path, "new");
+        append(&path, "done");
+        watcher.upsert_target(target(&path)).await.unwrap();
+        let last = updates.try_recv().unwrap();
+        let summary = last.entries[0].diff_summary.as_ref().unwrap();
+        assert_eq!(summary.file_count, 1);
+        assert_eq!(summary.files[0].path, "new");
+        watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agy_step_regression_discards_edits_even_when_replacement_is_larger() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("transcript.jsonl");
+        let mut session = target(&path);
+        session.provider_id = ProviderId::Agy;
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(session.clone()).await.unwrap();
+        let call = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":5,
+            "tool_calls":[{"name":"write_file","args":{"Path":"old","Content":"x"}}]});
+        fs::write(&path, format!("{call}\n")).unwrap();
+        watcher.upsert_target(session.clone()).await.unwrap();
+        let first = updates.try_recv().unwrap();
+        assert_eq!(first.entries[0].tool_diffs[0].path, "old");
+
+        let replacement = home.path().join("next.jsonl");
+        let text = "done".repeat(64);
+        let done = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":0,"content":text});
+        fs::write(&replacement, format!("{done}\n")).unwrap();
+        assert!(fs::metadata(&replacement).unwrap().len() > fs::metadata(&path).unwrap().len());
+        fs::rename(replacement, path).unwrap();
+        watcher.upsert_target(session).await.unwrap();
+        let last = updates.try_recv().unwrap();
+        assert_eq!(last.entries[0].text, text);
+        assert!(last.entries[0].diff_summary.is_none());
+        watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_diff_spans_polls_rebinds_and_channel_backpressure() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let (watcher, mut updates) = start(&home, SLOW);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        fs::write(&path, write_call("demo")).unwrap();
+        watcher.upsert_target(target(&path)).await.unwrap();
+        append(&path, "done");
+        watcher.upsert_target(target(&path)).await.unwrap();
+        let first = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(first.entries[0].tool_diffs[0].additions, 1);
+        watcher.upsert_target(target(&path)).await.unwrap();
+        let last = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(last.entries[0].diff_summary.as_ref().unwrap().additions, 1);
         watcher.stop().await.unwrap();
     }
 }

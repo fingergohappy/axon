@@ -34,12 +34,12 @@ fn install_idempotent_and_uninstall_all() {
     assert_eq!(reports.len(), 5);
     for name in ["agy", "claude", "codex", "pi", "opencode"] {
         let r = reports.iter().find(|r| r["provider"] == name).unwrap();
-        if matches!(name, "agy" | "claude") {
+        if name != "opencode" {
             assert_eq!(r["action"], "created");
             assert!(Path::new(r["path"].as_str().unwrap()).starts_with(root));
         } else {
-            assert_eq!(r["action"], "skipped");
-            assert!(r["note"].as_str().unwrap().contains("M6"));
+            assert_eq!(r["action"], "unchanged");
+            assert!(r["note"].as_str().unwrap().contains("passive"));
         }
     }
     assert_eq!(
@@ -52,14 +52,19 @@ fn install_idempotent_and_uninstall_all() {
             .iter()
             .filter(|r| r["action"] == "unchanged")
             .count(),
-        2
+        5
     );
     let reports = run(setup(root).arg("--uninstall"));
     assert_eq!(
         reports.iter().filter(|r| r["action"] == "removed").count(),
-        2
+        4
     );
-    for path in [".claude/settings.json", ".gemini/config/hooks.json"] {
+    assert!(!root.join(".pi/agent/extensions/axon-hook.ts").exists());
+    for path in [
+        ".claude/settings.json",
+        ".gemini/config/hooks.json",
+        ".codex/hooks.json",
+    ] {
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(root.join(path)).unwrap()).unwrap(),
             json!({})
@@ -82,7 +87,10 @@ fn custom_script_executes_quoted_path_and_survives_partial_uninstall() {
     let reports = run(setup(root).args(["--hook-script", script]));
     assert!(hook.exists());
     assert!(!root.join("state").exists());
-    for r in reports.iter().filter(|r| r["action"] == "created") {
+    for r in reports
+        .iter()
+        .filter(|r| r["action"] == "created" && r["provider"] != "pi")
+    {
         let doc: Value =
             serde_json::from_slice(&fs::read(r["path"].as_str().unwrap()).unwrap()).unwrap();
         let name = r["provider"].as_str().unwrap();
@@ -105,9 +113,9 @@ fn custom_script_executes_quoted_path_and_survives_partial_uninstall() {
             format!("hook\n--provider\n{name}\n{{}}\n")
         );
     }
-    for name in ["agy", "claude"] {
+    for name in ["agy", "claude", "codex", "pi"] {
         run(setup(root).args(["--provider", name, "--hook-script", script, "--uninstall"]));
-        assert_eq!(hook.exists(), name == "agy");
+        assert_eq!(hook.exists(), name != "pi");
     }
 }
 
@@ -115,10 +123,11 @@ fn custom_script_executes_quoted_path_and_survives_partial_uninstall() {
 fn state_fallback_and_unmanaged_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    for name in ["codex", "pi", "opencode"] {
-        let result = setup(root).args(["--provider", name]).output().unwrap();
-        assert!(!result.status.success());
-        assert!(String::from_utf8(result.stderr).unwrap().contains("M6"));
+    let mut passive = setup(root);
+    passive.env_remove("HOME").args(["--provider", "opencode"]);
+    for report in [run(&mut passive), run(passive.arg("--uninstall"))] {
+        assert_eq!(report[0]["action"], "unchanged");
+        assert!(report[0]["note"].as_str().unwrap().contains("passive"));
     }
     assert_eq!(root.read_dir().unwrap().count(), 0);
     let mut cmd = setup(root);
@@ -196,4 +205,134 @@ fn claude_installs_once_per_real_profile() {
         original
     );
     assert!(!root.join("state/axon-hook.sh").exists());
+}
+
+#[test]
+fn isolated_profiles_keep_shared_wrapper_until_last_reference() {
+    for (first, last) in [("pi", "codex"), ("codex", "pi")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let run_setup = |provider: &str, remove: bool| {
+            let mut cmd = setup(root);
+            cmd.env("CODEX_HOME", "~/custom code")
+                .env("PI_CODING_AGENT_DIR", root.join("custom pi"))
+                .args(["--provider", provider]);
+            if remove {
+                cmd.arg("--uninstall");
+            }
+            run(&mut cmd)
+        };
+        let wrapper = root.join("state/axon-hook.sh");
+        for name in [first, last] {
+            assert_eq!(run_setup(name, false)[0]["action"], "created");
+            assert_eq!(run_setup(name, false)[0]["action"], "unchanged");
+        }
+        assert!(!root.join(".pi").exists() && !root.join(".codex").exists());
+        let pi = root.join("custom pi/extensions/axon-hook.ts");
+        let source = fs::read_to_string(&pi).unwrap();
+        assert!(source.starts_with("// axon managed pi extension"));
+        assert!(source.contains(wrapper.to_str().unwrap()));
+        let codex = root.join("custom code/hooks.json");
+        let doc: Value = serde_json::from_slice(&fs::read(&codex).unwrap()).unwrap();
+        assert_eq!(
+            doc["hooks"]["PreToolUse"][0]["matcher"],
+            "request_user_input|request_user_input_async"
+        );
+        assert_eq!(run_setup(first, true)[0]["action"], "removed");
+        assert!(wrapper.is_file());
+        assert_eq!(run_setup(last, true)[0]["action"], "removed");
+        assert!(!wrapper.exists() && !pi.exists());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(codex).unwrap()).unwrap(),
+            json!({})
+        );
+    }
+}
+
+#[test]
+fn uninstall_from_another_environment_keeps_custom_profile_references() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let wrapper = root.join("state/axon-hook.sh");
+    let custom = || {
+        let mut cmd = setup(root);
+        cmd.env("CODEX_HOME", root.join("elsewhere"))
+            .args(["--provider", "codex"]);
+        cmd
+    };
+    run(&mut custom());
+    run(setup(root).args(["--provider", "pi"]));
+    run(setup(root).args(["--provider", "pi", "--uninstall"]));
+    assert!(wrapper.is_file());
+    run(custom().arg("--uninstall"));
+    assert!(!wrapper.exists());
+}
+
+#[test]
+fn unsafe_custom_profile_index_preserves_wrapper_and_user_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut cmd = setup(root);
+    cmd.env("PI_CODING_AGENT_DIR", root.join("team"))
+        .args(["--provider", "pi"]);
+    run(&mut cmd);
+    let index = root.join("state/axon-hook.sh.axon-profiles.json");
+    assert_eq!(
+        index.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let user = root.join("other");
+    fs::rename(&index, &user).unwrap();
+    let original = fs::read(&user).unwrap();
+    symlink(&user, &index).unwrap();
+    let result = cmd.arg("--uninstall").output().unwrap();
+    assert!(!result.status.success());
+    assert!(index.is_symlink());
+    assert_eq!(fs::read(user).unwrap(), original);
+    assert!(root.join("state/axon-hook.sh").is_file());
+}
+
+#[test]
+fn custom_claude_survives_partial_and_full_uninstall_from_another_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let wrapper = root.join("state/axon-hook.sh");
+    let index = root.join("state/axon-hook.sh.axon-profiles.json");
+    let settings = root.join("my-claude/settings.json");
+    let mut custom = setup(root);
+    custom
+        .env("CLAUDE_CONFIG_DIR", "~/my-claude")
+        .args(["--provider", "claude"]);
+    run(&mut custom);
+    let original = fs::read(&settings).unwrap();
+    run(setup(root).args(["--provider", "pi"]));
+    run(setup(root).args(["--provider", "pi", "--uninstall"]));
+    assert!(wrapper.is_file());
+    run(setup(root).arg("--uninstall"));
+    assert!(wrapper.is_file());
+    assert_eq!(fs::read(&settings).unwrap(), original);
+    let refs: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    assert_eq!(refs["axon_managed_hook_profiles"], json!([settings]));
+    run(custom.arg("--uninstall"));
+    assert!(!wrapper.exists() && !index.exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(settings).unwrap()).unwrap(),
+        json!({})
+    );
+}
+
+#[test]
+fn claude_profile_alias_releases_reference_after_uninstall() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("team")).unwrap();
+    symlink(root.join("team"), root.join("alias")).unwrap();
+    let mut cmd = setup(root);
+    cmd.env("CLAUDE_CONFIG_DIR", "~/alias")
+        .args(["--provider", "claude"]);
+    run(&mut cmd);
+    assert!(root.join("state/axon-hook.sh.axon-profiles.json").is_file());
+    run(cmd.arg("--uninstall"));
+    assert!(!root.join("state/axon-hook.sh").exists());
+    assert!(!root.join("state/axon-hook.sh.axon-profiles.json").exists());
 }

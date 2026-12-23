@@ -178,10 +178,22 @@ impl AgentProvider for AgyProvider {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<(Vec<ChatEntry>, String)> {
-        let Some(file) = transcript_path(reference, env) else {
-            return Ok(Default::default());
-        };
-        tokio::task::spawn_blocking(move || history::fetch(&file, limit)).await?
+        let (reference, env) = (reference.clone(), env.clone());
+        tokio::task::spawn_blocking(move || {
+            let Some(file) = transcript_path(&reference, &env) else {
+                return Ok(Default::default());
+            };
+            history::fetch(&file, limit, &reference.cwd)
+        })
+        .await?
+    }
+
+    async fn fetch_background_tasks(
+        &self,
+        transcript: &TranscriptRef,
+        env: &EnvMap,
+    ) -> anyhow::Result<Vec<crate::BackgroundTaskItem>> {
+        crate::background_tasks::from_history(self, transcript, env).await
     }
 
     async fn resolve_native_session(

@@ -311,6 +311,13 @@ mod tests {
         let mut ctx = context(vec![]);
         ctx.fg_command = "codex".into();
         assert_eq!(detect_best_signature(&ctx).unwrap().confidence, 0.9);
+        assert_eq!(registry.all().len(), 5);
+        assert_eq!(registry.detect_best(&ctx).unwrap().provider_id, Codex);
+        ctx.fg_command = "opencode".into();
+        assert_eq!(registry.detect_best(&ctx).unwrap().provider_id, OpenCode);
+        ctx.fg_command = "pi".into();
+        assert_eq!(registry.detect_best(&ctx).unwrap().provider_id, Pi);
+        ctx.fg_command = "bash".into();
         assert_eq!(registry.detect_best(&ctx), None);
         ctx.fg_command = "claude".into();
         assert_eq!(registry.detect_best(&ctx).unwrap().provider_id, Claude);

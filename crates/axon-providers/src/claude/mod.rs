@@ -180,12 +180,19 @@ impl AgentProvider for ClaudeProvider {
             let Some(path) = session::resolve(&transcript, &env, false) else {
                 return Ok(Default::default());
             };
-            let mut entries = history::parse(&transcript_io::read_tail(&path, 0)?);
-            let limit = if limit == 0 { 20 } else { limit };
-            entries.drain(..entries.len().saturating_sub(limit));
+            let entries = history::parse(&transcript_io::read_tail(&path, 0)?);
+            let entries = crate::turn_diff::history(entries, &transcript.cwd, limit);
             Ok((entries, path.to_string_lossy().into_owned()))
         })
         .await?
+    }
+
+    async fn fetch_background_tasks(
+        &self,
+        transcript: &TranscriptRef,
+        env: &EnvMap,
+    ) -> anyhow::Result<Vec<crate::BackgroundTaskItem>> {
+        crate::background_tasks::from_history(self, transcript, env).await
     }
 
     async fn resolve_native_session(
@@ -200,16 +207,7 @@ impl AgentProvider for ClaudeProvider {
     }
 
     fn format_input(&self, text: &str, _immediate: bool, _env: &EnvMap) -> FormattedInput {
-        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-        let keys = clean.trim_end_matches([' ', '\t', '\n']);
-        let keys = if keys.is_empty() { text } else { keys };
-        let heavy = keys.contains('\n') || keys.len() > 400;
-        FormattedInput {
-            keys: keys.into(),
-            enter: true,
-            enter_delay_ms: if heavy { 400 } else { 150 },
-            ..Default::default()
-        }
+        crate::commands::paste(text)
     }
 
     fn send_now_capability(&self, _env: &EnvMap) -> SendNowInfo {

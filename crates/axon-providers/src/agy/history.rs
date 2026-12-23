@@ -101,15 +101,20 @@ pub(super) fn poll(
     })
 }
 
-pub(super) fn fetch(file: &Path, limit: usize) -> anyhow::Result<(Vec<ChatEntry>, String)> {
-    let limit = if limit == 0 { 20 } else { limit };
-    let lines = read_tail(file, limit.saturating_mul(16).max(400))?;
+pub(super) fn fetch(
+    file: &Path,
+    limit: usize,
+    cwd: &str,
+) -> anyhow::Result<(Vec<ChatEntry>, String)> {
+    // Summarize a complete turn within the bounded transcript tail even
+    // when the caller asks for only its final reply.
+    let lines = read_tail(file, 0)?;
     let records = lines
         .iter()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
-    let mut entries = parse(records, file);
-    entries.drain(..entries.len().saturating_sub(limit));
+    let entries = parse(records, file);
+    let entries = crate::turn_diff::history(entries, cwd, limit);
     Ok((entries, file.to_string_lossy().into_owned()))
 }
 
@@ -284,6 +289,7 @@ fn planner(r: &Value, text: &str, ts: &str, out: &mut Vec<ChatEntry>) {
         let label = tool_label(name, args);
         tools.push(ChatEntry {
             tool_label: label.clone(),
+            tool_diffs: tool_diff(name, args).into_iter().collect(),
             background_events: background::call(name, args, ts),
             ..entry("tool", &label, ts)
         });
@@ -345,4 +351,58 @@ fn result(text: &str) -> Option<(String, bool)> {
         label.push_str(detail);
     }
     Some((clip_line(&label, 100), error))
+}
+
+fn tool_diff(name: &str, args: &Value) -> Option<crate::DiffFile> {
+    use crate::turn_diff::{EditReplacement, build_edit_diff_file, build_write_diff_file};
+    use std::borrow::Cow;
+
+    if !matches!(name, "write_file" | "edit_file") {
+        return None;
+    }
+    // In compact calls the top-level arguments are JSON-encoded individually.
+    // Use the path as evidence of that format. Literal quotes in full records
+    // and inside an already decoded Edits array are part of the file text.
+    let path = args["Path"].as_str()?;
+    let decoded_path = serde_json::from_str::<String>(path).ok();
+    let compact = decoded_path.is_some();
+    let path = decoded_path.as_deref().unwrap_or(path);
+    fn scalar(raw: &str, compact: bool) -> Cow<'_, str> {
+        if compact && let Ok(value) = serde_json::from_str::<String>(raw) {
+            return Cow::Owned(value);
+        }
+        Cow::Borrowed(raw)
+    }
+    if name == "write_file" {
+        return build_write_diff_file(
+            path,
+            &scalar(args["Content"].as_str()?, compact),
+            args["Append"] == true || string(&args["Append"]).eq_ignore_ascii_case("true"),
+        );
+    }
+    let decoded = args["Edits"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let edits = array(decoded.as_ref().unwrap_or(&args["Edits"]));
+    if edits.is_empty() {
+        let old = scalar(args["Target"].as_str()?, compact);
+        let new = scalar(args["Replacement"].as_str().unwrap_or_default(), compact);
+        return build_edit_diff_file(
+            path,
+            &[EditReplacement {
+                old_text: &old,
+                new_text: &new,
+            }],
+        );
+    }
+    let replacements: Vec<_> = edits
+        .iter()
+        .filter_map(|e| {
+            Some(EditReplacement {
+                old_text: e["Target"].as_str()?,
+                new_text: e["Replacement"].as_str().unwrap_or_default(),
+            })
+        })
+        .collect();
+    build_edit_diff_file(path, &replacements)
 }

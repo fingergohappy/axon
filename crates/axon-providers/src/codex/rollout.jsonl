@@ -1,0 +1,13 @@
+{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"11111111-2222-4333-8444-555555555555","cwd":"/workspace/demo","source":"cli"}}
+{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"update demo"},{"type":"input_image"}]}}}
+{"timestamp":"2026-01-01T00:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"duplicate"}]}}
+{"timestamp":"2026-01-01T00:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"choose size"}]}}
+{"timestamp":"2026-01-01T00:00:04Z","type":"response_item","payload":{"type":"function_call","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"size?\",\"options\":[\"32\",\"64\"]}]}"}}
+{"timestamp":"2026-01-01T00:00:05Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"checking demo"}]}}
+{"timestamp":"2026-01-01T00:00:06Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: demo.rs\n@@\n-old\n+new\n*** End Patch"}}
+{"timestamp":"2026-01-01T00:00:07Z","type":"response_item","payload":{"type":"function_call","name":"edit_file","arguments":"{\"path\":\"note.md\",\"old_string\":\"  a\",\"new_string\":\"  b\"}"}}
+{"timestamp":"2026-01-01T00:00:08Z","type":"response_item","payload":{"type":"function_call","name":"write_file","arguments":{"file_path":"new.md","content":"one\ntwo\n"}}}
+{"timestamp":"2026-01-01T00:00:09Z","type":"response_item","payload":{"type":"function_call_output","output":"{\"accepted\": true}"}}
+{"timestamp":"2026-01-01T00:00:10Z","type":"response_item","payload":{"type":"function_call_output","output":"Process exited with code 1\nWall time: 0.1s\nOutput:\nFAIL test"}}
+{"timestamp":"2026-01-01T00:00:11Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"retrying"}}
+{"timestamp":"2026-01-01T00:00:12Z","type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}}

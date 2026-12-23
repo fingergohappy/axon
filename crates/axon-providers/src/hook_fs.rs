@@ -14,6 +14,16 @@ use std::{
 
 const MARKER: &str = "AXON_MANAGED_HOOK=1 ";
 const AGY: &[&str] = &["SessionStart", "PreInvocation", "PostToolUse", "Stop"];
+const CODEX: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PermissionRequest",
+    "Stop",
+    "Interrupt",
+    "SessionEnd",
+];
 const CLAUDE: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -51,12 +61,35 @@ fn paths(id: ProviderId, ctx: &HookInstallContext) -> Vec<PathBuf> {
         ProviderId::Agy if !user_home(&ctx.env).is_empty() => {
             vec![Path::new(user_home(&ctx.env)).join(".gemini/config/hooks.json")]
         }
+        ProviderId::Codex => crate::codex::home_dir(&ctx.env)
+            .map(|dir| dir.join("hooks.json"))
+            .into_iter()
+            .collect(),
         ProviderId::Claude => resolve_config_dirs(&ctx.env)
             .into_iter()
             .map(|dir| dir.join("settings.json"))
             .collect(),
         _ => vec![],
     }
+}
+
+pub(crate) fn check_parents(path: &Path, ctx: &HookInstallContext, min_depth: usize) -> Result<()> {
+    let home = Path::new(user_home(&ctx.env));
+    for (depth, p) in path.ancestors().skip(1).enumerate() {
+        if depth >= min_depth && (p == home || !home.is_absolute() || !p.starts_with(home)) {
+            break;
+        }
+        match fs::symlink_metadata(p) {
+            Ok(meta) => ensure!(
+                meta.is_dir(),
+                "refusing symlink or non-directory {}",
+                p.display()
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn load(path: &Path) -> Result<Option<(Value, u32)>> {
@@ -93,6 +126,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Resu
 }
 
 fn group(event: &str, provider: &str, handlers: &[Value]) -> Value {
+    if provider == "codex" {
+        let matcher = if event == "PreToolUse" {
+            "request_user_input|request_user_input_async"
+        } else {
+            ""
+        };
+        return json!({"matcher":matcher,"hooks":handlers});
+    }
     match event {
         "PreToolUse" => json!({"matcher":"AskUserQuestion","hooks":handlers}),
         "PostToolUse" if provider == "agy" => json!({"matcher":"*","hooks":handlers}),
@@ -122,6 +163,7 @@ fn merge(doc: &mut Value, id: ProviderId, path: &str, install: bool) -> Result<(
     let (provider, key, events) = match id {
         ProviderId::Agy => ("agy", "axon", AGY),
         ProviderId::Claude => ("claude", "hooks", CLAUDE),
+        ProviderId::Codex => ("codex", "hooks", CODEX),
         _ => bail!("unsupported provider"),
     };
     let obj = doc.as_object_mut().context("expected JSON object")?;
@@ -188,6 +230,9 @@ fn update(
             "missing hook script path"
         );
     }
+    if id == ProviderId::Codex {
+        check_parents(path, ctx, 1)?;
+    }
     let existing = load(path)?;
     let mut doc = existing
         .as_ref()
@@ -241,17 +286,127 @@ pub(crate) fn configure(
         .collect()
 }
 
+// An override may be absent from a later setup invocation. Remember the
+// non-default hook locations beside the wrapper and verify the actual files
+// on uninstall. The index never authorizes writes to a recorded location.
+#[derive(serde::Serialize, serde::Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Profiles {
+    axon_managed_hook_profiles: std::collections::BTreeSet<PathBuf>,
+}
+
+fn profile_file(ctx: &HookInstallContext) -> PathBuf {
+    PathBuf::from(format!("{}.axon-profiles.json", ctx.hook_script_path))
+}
+
+fn read_profiles(path: &Path) -> Result<Option<Profiles>> {
+    let Some((doc, _)) = load(path)? else {
+        return Ok(None);
+    };
+    let profiles: Profiles = serde_json::from_value(doc).context("unmanaged profile index")?;
+    for p in &profiles.axon_managed_hook_profiles {
+        ensure!(
+            p.is_absolute()
+                && (p.ends_with("hooks.json")
+                    || p.ends_with("settings.json")
+                    || p.ends_with("extensions/axon-hook.ts")),
+            "invalid hook profile"
+        );
+    }
+    Ok(Some(profiles))
+}
+
+fn json_in_use(path: &Path, ctx: &HookInstallContext) -> bool {
+    let escaped = ctx.hook_script_path.replace('\'', r"'\''");
+    match load(path) {
+        Err(_) => true,
+        Ok(None) => false,
+        Ok(Some((v, _))) => contains(&v, &escaped) || contains(&v, &ctx.hook_script_path),
+    }
+}
+
+fn profile_in_use(path: &Path, ctx: &HookInstallContext) -> bool {
+    if path.ends_with("extensions/axon-hook.ts") {
+        crate::pi::extension_in_use(path, ctx)
+    } else if path.ends_with("settings.json") {
+        // Claude supports directory aliases. Still reject a symlink at the file itself.
+        json_in_use(path, ctx)
+    } else {
+        check_parents(path, ctx, 1).is_err() || json_in_use(path, ctx)
+    }
+}
+
+/// Track successful custom installs even when a different provider failed.
+/// A malformed or symlinked index must never cause a wrapper to be removed.
+pub fn update_profiles(ctx: &HookInstallContext, reports: &[HookInstallReport]) -> Result<()> {
+    let path = profile_file(ctx);
+    let old = read_profiles(&path)?;
+    let mut next = Profiles::default();
+    let refs = &mut next.axon_managed_hook_profiles;
+    if let Some(index) = &old {
+        refs.extend(
+            index
+                .axon_managed_hook_profiles
+                .iter()
+                .filter(|p| profile_in_use(p, ctx))
+                .cloned(),
+        );
+    }
+    for report in reports {
+        let key = match report.provider_id {
+            ProviderId::Claude => "CLAUDE_CONFIG_DIR",
+            ProviderId::Pi => "PI_CODING_AGENT_DIR",
+            ProviderId::Codex => "CODEX_HOME",
+            _ => continue,
+        };
+        if !crate::get_env(&ctx.env, key).trim().is_empty()
+            && report.action != "skipped"
+            && profile_in_use(Path::new(&report.path), ctx)
+        {
+            refs.insert(PathBuf::from(&report.path));
+        }
+    }
+    if refs.is_empty() {
+        if old.is_some() {
+            fs::remove_file(path)?;
+        }
+    } else if old.as_ref() != Some(&next) {
+        atomic_write(
+            &path,
+            &serde_json::to_vec_pretty(&next)?,
+            0o600,
+            old.is_some(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Keep the shared wrapper whenever we cannot rule out another reference.
 pub fn script_in_use(ctx: &HookInstallContext) -> bool {
-    let escaped = ctx.hook_script_path.replace('\'', r"'\''");
-    [ProviderId::Agy, ProviderId::Claude]
+    let mut defaults = ctx.clone();
+    defaults.env.remove("CODEX_HOME");
+    defaults.env.remove("PI_CODING_AGENT_DIR");
+    let profiles = read_profiles(&profile_file(ctx));
+    match profiles {
+        Err(_) => return true,
+        Ok(Some(p))
+            if p.axon_managed_hook_profiles
+                .iter()
+                .any(|path| profile_in_use(path, ctx)) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    [ctx, &defaults].into_iter().any(|cfg| {
+        crate::pi::script_in_use(cfg)
+            || paths(ProviderId::Codex, cfg)
+                .iter()
+                .any(|path| profile_in_use(path, ctx))
+    }) || [ProviderId::Agy, ProviderId::Claude]
         .into_iter()
         .flat_map(|id| paths(id, ctx))
-        .any(|path| match load(&path) {
-            Err(_) => true,
-            Ok(None) => false,
-            Ok(Some((v, _))) => contains(&v, &escaped) || contains(&v, &ctx.hook_script_path),
-        })
+        .any(|path| json_in_use(&path, ctx))
 }
 
 fn contains(v: &Value, needle: &str) -> bool {
@@ -284,6 +439,10 @@ mod tests {
                 json!({"axon":{"enabled":true,"other":1,"Stop":[{"command":"mine"}]},"siligod":{"enabled":true},"unrelated":42}),
             ),
             (
+                ProviderId::Codex,
+                json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}],"AnotherEvent":[{}]},"extra":true}),
+            ),
+            (
                 ProviderId::Claude,
                 json!({"model":"example","hooks":{"Stop":[{"hooks":[{"type":"command","command":"axon-hook.sh --provider claude"}],"other":true},{"hooks":[]}],"Foreign":{"custom":[]}}}),
             ),
@@ -309,6 +468,8 @@ mod tests {
             let contents = load(&path).unwrap().unwrap().0;
             let name = if id == ProviderId::Agy {
                 "agy"
+            } else if id == ProviderId::Codex {
+                "codex"
             } else {
                 "claude"
             };
@@ -324,7 +485,7 @@ mod tests {
 
     #[test]
     fn malformed_files_and_symlinks_are_never_replaced() {
-        for id in [ProviderId::Claude, ProviderId::Agy] {
+        for id in [ProviderId::Claude, ProviderId::Agy, ProviderId::Codex] {
             let root = tempfile::tempdir().unwrap();
             let ctx = context(root.path());
             let p = default_registry().get(id).unwrap();
@@ -355,5 +516,16 @@ mod tests {
         let mut v = json!({"hooks":{"Stop":[{"hooks":[owned,foreign],"x":1}]}});
         merge(&mut v, ProviderId::Claude, "/new", false).unwrap();
         assert_eq!(v, json!({"hooks":{"Stop":[{"hooks":[foreign],"x":1}]}}));
+    }
+
+    #[test]
+    fn codex_declines_redirected_config_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        symlink(tmp.path(), tmp.path().join(".codex")).unwrap();
+        let p = default_registry().get(ProviderId::Codex).unwrap();
+        assert_eq!(p.install_hook(&ctx)[0].action, "skipped");
+        assert_eq!(p.uninstall_hook(&ctx)[0].action, "skipped");
+        assert!(!tmp.path().join("hooks.json").exists());
     }
 }

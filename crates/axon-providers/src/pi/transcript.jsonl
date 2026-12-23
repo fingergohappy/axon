@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"redacted-id","cwd":"/work/demo"}
+{"type":"message","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Change demo files"},{"type":"image"}]}}
+{"type":"message","message":{"role":"assistant","timestamp":1767225601000,"stopReason":"toolUse","content":[{"type":"thinking","thinking":"Plan\nthe changes."},{"type":"text","text":"Editing."},{"type":"toolCall","id":"a","name":"edit","arguments":{"path":"demo.rs","edits":[{"oldText":"one","newText":"  two"},{"old_string":"three","new_string":""}]}},{"type":"toolCall","id":"b","name":"write","arguments":"{\"file_path\":\"demo.md\",\"content\":\"first\\nsecond\\n\"}"}]}}
+{"type":"message","message":{"role":"toolResult","toolCallId":"a","content":[{"type":"text","text":"Edited\nother"}]}}
+{"type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"ask_user","arguments":{"questions":[{"question":"Ready?","options":["Yes","No"]}]}}]}}
+{"type":"message","message":{"role":"assistant","stopReason":"stop","content":"Finished."}}

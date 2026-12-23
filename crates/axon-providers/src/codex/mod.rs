@@ -1,0 +1,283 @@
+//! OpenAI Codex CLI rollouts, hooks and model selection.
+use std::path::{Path, PathBuf};
+
+use crate::{
+    AgentProvider, BackgroundTaskItem, ChatEntry, EnvMap, FormattedInput, ModelFamilyOption,
+    ModelStateSnapshot, NativeSession, NormalizedHookEvent, NormalizedHookEventType as Event,
+    ProviderId, SendNowInfo, Shortcut, SlashCommand, StreamCursor, TranscriptPollResult,
+    TranscriptRef, clip_line, expand_tilde, get_env,
+    shortcuts::{primary, with_controls},
+    transcript_io, user_home,
+};
+use async_trait::async_trait;
+use serde_json::Value;
+
+mod commands;
+mod history;
+mod models;
+mod session;
+#[cfg(test)]
+mod tests;
+mod tools;
+
+#[derive(Default)]
+pub struct CodexProvider;
+
+pub(crate) fn home_dir(env: &EnvMap) -> Option<PathBuf> {
+    let home = user_home(env);
+    match get_env(env, "CODEX_HOME").trim() {
+        "" => (!home.is_empty()).then(|| Path::new(home).join(".codex")),
+        p if home.is_empty() && (p == "~" || p.starts_with("~/")) => None,
+        p => std::path::absolute(expand_tilde(p, home)).ok(),
+    }
+}
+
+fn profile(transcript: &str, env: &EnvMap) -> Option<PathBuf> {
+    Path::new(transcript)
+        .ancestors()
+        .skip(1)
+        .take(6)
+        .find(|p| p.ends_with("sessions"))
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_owned)
+        .or_else(|| home_dir(env))
+}
+
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default().trim()
+}
+
+fn first<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter()
+        .map(|k| field(v, k))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+fn headline(text: &str, fallback: &str) -> String {
+    clip_line(text.trim().lines().next().unwrap_or(fallback), 120)
+}
+
+#[async_trait]
+impl AgentProvider for CodexProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::Codex
+    }
+    fn display_name(&self) -> &'static str {
+        "Codex"
+    }
+    fn shortcuts(&self) -> Vec<Shortcut> {
+        with_controls([
+            primary(
+                "shift_tab",
+                "S-Tab",
+                "切 Plan/模式",
+                "BTab",
+                "shift-tab shift+tab s-tab btab mode plan",
+            ),
+            primary(
+                "ctrl_t",
+                "Ctrl+T",
+                "查看完整对话",
+                "C-t",
+                "ctrl-t ctrl+t c-t transcript",
+            ),
+        ])
+    }
+    fn builtin_commands(&self) -> Vec<SlashCommand> {
+        commands::builtins()
+    }
+    fn discover_commands(&self, cwd: &str, transcript: &str, env: &EnvMap) -> Vec<SlashCommand> {
+        commands::discover(cwd, transcript, env)
+    }
+
+    fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
+        let mut questions = Vec::new();
+        let tool = field(raw, "tool_name");
+        let message = field(raw, "message");
+        let event = field(raw, "hook_event_name");
+        let (event_type, summary) = match event {
+            "SessionStart" => (Event::SessionStart, String::new()),
+            "UserPromptSubmit" => (Event::UserPrompt, String::new()),
+            "PreToolUse" | "PermissionRequest" => {
+                questions = tools::questions(tool, &raw["tool_input"]);
+                if !questions.is_empty() {
+                    (Event::Question, tool.into())
+                } else if event == "PreToolUse" {
+                    return None;
+                } else if tool.is_empty() {
+                    (Event::Permission, headline(message, "等待授权"))
+                } else {
+                    (
+                        Event::Permission,
+                        tools::label(tool, &tools::decoded(&raw["tool_input"])),
+                    )
+                }
+            }
+            "PostToolUse" => (Event::ToolUse, tool.into()),
+            "Stop" => (Event::TurnDone, String::new()),
+            "Interrupt" => (Event::TurnDone, "interrupted".into()),
+            "Notification" => {
+                let permission = match field(raw, "notification_type") {
+                    "permission_prompt" | "worker_permission_prompt" | "computer_use_approval" => {
+                        true
+                    }
+                    "idle_prompt" | "elicitation_dialog" | "agent_needs_input" => false,
+                    "" => {
+                        let text = headline(message, "").to_ascii_lowercase();
+                        ["permission", "approve", "allow", "授权", "权限"]
+                            .iter()
+                            .any(|hint| text.contains(hint))
+                    }
+                    _ => return None,
+                };
+                if permission {
+                    (Event::Permission, headline(message, "等待授权"))
+                } else {
+                    (Event::Waiting, headline(message, "等待输入"))
+                }
+            }
+            "SessionEnd" => match field(raw, "reason") {
+                "clear" | "resume" => return None,
+                reason => (Event::SessionEnd, headline(reason, "")),
+            },
+            "" => {
+                let detail = first(raw, &["last-assistant-message", "last_assistant_message"]);
+                match field(raw, "type") {
+                    "agent-turn-complete" => (Event::TurnDone, headline(detail, "")),
+                    "agent-turn-failed" | "turn-failed" => {
+                        (Event::Error, headline(detail, "任务执行失败"))
+                    }
+                    "agent-turn-aborted" | "turn-aborted" => {
+                        (Event::TurnDone, headline(detail, "interrupted"))
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some(NormalizedHookEvent {
+            event_type,
+            summary,
+            questions,
+            provider_id: self.id(),
+            pane_id: first(raw, &["paneId", "pane_id"]).into(),
+            session_id: first(raw, &["session_id", "sessionId", "thread-id", "thread_id"]).into(),
+            transcript_path: first(raw, &["transcript_path", "transcriptPath"]).into(),
+            cwd: field(raw, "cwd").into(),
+            ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        })
+    }
+
+    async fn poll_transcript(
+        &self,
+        transcript: &TranscriptRef,
+        cursor: Option<&StreamCursor>,
+        env: &EnvMap,
+    ) -> anyhow::Result<TranscriptPollResult> {
+        let (transcript, cursor, env) = (transcript.clone(), cursor.cloned(), env.clone());
+        tokio::task::spawn_blocking(move || {
+            let Some(path) = session::resolve(&transcript, &env, true) else {
+                return Ok(TranscriptPollResult::default());
+            };
+            let (lines, next) = match cursor {
+                None => (Vec::new(), transcript_io::anchor(&path)?),
+                Some(c) => transcript_io::read_incremental(&path, Some(&c))?,
+            };
+            Ok(TranscriptPollResult {
+                next_cursor: Some(next),
+                entries: history::parse(&lines),
+                source: path.display().to_string(),
+            })
+        })
+        .await?
+    }
+
+    async fn fetch_history(
+        &self,
+        transcript: &TranscriptRef,
+        limit: usize,
+        env: &EnvMap,
+    ) -> anyhow::Result<(Vec<ChatEntry>, String)> {
+        let (transcript, env) = (transcript.clone(), env.clone());
+        tokio::task::spawn_blocking(move || {
+            let Some(path) = session::resolve(&transcript, &env, false) else {
+                return Ok(Default::default());
+            };
+            let entries = history::parse(&transcript_io::read_tail(&path, 0)?);
+            let entries = crate::turn_diff::history(entries, &transcript.cwd, limit);
+            Ok((entries, path.display().to_string()))
+        })
+        .await?
+    }
+
+    async fn fetch_background_tasks(
+        &self,
+        transcript: &TranscriptRef,
+        env: &EnvMap,
+    ) -> anyhow::Result<Vec<BackgroundTaskItem>> {
+        crate::background_tasks::from_history(self, transcript, env).await
+    }
+
+    async fn resolve_native_session(
+        &self,
+        _: &str,
+        pid: u32,
+        cwd: &str,
+        fallback: bool,
+        env: &EnvMap,
+    ) -> Option<NativeSession> {
+        let files = crate::env::open_files(pid, env).await.unwrap_or_default();
+        let (cwd, env) = (cwd.to_owned(), env.clone());
+        tokio::task::spawn_blocking(move || session::native(files, &cwd, fallback, &env))
+            .await
+            .ok()?
+    }
+
+    fn format_input(&self, text: &str, _: bool, _: &EnvMap) -> FormattedInput {
+        crate::commands::paste(text)
+    }
+
+    fn send_now_capability(&self, _: &EnvMap) -> SendNowInfo {
+        SendNowInfo {
+            label: "立即发送".into(),
+            ..Default::default()
+        }
+    }
+    fn dismiss_question_esc_count(&self, _: usize) -> usize {
+        1
+    }
+
+    async fn inspect_model_state(
+        &self,
+        _: &str,
+        screen: &str,
+        transcript: &str,
+        env: &EnvMap,
+    ) -> anyhow::Result<ModelStateSnapshot> {
+        let (screen, dir) = (screen.to_owned(), profile(transcript, env));
+        Ok(tokio::task::spawn_blocking(move || models::inspect(&screen, dir.as_deref())).await?)
+    }
+
+    fn build_switch_model_command(&self, family: &ModelFamilyOption, effort: &str) -> String {
+        let id = family.id.trim();
+        if id.is_empty()
+            || id.starts_with('-')
+            || id.contains(char::is_whitespace)
+            || id.contains(char::is_control)
+        {
+            return String::new();
+        }
+        match models::effort(effort).filter(|e| family.efforts.contains(e)) {
+            Some(e) => format!("/model {id} --reasoning={e}"),
+            None => format!("/model {id}"),
+        }
+    }
+
+    fn build_switch_effort_command(&self, effort: &str) -> String {
+        models::effort(effort)
+            .map(|e| format!("/model --reasoning={e}"))
+            .unwrap_or_default()
+    }
+}
