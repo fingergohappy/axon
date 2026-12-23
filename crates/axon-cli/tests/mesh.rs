@@ -73,6 +73,12 @@ fn copy_cat(dst: &Path) {
             .status()
             .unwrap();
         assert!(status.success(), "codesign failed for {}", dst.display());
+        let warm = Command::new(dst)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(warm.success(), "warm-exec failed for {}", dst.display());
     }
 }
 
@@ -182,6 +188,20 @@ unix_socket = "{}/axon.sock"
             .parse()
             .unwrap();
         assert_eq!(key.node_id(), self.id);
+        let url = format!("http://{}/v1/panes/{key}/processes", self.addr);
+        eventually("codex foreground", || {
+            self.http
+                .get(&url)
+                .bearer_auth(TOKEN)
+                .send()
+                .ok()
+                .and_then(|r| r.json::<Value>().ok())
+                .is_some_and(|v| {
+                    v["processes"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|p| p["comm"] == "codex"))
+                })
+        });
         key
     }
 
