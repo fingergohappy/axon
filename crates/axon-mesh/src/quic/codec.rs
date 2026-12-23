@@ -49,6 +49,27 @@ pub(crate) async fn read(rx: &mut quinn::RecvStream, zstd: bool) -> Result<TermF
 async fn read_frame(rx: &mut (impl AsyncRead + Unpin), zstd: bool) -> Result<TermFrame> {
     let mut header = [0; HEADER_LEN];
     rx.read_exact(&mut header).await.context(Disconnected)?;
+    read_payload(rx, header, zstd).await
+}
+
+pub(super) async fn read_after_first_byte(
+    rx: &mut (impl AsyncRead + Unpin),
+    b0: u8,
+    zstd: bool,
+) -> Result<TermFrame> {
+    let mut header = [0; HEADER_LEN];
+    header[0] = b0;
+    rx.read_exact(&mut header[1..])
+        .await
+        .context(Disconnected)?;
+    read_payload(rx, header, zstd).await
+}
+
+async fn read_payload(
+    rx: &mut (impl AsyncRead + Unpin),
+    mut header: [u8; HEADER_LEN],
+    zstd: bool,
+) -> Result<TermFrame> {
     let compressed = header[3] & ZSTD_COMPRESSED as u8 != 0;
     if compressed {
         ensure!(zstd, "terminal compression was not negotiated");

@@ -15,6 +15,7 @@ pub(super) const DIAL: Duration = Duration::from_millis(900);
 
 pub(super) struct Session {
     pub(super) conn: Connection,
+    pub(super) events: bool,
     zstd: bool,
 }
 
@@ -76,6 +77,7 @@ impl Session {
             Ok(Self {
                 conn,
                 zstd: ack.zstd,
+                events: ack.events,
             })
         })
         .await?
@@ -141,6 +143,24 @@ pub struct QuicTermClient {
     last: u32,
 }
 
+pub(super) fn wss_request(wss_url: &str, path: &str, token: &str) -> Result<(Url, HeaderMap)> {
+    let url = Url::parse(wss_url)?;
+    ensure!(
+        url.scheme() == "wss"
+            && url.path() == path
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "expected wss://host{path}"
+    );
+    let mut headers = HeaderMap::new();
+    let mut value = http::HeaderValue::from_str(&format!("Bearer {token}"))?;
+    value.set_sensitive(true);
+    headers.insert(AUTHORIZATION, value);
+    Ok((url, headers))
+}
+
 /// Dial the UDP address with the certificate name of the trusted WSS URL.
 /// Empty or unavailable UDP routes go directly to the supplied WSS endpoint.
 pub async fn connect_prefer_quic(
@@ -149,20 +169,7 @@ pub async fn connect_prefer_quic(
     token: &str,
     zstd: bool,
 ) -> Result<QuicTermClient> {
-    let url = Url::parse(wss_url)?;
-    ensure!(
-        url.scheme() == "wss"
-            && url.path() == "/v1/ws/term"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "expected wss://host/v1/ws/term"
-    );
-    let mut headers = HeaderMap::new();
-    let mut value = http::HeaderValue::from_str(&format!("Bearer {token}"))?;
-    value.set_sensitive(true);
-    headers.insert(AUTHORIZATION, value);
+    let (url, headers) = wss_request(wss_url, "/v1/ws/term", token)?;
     let fallback = Arc::new(Fallback {
         url,
         headers,

@@ -1,4 +1,4 @@
-# QUIC terminal transport for Tailscale
+# QUIC terminals and events for Tailscale
 
 ## Deployment
 
@@ -102,9 +102,90 @@ and compute HMAC-SHA256 with the cluster secret, using lowercase hex.
 Clock skew is limited to ±300 seconds. The HTTP and QUIC paths share nonce
 tracking. Peer sessions may only subscribe to panes on the destination.
 The server closes failed or timed-out authentication with an application
-close. Only after receiving `{"ok":true,"zstd":true}` or
-`{"ok":true,"zstd":false}` may the client open tab streams. Omitting the
-request's `zstd` field defaults to false.
+close. Wait for the stream 0 Ack before opening other streams.
+For example, `{"ok":true,"zstd":true,"events":true}` allows compressed
+terminal data and an events stream. Omitting `zstd` in the request disables
+compression. Client sessions receive `events:true`, peers receive
+`events:false`. Treat a missing `events` field as false.
+
+## Events stream
+
+On UDP **:7421** with ALPN `axon-term-quic-v1`, open one bidirectional
+events stream alongside up to 64 terminal tabs. Each frame in either
+direction is a four-byte unsigned big-endian length followed by exactly
+that many bytes of uncompressed UTF-8 JSON. Handle fragmented and coalesced
+reads. The first byte of the length is always `0x00`. A terminal starts with
+version `0x01`. Events consume no terminal `streamId`. Other first bytes
+close only that stream.
+
+| Frame | JSON bytes, excluding prefix |
+| --- | --- |
+| First client request, within 5 seconds | 1–8192 |
+| Later client commands | 1–65,536 |
+| Server messages | 1–4,194,304 |
+
+Send the subscription, keep the write side open and wait for the reply.
+
+```json
+{"type":"events.subscribe","afterSeq":123,"deviceId":"iphone-1"}
+{"type":"events.subscribed","latestSeq":125,"afterSeq":123}
+```
+
+`afterSeq` is a nonnegative signed 64-bit cursor. Omit it for live-only
+delivery starting at the returned `latestSeq`. The reply echoes the effective
+cursor. `deviceId` defaults to empty, accepts up to 128 UTF-8 bytes without
+control characters and is trimmed. A nonempty ID starts in the foreground.
+Send `{"type":"client.state","state":"background"}` or use
+`"foreground"` on each transition to update push suppression.
+
+Replay after the cursor and subsequent live events use the same
+`EventEnvelope` as `/v1/ws`. The optional `sessionId` is omitted when absent.
+Send `{"type":"ping"}` for the current cursor in a `pong`.
+
+```json
+{"seq":124,"ts":"2026-12-23T12:00:00Z","type":"pane.read","sessionId":"s","payload":{"paneKey":"alpha:p"}}
+{"seq":0,"ts":"2026-12-23T12:00:01Z","type":"pong","payload":{"latestSeq":125}}
+{"seq":0,"ts":"2026-12-23T12:00:02Z","type":"resync.required","payload":{"afterSeq":125,"minRetainedSeq":0,"latestSeq":0}}
+```
+
+Persist the last applied positive sequence. On `resync.required` refresh
+the snapshot and resume from its cursor. Send `{"type":"events.unsubscribe"}`
+or FIN to release presence. Drain any in-flight frames and wait for the
+server FIN before opening another events stream on the same connection.
+If a race returns `duplicate_events_stream`, wait for the old stream's FIN
+and retry. On shutdown the server tries to send
+`{"type":"events.closing","reason":"daemon stopping"}` and FIN within 500 ms.
+An admission error such as
+`{"type":"events.error","code":"duplicate_events_stream","message":"duplicate events stream"}`
+finishes only the rejected stream. Other codes are `forbidden` for peers
+and `invalid_request` for malformed subscriptions or invalid fields.
+
+On iOS use the same `NWProtocolQUIC` group as the tabs. Allow 900 ms for
+QUIC dial and authentication. If UDP fails or Ack lacks `events:true`,
+open a TLS-verified `URLSessionWebSocketTask` with
+`Authorization: Bearer <token>` at
+`wss://alpha.example.ts.net:7420/v1/ws?after_seq=123&device_id=iphone-1`.
+URL-encode the values and omit `after_seq` for live-only delivery. On iOS
+explicitly encode a literal `+` in `device_id` as `%2B`. The server decodes
+an unescaped `+` as a space.
+WSS subscribes during upgrade. Read text envelopes immediately, send
+state and ping as text JSON, and close the socket to unsubscribe.
+
+In Rust, await `QuicTermClient::open_events(after_seq, device_id)` to reuse
+an authenticated QUIC session. The returned `QuicEventsStream` exposes
+`latest_seq` and `after_seq`. A closed session, a WSS-only client or a missing
+events capability fails immediately. Otherwise the subscription handshake
+has a 5-second timeout.
+
+For independent dialing and fallback, await
+`axon_mesh::quic::connect_events_prefer_quic(quic_addr, wss_events_url, token, after_seq, device_id)`
+with a query-free WSS URL ending in `/v1/ws`. The opaque `EventsStream` offers
+`is_quic()` and `cursors() -> Option<(i64, i64)>`. QUIC returns
+`Some((latest_seq, after_seq))` from the ready frame. WSS returns `None`.
+Both stream types support `recv()` for JSON messages, `send_client_state(bool)`,
+`ping()` and `unsubscribe()`. QUIC `unsubscribe().await` waits up to 5 seconds
+for the server FIN after finishing the write side. On success the same
+connection can immediately open another events stream.
 
 ## Tabs and framing
 
@@ -124,6 +205,7 @@ codes as protocol errors. Keep the QUIC connection and do not switch to WSS.
 | `duplicate_pane` | Another stream still holds this pane. After Unsubscribe, wait for the old stream to finish before reopening. If the streams raced, retry with a new ID after the old stream ends. |
 | `invalid_stream_id` | The ID conflicts with stream creation order. Open a new stream with a fresh increasing ID. |
 | `unexpected_frame` | The first frame was not Subscribe. Start a new stream with Subscribe. |
+| `too_many_streams` | All 64 tab slots are occupied. Close a tab before subscribing again. |
 
 Each tab needs an independent read loop and buffer. Accumulate exactly
 12 bytes, validate version, type, flags, ID and length, then read the

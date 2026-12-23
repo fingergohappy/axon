@@ -3,8 +3,10 @@ use super::*;
 use crate::{ChannelService, NativePtyBackend, PeerEntry, Store, WorkspaceTreeService};
 use axon_mux::{Mux, ShimConfig, SpawnRequest};
 use axon_proto::term_frame::{StreamStatus, Subscribe};
+use futures_util::FutureExt;
 use quinn::ConnectionError;
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
+use serde_json::{Value, json};
 use std::{env, fs, path::Path, process::Stdio};
 use tempfile::TempDir;
 use tokio::{
@@ -42,6 +44,59 @@ fn stream_ids_follow_open_order_even_when_subscribes_arrive_out_of_order() {
         Err("invalid_stream_id")
     );
     Slot::new(tabs, 6).bind(&subscribe(17, "owner:a")).unwrap();
+}
+
+#[test]
+fn events_credit_does_not_increase_tab_limit() {
+    let tabs = Arc::new(Mutex::new(Tabs::default()));
+    let mut held = vec![];
+    for id in 1..=term::MAX_STREAMS as u32 + 1 {
+        let mut slot = Slot::new(tabs.clone(), id.into());
+        let result = slot.bind(&TermFrame {
+            flags: 0,
+            stream_id: id,
+            payload: Payload::Subscribe(sub(&format!("owner:p{id}"))),
+        });
+        if held.len() == term::MAX_STREAMS {
+            assert_eq!(result, Err("too_many_streams"));
+        } else {
+            result.unwrap();
+            held.push(slot);
+        }
+    }
+}
+
+#[test]
+fn invalid_event_parameters_fail_before_dial() {
+    fn reject(url: &str, after: Option<i64>, device: &str, reason: &str) {
+        let error = connect_events_prefer_quic("127.0.0.1:0", url, "token", after, device)
+            .now_or_never()
+            .expect("validation must precede dialing")
+            .err()
+            .expect("unexpected event subscription");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    let url = "wss://127.0.0.1/v1/ws";
+    for invalid in [
+        "ws://127.0.0.1/v1/ws",
+        "wss://127.0.0.1/v1/ws?after_seq=1",
+        "wss://127.0.0.1/v1/ws/term",
+    ] {
+        reject(invalid, None, "", "expected wss://host/v1/ws");
+    }
+    reject(url, Some(-1), "phone", "negative after_seq");
+    reject(url, None, "phone\n", "invalid device_id");
+    reject(url, None, &"x".repeat(129), "invalid device_id");
+}
+
+fn assert_events_unavailable(client: &QuicTermClient, reason: &str) {
+    let error = client
+        .open_events(None, "phone")
+        .now_or_never()
+        .expect("open_events must fail on the first poll")
+        .err()
+        .expect("unexpected event subscription");
+    assert_eq!(error.to_string(), reason);
 }
 
 #[test]
@@ -233,6 +288,13 @@ async fn security(m: &Mesh, addr: &str, url: &Url) -> Result<()> {
     let signed = peer("unique");
     let replay = serde_json::from_value(serde_json::to_value(&signed)?)?;
     let authenticated = Session::connect(addr, url, signed).await?;
+    assert!(!authenticated.events);
+    rejected_events(
+        &authenticated.conn,
+        json!({"type":"events.subscribe"}),
+        "forbidden",
+    )
+    .await?;
     let mut link = authenticated.open().await?;
     link.send(&TermFrame {
         flags: 0,
@@ -377,10 +439,26 @@ async fn paused_fallback(udp: &str, url: &Url, other_owner: bool) -> Result<()> 
 
 async fn stress(m: &Mesh, client: &mut QuicTermClient, len: u64) -> Result<TermTab> {
     let mut a = client.open_tab(1, sub("owner:a")).await?;
+    let after = m.store.cursor()?.seq;
+    m.store
+        .append_event("host.status", None, json!({"id":"owner"}))?;
+    let mut events = client.open_events(Some(after), "phone").await?;
     let mut b = client.open_tab(2, sub("owner:b")).await?;
     assert!(a.is_quic() && b.is_quic());
     hydrated(&mut a).await?;
     hydrated(&mut b).await?;
+    assert_eq!((events.latest_seq, events.after_seq), (after + 1, after));
+    let replay = events.recv().await?;
+    assert_eq!(replay["seq"], after + 1);
+    assert_eq!(replay["payload"]["hostId"], "owner");
+    rejected_events(
+        &client.session.as_ref().unwrap().conn,
+        json!({"type":"events.subscribe"}),
+        "duplicate_events_stream",
+    )
+    .await?;
+    echo(&mut b, b'E').await?;
+    event_delivery(m, client, events).await?;
     a.send(Payload::Input(b"go\n".to_vec())).await?;
     assert!(matches!(a.recv().await?.payload, Payload::Output(_)));
     // Stop reading A until the PTY has written the entire log. This exceeds
@@ -553,6 +631,8 @@ async fn exercise() -> Result<()> {
     replace(root, &second)?;
     let fresh = dial(&udp, &url).await?;
     assert_eq!(cert(&fresh)[0], *second.cert.der());
+    event_errors(&mesh, &client).await?;
+    unsubscribe_during_frame(&mesh, &conn).await?;
     let mut tab = stress(&mesh, &mut client, 128 * log.len() as u64).await?;
     assert_eq!(conn.stats().path.current_mtu, 1200);
 
@@ -572,7 +652,11 @@ async fn exercise() -> Result<()> {
         rows: 31,
     })
     .await?;
+    let _events = client.open_events(None, "lost").await?;
+    assert!(mesh.presence.active(Some("lost")));
     conn.close(0u32.into(), b"test disconnect");
+    assert_events_unavailable(&client, "QUIC connection closed");
+    disconnected(&mesh, "lost").await?;
     assert!(tab.send(Payload::Input(vec![b'Z'])).await.is_err());
     assert!(
         matches!(tab.recv().await?.payload,Payload::StreamState(s) if s.state==StreamStatus::Reconnecting)
@@ -594,6 +678,7 @@ async fn exercise() -> Result<()> {
     )
     .await?;
     assert!(!fallback.is_quic());
+    assert_events_unavailable(&fallback, "no QUIC session");
     let mut tab = fallback.open_tab(1, sub("owner:b")).await?;
     hydrated(&mut tab).await?;
     echo(&mut tab, b'W').await?;
@@ -607,6 +692,7 @@ async fn exercise() -> Result<()> {
     ));
     assert!(auth_started.elapsed() >= HANDSHAKE - Duration::from_millis(100));
 
+    event_transports(&mesh, &udp, &url).await?;
     one_hop(&mesh, &udp).await?;
     let mut client = connect_prefer_quic(&udp, url.as_str(), "token", true).await?;
     let mut tab = client.open_tab(1, sub("owner:a")).await?;
@@ -659,12 +745,22 @@ async fn exercise() -> Result<()> {
         }
     ));
     echo(&mut tab, b'R').await?;
+    let mut events = client.open_events(None, "stop").await?;
+    // Also stop a stream that has only sent the first prefix byte.
+    let (mut partial, _rx) = observer.conn.open_bi().await?;
+    partial.write_all(&[0]).await?;
+    let deadline = Instant::now() + Duration::from_millis(500);
     stop.send_replace(true);
-    let last = tab.recv().await?;
+    assert_eq!(
+        timeout_at(deadline, events.recv()).await??,
+        json!({"type":"events.closing","reason":"daemon stopping"})
+    );
+    let last = timeout_at(deadline, tab.recv()).await??;
     assert!(
         matches!(last.payload, Payload::StreamState(s) if s.state==StreamStatus::Reconnecting && s.reason.as_deref()==Some("daemon stopping"))
     );
-    task.await??;
+    timeout_at(deadline, task).await???;
+    assert!(!mesh.presence.active(Some("stop")));
     ws.abort();
     assert!(a.try_wait()?.is_none() && b.try_wait()?.is_none());
     for h in mesh.mux.reconcile_shims().await?.live {
@@ -674,5 +770,206 @@ async fn exercise() -> Result<()> {
     }
     a.wait().await?;
     b.wait().await?;
+    Ok(())
+}
+
+async fn rejected_events(conn: &Connection, request: Value, code: &str) -> Result<()> {
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    write_frame(&mut tx, &request, MAX_CONTROL).await?;
+    let error: Value = read_json(&mut rx).await?;
+    assert_eq!(error["type"], "events.error");
+    assert_eq!(error["code"], code);
+    assert_eq!(rx.read(&mut [0]).await?, None);
+    Ok(())
+}
+
+async fn disconnected(m: &Mesh, device: &str) -> Result<()> {
+    timeout(Duration::from_secs(1), async {
+        while m.presence.active(Some(device)) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+async fn event_errors(m: &Mesh, client: &QuicTermClient) -> Result<()> {
+    let conn = &client.session.as_ref().unwrap().conn;
+    for req in [
+        json!({"type":"ping"}),
+        json!({"type":"events.subscribe","afterSeq":-1}),
+        json!({"type":"events.subscribe","deviceId":"phone\n"}),
+        json!({"type":"events.subscribe","deviceId":"x".repeat(129)}),
+    ] {
+        rejected_events(conn, req, "invalid_request").await?;
+    }
+    for len in [0, MAX_CONTROL as u32 + 1] {
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        tx.write_all(&len.to_be_bytes()).await?;
+        assert_eq!(
+            read_json::<Value>(&mut rx).await?["code"],
+            "invalid_request"
+        );
+    }
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    tx.write_all(&[2]).await?;
+    assert_eq!(rx.read(&mut [0]).await?, None);
+    for len in [None, Some(65537u32)] {
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        write_frame(
+            &mut tx,
+            &json!({"type":"events.subscribe","deviceId":"fin"}),
+            MAX_CONTROL,
+        )
+        .await?;
+        let ready = read_json::<Value>(&mut rx).await?;
+        assert_eq!(ready["type"], "events.subscribed");
+        assert_eq!(ready["afterSeq"], m.store.cursor()?.seq);
+        assert!(m.presence.active(Some("fin")));
+        if let Some(len) = len {
+            tx.write_all(&len.to_be_bytes()).await?;
+        } else {
+            tx.finish()?;
+        }
+        assert_eq!(rx.read(&mut [0]).await?, None);
+        disconnected(m, "fin").await?;
+    }
+    Ok(())
+}
+
+async fn unsubscribe_during_frame(m: &Mesh, conn: &Connection) -> Result<()> {
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    write_frame(
+        &mut tx,
+        &json!({"type":"events.subscribe","deviceId":"drain"}),
+        MAX_CONTROL,
+    )
+    .await?;
+    assert_eq!(
+        read_json::<Value>(&mut rx).await?["type"],
+        "events.subscribed"
+    );
+    // Exceed the 256 KiB receive window so the writer cannot finish before
+    // we read the body. Wait for release while the frame is still blocked.
+    let payload = json!({"data":"x".repeat(512 * 1024)});
+    m.store.append_event("pane.read", None, payload.clone())?;
+    let mut prefix = [0; 4];
+    rx.read_exact(&mut prefix).await?;
+    assert!(m.presence.active(Some("drain")));
+    write_json(&mut tx, &json!({"type":"events.unsubscribe"})).await?;
+    disconnected(m, "drain").await?;
+    let frame: Value = read_body(&mut rx, prefix, 1024 * 1024).await?;
+    assert_eq!(frame["payload"], payload);
+    assert_eq!(rx.read(&mut [0]).await?, None);
+    Ok(())
+}
+
+async fn event_delivery(
+    m: &Mesh,
+    client: &QuicTermClient,
+    mut events: QuicEventsStream,
+) -> Result<()> {
+    assert!(m.presence.active(Some("phone")));
+    m.store
+        .append_event("pane.read", Some("s"), json!({"paneKey":"owner:b"}))?;
+    let live: axon_proto::v1::EventEnvelope = serde_json::from_value(events.recv().await?)?;
+    assert_eq!(live.seq, events.latest_seq + 1);
+    assert_eq!(live.event_type, "pane.read");
+    assert_eq!(live.session_id.as_deref(), Some("s"));
+    for active in [false, true] {
+        events.send_client_state(active).await?;
+        events.ping().await?;
+        let pong = events.recv().await?;
+        assert_eq!(pong["type"], "pong");
+        assert_eq!(pong["seq"], 0);
+        assert_eq!(pong["payload"]["latestSeq"], live.seq);
+        assert_eq!(m.presence.active(Some("phone")), active);
+    }
+    m.store.rebuild_log()?;
+    let reset = events.recv().await?;
+    assert_eq!(reset["type"], "resync.required");
+    assert_eq!(reset["payload"]["afterSeq"], live.seq);
+    assert_eq!(reset["payload"]["latestSeq"], 0);
+    events.unsubscribe().await?;
+    let next = client.open_events(None, "tablet").await?;
+    assert!(!m.presence.active(Some("phone")));
+    assert!(m.presence.active(Some("tablet")));
+    next.unsubscribe().await?;
+    assert!(!m.presence.active(Some("tablet")));
+    Ok(())
+}
+
+async fn event_transports(m: &Mesh, udp: &str, term_url: &Url) -> Result<()> {
+    let url = term_url.join("/v1/ws")?;
+    let device = "phone+&=1";
+    let blocked = UdpSocket::bind("127.0.0.1:0")?;
+    blocked.set_nonblocking(true)?;
+    m.store.append_event("pane.read", None, json!({}))?;
+    let after = m.store.cursor()?.seq;
+    m.store
+        .append_event("pane.meta", None, json!({"paneKey":"owner:b"}))?;
+    assert!(after > 0);
+    for (addr, quic) in [
+        (udp.to_owned(), true),
+        (blocked.local_addr()?.to_string(), false),
+    ] {
+        let mut events =
+            connect_events_prefer_quic(&addr, url.as_str(), "token", Some(after), device).await?;
+        assert_eq!(events.is_quic(), quic);
+        assert_eq!(events.cursors(), quic.then_some((after + 1, after)));
+        assert!(m.presence.active(Some(device)));
+        let replay = events.recv().await?;
+        assert_eq!(replay["seq"], after + 1);
+        assert_eq!(replay["payload"]["displayName"], "");
+        events.send_client_state(false).await?;
+        events.ping().await?;
+        assert_eq!(events.recv().await?["type"], "pong");
+        assert!(!m.presence.active(Some(device)));
+        if quic {
+            events.send_client_state(true).await?;
+            events.ping().await?;
+            assert_eq!(events.recv().await?["type"], "pong");
+            assert!(m.presence.active(Some(device)));
+        }
+        events.unsubscribe().await?;
+        assert!(!m.presence.active(Some(device)));
+    }
+    assert!(blocked.recv_from(&mut [0; 1200])?.0 > 0);
+
+    // An older terminal server authenticates but omits the events capability.
+    let old = Server::bind(&m.config, tls::acceptor(&m.config)?.as_ref())
+        .await?
+        .unwrap();
+    let addr = old.endpoint.local_addr()?.to_string();
+    let legacy = || async {
+        let conn = old.endpoint.accept().await.unwrap().await?;
+        let (mut tx, mut rx) = conn.accept_bi().await?;
+        assert!(matches!(
+            read_json::<Auth>(&mut rx).await?,
+            Auth::Client { .. }
+        ));
+        write_json(&mut tx, &json!({"ok":true,"zstd":false})).await?;
+        // The client may drop this connection as soon as it sees the old Ack.
+        let _ = tx.stopped().await;
+        Ok::<_, anyhow::Error>(conn)
+    };
+    let (conn, mut ws) = tokio::try_join!(
+        legacy(),
+        connect_events_prefer_quic(&addr, url.as_str(), "token", None, device)
+    )?;
+    assert!(!ws.is_quic());
+    assert_eq!(ws.cursors(), None);
+    assert!(m.presence.active(Some(device)));
+    m.store.append_event("pane.read", None, json!({}))?;
+    assert_eq!(ws.recv().await?["type"], "pane.read");
+    ws.unsubscribe().await?;
+    disconnected(m, device).await?;
+    drop(conn);
+    let (_conn, client) = tokio::try_join!(
+        legacy(),
+        connect_prefer_quic(&addr, term_url.as_str(), "token", false)
+    )?;
+    assert!(client.is_quic());
+    assert_events_unavailable(&client, "QUIC events unavailable");
     Ok(())
 }

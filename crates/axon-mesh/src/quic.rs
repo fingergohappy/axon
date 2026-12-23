@@ -1,12 +1,14 @@
-//! QUIC carries only terminal traffic. Authenticate stream zero before granting
-//! stream credit for tabs. Each tab then owns a complete terminal session.
+//! Authenticate stream zero before granting credit for independent terminal
+//! tabs and one optional client event stream.
 mod client;
 pub(crate) mod codec;
+mod events;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use client::peer_stream;
 pub use client::{QuicTermClient, TermTab, connect_prefer_quic};
+pub use events::{EventsStream, QuicEventsStream, connect_events_prefer_quic};
 
 use crate::{Mesh, auth::remember_nonce, term, tls};
 use anyhow::{Context, Result, ensure};
@@ -14,7 +16,7 @@ use axon_proto::{
     address::PaneKey,
     auth::*,
     config::NodeConfig,
-    term_frame::{Payload, StreamError, TermFrame},
+    term_frame::{Payload, StreamError, TermFrame, VERSION},
 };
 use chrono::Utc;
 use quinn::{
@@ -26,10 +28,14 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     net::UdpSocket,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::{task::JoinSet, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_rustls::rustls::{self, server::NoServerSessionStorage};
 
 const ALPN: &[u8] = b"axon-term-quic-v1";
@@ -110,24 +116,39 @@ enum Auth {
 struct Ack {
     ok: bool,
     zstd: bool,
+    #[serde(default)]
+    events: bool,
 }
 
 async fn read_json<T: DeserializeOwned>(rx: &mut RecvStream) -> Result<T> {
     let mut prefix = [0; 4];
     rx.read_exact(&mut prefix).await?;
+    read_body(rx, prefix, MAX_CONTROL).await
+}
+
+async fn read_body<T: DeserializeOwned>(
+    rx: &mut RecvStream,
+    prefix: [u8; 4],
+    max: usize,
+) -> Result<T> {
     let len = u32::from_be_bytes(prefix) as usize;
-    ensure!((1..=MAX_CONTROL).contains(&len), "invalid control length");
+    ensure!((1..=max).contains(&len), "invalid JSON length");
     let mut bytes = vec![0; len];
     rx.read_exact(&mut bytes).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 async fn write_json(tx: &mut SendStream, msg: &impl Serialize) -> Result<()> {
+    write_frame(tx, msg, MAX_CONTROL).await?;
+    tx.finish()?;
+    Ok(())
+}
+
+async fn write_frame(tx: &mut SendStream, msg: &impl Serialize, max: usize) -> Result<()> {
     let bytes = serde_json::to_vec(msg)?;
-    ensure!(bytes.len() <= MAX_CONTROL, "oversize control message");
+    ensure!(bytes.len() <= max, "oversize JSON message");
     tx.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     tx.write_all(&bytes).await?;
-    tx.finish()?;
     Ok(())
 }
 
@@ -184,7 +205,15 @@ async fn authenticate(mesh: &Mesh, conn: &Connection) -> Result<(bool, bool)> {
             (true, zstd)
         }
     };
-    write_json(&mut tx, &Ack { ok: true, zstd }).await?;
+    write_json(
+        &mut tx,
+        &Ack {
+            ok: true,
+            zstd,
+            events: !local_only,
+        },
+    )
+    .await?;
     Ok((local_only, zstd))
 }
 
@@ -313,6 +342,9 @@ impl Slot {
                 *lo = (*lo).max(id);
             }
         }
+        if state.active.len() >= term::MAX_STREAMS {
+            return Err("too_many_streams");
+        }
         if !state.active.insert(sub.pane_key.clone()) {
             return Err("duplicate_pane");
         }
@@ -346,8 +378,23 @@ async fn reject_tab(mut tx: SendStream, stream_id: u32, code: &str) -> Result<()
     Ok(())
 }
 
+// A zero high byte is the first byte of the JSON length prefix. Only
+// terminal subscriptions carry an application stream ID.
+async fn first_frame(rx: &mut RecvStream) -> Result<Option<TermFrame>> {
+    match rx.read_u8().await? {
+        0 => Ok(None),
+        VERSION => Ok(Some(
+            codec::read_after_first_byte(rx, VERSION, false).await?,
+        )),
+        _ => anyhow::bail!("unknown QUIC stream"),
+    }
+}
+
 async fn serve_tabs(mesh: Mesh, conn: Connection, local_only: bool, zstd: bool) {
-    conn.set_max_concurrent_bi_streams((term::MAX_STREAMS as u32).into());
+    // Reserve capacity for events even when every tab is in use.
+    let limit = term::MAX_STREAMS + usize::from(!local_only);
+    conn.set_max_concurrent_bi_streams((limit as u32).into());
+    let events_active = Arc::new(AtomicBool::new(false));
     let tabs = Arc::new(Mutex::new(Tabs::default()));
     let mut tasks = JoinSet::new();
     let mut stop = mesh.stop.clone();
@@ -356,18 +403,27 @@ async fn serve_tabs(mesh: Mesh, conn: Connection, local_only: bool, zstd: bool) 
             biased;
             _ = stop.wait_for(|v| *v) => break,
             _ = tasks.join_next(), if !tasks.is_empty() => {},
-            result = conn.accept_bi(), if tasks.len() < term::MAX_STREAMS => {
+            result = conn.accept_bi(), if tasks.len() < limit => {
                 let Ok((tx, mut rx)) = result else { return; };
                 let mut slot = Slot::new(tabs.clone(), rx.id().index());
                 let mesh = mesh.clone();
+                let active = events_active.clone();
                 tasks.spawn(async move {
                     let mut stop = mesh.stop.clone();
+                    let deadline = Instant::now() + HANDSHAKE;
                     let first = tokio::select! {
+                        biased;
                         _ = stop.wait_for(|v| *v) => return,
-                        result = timeout(HANDSHAKE, codec::read(&mut rx, false)) => match result {
-                            Ok(Ok(frame)) => frame,
-                            _ => return,
-                        },
+                        result = timeout_at(deadline, first_frame(&mut rx)) => result,
+                    };
+                    let first = match first {
+                        Ok(Ok(Some(frame))) => frame,
+                        Ok(Ok(None)) => {
+                            drop(slot);
+                            let _ = events::serve(mesh, tx, rx, local_only, active, deadline).await;
+                            return;
+                        }
+                        _ => return,
                     };
                     if let Err(code) = slot.bind(&first) {
                         // A bare FIN looks like a transport loss to a fallback client.

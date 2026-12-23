@@ -61,8 +61,8 @@ pub(super) async fn page(
 }
 
 // An old removal replayed after a network partition is no longer proof of
-// absence. Check at delivery, not just on import, for REST and WS alike.
-fn public_event(m: &Mesh, e: &mut EventEnvelope) {
+// absence. Check at delivery, not just on import, on every transport.
+pub(crate) fn public_event(m: &Mesh, e: &mut EventEnvelope) {
     match e.event_type.as_str() {
         "topology.delta" => {
             let views = m.topologies.lock().unwrap();
@@ -100,6 +100,10 @@ fn device_id(headers: &HeaderMap, query: &str) -> axon_dispatch::Result<String> 
         .filter_map(|name| headers.get(*name)?.to_str().ok())
         .find(|s| !s.trim().is_empty())
         .unwrap_or(query);
+    validate_device_id(raw)
+}
+
+pub(crate) fn validate_device_id(raw: &str) -> axon_dispatch::Result<String> {
     if raw.len() > 128 || raw.chars().any(char::is_control) {
         return Err(axon_dispatch::Error::Invalid("invalid device_id"));
     }
@@ -190,7 +194,7 @@ impl Mesh {
     }
 }
 
-struct Client {
+pub(crate) struct Client {
     presence: Presence,
     device: String,
     foreground: bool,
@@ -235,7 +239,7 @@ impl Presence {
         })
     }
 
-    fn connect(&self, device: String) -> Client {
+    pub(crate) fn connect(&self, device: String) -> Client {
         let mut client = Client {
             presence: self.clone(),
             device,
@@ -247,7 +251,37 @@ impl Presence {
 }
 
 impl Client {
-    fn foreground(&mut self, active: bool) {
+    pub(crate) async fn command(
+        &mut self,
+        m: &Mesh,
+        msg: &Value,
+        out: &mpsc::Sender<EventEnvelope>,
+    ) -> Result<()> {
+        match msg["type"].as_str() {
+            Some("client.state") => self.foreground(
+                !msg["state"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("background"),
+            ),
+            Some("ping") => {
+                let latest = m.db(|m| Ok(m.store.cursor()?.seq)).await?;
+                out.send(EventEnvelope {
+                    seq: 0,
+                    ts: Utc::now(),
+                    event_type: "pong".into(),
+                    session_id: None,
+                    payload: json!({"latestSeq":latest}),
+                })
+                .await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn foreground(&mut self, active: bool) {
         if self.device.is_empty() || self.foreground == active {
             return;
         }
@@ -281,11 +315,7 @@ pub(super) async fn upgrade(
         return Err(axon_dispatch::Error::Invalid("negative after_seq").into());
     }
     let device = device_id(&headers, &q.device_id)?;
-    // Subscribe before establishing the snapshot watermark and before the
-    // 101 response. An omitted cursor is a live-only subscription.
-    let live = m.store.subscribe();
-    let latest = m.db(|m| Ok(m.store.cursor()?.seq)).await?;
-    let client = m.presence.connect(device);
+    let (live, latest, client) = subscribe(&m, device).await?;
     Ok(ws
         .max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
@@ -301,7 +331,17 @@ pub(super) async fn upgrade(
         }))
 }
 
-async fn forward(
+// Subscribe before the watermark and before acknowledging either transport.
+pub(crate) async fn subscribe(
+    m: &Mesh,
+    device: String,
+) -> Result<(broadcast::Receiver<()>, i64, Client)> {
+    let live = m.store.subscribe();
+    let latest = m.db(|m| Ok(m.store.cursor()?.seq)).await?;
+    Ok((live, latest, m.presence.connect(device)))
+}
+
+pub(crate) async fn forward(
     m: &Mesh,
     mut live: broadcast::Receiver<()>,
     mut after: i64,
@@ -408,25 +448,7 @@ async fn serve(
                         Some(kind) if kind.starts_with("terminal.") => {
                             terminals.handle(&m, &msg).await?
                         }
-                        Some("client.state") => client.foreground(
-                            !msg["state"]
-                                .as_str()
-                                .unwrap_or("")
-                                .trim()
-                                .eq_ignore_ascii_case("background"),
-                        ),
-                        Some("ping") => {
-                            let latest = m.db(|m| Ok(m.store.cursor()?.seq)).await?;
-                            out.send(EventEnvelope {
-                                seq: 0,
-                                ts: Utc::now(),
-                                event_type: "pong".into(),
-                                session_id: None,
-                                payload: json!({"latestSeq":latest}),
-                            })
-                            .await?;
-                        }
-                        _ => {}
+                        _ => client.command(&m, &msg, &out).await?,
                     }
                 }
                 Message::Close(_) => break,

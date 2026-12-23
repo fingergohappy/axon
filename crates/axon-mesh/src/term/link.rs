@@ -12,8 +12,29 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub(crate) async fn connect_ws(
+    url: &str,
+    headers: HeaderMap,
+    connector: Option<Connector>,
+    limit: usize,
+) -> Result<Socket> {
+    let mut request = url.into_client_request()?;
+    request.headers_mut().extend(headers);
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(limit))
+        .max_message_size(Some(limit));
+    let (ws, _) = timeout(
+        Duration::from_secs(4),
+        connect_async_tls_with_config(request, Some(config), true, connector),
+    )
+    .await??;
+    Ok(ws)
+}
+
 pub(crate) enum Link {
-    Ws(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+    Ws(Box<Socket>),
     #[cfg(feature = "quic")]
     Quic(
         quinn::SendStream,
@@ -51,16 +72,7 @@ impl Link {
         headers: HeaderMap,
         connector: Option<Connector>,
     ) -> Result<Self> {
-        let mut request = url.into_client_request()?;
-        request.headers_mut().extend(headers);
-        let config = WebSocketConfig::default()
-            .max_frame_size(Some(MAX_FRAME))
-            .max_message_size(Some(MAX_FRAME));
-        let (ws, _) = timeout(
-            Duration::from_secs(4),
-            connect_async_tls_with_config(request, Some(config), true, connector),
-        )
-        .await??;
+        let ws = connect_ws(url, headers, connector, MAX_FRAME).await?;
         Ok(Self::Ws(Box::new(ws)))
     }
 
