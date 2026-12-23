@@ -1,4 +1,4 @@
-use crate::{Api, Mesh, panes::meta};
+use crate::{Api, Mesh, auth::Sender, panes::meta};
 use anyhow::{Result, ensure};
 use axon_dispatch::{WatchdogService, watchdog::PeerReconciliation as Reconciliation};
 use axon_proto::{
@@ -6,7 +6,7 @@ use axon_proto::{
     v2::{HostCursor, PeerHealth},
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State},
 };
 use chrono::Utc;
@@ -16,21 +16,62 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
+pub(super) const MAX_EVENTS_WAIT_MS: u64 = 20_000;
+
 #[derive(Deserialize)]
 pub(super) struct Page {
     epoch: u64,
     after_seq: i64,
     #[serde(default)]
     limit: usize,
+    #[serde(default)]
+    wait_ms: u64,
 }
-pub(super) async fn events(State(m): State<Mesh>, Query(p): Query<Page>) -> Api<EventsResponse> {
-    Ok(Json(
+pub(super) async fn events(
+    State(m): State<Mesh>,
+    peer: Option<Extension<Sender>>,
+    Query(p): Query<Page>,
+) -> Api<EventsResponse> {
+    // Only authenticated peers with a free slot can park a request. All
+    // others still get a normal page, without queueing for a permit.
+    let permit = peer
+        .filter(|_| p.wait_ms > 0)
+        .and_then(|Extension(Sender(node))| m.peer_event_slots.get(&node))
+        .and_then(|slots| slots.clone().try_acquire_owned().ok());
+    let wait = if permit.is_some() {
+        Duration::from_millis(p.wait_ms.min(MAX_EVENTS_WAIT_MS))
+    } else {
+        Duration::ZERO
+    };
+    let deadline = tokio::time::Instant::now() + wait;
+    // Subscribe before reading so a commit racing the query cannot be missed.
+    let mut rx = m.store.subscribe_owner();
+    let mut stop = m.stop.clone();
+    let read = || {
         m.db(move |m| {
             Ok(m.store
                 .events_since(m.store.owner(), p.epoch, p.after_seq, p.limit)?)
         })
-        .await?,
-    ))
+    };
+    let mut page = read().await?;
+    // Imports also advance latest_seq. Only owner rows or resync justify
+    // an early reply, even if notifications keep arriving.
+    while !wait.is_zero() && !page.resync_required && page.events.is_empty() {
+        let expired = tokio::select! {
+            biased;
+            _ = stop.wait_for(|v| *v) => break,
+            _ = tokio::time::sleep_until(deadline) => true,
+            // A lagged receiver needs the same catch-up read. Coalesce bursts
+            // before querying, keeping any wake that races the new read.
+            _ = rx.recv() => false,
+        };
+        rx = rx.resubscribe();
+        page = read().await?;
+        if expired {
+            break;
+        }
+    }
+    Ok(Json(page))
 }
 pub(super) async fn health(State(m): State<Mesh>) -> Json<PeerHealth> {
     Json(PeerHealth {
@@ -149,16 +190,18 @@ impl Mesh {
             let node = &h.node_id;
             // Invalidate replay eligibility before cache_peer can publish
             // host.status and wake either REST or WS clients.
-            if (!h.online || cursor.is_none())
-                && let Some(view) = m.topologies.lock().unwrap().get_mut(node)
-            {
-                let host = &mut view.hosts[0];
-                host.online = h.online;
-                host.snapshot_complete = false;
-                host.error.clone_from(&h.error);
+            if !h.online || cursor.is_none() {
+                if let Some(view) = m.topologies.lock().unwrap().get_mut(node) {
+                    let host = &mut view.hosts[0];
+                    host.online = h.online;
+                    host.snapshot_complete = false;
+                    host.error.clone_from(&h.error);
+                }
+                m.wake_peer_feed(node);
             }
             if m.store.cache_peer(&h, cursor.map(|c| (c.seq as u64, c)))? {
                 m.presence.peer_rebooted(node, &h.boot_id);
+                m.wake_peer_feed(node);
             }
             let watchdog = WatchdogService::new(m.store.clone());
             let now = Utc::now().timestamp();
@@ -202,6 +245,285 @@ impl Mesh {
                 }
             }))
             .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChannelService, NativePtyBackend, NodeConfig, PeerEntry, Store};
+    use axon_proto::v1::EventEnvelope;
+    use tempfile::TempDir;
+    use tokio::sync::watch;
+
+    fn fixture() -> Result<(TempDir, Mesh, watch::Sender<bool>)> {
+        node("owner", "gateway", "http://127.0.0.1:0".into())
+    }
+
+    fn node(id: &str, peer: &str, url: String) -> Result<(TempDir, Mesh, watch::Sender<bool>)> {
+        let dir = tempfile::tempdir()?;
+        let config = NodeConfig {
+            node_id: id.into(),
+            cluster_secret: "test-secret".into(),
+            ..Default::default()
+        };
+        let store = Store::open(":memory:", &config.node_id)?;
+        let channels = ChannelService::new(store.clone(), &[])?;
+        let mux = NativePtyBackend::new(
+            &config.node_id,
+            dir.path().join("shims"),
+            dir.path().join("socket"),
+            "unused",
+        )?;
+        let (stop, wait) = watch::channel(false);
+        let entry = PeerEntry {
+            id: peer.into(),
+            url,
+            quic_addr: String::new(),
+        };
+        let peers = [(peer.into(), entry)].into();
+        let (mesh, _) = Mesh::new(config, peers, store, channels, mux, wait, None)?;
+        Ok((dir, mesh, stop))
+    }
+
+    async fn request(m: &Mesh, extra: &str) -> Result<EventsResponse> {
+        let epoch = m.store.cursor()?.log_epoch;
+        let uri = format!("/peer/v1/events?epoch={epoch}&after_seq=0{extra}").parse()?;
+        let query = Query::try_from_uri(&uri)?;
+        let peer = Some(Extension(Sender("gateway".into())));
+        let Json(page) = events(State(m.clone()), peer, query)
+            .await
+            .map_err(|e| e.0)?;
+        Ok(page)
+    }
+
+    #[tokio::test]
+    async fn fifth_poll_skips_wait_and_cancellation_releases_slots() -> Result<()> {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        let (_dir, m, _stop) = fixture()?;
+        let slots = &m.peer_event_slots["gateway"];
+        let mut pending: FuturesUnordered<_> =
+            (0..4).map(|_| request(&m, "&wait_ms=20000")).collect();
+        assert!(
+            timeout(Duration::from_millis(25), pending.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(slots.available_permits(), 0);
+        let page = tokio::select! {
+            _ = pending.next() => anyhow::bail!("a poll returned before its deadline"),
+            result = timeout(Duration::from_millis(500), request(&m, "&wait_ms=20000")) => result??,
+        };
+        assert!(page.events.is_empty() && !page.resync_required);
+        assert_eq!(slots.available_permits(), 0);
+        drop(pending);
+        assert_eq!(slots.available_permits(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_commit_wakes_long_poll() -> Result<()> {
+        let (_dir, m, _stop) = fixture()?;
+        let page = timeout(Duration::from_millis(500), request(&m, "")).await??;
+        assert!(page.events.is_empty());
+        let poll = request(&m, "&wait_ms=20000");
+        tokio::pin!(poll);
+        assert!(timeout(Duration::from_millis(25), &mut poll).await.is_err());
+        m.store
+            .append_event("pane.state", None, json!({"paneKey":"owner:p"}))?;
+        let page = timeout(Duration::from_millis(500), poll).await??;
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_type, "pane.state");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn imported_event_neither_finishes_nor_extends_long_poll() -> Result<()> {
+        let (_dir, m, _stop) = fixture()?;
+        let started = tokio::time::Instant::now();
+        let poll = request(&m, "&wait_ms=60000");
+        tokio::pin!(poll);
+        assert!(timeout(Duration::from_secs(5), &mut poll).await.is_err());
+        let event = EventEnvelope {
+            seq: 1,
+            ts: Utc::now(),
+            event_type: "pane.read".into(),
+            session_id: None,
+            payload: json!({"paneKey":"remote:p"}),
+        };
+        m.store.project_peer(
+            "remote",
+            None,
+            HostCursor {
+                log_epoch: 1,
+                seq: 1,
+            },
+            &[event],
+        )?;
+        assert_eq!(m.store.cursor()?.seq, 1);
+        let page = timeout(Duration::from_secs(16), poll).await??;
+        assert!(started.elapsed() >= Duration::from_secs(20));
+        assert_eq!(page.latest_seq, 1);
+        assert!(page.events.is_empty() && !page.resync_required);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_long_poll() -> Result<()> {
+        let (_dir, m, stop) = fixture()?;
+        let poll = request(&m, "&wait_ms=20000");
+        tokio::pin!(poll);
+        assert!(timeout(Duration::from_millis(25), &mut poll).await.is_err());
+        stop.send_replace(true);
+        let page = timeout(Duration::from_millis(500), poll).await??;
+        assert!(page.events.is_empty() && !page.resync_required);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_precedes_local_wake_and_offline_peer_backoff_wake() -> Result<()> {
+        use futures_util::FutureExt;
+        let (_dir, m, stop) = fixture()?;
+        let mut live = m.store.subscribe_owner();
+        let mut project = std::pin::pin!(m.project());
+        // The fixture's peer is offline. Wait for its first host.status
+        // commit, then let both loops enter their respective waits.
+        tokio::select! {
+            _ = &mut project => anyhow::bail!("projection stopped early"),
+            result = timeout(Duration::from_secs(2), live.recv()) => result??,
+        }
+        assert!(
+            timeout(Duration::from_millis(25), &mut project)
+                .await
+                .is_err()
+        );
+        m.topology_wake.notify_one();
+        m.wake_peer_feed("gateway");
+        stop.send_replace(true);
+        timeout(Duration::from_millis(500), project).await?;
+        // Both notifications must remain unconsumed when stop is ready.
+        assert!(m.topology_wake.notified().now_or_never().is_some());
+        assert!(m.peer_wakes["gateway"].notified().now_or_never().is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_topology_changes_and_heartbeat_invalidation_wake_the_feed() -> Result<()> {
+        use futures_util::FutureExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (_owner_dir, owner, _stop_owner) = fixture()?;
+        let (_dir, gateway, _stop) = node(
+            "gateway",
+            "owner",
+            format!("http://{}", listener.local_addr()?),
+        )?;
+        let wake = &gateway.peer_wakes["owner"];
+        let verify = async {
+            let initial = gateway.fetch_topology("owner", true).await?;
+            assert!(initial.hosts[0].snapshot_complete);
+            owner
+                .store
+                .append_event("pane.read", None, json!({"paneKey":"owner:p"}))?;
+            gateway.fetch_topology("owner", true).await?;
+            assert!(wake.notified().now_or_never().is_none());
+            owner.store.rebuild_log()?;
+            gateway.fetch_topology("owner", true).await?;
+            assert!(wake.notified().now_or_never().is_some());
+
+            // Feed-driven refreshes must not cancel themselves.
+            owner.store.rebuild_log()?;
+            gateway.fetch_topology("owner", false).await?;
+            assert!(wake.notified().now_or_never().is_none());
+            let Json(mut previous) = health(State(owner.clone())).await;
+            previous.boot_id = "previous-boot".into();
+            gateway.store.cache_peer(&previous, None)?;
+            gateway.heartbeat("owner").await?;
+            assert!(wake.notified().now_or_never().is_some());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            _ = axum::serve(listener, owner.routes(false)) => anyhow::bail!("server stopped early"),
+            result = verify => result?,
+        }
+        gateway.heartbeat("owner").await?;
+        assert!(wake.notified().now_or_never().is_some());
+        assert!(!gateway.topologies.lock().unwrap()["owner"].hosts[0].snapshot_complete);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_keeps_signed_poll_until_peer_invalidation_or_stop() -> Result<()> {
+        use axum::{
+            extract::Request,
+            middleware::{self, Next},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (_owner_dir, owner, _stop_owner) = fixture()?;
+        let (_gateway_dir, gateway, stop) = node(
+            "gateway",
+            "owner",
+            format!("http://{}", listener.local_addr()?),
+        )?;
+        let (tx, mut polls) = tokio::sync::mpsc::unbounded_channel();
+        let routes =
+            owner
+                .routes(false)
+                .layer(middleware::from_fn(move |req: Request, next: Next| {
+                    tx.send(req.uri().clone()).unwrap();
+                    next.run(req)
+                }));
+        let verify = async {
+            let mut project = std::pin::pin!(gateway.project());
+            let exercise = async {
+                assert_eq!(polls.recv().await.unwrap().path(), "/peer/v1/topology");
+                let first = polls.recv().await.unwrap();
+                let Query(query) = Query::<Page>::try_from_uri(&first)?;
+                assert_eq!((query.after_seq, query.wait_ms), (0, 20_000));
+                // Advance only after the real HTTP request has reached the owner.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(4)).await;
+                tokio::time::resume();
+                owner
+                    .store
+                    .append_event("pane.read", None, json!({"paneKey":"owner:p"}))?;
+                let second = polls.recv().await.unwrap();
+                let Query(query) = Query::<Page>::try_from_uri(&second)?;
+                assert_eq!(query.after_seq, 1);
+                assert_eq!(gateway.store.projected_cursor("owner")?.unwrap().seq, 1);
+                // A heartbeat may detect a reboot even while the cached
+                // topology looks complete. Force a fresh view before resuming.
+                gateway.wake_peer_feed("unrelated");
+                assert!(
+                    timeout(Duration::from_millis(25), polls.recv())
+                        .await
+                        .is_err()
+                );
+                gateway.wake_peer_feed("owner");
+                let (refresh, resumed) = timeout(Duration::from_millis(500), async {
+                    (polls.recv().await.unwrap(), polls.recv().await.unwrap())
+                })
+                .await?;
+                assert_eq!(refresh.path(), "/peer/v1/topology");
+                assert_eq!(resumed.path(), "/peer/v1/events");
+                let Query(query) = Query::<Page>::try_from_uri(&resumed)?;
+                assert_eq!((query.after_seq, query.wait_ms), (1, 20_000));
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::select! {
+                _ = &mut project => anyhow::bail!("projection stopped early"),
+                result = timeout(Duration::from_secs(7), exercise) => result??,
+            }
+            gateway.topology_wake.notify_one();
+            gateway.wake_peer_feed("owner");
+            stop.send_replace(true);
+            timeout(Duration::from_millis(500), project).await?;
+            assert!(polls.is_empty());
+            Ok(())
+        };
+        tokio::select! {
+            _ = axum::serve(listener, routes) => anyhow::bail!("server stopped early"),
+            result = verify => result,
         }
     }
 }

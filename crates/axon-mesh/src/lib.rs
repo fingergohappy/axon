@@ -54,7 +54,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, UnixListener, UnixStream},
-    sync::Notify,
+    sync::{Notify, Semaphore},
 };
 
 pub fn crate_name() -> &'static str {
@@ -133,9 +133,11 @@ impl Deref for Mesh {
 struct Inner {
     config: NodeConfig,
     peers: HashMap<String, PeerEntry>,
+    peer_wakes: HashMap<String, Arc<Notify>>,
+    peer_event_slots: HashMap<String, Arc<Semaphore>>,
     store: Store,
     stop: tokio::sync::watch::Receiver<bool>,
-    database: Arc<tokio::sync::Semaphore>,
+    database: Arc<Semaphore>,
     channels: ChannelService,
     mux: Arc<NativePtyBackend>,
     http: reqwest::Client,
@@ -151,6 +153,7 @@ struct Inner {
     views: Mutex<HashMap<String, Value>>,
     adapters: Mutex<adapter::Registry>,
     notify: Notify,
+    topology_wake: Notify,
     outbox_wake: Notify,
     outbox_result: tokio::sync::broadcast::Sender<(ChannelId, String)>,
     lifecycle: tokio::sync::Mutex<()>,
@@ -283,7 +286,15 @@ impl Mesh {
         let mesh = Mesh(Arc::new(Inner {
             config,
             stop,
-            database: Arc::new(tokio::sync::Semaphore::new(1)),
+            database: Arc::new(Semaphore::new(1)),
+            peer_wakes: peers
+                .keys()
+                .map(|id| (id.clone(), Arc::new(Notify::new())))
+                .collect(),
+            peer_event_slots: peers
+                .keys()
+                .map(|id| (id.clone(), Arc::new(Semaphore::new(4))))
+                .collect(),
             peers,
             store,
             channels,
@@ -292,7 +303,9 @@ impl Mesh {
             http: tls::http_client_builder()?
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(3))
+                .timeout(auth::RPC_TIMEOUT)
+                .connect_timeout(auth::RPC_TIMEOUT)
+                .tcp_keepalive(Some(Duration::from_secs(15)))
                 .build()?,
             nonces: Mutex::default(),
             dispatch_locks: Mutex::default(),
@@ -305,12 +318,19 @@ impl Mesh {
             views: Mutex::default(),
             adapters: Mutex::default(),
             notify: Notify::new(),
+            topology_wake: Notify::new(),
             outbox_wake: Notify::new(),
             outbox_result: tokio::sync::broadcast::channel(128).0,
             lifecycle: tokio::sync::Mutex::default(),
             observer,
         }));
         Ok((mesh, worker))
+    }
+
+    pub(crate) fn wake_peer_feed(&self, node: &str) {
+        if let Some(wake) = self.peer_wakes.get(node) {
+            wake.notify_one();
+        }
     }
 
     /// The Store has a single synchronous WAL connection. Queue on an

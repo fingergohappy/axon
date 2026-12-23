@@ -1,6 +1,6 @@
 //! Each gateway tails only the owner logs of its configured peers. Slow
 //! nodes have independent loops. No network request holds a DB transaction.
-use crate::Mesh;
+use crate::{Mesh, peers::MAX_EVENTS_WAIT_MS};
 use anyhow::{Result, ensure};
 use axon_proto::{
     address::PaneKey,
@@ -10,9 +10,19 @@ use axon_proto::{
 };
 use futures_util::future::join_all;
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 const POLL: Duration = Duration::from_millis(400);
+
+// Legacy peers ignore wait_ms. Allow for network latency when detecting
+// a short empty response, even if imported events advanced latest_seq.
+fn poll_delay(page: &EventsResponse, elapsed: Duration) -> Duration {
+    if page.events.is_empty() && !page.has_more && elapsed < Duration::from_secs(1) {
+        POLL
+    } else {
+        Duration::ZERO
+    }
+}
 
 fn complete(view: &TopologyResponse) -> bool {
     view.hosts
@@ -27,6 +37,16 @@ struct PeerFeed {
     last: Option<HostSummary>,
     baseline: Option<TopologyResponse>,
     retry: bool,
+}
+
+impl PeerFeed {
+    fn backoff(&self) -> Duration {
+        if self.last.as_ref().is_some_and(|h| h.online) {
+            POLL
+        } else {
+            Duration::from_secs(2)
+        }
+    }
 }
 
 fn generation_changed(old: &TopologyResponse, new: &TopologyResponse) -> bool {
@@ -98,7 +118,8 @@ impl Mesh {
     async fn local_changes(&self) {
         let mut previous = None;
         let mut last = None;
-        let mut live = self.store.subscribe();
+        let mut live = self.store.subscribe_owner();
+        let mut stop = self.stop.clone();
         loop {
             // A native pane may have been created via the CLI, or exited
             // spontaneously while another window was being edited.
@@ -133,21 +154,60 @@ impl Mesh {
                 tracing::warn!(%e,"local topology refresh failed");
             }
             tokio::select! {
-                _=live.recv()=>{},
-                _=sleep(POLL)=>{}
+                biased;
+                _ = stop.wait_for(|v| *v) => return,
+                _ = live.recv() => {},
+                _ = self.topology_wake.notified() => {},
+                _ = sleep(Duration::from_secs(3)) => {}
             }
         }
     }
 
     async fn peer_changes(&self, node: &str) {
         let mut feed = PeerFeed::default();
+        let mut stop = self.stop.clone();
+        let peer_wake = &self.peer_wakes[node];
         loop {
-            let step = self.pull(node, &mut feed).await;
+            let step = async {
+                let owner = node.to_owned();
+                let expected = self
+                    .db(move |m| Ok(m.store.projected_cursor(&owner)?))
+                    .await?;
+                if self.needs_refresh(node, &feed)
+                    && !self.refresh(node, &mut feed, expected, false).await?
+                {
+                    return Ok(Some(feed.backoff()));
+                }
+                let epoch = feed.last.as_ref().unwrap().log_epoch;
+                let after = expected.map_or(0, |c| c.seq);
+                // Only interrupt the long request. A blocking DB write can
+                // commit after cancellation, leaving the feed baseline stale.
+                let started = Instant::now();
+                let page = tokio::select! {
+                    biased;
+                    _ = peer_wake.notified() => return Ok(None),
+                    result = self.pull(node, epoch, after) => result?,
+                };
+                let delay = poll_delay(&page, started.elapsed());
+                self.apply_page(node, &mut feed, expected, page, delay)
+                    .await
+                    .map(Some)
+            };
+            let step = tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return,
+                result = step => result,
+            };
             let was_retry = feed.retry;
             feed.retry = step.is_err();
-            match step {
-                Ok(true) => continue,
-                Ok(false) => {}
+            let delay = match step {
+                Ok(None) => {
+                    // A reboot can be detected before the topology cache changes.
+                    feed.retry = true;
+                    continue;
+                }
+                Ok(Some(Duration::ZERO)) => continue,
+                Ok(Some(delay)) => delay,
                 Err(err) => {
                     tracing::debug!(node,%err,"peer event feed unavailable");
                     // Probe reachability immediately after the first failure,
@@ -155,14 +215,15 @@ impl Mesh {
                     if !was_retry {
                         continue;
                     }
+                    feed.backoff()
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return,
+                _ = peer_wake.notified() => feed.retry = true,
+                _ = sleep(delay) => {}
             }
-            sleep(if feed.last.as_ref().is_some_and(|h| h.online) {
-                POLL
-            } else {
-                Duration::from_secs(2)
-            })
-            .await;
         }
     }
 
@@ -183,7 +244,7 @@ impl Mesh {
                 .cloned()
                 .filter(|v| v.hosts[0].log_epoch != 0);
         }
-        let view = self.fetch_topology(node).await?;
+        let view = self.fetch_topology(node, false).await?;
         let h = &view.hosts[0];
         if feed.last.as_ref().is_none_or(|old| {
             (old.online, old.snapshot_complete, &old.boot_id, &old.error)
@@ -215,11 +276,7 @@ impl Mesh {
         Ok(!replace)
     }
 
-    async fn pull(&self, node: &str, feed: &mut PeerFeed) -> Result<bool> {
-        let owner = node.to_owned();
-        let expected = self
-            .db(move |m| Ok(m.store.projected_cursor(&owner)?))
-            .await?;
+    fn needs_refresh(&self, node: &str, feed: &PeerFeed) -> bool {
         // Heartbeat and REST can independently invalidate or replace a view.
         // Recheck it even when the owner's event log has not advanced.
         let stale = self
@@ -234,25 +291,43 @@ impl Mesh {
                         .as_ref()
                         .is_none_or(|old| generation_changed(old, cached))
             });
-        if (feed.retry
+        feed.retry
             || stale
             || feed
                 .last
                 .as_ref()
-                .is_none_or(|h| !h.online || !h.snapshot_complete))
-            && !self.refresh(node, feed, expected, false).await?
-        {
-            return Ok(false);
+                .is_none_or(|h| !h.online || !h.snapshot_complete)
+    }
+
+    async fn pull(&self, node: &str, epoch: u64, after: i64) -> Result<EventsResponse> {
+        let path = format!(
+            "/peer/v1/events?epoch={epoch}&after_seq={after}&limit=100&wait_ms={MAX_EVENTS_WAIT_MS}"
+        );
+        timeout(
+            Duration::from_secs(25),
+            self.get_with_timeout(node, &path, Duration::from_secs(24)),
+        )
+        .await?
+    }
+
+    async fn apply_page(
+        &self,
+        node: &str,
+        feed: &mut PeerFeed,
+        expected: Option<HostCursor>,
+        mut page: EventsResponse,
+        delay: Duration,
+    ) -> Result<Duration> {
+        if page.resync_required {
+            self.refresh(node, feed, expected, true).await?;
+            return Ok(feed.backoff());
         }
         let epoch = feed.last.as_ref().unwrap().log_epoch;
         let after = expected.map_or(0, |c| c.seq);
-        let path = format!("/peer/v1/events?epoch={epoch}&after_seq={after}&limit=100");
-        let mut page: EventsResponse =
-            timeout(Duration::from_millis(850), self.get(node, &path)).await??;
-        if page.resync_required {
-            self.refresh(node, feed, expected, true).await?;
-            return Ok(false);
-        }
+        ensure!(
+            page.events.is_empty() || page.latest_seq > after,
+            "non-advancing peer page"
+        );
         let mut next = HostCursor {
             log_epoch: epoch,
             seq: page.latest_seq,
@@ -272,20 +347,43 @@ impl Mesh {
         if page.events.iter().any(|e| e.event_type == "topology.delta")
             && !self.refresh(node, feed, expected, false).await?
         {
-            return Ok(false);
+            return Ok(feed.backoff());
         }
         if expected != Some(next) {
             let owner = node.to_owned();
             self.db(move |m| Ok(m.store.project_peer(&owner, expected, next, &page.events)?))
                 .await?;
         }
-        Ok(page.has_more)
+        Ok(delay)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_short_empty_pages_need_legacy_poll_delay() {
+        let mut page = EventsResponse {
+            latest_seq: 7,
+            ..Default::default()
+        };
+        let fast = Duration::from_millis(49);
+        assert_eq!(poll_delay(&page, fast), Duration::from_millis(400));
+        assert_eq!(poll_delay(&page, Duration::from_secs(1)), Duration::ZERO);
+        assert_eq!(poll_delay(&page, Duration::from_secs(20)), Duration::ZERO);
+        page.has_more = true;
+        assert_eq!(poll_delay(&page, fast), Duration::ZERO);
+        page.has_more = false;
+        page.events.push(EventEnvelope {
+            seq: 7,
+            ts: chrono::Utc::now(),
+            event_type: "pane.read".into(),
+            session_id: None,
+            payload: serde_json::json!({"paneKey":"owner:p"}),
+        });
+        assert_eq!(poll_delay(&page, fast), Duration::ZERO);
+    }
 
     #[test]
     fn reboot_and_log_replacement_are_independent_generation_changes() {

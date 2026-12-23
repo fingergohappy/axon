@@ -1208,6 +1208,14 @@ fn three_node_mesh() {
     drop((local, remote));
     offline.assert_report(&b, "DONE: recovered");
     a.cli(None, &["kill", &sender.to_string()]);
+    // Kill returns the shim's reap report. A's topology stays incomplete until
+    // the supervisor commits the exit, which can now lag B's first live delta.
+    eventually("sender exit committed before topology checks", || {
+        a.exists(
+            "SELECT 1 FROM pane_instances WHERE pane_key=? AND lifecycle_state='exited'",
+            &sender.to_string(),
+        )
+    });
     control::exercise(&a, &mut b);
     terminal::exercise(&a, &b);
     siligo::exercise(&a, &mut b);

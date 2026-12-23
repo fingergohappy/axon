@@ -317,6 +317,11 @@ impl ProcessSnapshot {
         path
     }
 
+    /// Return owned rows for one pane without taking another process snapshot.
+    pub fn pane_processes(&self, root_pid: u32, tty: &str) -> Vec<ProcessInfo> {
+        self.pane(root_pid, tty).into_iter().cloned().collect()
+    }
+
     /// A terminal alone never establishes pane ownership. Only extend a rooted
     /// tree with reparented processes in the pane's own private session.
     pub(crate) fn pane(&self, root_pid: u32, tty: &str) -> Vec<&ProcessInfo> {
@@ -348,9 +353,7 @@ fn tty_name(tty: &str) -> Option<&str> {
 }
 
 pub fn inspect_pane_processes(root_pid: u32, tty: &str) -> io::Result<Vec<ProcessInfo>> {
-    let snapshot = ProcessSnapshot::capture()?;
-    let rows = snapshot.pane(root_pid, tty);
-    Ok(rows.into_iter().cloned().collect())
+    Ok(ProcessSnapshot::capture()?.pane_processes(root_pid, tty))
 }
 
 pub(crate) fn in_session(pid: u32, sid: u32) -> bool {
@@ -452,6 +455,27 @@ mod tests {
             (812, 2, 3, true)
         );
         assert!(parse_stat(b"9 (bad) R 1").is_none());
+    }
+
+    #[test]
+    fn pane_processes_reuses_snapshot_without_mixing_roots_on_the_same_tty() {
+        let snapshot = ProcessSnapshot::parse(
+            "30000001 1 30000001 Ss pts/1 sh sh\n\
+             30000002 30000001 30000002 S+ pts/1 cli cli\n\
+             30000003 1 30000003 Ss pts/1 bash bash",
+        )
+        .unwrap();
+        let mut first = snapshot.pane_processes(30000001, "/dev/pts/1");
+        assert_eq!(
+            first.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [30000001, 30000002]
+        );
+        first[0].comm.clear();
+        assert_eq!(snapshot.get(30000001).unwrap().comm, "sh");
+        let second = snapshot.pane_processes(30000003, "pts/1");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].comm, "bash");
+        assert!(snapshot.pane_processes(30000004, "pts/1").is_empty());
     }
 
     #[test]

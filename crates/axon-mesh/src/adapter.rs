@@ -70,16 +70,20 @@ impl Registry {
         true
     }
 
-    fn disconnect(&mut self, conn: &watch::Sender<bool>) {
+    fn disconnect(&mut self, conn: &watch::Sender<bool>) -> bool {
+        let before = self.active.len();
         self.active
             .retain(|_, lease| !lease.revoke.same_channel(conn));
+        self.active.len() != before
     }
 }
 
 struct Registration(Mesh, watch::Sender<bool>);
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.0.adapters.lock().unwrap().disconnect(&self.1);
+        if self.0.adapters.lock().unwrap().disconnect(&self.1) {
+            self.0.topology_wake.notify_one();
+        }
     }
 }
 
@@ -104,6 +108,7 @@ pub(super) async fn upgrade(State(m): State<Mesh>, ws: WebSocketUpgrade) -> Resp
                     if !guard.0.adapters.lock().unwrap().register(&guard.1, r) {
                         break;
                     }
+                    guard.0.topology_wake.notify_one();
                     if socket
                         .send(Message::Text(ack.to_string().into()))
                         .await
@@ -153,9 +158,9 @@ mod tests {
         assert!(registry.register(&new, registration("desktop", 2, "c")));
         assert!(*revoked.borrow());
         assert!(!registry.register(&old, registration("desktop", 3, "a")));
-        registry.disconnect(&old);
+        assert!(!registry.disconnect(&old));
         assert_eq!(registry.surfaces()[0].surface_id, "c");
-        registry.disconnect(&new);
+        assert!(registry.disconnect(&new));
         assert!(registry.surfaces().is_empty());
         for generation in [1, 2] {
             assert!(!registry.register(&retry, registration("desktop", generation, "a")));

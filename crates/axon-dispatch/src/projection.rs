@@ -128,7 +128,7 @@ impl Store {
         if node == self.owner() || next.log_epoch == 0 || next.seq < 0 {
             return Err(Error::Invalid("peer cursor"));
         }
-        self.write(|tx| {
+        self.write_peer_import(|tx| {
             if checkpoint(tx, node)? != expected {
                 return Err(Error::Conflict("stale projection"));
             }
@@ -168,6 +168,25 @@ fn import_event(tx: &Transaction<'_>, node: &str, e: &EventEnvelope) -> Result<(
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    #[test]
+    fn owner_events_and_epoch_changes_wake_both_subscriptions() -> Result<()> {
+        let db = Store::open(":memory:", "owner")?;
+        let mut all = db.subscribe();
+        let mut owner = db.subscribe_owner();
+        // Rebuilding an empty log changes only the epoch.
+        assert_eq!(db.rebuild_log()?.seq, 0);
+        assert_eq!(all.try_recv(), Ok(()));
+        assert_eq!(owner.try_recv(), Ok(()));
+        db.append_event("pane.state", None, json!({"paneKey":"owner:q"}))?;
+        assert_eq!(all.try_recv(), Ok(()));
+        assert_eq!(owner.try_recv(), Ok(()));
+        db.prune_events(1)?;
+        assert_eq!(all.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(owner.try_recv(), Err(TryRecvError::Empty));
+        Ok(())
+    }
 
     #[test]
     fn exit_between_snapshots_is_published_once_and_stale_snapshot_retries() -> Result<()> {
@@ -200,13 +219,19 @@ mod tests {
             log_epoch: 2,
             seq: 0,
         };
+        let mut all = store.subscribe();
+        let mut owner = store.subscribe_owner();
         store.project_peer("owner", None, old, &[])?;
+        assert_eq!(all.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(owner.try_recv(), Err(TryRecvError::Empty));
         let delta = TopologyDeltaEvent {
             reason: "host_rebooted".into(),
             upserted_panes: vec![],
             removed_pane_keys: vec!["owner:p".parse()?],
         };
         store.project_peer_snapshot("owner", Some(old), new, delta.clone())?;
+        assert_eq!(all.try_recv(), Ok(()));
+        assert_eq!(owner.try_recv(), Err(TryRecvError::Empty));
         assert!(
             store
                 .project_peer_snapshot("owner", Some(old), new, delta.clone())
@@ -242,6 +267,8 @@ mod tests {
             session_id: Some("owner:s".into()),
             payload: json!({"paneKey":"owner:p"}),
         };
+        let mut all = store.subscribe();
+        let mut owner = store.subscribe_owner();
         // A bad second row rolls back both the first import and cursor.
         assert!(
             store
@@ -250,7 +277,11 @@ mod tests {
         );
         assert_eq!(store.projected_cursor("owner")?, None);
         assert_eq!(store.cursor()?.seq, 0);
+        assert_eq!(all.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(owner.try_recv(), Err(TryRecvError::Empty));
         store.project_peer("owner", None, next, std::slice::from_ref(&read))?;
+        assert_eq!(all.try_recv(), Ok(()));
+        assert_eq!(owner.try_recv(), Err(TryRecvError::Empty));
         drop(store);
         let store = Store::open(&db, "gateway")?;
         assert_eq!(store.projected_cursor("owner")?, Some(next));

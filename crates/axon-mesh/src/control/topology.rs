@@ -111,7 +111,7 @@ impl Mesh {
         let m = self.clone();
         let view =
             tokio::task::spawn_blocking(move || m.project_topology(snapshot, sessions)).await??;
-        Ok(self.cache_topology(self.store.owner(), view))
+        Ok(self.cache_topology(self.store.owner(), view, false))
     }
 
     fn project_topology(
@@ -267,7 +267,11 @@ impl Mesh {
         nodes.sort();
         let (local, remote) = tokio::join!(
             self.local_topology(),
-            join_all(nodes.into_iter().map(|node| self.fetch_topology(node)))
+            join_all(
+                nodes
+                    .into_iter()
+                    .map(|node| self.fetch_topology(node, true))
+            )
         );
         let mut view = local?;
         for peer in remote {
@@ -281,7 +285,13 @@ impl Mesh {
         Ok(view)
     }
 
-    pub(crate) async fn fetch_topology(&self, node: &str) -> Result<TopologyResponse> {
+    // A feed already applies its own refresh. Only independent requests
+    // invalidate its pending poll or backoff.
+    pub(crate) async fn fetch_topology(
+        &self,
+        node: &str,
+        notify_feed: bool,
+    ) -> Result<TopologyResponse> {
         let start = Instant::now();
         let result = timeout(
             Duration::from_millis(650),
@@ -292,7 +302,7 @@ impl Mesh {
             && owner_view(&view, node)
         {
             view.hosts[0].rtt_ms = start.elapsed().as_millis() as u64;
-            return Ok(self.cache_topology(node, view));
+            return Ok(self.cache_topology(node, view, notify_feed));
         }
         let mut views = self.topologies.lock().unwrap();
         let view = views.entry(node.into()).or_insert_with(|| {
@@ -307,16 +317,28 @@ impl Mesh {
             }
         });
         let host = &mut view.hosts[0];
+        let was_complete = host.snapshot_complete;
         host.online = false;
         host.snapshot_complete = false;
         host.rtt_ms = start.elapsed().as_millis() as u64;
         host.error = "peer unavailable".into();
         host.updated_at = Utc::now();
-        Ok(view.clone())
+        let offline = view.clone();
+        drop(views);
+        if notify_feed && was_complete {
+            self.wake_peer_feed(node);
+        }
+        Ok(offline)
     }
 
-    fn cache_topology(&self, node: &str, mut view: TopologyResponse) -> TopologyResponse {
+    fn cache_topology(
+        &self,
+        node: &str,
+        mut view: TopologyResponse,
+        notify_feed: bool,
+    ) -> TopologyResponse {
         let mut views = self.topologies.lock().unwrap();
+        let mut changed = false;
         if let Some(old) = views.get(node) {
             let previous = &old.hosts[0];
             let current = &view.hosts[0];
@@ -334,8 +356,16 @@ impl Mesh {
                 stale.hosts[0].error = "incomplete snapshot".into();
                 view = stale;
             }
+            let accepted = &view.hosts[0];
+            changed = previous.log_epoch != accepted.log_epoch
+                || previous.boot_id != accepted.boot_id
+                || previous.snapshot_complete != accepted.snapshot_complete;
         }
         views.insert(node.to_owned(), view.clone());
+        drop(views);
+        if notify_feed && changed {
+            self.wake_peer_feed(node);
+        }
         view
     }
 }

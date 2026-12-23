@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{SessionRecord, SessionService, WorkspaceTreeService, tree::PaneInstance};
-use axon_mux::Mux;
+use axon_mux::{Mux, ProcessInfo, ProcessSnapshot, boot_id, read_start_time};
 use axon_proto::{
     v1::SessionStatus,
     v2::{GateState, PaneLifecycleState},
@@ -10,7 +10,10 @@ use axon_proto::{
 use axon_providers::{ModelStateSnapshot, usage};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::{
+    sync::broadcast,
+    time::{Instant, sleep, sleep_until},
+};
 use tracing::warn;
 
 use super::provider;
@@ -19,44 +22,147 @@ use crate::{
     workers::gate::{self, Foreground},
 };
 
+const MIN_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct ScanCadence {
+    last_event: Option<Instant>,
+    idle_rounds: u32,
+}
+
+impl ScanCadence {
+    // None means no live panes. A live shell counts as Idle.
+    fn delay(&mut self, status: Option<SessionStatus>) -> Duration {
+        let Some(status) = status else {
+            self.idle_rounds = 0;
+            return Duration::from_secs(5);
+        };
+        if matches!(status, SessionStatus::Running | SessionStatus::Waiting)
+            || self
+                .last_event
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            self.idle_rounds = 0;
+            return MIN_SCAN_INTERVAL;
+        }
+        let delay = MIN_SCAN_INTERVAL * (1 << self.idle_rounds);
+        self.idle_rounds = (self.idle_rounds + 1).min(2);
+        delay
+    }
+
+    async fn wait(&mut self, status: Option<SessionStatus>, wake: &mut broadcast::Receiver<()>) {
+        // Coalesce writes during sampling and the hot interval. Only a backoff
+        // or the first pane launch needs to listen for an early wake.
+        let earliest = Instant::now() + MIN_SCAN_INTERVAL;
+        let delay = self.delay(status);
+        let notified = tokio::select! {
+            _ = sleep(delay) => !wake.is_empty(),
+            _ = wake.recv(), if delay > MIN_SCAN_INTERVAL => true,
+        };
+        if notified {
+            if status.is_some() && Instant::now() < earliest {
+                sleep_until(earliest).await;
+            }
+            self.last_event = Some(Instant::now());
+            *wake = wake.resubscribe();
+        }
+    }
+}
+
+fn pane_processes(
+    snapshot: &ProcessSnapshot,
+    boot: &str,
+    pane: &PaneInstance,
+) -> Option<Vec<ProcessInfo>> {
+    let pid = pane.child_pid?;
+    if boot.is_empty()
+        || pane.boot_id.as_deref() != Some(boot)
+        || read_start_time(pid)? != pane.child_start_time?
+    {
+        return None;
+    }
+    let root = snapshot.get(pid)?;
+    Some(snapshot.pane_processes(pid, &root.tty))
+}
+
 impl Mesh {
     pub(super) async fn scan_screens(&self) {
-        let mut tick = interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut wake = self.store.subscribe_owner();
+        let mut stop = self.stop.clone();
+        let mut cadence = ScanCadence::default();
         loop {
-            tick.tick().await;
-            if let Err(error) = self.sync_targets(false).await {
-                warn!(%error, "cannot refresh transcript bindings");
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return,
+                _ = async {
+                    if let Err(error) = self.sync_targets(false).await {
+                        warn!(%error, "cannot refresh transcript bindings");
+                    }
+                    let status = self.scan_once().await.unwrap_or_else(|error| {
+                        warn!(%error, "cannot scan panes");
+                        Some(SessionStatus::Running)
+                    });
+                    cadence.wait(status, &mut wake).await;
+                } => {}
             }
-            let panes = self
-                .db(|m| {
-                    Ok(WorkspaceTreeService::new(m.store.clone())
-                        .snapshot()?
-                        .pane_instances)
+        }
+    }
+
+    async fn scan_once(&self) -> Result<Option<SessionStatus>> {
+        let (panes, mut sessions) = self
+            .db(|m| {
+                let mut panes = WorkspaceTreeService::new(m.store.clone())
+                    .snapshot()?
+                    .pane_instances;
+                panes.retain(|p| p.lifecycle_state == PaneLifecycleState::Live);
+                let mut sessions = HashMap::new();
+                if !panes.is_empty() {
+                    for record in SessionService::new(m.store.clone()).list()? {
+                        sessions.insert(record.instance_id.clone(), record);
+                    }
+                }
+                Ok((panes, sessions))
+            })
+            .await?;
+        if panes.is_empty() {
+            return Ok(None);
+        }
+        let status = panes
+            .iter()
+            .filter_map(|p| sessions.get(p.instance_id.as_str()))
+            .map(|r| r.session.status)
+            .find(|s| *s != SessionStatus::Idle)
+            .unwrap_or(SessionStatus::Idle);
+
+        let samples = tokio::task::spawn_blocking(move || {
+            let boot = boot_id();
+            let snapshot = ProcessSnapshot::capture().ok();
+            panes
+                .into_iter()
+                .map(|pane| {
+                    let processes = snapshot
+                        .as_ref()
+                        .and_then(|ps| pane_processes(ps, &boot, &pane));
+                    (pane, processes)
                 })
-                .await;
-            let Ok(panes) = panes else { continue };
-            stream::iter(
-                panes
-                    .into_iter()
-                    .filter(|p| p.lifecycle_state == PaneLifecycleState::Live),
-            )
-            .for_each_concurrent(4, |pane| async move {
-                if let Err(error) = self.sample_screen(pane).await {
-                    tracing::debug!(%error, "pane sample unavailable");
+                .collect::<Vec<_>>()
+        })
+        .await?;
+        stream::iter(samples)
+            .for_each_concurrent(4, |(pane, processes)| {
+                let before = sessions.remove(pane.instance_id.as_str());
+                async move {
+                    if let Err(error) = self.sample_pane(pane, before, processes).await {
+                        tracing::debug!(%error, "pane sample unavailable");
+                    }
                 }
             })
             .await;
-        }
+        Ok(Some(status))
     }
 
     pub(crate) async fn sample_screen(&self, pane: PaneInstance) -> Result<()> {
         let id = pane.instance_id.clone();
-        let name = pane.pane_key.pane_id();
-        ensure!(
-            self.mux.observe_gate(name).await?.instance_id == id,
-            "stale sample"
-        );
         let before = self
             .db(move |m| {
                 Ok(SessionService::new(m.store.clone())
@@ -64,7 +170,24 @@ impl Mesh {
                     .filter(|r| r.active))
             })
             .await?;
-        let processes = self.mux.inspect_pane_processes(name).await?;
+        self.sample_pane(pane, before, None).await
+    }
+
+    async fn sample_pane(
+        &self,
+        pane: PaneInstance,
+        before: Option<SessionRecord>,
+        processes: Option<Vec<ProcessInfo>>,
+    ) -> Result<()> {
+        let name = pane.pane_key.pane_id();
+        ensure!(
+            self.mux.observe_gate(name).await?.instance_id == pane.instance_id,
+            "stale sample"
+        );
+        let processes = match processes {
+            Some(rows) => rows,
+            None => self.mux.inspect_pane_processes(name).await?,
+        };
         let foreground = gate::foreground(&processes);
         let busy = matches!(foreground, Foreground::Busy(_));
         let mut record = match foreground {
@@ -243,6 +366,130 @@ fn update_usage(record: &mut SessionRecord, screen: &str, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_requires_the_same_boot_process_and_start_time() {
+        let pid = std::process::id();
+        let boot = boot_id();
+        let snapshot = ProcessSnapshot::capture().unwrap();
+        let mut pane = PaneInstance {
+            pane_key: "node:p1".parse().unwrap(),
+            instance_id: "launch".parse().unwrap(),
+            window_id: "w".into(),
+            pane_index: 1,
+            lifecycle_state: PaneLifecycleState::Live,
+            operation_id: "spawn".into(),
+            boot_id: Some(boot.clone()),
+            child_pid: Some(pid),
+            child_start_time: read_start_time(pid),
+            control_gen: None,
+            exit_code: None,
+            exit_reason: None,
+            final_offset: None,
+            exited_at: None,
+        };
+        assert_eq!(pane_processes(&snapshot, &boot, &pane).unwrap()[0].pid, pid);
+        assert!(pane_processes(&ProcessSnapshot::default(), &boot, &pane).is_none());
+        assert!(pane_processes(&snapshot, "different-boot", &pane).is_none());
+        pane.child_start_time = Some(0);
+        assert!(pane_processes(&snapshot, &boot, &pane).is_none());
+        pane.child_start_time = None;
+        assert!(pane_processes(&snapshot, &boot, &pane).is_none());
+    }
+
+    #[test]
+    fn scan_delay_tracks_live_activity_and_caps_idle_backoff() {
+        use SessionStatus::*;
+        let mut cadence = ScanCadence::default();
+        for active in [Some(Running), Some(Waiting), None] {
+            for seconds in [1, 2, 4, 4] {
+                assert_eq!(cadence.delay(Some(Idle)), Duration::from_secs(seconds));
+            }
+            let delay = Duration::from_secs(if active.is_none() { 5 } else { 1 });
+            assert_eq!(cadence.delay(active), delay);
+            assert_eq!(cadence.delay(active), delay);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frequent_writes_cannot_accelerate_hot_scans() {
+        use SessionStatus::*;
+        let (tx, mut wake) = broadcast::channel(2);
+        let mut cadence = ScanCadence::default();
+        for status in [Running, Waiting, Idle, Idle] {
+            let start = Instant::now();
+            tokio::join!(cadence.wait(Some(status), &mut wake), async {
+                for _ in 0..9 {
+                    sleep(Duration::from_millis(100)).await;
+                    tx.send(()).unwrap();
+                }
+            });
+            assert_eq!(start.elapsed(), Duration::from_secs(1));
+            assert_eq!(cadence.last_event, Some(Instant::now()));
+            assert!(wake.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_wakes_only_wait_out_the_remaining_minimum_interval() {
+        let (tx, mut wake) = broadcast::channel(2);
+        let idle = Some(SessionStatus::Idle);
+        for idle_rounds in [1, 2] {
+            for millis in [100, 1500] {
+                let mut cadence = ScanCadence {
+                    idle_rounds,
+                    ..Default::default()
+                };
+                let start = Instant::now();
+                tokio::join!(cadence.wait(idle, &mut wake), async {
+                    sleep(Duration::from_millis(millis)).await;
+                    tx.send(()).unwrap();
+                });
+                assert_eq!(start.elapsed(), Duration::from_millis(millis.max(1000)));
+                assert_eq!(cadence.delay(idle), Duration::from_secs(1));
+                assert!(wake.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn store_wakes_idle_scan_and_keeps_it_fast_for_ten_seconds() {
+        let (tx, mut wake) = broadcast::channel(2);
+        let mut cadence = ScanCadence::default();
+        let idle = Some(SessionStatus::Idle);
+        cadence.wait(idle, &mut wake).await;
+        cadence.wait(idle, &mut wake).await;
+        let start = Instant::now();
+        tokio::join!(cadence.wait(idle, &mut wake), async {
+            sleep(Duration::from_millis(100)).await;
+            tx.send(()).unwrap();
+        });
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        for _ in 0..10 {
+            let start = Instant::now();
+            cadence.wait(idle, &mut wake).await;
+            assert_eq!(start.elapsed(), Duration::from_secs(1));
+        }
+        for seconds in [1, 2, 4] {
+            assert_eq!(cadence.delay(idle), Duration::from_secs(seconds));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_launch_wakes_empty_scan_but_sampling_writes_do_not_spin() {
+        let (tx, mut wake) = broadcast::channel(2);
+        let mut cadence = ScanCadence::default();
+        let start = Instant::now();
+        tx.send(()).unwrap();
+        cadence.wait(None, &mut wake).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        for _ in 0..5 {
+            tx.send(()).unwrap();
+        }
+        cadence.wait(Some(SessionStatus::Idle), &mut wake).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert!(wake.is_empty());
+    }
 
     #[test]
     fn screen_cannot_dismiss_pending_prompts_or_recent_activity() {

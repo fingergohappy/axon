@@ -10,10 +10,11 @@ use axum::{
 use chrono::Utc;
 use http::{HeaderMap, Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
 pub(super) const MAX_BODY: usize = 12 * 1024 * 1024;
+pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_NONCES: usize = 65_536;
 
 #[derive(Clone)]
@@ -219,10 +220,22 @@ impl Mesh {
         path: &str,
         body: Vec<u8>,
     ) -> Result<T> {
+        self.rpc_with_timeout(node, method, path, body, RPC_TIMEOUT)
+            .await
+    }
+    pub(crate) async fn rpc_with_timeout<T: DeserializeOwned>(
+        &self,
+        node: &str,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+        req_timeout: Duration,
+    ) -> Result<T> {
         let (url, headers) = self.signed_request(node, method.clone(), path, &body)?;
         let mut resp = self
             .http
             .request(method, url)
+            .timeout(req_timeout)
             .headers(headers)
             .header("content-type", "application/json")
             .body(body)
@@ -242,6 +255,15 @@ impl Mesh {
     }
     pub(crate) async fn get<T: DeserializeOwned>(&self, node: &str, path: &str) -> Result<T> {
         self.rpc(node, Method::GET, path, vec![]).await
+    }
+    pub(crate) async fn get_with_timeout<T: DeserializeOwned>(
+        &self,
+        node: &str,
+        path: &str,
+        req_timeout: Duration,
+    ) -> Result<T> {
+        self.rpc_with_timeout(node, Method::GET, path, vec![], req_timeout)
+            .await
     }
     pub(crate) async fn post<T: DeserializeOwned>(
         &self,

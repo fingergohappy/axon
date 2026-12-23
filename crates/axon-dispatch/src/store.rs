@@ -13,6 +13,7 @@ use axon_proto::{
 use chrono::Utc;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 
 use crate::{Error, Result, channel, dispatch, outbox, read_state, tree, watchdog};
 
@@ -62,7 +63,14 @@ const MIGRATIONS: &[&[&str]] = &[
 pub struct Store {
     owner: Arc<str>,
     conn: Arc<Mutex<Connection>>,
-    wake: tokio::sync::broadcast::Sender<()>,
+    wake: broadcast::Sender<()>,
+    owner_wake: broadcast::Sender<()>,
+}
+
+enum TransactionKind {
+    Read,
+    OwnerWrite,
+    PeerImport,
 }
 
 /// Only local topology and read state, never a recursive peer projection.
@@ -142,7 +150,8 @@ impl Store {
         Ok(Self {
             owner: owner.into(),
             conn: Arc::new(Mutex::new(conn)),
-            wake: tokio::sync::broadcast::channel(256).0,
+            wake: broadcast::channel(256).0,
+            owner_wake: broadcast::channel(256).0,
         })
     }
 
@@ -152,9 +161,15 @@ impl Store {
 
     fn transaction<T>(
         &self,
-        behavior: TransactionBehavior,
+        kind: TransactionKind,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        let behavior = match kind {
+            TransactionKind::Read => TransactionBehavior::Deferred,
+            TransactionKind::OwnerWrite | TransactionKind::PeerImport => {
+                TransactionBehavior::Immediate
+            }
+        };
         let mut conn = self.conn.lock().map_err(|_| Error::Poisoned)?;
         let tx = conn.transaction_with_behavior(behavior)?;
         let before = if matches!(behavior, TransactionBehavior::Immediate) {
@@ -171,22 +186,38 @@ impl Store {
         tx.commit()?;
         if changed {
             let _ = self.wake.send(());
+            if matches!(kind, TransactionKind::OwnerWrite) {
+                let _ = self.owner_wake.send(());
+            }
         }
         Ok(value)
     }
 
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(TransactionBehavior::Immediate, f)
+        self.transaction(TransactionKind::OwnerWrite, f)
+    }
+
+    /// Only for peer checkpoints and events marked with origin_node.
+    pub(crate) fn write_peer_import<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.transaction(TransactionKind::PeerImport, f)
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(TransactionBehavior::Deferred, f)
+        self.transaction(TransactionKind::Read, f)
     }
 
     /// Wakeups are hints after commit. Always read the persisted page for
     /// ordering and catch-up, including after a lagged subscription.
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<()> {
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
         self.wake.subscribe()
+    }
+
+    /// Like subscribe(), but only for owner events and local log epoch changes.
+    pub fn subscribe_owner(&self) -> broadcast::Receiver<()> {
+        self.owner_wake.subscribe()
     }
 
     pub fn append_event(&self, kind: &str, session_id: Option<&str>, payload: Value) -> Result<()> {

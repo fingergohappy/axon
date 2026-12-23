@@ -223,8 +223,10 @@ fn cli_six_ergonomics_end_to_end() {
 [[peers]]\nid = \"b\"\nurl = \"https://{addr_b}\"\n{quic_entry}"
     );
 
-    let mut a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
+    // Start B before A's first heartbeat. The next heartbeat is 15s later,
+    // exactly the deadline for the online assertion below.
     let mut b = Daemon::start_node(root, "b", addr_b, quic_b, &peers, (&cert_path, &key_path));
+    let mut a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
 
     // Wait for peer heartbeat so `a` sees `b` online.
     eventually("peer b online", || {

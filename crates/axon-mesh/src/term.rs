@@ -448,6 +448,8 @@ impl Drop for Attachment {
             if *n == 0 {
                 count.remove(&self.1);
             }
+            drop(count);
+            self.0.topology_wake.notify_one();
         }
     }
 }
@@ -511,6 +513,7 @@ impl Stream {
             .unwrap()
             .entry(pane.instance_id.clone())
             .or_default() += 1;
+        mesh.topology_wake.notify_one();
         let _attachment = Attachment(mesh, pane.instance_id);
         self.state(stream.ack.clone()).await?;
         loop {
