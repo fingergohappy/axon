@@ -1,0 +1,353 @@
+use std::{collections::HashMap, path::Path, time::Duration};
+
+use anyhow::Result;
+use axon_dispatch::{SessionRecord, SessionService, WorkspaceTreeService};
+use axon_proto::{
+    v1::{SessionStatus, StepItem, TimelineItem, TimelineItemType},
+    v2::PaneLifecycleState,
+};
+use axon_providers::{
+    ChatEntry, TranscriptRef, TranscriptWatcher, clip_line,
+    watcher::{TranscriptUpdate, WatchOptions, WatchTarget},
+};
+use chrono::Utc;
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+use tracing::warn;
+
+use super::{Providers, fresh_id};
+use crate::Mesh;
+
+pub(super) struct Bindings {
+    watcher: TranscriptWatcher,
+    targets: HashMap<String, WatchTarget>,
+}
+
+impl Providers {
+    async fn lock_bindings(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Bindings>>> {
+        // Register before inspecting the slot, even when its lock is contended.
+        let ready = self.ready.notified();
+        tokio::pin!(ready);
+        ready.as_mut().enable();
+        let guard = self.bindings.lock().await;
+        if guard.is_some() {
+            return Ok(guard);
+        }
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), ready).await?;
+        Ok(self.bindings.lock().await)
+    }
+}
+
+fn target(record: &SessionRecord) -> WatchTarget {
+    WatchTarget {
+        // A native conversation can be replaced within one agent session.
+        // Fence queued batches from its previous run.
+        session_id: record.run_id.clone(),
+        provider_id: record.session.provider,
+        transcript: TranscriptRef {
+            pane_id: record.session.pane_id.clone(),
+            session_id: record.native_session_id.clone(),
+            transcript_path: record.transcript_path.clone(),
+            cwd: record.session.cwd.clone(),
+        },
+    }
+}
+
+impl Mesh {
+    pub(crate) async fn collect_providers(&self) -> Result<()> {
+        // The frozen watcher does synchronous notify registration and metadata
+        // probes even between async polls. Keep its task and timer driver off
+        // the daemon's two workers, including construction and teardown.
+        let mesh = self.clone();
+        let (guard, cancel) = oneshot::channel();
+        let result = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(mesh.follow(cancel))
+        })
+        .await?;
+        drop(guard);
+        result
+    }
+
+    async fn follow(&self, cancel: oneshot::Receiver<()>) -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut cursor_path = Path::new(&self.config.db_path).as_os_str().to_owned();
+        cursor_path.push(".transcripts.json");
+        let watcher = TranscriptWatcher::start(
+            self.providers.registry.clone(),
+            self.providers.env.clone(),
+            WatchOptions {
+                cursor_path: Some(cursor_path.into()),
+                poll_interval: Duration::from_secs(2),
+                ..Default::default()
+            },
+            tx,
+        )?;
+        *self.providers.bindings.lock().await = Some(Bindings {
+            watcher,
+            targets: HashMap::new(),
+        });
+        self.providers.ready.notify_waiters();
+        // Finish each accepted batch before checking cancellation. The
+        // watcher advances its cursor upon enqueue, so drain before exit.
+        {
+            let scan = self.scan_screens();
+            tokio::pin!(scan, cancel);
+            loop {
+                tokio::select! {
+                    _ = &mut cancel => break,
+                    _ = &mut scan => break,
+                    batch = rx.recv() => {
+                        let Some(update) = batch else { break };
+                        self.commit_batch(update).await;
+                    }
+                }
+            }
+        }
+        rx.close();
+        if let Some(bindings) = self.providers.bindings.lock().await.take() {
+            bindings.watcher.stop().await?;
+        }
+        while let Some(update) = rx.recv().await {
+            self.commit_batch(update).await;
+        }
+        Ok(())
+    }
+
+    async fn commit_batch(&self, update: TranscriptUpdate) {
+        if let Err(error) = self.db(move |m| m.ingest_entries(update)).await {
+            warn!(%error, "transcript ingestion failed");
+        }
+    }
+
+    pub(super) async fn sync_targets(&self, kick: bool) -> Result<()> {
+        // Serialize rebinding, but never keep a database permit during polling.
+        let mut guard = self.providers.lock_bindings().await?;
+        let Some(bindings) = guard.as_mut() else {
+            anyhow::bail!("watcher unavailable");
+        };
+        let sessions = self
+            .db(|m| {
+                let sessions = SessionService::new(m.store.clone());
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                let mut active = Vec::new();
+                for mut record in sessions.list()? {
+                    let pane = tree.instance(&record.instance_id.parse()?)?;
+                    if matches!(
+                        pane.lifecycle_state,
+                        PaneLifecycleState::Exited | PaneLifecycleState::Closing
+                    ) {
+                        record.active = false;
+                        record.session.attached = false;
+                        record.session.status = SessionStatus::Idle;
+                        sessions.upsert(&record)?;
+                    } else {
+                        active.push(record);
+                    }
+                }
+                m.providers
+                    .trackers
+                    .lock()
+                    .unwrap()
+                    .retain(|run, _| active.iter().any(|r| &r.run_id == run));
+                Ok(active)
+            })
+            .await?;
+        let wanted: HashMap<_, _> = sessions
+            .iter()
+            .filter(|r| !r.native_session_id.is_empty() || !r.transcript_path.is_empty())
+            .map(|r| (r.session.pane_id.clone(), target(r)))
+            .collect();
+        for pane in bindings
+            .targets
+            .keys()
+            .filter(|id| !wanted.contains_key(*id))
+        {
+            bindings.watcher.remove_target(pane).await?;
+        }
+        for (id, next) in &wanted {
+            if bindings.targets.get(id) != Some(next) {
+                bindings.watcher.upsert_target(next.clone()).await?;
+            }
+        }
+        bindings.targets = wanted;
+        if kick {
+            bindings.watcher.kick();
+        }
+        Ok(())
+    }
+
+    fn ingest_entries(&self, update: TranscriptUpdate) -> Result<()> {
+        let key = axon_proto::address::PaneKey::new(
+            self.store.owner(),
+            axon_proto::address::PaneBackend::Native,
+            &update.target.transcript.pane_id,
+        )?;
+        let sessions = SessionService::new(self.store.clone());
+        let Some(mut record) = sessions
+            .by_pane(&key.to_string())?
+            .filter(|r| r.active && target(r) == update.target)
+        else {
+            return Ok(());
+        };
+        let pane =
+            WorkspaceTreeService::new(self.store.clone()).instance(&record.instance_id.parse()?)?;
+        if !matches!(
+            pane.lifecycle_state,
+            PaneLifecycleState::Live | PaneLifecycleState::Creating
+        ) {
+            return Ok(());
+        }
+        let mut timeline = Vec::with_capacity(update.entries.len());
+        self.providers.track_tasks(&mut record, |tasks| {
+            for event in update
+                .entries
+                .iter()
+                .flat_map(|entry| &entry.background_events)
+            {
+                tasks.apply(event, Utc::now());
+            }
+        });
+        let session = &mut record.session;
+        let mut completed = false;
+        for entry in update.entries {
+            if !entry.text.is_empty() {
+                session.preview = clip_line(&entry.text, 160);
+            }
+            // Pending prompts can overlay older buffered user/assistant text.
+            if session.status != SessionStatus::Waiting {
+                match entry.role.as_str() {
+                    "user" => {
+                        completed = false;
+                        session.status = SessionStatus::Running;
+                    }
+                    "assistant" if entry.is_final == Some(true) => {
+                        completed |=
+                            session.status == SessionStatus::Running || session.unread_count == 0;
+                        session.status = SessionStatus::Idle;
+                    }
+                    _ => {}
+                }
+            }
+            timeline.push(timeline_item(entry)?);
+        }
+        self.publish_session(&mut record, completed, &timeline)
+    }
+}
+
+fn timeline_item(entry: ChatEntry) -> Result<TimelineItem> {
+    let mut item = TimelineItem {
+        id: fresh_id(),
+        ts: entry.ts.parse().unwrap_or_else(|_| Utc::now()),
+        is_final: entry.is_final,
+        questions: serde_json::from_value(json!(entry.questions))?,
+        tool_diffs: serde_json::from_value(json!(entry.tool_diffs))?,
+        diff_summary: serde_json::from_value(json!(entry.diff_summary))?,
+        background_events: entry
+            .background_events
+            .iter()
+            .map(|event| json!(event))
+            .collect(),
+        ..Default::default()
+    };
+    match entry.role.as_str() {
+        "user" => {
+            item.item_type = TimelineItemType::User;
+            item.origin = "terminal".into();
+            item.text = entry.text;
+        }
+        "assistant" => {
+            item.item_type = TimelineItemType::Assistant;
+            item.markdown = entry.text;
+        }
+        _ => {
+            item.item_type = TimelineItemType::Steps;
+            let label = if entry.tool_label.is_empty() {
+                clip_line(&entry.text, 100)
+            } else {
+                entry.tool_label
+            };
+            item.summary = label.clone();
+            item.items.push(StepItem {
+                label,
+                kind: entry.role,
+                detail: entry.text,
+                status: if entry.is_error { "error" } else { "ok" }.into(),
+                ..Default::default()
+            });
+        }
+    }
+    Ok(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axon_providers::{BackgroundTaskEvent, DiffFile, DiffSummary, PromptQuestion};
+
+    #[tokio::test]
+    async fn readiness_waiter_is_registered_before_lock_acquisition() {
+        use futures_util::FutureExt;
+        let providers = Providers::default();
+        let held = providers.bindings.lock().await;
+        let waiting = providers.lock_bindings();
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+
+        // A single permit distinguishes an already registered waiter from
+        // an unpolled future. A later waiter must not be able to steal it.
+        providers.ready.notify_one();
+        assert!(providers.ready.notified().now_or_never().is_none());
+        drop(held);
+        assert!(waiting.await.unwrap().is_none());
+    }
+
+    #[test]
+    fn run_switch_fences_batches_even_when_provider_reuses_path() {
+        let mut record = crate::runtime::fixture();
+        record.transcript_path = "/tmp/test.jsonl".into();
+        let first = target(&record);
+        record.run_id = fresh_id();
+        assert_ne!(target(&record), first);
+    }
+
+    #[test]
+    fn preserves_structured_transcript_data_and_whole_seconds() {
+        let item = timeline_item(ChatEntry {
+            role: "assistant".into(),
+            ts: "2026-01-02T03:04:05.123Z".into(),
+            is_final: Some(true),
+            text: "done".into(),
+            diff_summary: Some(DiffSummary {
+                file_count: 1,
+                ..Default::default()
+            }),
+            tool_diffs: vec![DiffFile {
+                path: "test.rs".into(),
+                ..Default::default()
+            }],
+            questions: vec![PromptQuestion {
+                question: "Proceed?".into(),
+                ..Default::default()
+            }],
+            background_events: vec![BackgroundTaskEvent {
+                action: "start".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let wire = json!(item);
+        assert_eq!(wire["ts"], "2026-01-02T03:04:05Z");
+        assert_eq!(wire["type"], "assistant");
+        assert_eq!(wire["markdown"], "done");
+        assert_eq!(wire["isFinal"], true);
+        assert_eq!(wire["diffSummary"]["fileCount"], 1);
+        assert_eq!(wire["toolDiffs"][0]["path"], "test.rs");
+        assert_eq!(wire["questions"][0]["question"], "Proceed?");
+        assert_eq!(wire["backgroundEvents"][0]["action"], "start");
+    }
+}

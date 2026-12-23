@@ -8,6 +8,7 @@ license.workspace = true
 axon-proto = { path = "../axon-proto" }
 axon-mux = { path = "../axon-mux" }
 axon-dispatch = { path = "../axon-dispatch" }
+axon-providers = { path = "../axon-providers" }
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

@@ -3,13 +3,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axon_dispatch::{
-    WorkspaceTreeService,
+    SessionService, WorkspaceTreeService,
     dispatch::{WriteOutcome, effective_gate},
 };
 use axon_mux::{DispatchWriteOutcome, InterruptKind, Mux, ProcessInfo};
 use axon_proto::{
     address::{InstanceId, PaneBackend, PaneKey},
+    v1::SessionStatus,
     v2::{DispatchDeliveryMode, GateObservation, GateState, PaneLifecycleState},
+};
+use axon_providers::{
+    DetectContext, DetectResult, detect_best_signature, is_bare_shell,
+    usage::{ScreenActivity, detect_screen_activity},
 };
 use chrono::Utc;
 use tokio::time::timeout;
@@ -60,18 +65,38 @@ impl Mesh {
         // A close may have committed while process inspection was in progress.
         let id = instance.clone();
         let pane_key = key.clone();
-        if gate.instance_id != *instance
-            || !self
-                .db(move |m| {
-                    let pane = WorkspaceTreeService::new(m.store.clone()).instance(&id)?;
-                    Ok(pane.pane_key == pane_key
-                        && pane.lifecycle_state == PaneLifecycleState::Live)
-                })
-                .await
-                .unwrap_or(false)
-        {
+        if gate.instance_id != *instance {
             return unknown();
         }
+        let observed = self.observer.is_some();
+        let Ok(mut gate) = self
+            .db(move |m| {
+                let pane = WorkspaceTreeService::new(m.store.clone()).instance(&id)?;
+                anyhow::ensure!(
+                    pane.pane_key == pane_key && pane.lifecycle_state == PaneLifecycleState::Live,
+                    "stale instance"
+                );
+                // Hooks can veto an apparently safe screen, never authorize one.
+                if !observed
+                    && let Some(run) = &mut gate.run_id
+                    && let Some(record) =
+                        SessionService::new(m.store.clone()).by_instance(id.as_str())?
+                    && record.active
+                {
+                    run.push(':');
+                    run.push_str(&record.run_id);
+                    gate.state = match (gate.state, record.session.status) {
+                        (_, SessionStatus::Waiting) => GateState::Waiting,
+                        (GateState::Idle, SessionStatus::Running) => GateState::Running,
+                        (state, _) => state,
+                    };
+                }
+                Ok(gate)
+            })
+            .await
+        else {
+            return unknown();
+        };
         gate.state = effective_gate(&gate, Utc::now().timestamp());
         gate
     }
@@ -137,59 +162,135 @@ impl Mesh {
     }
 }
 
-// Basic Phase 1 recognition. Unrelated commands, stopped jobs, detached
-// processes and a bare shell cannot establish a trusted input destination.
-fn classify(rows: &[ProcessInfo], screen: &str) -> (&'static str, GateState, Option<String>) {
-    use GateState::*;
-    let unknown = ("process", Unknown, None);
+pub(crate) enum Foreground {
+    Shell,
+    Agent(DetectResult),
+    Busy(DetectResult),
+    Unknown,
+}
+
+/// Recognition and write admission share the same foreground fence. Scoring
+/// alone could select the parent agent while a tool owns its terminal.
+pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
+    use Foreground::*;
     let Some(root) = rows.first() else {
-        return unknown;
+        return Unknown;
     };
-    if matches!(root.tty.as_str(), "" | "?" | "??" | "-") {
-        return unknown;
+    let tty = root.tty.trim_start_matches("/dev/");
+    if matches!(tty, "" | "?" | "??" | "-") {
+        return Unknown;
     }
-    let mut foreground = rows
-        .iter()
-        .filter(|p| p.tty == root.tty && p.stat.contains('+') && !p.stat.starts_with('Z'));
-    let Some(mut process) = foreground.next() else {
-        return unknown;
+    let mut jobs = rows.iter().filter(|p| {
+        p.tty.trim_start_matches("/dev/") == tty && p.stat.contains('+') && !p.stat.starts_with('Z')
+    });
+    let Some(mut process) = jobs.next() else {
+        return Unknown;
     };
-    // With /bin/sh -c the launcher can share the child's foreground
-    // process group. Only follow its direct child, never an arbitrary job.
-    let shell = |name: &str| matches!(name, "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh");
-    if process.stat.starts_with('T') {
-        return unknown;
+    if process.stat.starts_with(['T', 't']) {
+        return Unknown;
     }
-    if shell(&process.comm) {
-        let Some(child) = foreground.next() else {
-            return ("shell", Unknown, None);
+    if is_bare_shell(&process.comm, rows, tty) {
+        // An agent may hand its tty to a child shell. Only trust the
+        // launcher's own shell as evidence that the agent exited.
+        return if process.pid == root.pid && jobs.next().is_none() {
+            Shell
+        } else {
+            Unknown
+        };
+    }
+    // A shell launcher can share its foreground group with one direct child.
+    // Exclude the launcher itself from matching "sh -c ...claude...".
+    if is_bare_shell(&process.comm, &[], tty) {
+        let Some(child) = jobs.next() else {
+            return Unknown;
         };
         if child.ppid != process.pid || child.pgid != process.pgid {
-            return unknown;
+            return Unknown;
         }
         process = child;
     }
-    let name = process.comm.as_str();
-    if !matches!(name, "agy" | "claude" | "codex" | "pi" | "opencode")
-        || process.stat.starts_with('T')
-        || foreground.next().is_some()
-    {
-        return unknown;
+    if process.stat.starts_with(['T', 't']) {
+        return Unknown;
     }
-    let text = screen.to_ascii_lowercase();
-    if [
-        "waiting for approval",
-        "awaiting approval",
-        "would you like to run",
-        "do you want to proceed",
-        "allow this action",
-        "[y/n]",
-        "(y/n)",
-    ]
-    .iter()
-    .any(|s| text.contains(s))
+    // Only a rooted foreground command, possibly launched by a shell,
+    // may establish an input destination. Even a correctly named agent
+    // can be a nested child launched as a tool.
+    if process.pid != root.pid && !(process.ppid == root.pid && is_bare_shell(&root.comm, &[], tty))
     {
-        return ("screen", Waiting, None);
+        return Unknown;
+    }
+    let ctx = DetectContext {
+        pane_pid: root.pid,
+        pane_tty: root.tty.clone(),
+        fg_command: process.comm.clone(),
+        process_tree: rows
+            .iter()
+            .filter(|row| row.pid == process.pid || !is_bare_shell(&row.comm, &[], tty))
+            .cloned()
+            .collect(),
+        ..Default::default()
+    };
+    let Some(agent) = detect_best_signature(&ctx) else {
+        return Unknown;
+    };
+    if agent.pid != process.pid {
+        return Unknown;
+    }
+    let sig = axon_providers::signature(agent.provider_id);
+    if !sig.comm.is_match(&process.comm) {
+        // Keep interpreter options through the script or package name.
+        // Its own arguments may mention an unrelated provider.
+        let mut args = process.args.split_whitespace();
+        let mut prefix = args.next().unwrap_or_default().to_owned();
+        for arg in args {
+            prefix.push(' ');
+            prefix.push_str(arg);
+            if !arg.starts_with('-') {
+                break;
+            }
+        }
+        if !sig.args.is_match(&prefix) {
+            return Unknown;
+        }
+    }
+    if jobs.next().is_some() {
+        Busy(agent)
+    } else {
+        Agent(agent)
+    }
+}
+
+fn classify(rows: &[ProcessInfo], screen: &str) -> (&'static str, GateState, Option<String>) {
+    match foreground(rows) {
+        Foreground::Unknown | Foreground::Busy(_) => ("process", GateState::Unknown, None),
+        Foreground::Shell => ("shell", GateState::Unknown, None),
+        Foreground::Agent(agent) => (
+            "process",
+            activity(screen, &agent.label),
+            Some(format!("{:?}-{}", agent.provider_id, agent.pid)),
+        ),
+    }
+}
+
+pub(crate) fn activity(screen: &str, provider: &str) -> GateState {
+    use GateState::*;
+    let activity = detect_screen_activity(screen, provider);
+    // Preserve M4's conservative approval and interrupt hints too.
+    let text = screen.to_ascii_lowercase();
+    if activity == ScreenActivity::Waiting
+        || [
+            "waiting for approval",
+            "awaiting approval",
+            "would you like to run",
+            "do you want to proceed",
+            "allow this action",
+            "[y/n]",
+            "(y/n)",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        return Waiting;
     }
     let running = [
         "esc to interrupt",
@@ -199,11 +300,11 @@ fn classify(rows: &[ProcessInfo], screen: &str) -> (&'static str, GateState, Opt
     ]
     .iter()
     .any(|s| text.contains(s));
-    (
-        "process",
-        if running { Running } else { Idle },
-        Some(format!("{name}-{}", process.pid)),
-    )
+    if running || activity == ScreenActivity::Working {
+        Running
+    } else {
+        Idle
+    }
 }
 
 #[cfg(test)]
@@ -259,5 +360,61 @@ mod tests {
         );
         jobs[1].tty = "pts/2".into();
         assert_eq!(classify(&jobs, "").1, Unknown);
+    }
+
+    #[test]
+    fn wrapper_signature_includes_options_and_stops_at_the_script() {
+        use axon_providers::ProviderId;
+        for (args, provider) in [
+            (
+                "node --max-old-space-size=4096 /usr/bin/pi.js",
+                ProviderId::Pi,
+            ),
+            ("node --no-warnings /usr/bin/codex.js", ProviderId::Codex),
+            (
+                "node --no-warnings --trace-warnings /usr/bin/pi.js",
+                ProviderId::Pi,
+            ),
+        ] {
+            let mut wrapper = process("node");
+            wrapper.args = args.into();
+            assert!(
+                matches!(foreground(&[wrapper]), Foreground::Agent(agent) if agent.provider_id == provider),
+                "{args}"
+            );
+        }
+        for (comm, args) in [
+            ("python3", "python3 helper.py claude"),
+            ("python3", "python3 -u -B helper.py claude"),
+            ("node", "node --no-warnings helper.js /usr/bin/codex.js"),
+        ] {
+            let mut wrapper = process(comm);
+            wrapper.args = args.into();
+            assert_eq!(classify(&[wrapper], "").1, Unknown, "{args}");
+        }
+    }
+
+    #[test]
+    fn provider_signatures_and_overlay_keep_the_foreground_fence() {
+        for name in ["antigravity", "claude", "codex-linux", "pi", "opencode"] {
+            let job = process(name);
+            assert_eq!(classify(&[job], "✻ Thinking…").1, Running);
+        }
+        let mut wrapper = process("node");
+        wrapper.args = "node /usr/bin/codex.js".into();
+        assert_eq!(
+            classify(&[wrapper.clone()], "✻ Thinking…\nEnter to confirm").1,
+            Waiting
+        );
+        wrapper.stat = "S".into();
+        let mut child = process("sh");
+        child.pid = 8;
+        child.ppid = wrapper.pid;
+        assert_eq!(classify(&[wrapper.clone(), child.clone()], "").0, "process");
+        child.comm = "claude".into();
+        assert_eq!(classify(&[wrapper, child], "").1, Unknown);
+        let mut batch = process("pi");
+        batch.args = "pi --print something".into();
+        assert_eq!(classify(&[batch], "").1, Unknown);
     }
 }

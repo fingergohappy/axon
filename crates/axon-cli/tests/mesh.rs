@@ -1,5 +1,8 @@
 //! Exercise the CLI protocol, real shim/PTY and the two mesh listeners.
 //! SQL is read-only evidence of durable state, never a way to drive the workers.
+#[path = "mesh/control.rs"]
+mod control;
+
 use std::{
     fs,
     net::{SocketAddr, TcpListener, TcpStream},
@@ -25,6 +28,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::{Message, WebSocket, client};
 use uuid::Uuid;
+
+#[path = "mesh/streams.rs"]
+mod streams;
 
 const AXON: &str = env!("CARGO_BIN_EXE_axon");
 const WAIT: Duration = Duration::from_secs(8);
@@ -883,6 +889,7 @@ fn three_node_mesh() {
     };
     let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let root = tmp.path().canonicalize().unwrap();
+    streams::exercise(&root);
     let ids = ["a", "b", "c"];
     let ports = ids.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
     let peers: String = ids
@@ -1135,6 +1142,7 @@ fn three_node_mesh() {
     drop((local, remote));
     offline.assert_report(&b, "DONE: recovered");
     a.cli(None, &["kill", &sender.to_string()]);
+    control::exercise(&a, &mut b);
     a.stop(false);
     b.stop(false);
 }

@@ -146,6 +146,16 @@ impl Mesh {
         });
         self.db(move |m| {
             let node = &h.node_id;
+            // Invalidate replay eligibility before cache_peer can publish
+            // host.status and wake either REST or WS clients.
+            if (!h.online || cursor.is_none())
+                && let Some(view) = m.topologies.lock().unwrap().get_mut(node)
+            {
+                let host = &mut view.hosts[0];
+                host.online = h.online;
+                host.snapshot_complete = false;
+                host.error.clone_from(&h.error);
+            }
             m.store.cache_peer(&h, cursor.map(|c| (c.seq as u64, c)))?;
             let watchdog = WatchdogService::new(m.store.clone());
             let now = Utc::now().timestamp();

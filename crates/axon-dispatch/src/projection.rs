@@ -1,0 +1,271 @@
+//! Gateway-local sequence numbers are allocated in the same transaction as
+//! the peer checkpoint. Imported events never re-enter a peer event feed.
+use crate::{Error, Result, Store, store::emit_session};
+use axon_proto::{
+    address::validate_node_name, topology::TopologyDeltaEvent, v1::EventEnvelope, v2::HostCursor,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+
+fn checkpoint(tx: &Transaction<'_>, node: &str) -> Result<Option<HostCursor>> {
+    Ok(tx
+        .query_row(
+            "SELECT epoch,seq FROM projection_cursors WHERE node=?",
+            [node],
+            |row| {
+                Ok(HostCursor {
+                    log_epoch: row.get(0)?,
+                    seq: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn revision(tx: &Transaction<'_>) -> Result<i64> {
+    // Indexed lookup per type, independent of the size of the timeline.
+    let mut latest = 0;
+    let mut stmt = tx.prepare_cached(
+        "SELECT coalesce(max(seq),0) FROM events WHERE origin_node IS NULL AND type=?",
+    )?;
+    for kind in [
+        "pane.lifecycle",
+        "pane.exited",
+        "pane.layout",
+        "session.renamed",
+        "window.closed",
+    ] {
+        latest = latest.max(stmt.query_row([kind], |r| r.get::<_, i64>(0))?);
+    }
+    Ok(latest)
+}
+
+impl Store {
+    pub fn topology_revision(&self) -> Result<i64> {
+        self.read(revision)
+    }
+
+    /// Reject a stale process snapshot and retry after the next lifecycle
+    /// change. A short-lived pane may exit entirely between snapshots, or
+    /// while the gateway is restarting. Include committed exits too.
+    pub fn publish_topology(&self, expected: i64, mut delta: TopologyDeltaEvent) -> Result<bool> {
+        self.write(|tx| {
+            if revision(tx)? != expected {
+                return Ok(false);
+            }
+            let mut stmt = tx.prepare(
+                "SELECT payload_json ->> 'paneKey' FROM events
+                 WHERE origin_node IS NULL AND type='pane.exited'
+                   AND seq > (SELECT coalesce(max(seq),0) FROM events
+                              WHERE origin_node IS NULL AND type='topology.delta')
+                   AND NOT EXISTS (SELECT 1 FROM pane_instances
+                                   WHERE pane_key=(payload_json ->> 'paneKey')
+                                     AND lifecycle_state!='exited')
+                 ORDER BY seq",
+            )?;
+            for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+                let key = row?.parse()?;
+                if !delta.removed_pane_keys.contains(&key) {
+                    delta.removed_pane_keys.push(key);
+                }
+            }
+            if !delta.upserted_panes.is_empty() || !delta.removed_pane_keys.is_empty() {
+                crate::emit(tx, "topology.delta", serde_json::to_value(delta)?)?;
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn projected_cursor(&self, node: &str) -> Result<Option<HostCursor>> {
+        self.read(|tx| checkpoint(tx, node))
+    }
+
+    pub fn project_peer(
+        &self,
+        node: &str,
+        expected: Option<HostCursor>,
+        next: HostCursor,
+        events: &[EventEnvelope],
+    ) -> Result<()> {
+        self.commit_peer(node, expected, next, |tx, mut previous| {
+            for e in events {
+                if e.seq <= previous || e.seq > next.seq {
+                    return Err(Error::Invalid("event order"));
+                }
+                previous = e.seq;
+                import_event(tx, node, e)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A snapshot is not a row in the owner's log. A new epoch may still
+    /// be empty, and rebooting need not advance the owner's sequence.
+    pub fn project_peer_snapshot(
+        &self,
+        node: &str,
+        expected: Option<HostCursor>,
+        next: HostCursor,
+        delta: TopologyDeltaEvent,
+    ) -> Result<()> {
+        let event = EventEnvelope {
+            seq: next.seq,
+            ts: chrono::Utc::now(),
+            event_type: "topology.delta".into(),
+            session_id: None,
+            payload: serde_json::to_value(delta)?,
+        };
+        self.commit_peer(node, expected, next, |tx, _| import_event(tx, node, &event))
+    }
+
+    fn commit_peer(
+        &self,
+        node: &str,
+        expected: Option<HostCursor>,
+        next: HostCursor,
+        import: impl FnOnce(&Transaction<'_>, i64) -> Result<()>,
+    ) -> Result<()> {
+        validate_node_name(node)?;
+        if node == self.owner() || next.log_epoch == 0 || next.seq < 0 {
+            return Err(Error::Invalid("peer cursor"));
+        }
+        self.write(|tx| {
+            if checkpoint(tx, node)? != expected {
+                return Err(Error::Conflict("stale projection"));
+            }
+            let previous = expected
+                .filter(|c| c.log_epoch == next.log_epoch)
+                .map_or(0, |c| c.seq);
+            if next.seq < previous || expected.is_some_and(|c| c.log_epoch > next.log_epoch) {
+                return Err(Error::Invalid("cursor regression"));
+            }
+            import(tx, previous)?;
+            tx.execute(
+                "INSERT INTO projection_cursors(node,epoch,seq) VALUES (?,?,?)
+                 ON CONFLICT(node) DO UPDATE SET epoch=excluded.epoch,seq=excluded.seq",
+                params![node, next.log_epoch, next.seq],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn import_event(tx: &Transaction<'_>, node: &str, e: &EventEnvelope) -> Result<()> {
+    emit_session(
+        tx,
+        &e.event_type,
+        e.session_id.as_deref(),
+        e.payload.clone(),
+    )?;
+    tx.execute(
+        "UPDATE events SET origin_node=?, ts=? WHERE (owner_node,log_epoch,seq)=
+            (SELECT owner_node_id,log_epoch,latest_seq FROM meta)",
+        params![node, e.ts.timestamp()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn exit_between_snapshots_is_published_once_and_stale_snapshot_retries() -> Result<()> {
+        let db = Store::open(":memory:", "owner")?;
+        let empty = || TopologyDeltaEvent {
+            reason: "pane_closed".into(),
+            upserted_panes: vec![],
+            removed_pane_keys: vec![],
+        };
+        let stale = db.topology_revision()?;
+        db.append_event("pane.exited", None, json!({"paneKey":"owner:p"}))?;
+        assert!(!db.publish_topology(stale, empty())?);
+        let rev = db.topology_revision()?;
+        assert!(db.publish_topology(rev, empty())?);
+        assert!(db.publish_topology(rev, empty())?);
+        let events = db.events_after(0, 10)?.events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].payload["removedPaneKeys"], json!(["owner:p"]));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_epoch_and_reboot_can_publish_without_an_owner_event() -> Result<()> {
+        let store = Store::open(":memory:", "gateway")?;
+        let old = HostCursor {
+            log_epoch: 1,
+            seq: 10,
+        };
+        let new = HostCursor {
+            log_epoch: 2,
+            seq: 0,
+        };
+        store.project_peer("owner", None, old, &[])?;
+        let delta = TopologyDeltaEvent {
+            reason: "host_rebooted".into(),
+            upserted_panes: vec![],
+            removed_pane_keys: vec!["owner:p".parse()?],
+        };
+        store.project_peer_snapshot("owner", Some(old), new, delta.clone())?;
+        assert!(
+            store
+                .project_peer_snapshot("owner", Some(old), new, delta.clone())
+                .is_err()
+        );
+        assert_eq!(store.projected_cursor("owner")?, Some(new));
+        store.project_peer_snapshot("owner", Some(new), new, delta)?;
+        let events = store.events_after(0, 10)?.events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].payload["removedPaneKeys"], json!(["owner:p"]));
+        assert!(
+            store
+                .events_since("gateway", store.cursor()?.log_epoch, 0, 10)?
+                .events
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn import_is_atomic_durable_and_never_echoed_to_peers() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("gateway.db");
+        let store = Store::open(&db, "gateway")?;
+        let next = HostCursor {
+            log_epoch: 3,
+            seq: 8,
+        };
+        let read = EventEnvelope {
+            seq: 7,
+            ts: chrono::DateTime::UNIX_EPOCH,
+            event_type: "pane.read".into(),
+            session_id: Some("owner:s".into()),
+            payload: json!({"paneKey":"owner:p"}),
+        };
+        // A bad second row rolls back both the first import and cursor.
+        assert!(
+            store
+                .project_peer("owner", None, next, &[read.clone(), read.clone()])
+                .is_err()
+        );
+        assert_eq!(store.projected_cursor("owner")?, None);
+        assert_eq!(store.cursor()?.seq, 0);
+        store.project_peer("owner", None, next, std::slice::from_ref(&read))?;
+        drop(store);
+        let store = Store::open(&db, "gateway")?;
+        assert_eq!(store.projected_cursor("owner")?, Some(next));
+        assert!(
+            store
+                .project_peer("owner", None, next, std::slice::from_ref(&read))
+                .is_err()
+        );
+        store.append_event("pane.state", None, json!({"paneKey":"gateway:q"}))?;
+        let page = store.events_after(0, 10)?;
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events[0], EventEnvelope { seq: 1, ..read });
+        let feed = store.events_since("gateway", store.cursor()?.log_epoch, 0, 10)?;
+        assert_eq!(feed.events, page.events[1..]);
+        assert!(!feed.has_more);
+        Ok(())
+    }
+}

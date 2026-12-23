@@ -1,4 +1,5 @@
 mod attach;
+mod hook;
 mod setup;
 
 use anyhow::{Context, Result, ensure};
@@ -35,6 +36,11 @@ enum Command {
     #[command(hide = true)]
     Shim,
     Daemon,
+    /// Forward a provider hook from stdin over the private daemon socket.
+    Hook {
+        #[arg(long,value_parser=["agy","claude","codex","pi","opencode"])]
+        provider: String,
+    },
     /// Install or remove agent hooks without contacting the daemon.
     Setup(setup::Setup),
     Peers {
@@ -138,6 +144,10 @@ fn main() -> Result<()> {
             std::io::stdin().lock(),
         )?)?);
     }
+    if let Command::Hook { provider } = cli.command {
+        hook::deliver(cli.config, provider);
+        return Ok(());
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -199,7 +209,9 @@ async fn run(cli: Cli) -> Result<()> {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .init();
-        let (cfg, peers) = axon_mesh::load_config(cli.config.as_deref())?;
+        let (cfg, peers) =
+            tokio::task::spawn_blocking(move || axon_mesh::load_config(cli.config.as_deref()))
+                .await??;
         let mut term = signal(SignalKind::terminate())?;
         let mut int = signal(SignalKind::interrupt())?;
         return axon_mesh::serve(cfg, peers, None, async move {
@@ -228,7 +240,7 @@ async fn run(cli: Cli) -> Result<()> {
             .transpose()
     };
     match cli.command {
-        Daemon | Shim | Setup(_) => unreachable!(),
+        Daemon | Shim | Hook { .. } | Setup(_) => unreachable!(),
         Peers { json } => {
             let peers = api.get("/v1/peers").await?;
             if json {
@@ -302,7 +314,9 @@ async fn run(cli: Cli) -> Result<()> {
                 dir
             };
             let request = json!({"axis":axis, "cwd":cwd, "command":cmd});
-            let data = api.post(&format!("/v1/panes/{key}/split"), request).await?;
+            let data = api
+                .post(&format!("/internal/cli/panes/{key}/split"), request)
+                .await?;
             println!("{}", field(&data, "paneKey"));
         }
         Attach { target } => attach::attach(&socket, target.resolve(&node)?).await?,
@@ -310,8 +324,8 @@ async fn run(cli: Cli) -> Result<()> {
             let report = api
                 .request(
                     Method::DELETE,
-                    &format!("/v1/panes/{}", target.resolve(&node)?),
-                    Value::Null,
+                    &format!("/internal/cli/panes/{}", target.resolve(&node)?),
+                    json!({"killTree":true}),
                 )
                 .await?;
             ensure!(report["partial"] == false, "incomplete shutdown: {report}");

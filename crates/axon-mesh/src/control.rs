@@ -1,0 +1,313 @@
+//! One set of control handlers for clients and authenticated, single-hop peers.
+mod topology;
+
+use crate::{
+    Api, Mesh,
+    auth::Sender,
+    panes::{self, Create, Destination},
+};
+use anyhow::Result;
+use axon_dispatch::{
+    Error, ReadStateService, WorkspaceTreeService,
+    read_state::{Change, MetaPatch},
+};
+use axon_mux::Mux;
+use axon_proto::{
+    address::{PaneKey, validate_id},
+    topology::{
+        CreateSessionRequest, CreateWindowRequest, InterruptKind, InterruptRequest, PaneProcess,
+        PatchPaneRequest, PeekResponse, ProcessesResponse, RenameSessionRequest, TopologyResponse,
+    },
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    routing::{get, patch, post},
+};
+use http::Method;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub(super) fn routes() -> Router<Mesh> {
+    Router::new()
+        .route("/topology", get(topology))
+        .route("/machines/{host}/sessions", post(create_session))
+        .route(
+            "/machines/{host}/sessions/{id}/windows",
+            post(create_window),
+        )
+        .route("/machines/{host}/sessions/{id}", patch(rename_session))
+        .route("/panes/{key}", patch(patch_pane).delete(panes::kill))
+        .route(
+            "/panes/{key}/split",
+            post(panes::split).delete(panes::close_split),
+        )
+        .route("/panes/{key}/read", post(panes::read))
+        .route("/panes/{key}/focus", post(focus))
+        .route("/panes/{key}/interrupt", post(interrupt))
+        .route("/panes/{key}/processes", get(processes))
+        .route("/panes/{key}/peek", get(peek))
+}
+
+type Peer = Option<Extension<Sender>>;
+
+async fn topology(State(m): State<Mesh>, peer: Peer) -> Api<TopologyResponse> {
+    Ok(Json(if peer.is_some() {
+        m.local_topology().await?
+    } else {
+        m.aggregate_topology().await?
+    }))
+}
+
+async fn create_session(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path(host): Path<String>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Api<Value> {
+    if m.remote_host(peer, &host)? {
+        return Ok(Json(
+            m.post(&host, &format!("/peer/v1/machines/{host}/sessions"), &req)
+                .await?,
+        ));
+    }
+    let create = Create::window(req.window_name, req.command, req.cwd);
+    Ok(Json(
+        tokio::spawn(async move { m.spawn(create, Destination::Session(req.name)).await })
+            .await??,
+    ))
+}
+
+async fn create_window(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path((host, id)): Path<(String, String)>,
+    Json(req): Json<CreateWindowRequest>,
+) -> Api<Value> {
+    validate_id(&id)?;
+    if m.remote_host(peer, &host)? {
+        return Ok(Json(
+            m.post(
+                &host,
+                &format!("/peer/v1/machines/{host}/sessions/{id}/windows"),
+                &req,
+            )
+            .await?,
+        ));
+    }
+    let create = Create::window(req.name, req.command, req.cwd);
+    Ok(Json(
+        tokio::spawn(async move { m.spawn(create, Destination::Window(id)).await }).await??,
+    ))
+}
+
+async fn rename_session(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path((host, id)): Path<(String, String)>,
+    Json(req): Json<RenameSessionRequest>,
+) -> Api<Value> {
+    validate_id(&id)?;
+    if m.remote_host(peer, &host)? {
+        return Ok(Json(
+            m.rpc(
+                &host,
+                Method::PATCH,
+                &format!("/peer/v1/machines/{host}/sessions/{id}"),
+                serde_json::to_vec(&req)?,
+            )
+            .await?,
+        ));
+    }
+    Ok(Json(
+        m.db(move |m| {
+            WorkspaceTreeService::new(m.store.clone()).rename_session(&id, &req.name)?;
+            Ok(json!({"sessionId":id,"name":req.name}))
+        })
+        .await?,
+    ))
+}
+
+async fn patch_pane(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path(key): Path<PaneKey>,
+    Json(req): Json<PatchPaneRequest>,
+) -> Api<Value> {
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.rpc(
+                key.node_id(),
+                Method::PATCH,
+                &format!("/peer/v1/panes/{key}"),
+                serde_json::to_vec(&req)?,
+            )
+            .await?,
+        ));
+    }
+    if req == PatchPaneRequest::default() {
+        return Err(Error::Invalid("empty pane patch").into());
+    }
+    let _guard = m.lifecycle.lock().await;
+    let result = m
+        .db(move |m| {
+            let window = m.window(&key)?;
+            let metadata = ReadStateService::new(m.store.clone());
+            let current = metadata.get(&key)?;
+            let patch = MetaPatch {
+                pinned: req.pinned.map(|value| Change {
+                    expected_version: current.pin_version,
+                    value,
+                }),
+                custom_name: req.display_name.map(|s| Change {
+                    expected_version: current.name_version,
+                    value: (!s.is_empty()).then_some(s),
+                }),
+            };
+            let rename = req
+                .window_name
+                .as_deref()
+                .map(|name| (window.summary.window_id.as_str(), window.revision, name));
+            let updated = metadata.patch_with_window(&key, patch, rename)?;
+            Ok(json!({
+                "paneKey":key,
+                "windowName":req.window_name.unwrap_or(window.summary.window_name),
+                "displayName":updated.custom_name.unwrap_or_default(),
+                "pinned":updated.pinned
+            }))
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+async fn focus(State(m): State<Mesh>, peer: Peer, Path(key): Path<PaneKey>) -> Api<Value> {
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.post(
+                key.node_id(),
+                &format!("/peer/v1/panes/{key}/focus"),
+                &json!({}),
+            )
+            .await?,
+        ));
+    }
+    Ok(Json(
+        m.db(move |m| {
+            let window = m.window(&key)?;
+            Ok(json!(
+                WorkspaceTreeService::new(m.store.clone()).focus_pane(
+                    &window.summary.window_id,
+                    window.revision,
+                    key.pane_id()
+                )?
+            ))
+        })
+        .await?,
+    ))
+}
+
+impl Mesh {
+    // The physical APIs below address a shim by pane ID. Fence replacement
+    // with the lifecycle lock and verify that the instance still matches.
+    async fn checked_pid(&self, key: &PaneKey) -> Result<u32> {
+        let pane = self.live_pane(key).await?;
+        if self.mux.observe_gate(key.pane_id()).await?.instance_id != pane.instance_id {
+            return Err(Error::Conflict("stale pane instance").into());
+        }
+        pane.child_pid.ok_or_else(|| Error::NotFound.into())
+    }
+}
+
+async fn interrupt(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path(key): Path<PaneKey>,
+    Json(req): Json<InterruptRequest>,
+) -> Api<Value> {
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.post(
+                key.node_id(),
+                &format!("/peer/v1/panes/{key}/interrupt"),
+                &req,
+            )
+            .await?,
+        ));
+    }
+    let _guard = m.lifecycle.lock().await;
+    m.checked_pid(&key).await?;
+    let kind = match req.kind {
+        InterruptKind::Esc => axon_mux::InterruptKind::Esc,
+        InterruptKind::CtrlC => axon_mux::InterruptKind::CtrlC,
+    };
+    m.mux.send_interrupt(key.pane_id(), kind).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn processes(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path(key): Path<PaneKey>,
+) -> Api<ProcessesResponse> {
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.get(key.node_id(), &format!("/peer/v1/panes/{key}/processes"))
+                .await?,
+        ));
+    }
+    let _guard = m.lifecycle.lock().await;
+    let pane_pid = m.checked_pid(&key).await?;
+    let rows = m.mux.inspect_pane_processes(key.pane_id()).await?;
+    let pane_tty = rows
+        .iter()
+        .find(|p| p.pid == pane_pid)
+        .map(|p| p.tty.clone())
+        .unwrap_or_default();
+    let processes = rows
+        .into_iter()
+        .map(|p| PaneProcess {
+            pid: p.pid,
+            ppid: p.ppid,
+            stat: p.stat,
+            comm: p.comm,
+            args: p.args,
+        })
+        .collect();
+    Ok(Json(ProcessesResponse {
+        pane_pid,
+        pane_tty,
+        processes,
+    }))
+}
+
+#[derive(Deserialize)]
+struct Peek {
+    lines: Option<usize>,
+    ansi: Option<u8>,
+}
+
+async fn peek(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path(key): Path<PaneKey>,
+    Query(query): Query<Peek>,
+) -> Api<PeekResponse> {
+    let lines = query.lines.unwrap_or(40);
+    let ansi = query.ansi.unwrap_or(0);
+    if !(1..=2000).contains(&lines) || ansi > 1 {
+        return Err(Error::Invalid("invalid lines or ansi").into());
+    }
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.get(
+                key.node_id(),
+                &format!("/peer/v1/panes/{key}/peek?lines={lines}&ansi={ansi}"),
+            )
+            .await?,
+        ));
+    }
+    let _guard = m.lifecycle.lock().await;
+    m.checked_pid(&key).await?;
+    let text = m.mux.peek_capture(key.pane_id(), lines, ansi == 1).await?;
+    Ok(Json(PeekResponse { text }))
+}

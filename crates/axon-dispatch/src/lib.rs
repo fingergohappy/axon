@@ -4,7 +4,11 @@
 pub mod channel;
 pub mod dispatch;
 pub mod outbox;
+mod projection;
+mod prompts;
 pub mod read_state;
+mod registry;
+mod session;
 mod store;
 pub mod tree;
 pub mod watchdog;
@@ -12,7 +16,10 @@ pub mod watchdog;
 pub use channel::ChannelService;
 pub use dispatch::DispatchService;
 pub use outbox::OutboxService;
+pub use prompts::{ApprovalService, PromptState, QuestionService};
 pub use read_state::ReadStateService;
+pub use registry::{DeviceService, MediaService};
+pub use session::{SessionRecord, SessionService, TimelineService};
 use store::emit;
 pub use store::{Snapshot, Store, resync_event};
 pub use tree::WorkspaceTreeService;
@@ -51,3 +58,6 @@ pub enum Error {
     #[error("database connection poisoned")]
     Poisoned,
 }
+
+#[cfg(test)]
+mod siligo_tests;

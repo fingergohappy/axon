@@ -131,22 +131,25 @@ impl WorkspaceTreeService {
 
     pub fn create_session(&self, session_id: &str, name: &str) -> Result<()> {
         validate_id(session_id)?;
+        self.store
+            .write(|tx| self.insert_session(tx, session_id, name))
+    }
+
+    fn insert_session(&self, tx: &Transaction<'_>, session_id: &str, name: &str) -> Result<()> {
         check_name(name)?;
-        self.store.write(|tx| {
-            if tx.execute(
-                "INSERT INTO workspace_sessions(session_id,host_id,name,created_at,updated_at)
+        if tx.execute(
+            "INSERT INTO workspace_sessions(session_id,host_id,name,created_at,updated_at)
                  VALUES (?1,?2,?3,unixepoch(),unixepoch()) ON CONFLICT DO NOTHING",
-                params![session_id, self.store.owner(), name],
-            )? == 0
-            {
-                return Err(Error::Conflict("session already exists"));
-            }
-            emit(
-                tx,
-                "session.created",
-                json!({"sessionId":session_id,"hostId":self.store.owner(),"name":name}),
-            )
-        })
+            params![session_id, self.store.owner(), name],
+        )? == 0
+        {
+            return Err(Error::Conflict("session already exists"));
+        }
+        emit(
+            tx,
+            "session.created",
+            json!({"sessionId":session_id,"hostId":self.store.owner(),"name":name}),
+        )
     }
 
     pub fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
@@ -176,12 +179,29 @@ impl WorkspaceTreeService {
         name: &str,
         pane_id: &str,
     ) -> Result<PaneInstance> {
+        self.create_initial_window(session_id, None, window_id, name, pane_id, (0, 0))
+    }
+
+    /// Persist the first layout and launch intent together. Supplying a
+    /// session name creates a new workspace in this same transaction.
+    pub fn create_initial_window(
+        &self,
+        session_id: &str,
+        session_name: Option<&str>,
+        window_id: &str,
+        name: &str,
+        pane_id: &str,
+        size: (u16, u16),
+    ) -> Result<PaneInstance> {
         validate_id(session_id)?;
         validate_id(window_id)?;
         check_name(name)?;
         let key = PaneKey::new(self.store.owner(), PaneBackend::Native, pane_id)?;
         let layout = serde_json::to_string(&SplitTree::new(pane_id.to_owned()))?;
         self.store.write(|tx| {
+            if let Some(session_name) = session_name {
+                self.insert_session(tx, session_id, session_name)?;
+            }
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workspace_sessions WHERE session_id=?1)",
                 [session_id],
@@ -192,11 +212,11 @@ impl WorkspaceTreeService {
             }
             if tx.execute(
                 "INSERT INTO windows(window_id,session_id,host_id,
-                                     window_index,window_name,split_tree_json)
+                                     window_index,window_name,split_tree_json,window_width,window_height)
                  VALUES (?1,?2,?3,(SELECT coalesce(max(window_index)+1,0)
-                                    FROM windows WHERE session_id=?2),?4,?5)
+                                    FROM windows WHERE session_id=?2),?4,?5,?6,?7)
                  ON CONFLICT(window_id) DO NOTHING",
-                params![window_id, session_id, self.store.owner(), name, layout],
+                params![window_id, session_id, self.store.owner(), name, layout, size.0, size.1],
             )? == 0
             {
                 return Err(Error::Conflict("window ID already used"));
@@ -248,12 +268,8 @@ impl WorkspaceTreeService {
         revision: u64,
         name: &str,
     ) -> Result<WindowRecord> {
-        check_name(name)?;
-        self.store.write(|tx| {
-            let mut window = load_window(tx, window_id, Some(revision))?;
-            window.summary.window_name = name.into();
-            save_window(tx, window)
-        })
+        self.store
+            .write(|tx| rename_window(tx, window_id, revision, name, None))
     }
 
     pub fn resize_window(
@@ -415,6 +431,26 @@ fn load_window(tx: &Transaction<'_>, id: &str, expected: Option<u64>) -> Result<
         return Err(Error::NotFound);
     }
     window_row(row)
+}
+
+pub(crate) fn rename_window(
+    tx: &Transaction<'_>,
+    window_id: &str,
+    revision: u64,
+    name: &str,
+    target: Option<&PaneKey>,
+) -> Result<WindowRecord> {
+    check_name(name)?;
+    let mut window = load_window(tx, window_id, Some(revision))?;
+    if let Some(key) = target
+        && (key.backend() != PaneBackend::Native
+            || window.summary.host_id != key.node_id()
+            || !window.summary.split_tree.contains(key.pane_id()))
+    {
+        return Err(Error::NotFound);
+    }
+    window.summary.window_name = name.into();
+    save_window(tx, window)
 }
 
 fn emit_layout(tx: &Transaction<'_>, window: &WindowRecord) -> Result<()> {

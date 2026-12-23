@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 2),
+            ("user_version", 3),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -186,7 +186,78 @@ fn offline_cache_is_incomplete_and_preserves_last_watermark() -> Result<()> {
         .pop()
         .unwrap();
     assert_eq!(event.event_type, "host.status");
-    assert_eq!(event.payload, json!(host));
+    assert_eq!(event.payload, json!(HostStatusEvent::from(&host)));
+    Ok(())
+}
+
+#[test]
+fn heartbeats_update_cache_without_repeating_host_status() -> Result<()> {
+    let db = Store::open(":memory:", "node")?;
+    let mut health = PeerHealth {
+        node_id: "other".into(),
+        online: true,
+        rtt_ms: 10,
+        boot_id: "first".into(),
+        version: "1".into(),
+        updated_at: chrono::DateTime::UNIX_EPOCH,
+        error: String::new(),
+    };
+    let mut cursor = HostCursor {
+        log_epoch: 7,
+        seq: 18,
+    };
+    db.cache_peer(&health, Some((9, cursor)))?;
+    let mut wake = db.subscribe();
+    db.cache_peer(&health, Some((9, cursor)))?;
+    health.updated_at += chrono::Duration::seconds(15);
+    health.rtt_ms = 42;
+    health.version = "2".into();
+    cursor.seq += 1;
+    db.cache_peer(&health, Some((10, cursor)))?;
+    let cached = db.peers()?.pop().unwrap();
+    assert_eq!(cached.updated_at, health.updated_at);
+    assert_eq!(
+        (cached.rtt_ms, cached.snapshot_rev, cached.latest_seq),
+        (42, 10, 19)
+    );
+    assert_eq!(db.cursor()?.seq, 1);
+    assert!(wake.try_recv().is_err());
+
+    health.boot_id = "second".into();
+    db.cache_peer(&health, Some((10, cursor)))?;
+    db.cache_peer(&health, None)?;
+    health.online = false;
+    health.boot_id.clear();
+    db.cache_peer(&health, None)?;
+    health.error = "timeout".into();
+    db.cache_peer(&health, None)?;
+    health.updated_at += chrono::Duration::seconds(15);
+    db.cache_peer(&health, None)?;
+
+    let events = db.events_after(0, 10)?.events;
+    assert_eq!(events.len(), 5);
+    for (event, (online, complete, boot, error, rtt)) in events.into_iter().zip([
+        (true, true, "first", "", 10),
+        (true, true, "second", "", 42),
+        (true, false, "second", "", 42),
+        (false, false, "second", "", 42),
+        (false, false, "second", "timeout", 42),
+    ]) {
+        assert_eq!(event.event_type, "host.status");
+        let expected = HostStatusEvent {
+            host_id: "other".into(),
+            online,
+            snapshot_complete: complete,
+            boot_id: boot.into(),
+            error: error.into(),
+            rtt_ms: rtt,
+        };
+        assert_eq!(event.payload, json!(expected));
+        assert_eq!(
+            serde_json::from_value::<HostStatusEvent>(event.payload)?,
+            expected
+        );
+    }
     Ok(())
 }
 
@@ -232,5 +303,106 @@ fn upgrade_preserves_retry_intent_pending_alert_and_cursor() -> Result<()> {
     assert_eq!(svc.pending()?[0].attempts, 2);
     assert_eq!(svc.alerts("d")?.len(), 1);
     assert_eq!(crate::DispatchService::new(db).delivered()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.db");
+    {
+        let old = Connection::open(&path)?;
+        for migration in &MIGRATIONS[..2] {
+            for sql in *migration {
+                old.execute_batch(sql)?;
+            }
+        }
+        old.execute_batch(
+            "
+            PRAGMA user_version=2;
+            INSERT INTO meta VALUES(1,'node',42,1);
+            INSERT INTO events VALUES('node',42,1,100,'pane.done',NULL,'{}');
+            INSERT INTO pane_meta(pane_key,done_rev,updated_at) VALUES('node:p',1,100);
+            INSERT INTO peers_cache VALUES('other',1,20,'boot','1',1,2,3,4,'',100);
+        ",
+        )?;
+    }
+    let store = Store::open(&path, "node")?;
+    assert_eq!(
+        store.cursor()?,
+        HostCursor {
+            log_epoch: 42,
+            seq: 1
+        }
+    );
+    assert_eq!(store.snapshot()?.pane_meta[0].done_rev, 1);
+    assert_eq!(store.peers()?[0].latest_seq, 4);
+    assert_eq!(
+        store.events_since("node", 42, 0, 10)?.events[0].event_type,
+        "pane.done"
+    );
+    store.read(|tx| {
+        assert_eq!(
+            tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+            3
+        );
+        for table in [
+            "sessions",
+            "timeline_items",
+            "approvals",
+            "questions",
+            "devices",
+            "media",
+            "projection_cursors",
+        ] {
+            assert_eq!(
+                tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                    .get::<_, usize>(0))?,
+                0
+            );
+        }
+        Ok(())
+    })?;
+    store.append_event("pane.read", None, json!({}))?;
+    assert_eq!(store.cursor()?.seq, 2);
+    Ok(())
+}
+
+#[test]
+fn events_after_requires_resync_for_every_pruned_cursor_and_skips_rolled_back_wakeups() -> Result<()>
+{
+    let store = Store::open(":memory:", "node")?;
+    let mut wake = store.subscribe();
+    let result: Result<()> = store.write(|tx| {
+        emit(tx, "bad", json!({}))?;
+        Err(Error::Conflict("injected"))
+    });
+    assert!(result.is_err());
+    assert!(wake.try_recv().is_err());
+    assert_eq!(store.events_after(0, 1)?, EventsResponse::default());
+    for i in 1..=5 {
+        store.append_event("test", Some("s"), json!(i))?;
+        assert!(wake.try_recv().is_ok());
+        assert_eq!(store.cursor()?.seq, i);
+    }
+    assert!(store.events_after(0, 1)?.has_more);
+    store.prune_events(3)?;
+    for after in [0, 1, 2, 6] {
+        assert_eq!(
+            store.events_after(after, 1)?,
+            EventsResponse {
+                min_retained_seq: 3,
+                latest_seq: 5,
+                resync_required: true,
+                ..Default::default()
+            }
+        );
+    }
+    let page = store.events_after(3, 1)?;
+    assert!(page.has_more && !page.resync_required);
+    assert_eq!(page.events[0].seq, 4);
+    assert_eq!(page.events[0].session_id.as_deref(), Some("s"));
+    assert_eq!(store.events_after(4, 1)?.events[0].seq, 5);
+    assert!(store.events_after(-1, 1).is_err());
     Ok(())
 }

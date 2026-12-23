@@ -31,7 +31,7 @@ pub(super) async fn client(
     let token = req
         .uri()
         .query()
-        .filter(|_| req.uri().path() == "/v1/ws/term")
+        .filter(|_| matches!(req.uri().path(), "/v1/ws" | "/v1/ws/term"))
         .and_then(|q| {
             url::form_urlencoded::parse(q.as_bytes())
                 .find(|(k, _)| k == "token")
@@ -132,7 +132,13 @@ pub(super) async fn peer(
         return Err(denied);
     }
     let body = read_peer_body(&parts.headers, ts, sig, Utc::now().timestamp(), body).await?;
-    let path = parts.uri.path_and_query().ok_or(denied)?.as_str();
+    // Router::nest strips the mount point, but the signature covers
+    // the complete original request target including any query.
+    let uri = parts
+        .extensions
+        .get::<axum::extract::OriginalUri>()
+        .map_or(&parts.uri, |original| &original.0);
+    let path = uri.path_and_query().ok_or(denied)?.as_str();
     let msg = canonical_peer_message(
         PEER_AUTH_VERSION,
         purpose(path),

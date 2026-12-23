@@ -6,7 +6,7 @@ use std::{
 
 use axon_proto::{
     address::validate_node_name,
-    topology::HostSummary,
+    topology::{HostStatusEvent, HostSummary},
     v1::{EventEnvelope, EventsResponse, ResyncRequiredPayload},
     v2::{HostCursor, PeerHealth},
 };
@@ -36,9 +36,7 @@ CREATE TABLE peers_cache (
 ";
 
 // One entry per user_version, applied in order in a single IMMEDIATE transaction.
-// Append M7 sessions/timeline_items/approvals (pending -> applying keyed by
-// session, run and permission)/questions/devices (field versions + revocation
-// tombstones)/media, then M8 push_dedup (session, event, device) here.
+// Append M8 push_dedup (session, event, device) here.
 const MIGRATIONS: &[&[&str]] = &[
     &[
         CORE,
@@ -50,12 +48,21 @@ const MIGRATIONS: &[&[&str]] = &[
         read_state::SCHEMA,
     ],
     &[outbox::OPTIONAL_NOTIFY, watchdog::PUSH_LIFECYCLE],
+    &[
+        "ALTER TABLE events ADD COLUMN origin_node TEXT;
+         CREATE INDEX local_event_type ON events(type,seq) WHERE origin_node IS NULL;
+         CREATE TABLE projection_cursors(node TEXT PRIMARY KEY, epoch INTEGER NOT NULL, seq INTEGER NOT NULL) STRICT;",
+        crate::session::SCHEMA,
+        crate::prompts::SCHEMA,
+        crate::registry::SCHEMA,
+    ],
 ];
 
 #[derive(Clone)]
 pub struct Store {
     owner: Arc<str>,
     conn: Arc<Mutex<Connection>>,
+    wake: tokio::sync::broadcast::Sender<()>,
 }
 
 /// Only local topology and read state, never a recursive peer projection.
@@ -128,6 +135,7 @@ impl Store {
         Ok(Self {
             owner: owner.into(),
             conn: Arc::new(Mutex::new(conn)),
+            wake: tokio::sync::broadcast::channel(256).0,
         })
     }
 
@@ -142,8 +150,21 @@ impl Store {
     ) -> Result<T> {
         let mut conn = self.conn.lock().map_err(|_| Error::Poisoned)?;
         let tx = conn.transaction_with_behavior(behavior)?;
+        let before = if matches!(behavior, TransactionBehavior::Immediate) {
+            Some(cursor(&tx)?)
+        } else {
+            None
+        };
         let value = f(&tx)?;
+        let changed = if let Some(before) = before {
+            before != cursor(&tx)?
+        } else {
+            false
+        };
         tx.commit()?;
+        if changed {
+            let _ = self.wake.send(());
+        }
         Ok(value)
     }
 
@@ -153,6 +174,16 @@ impl Store {
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         self.transaction(TransactionBehavior::Deferred, f)
+    }
+
+    /// Wakeups are hints after commit. Always read the persisted page for
+    /// ordering and catch-up, including after a lagged subscription.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.wake.subscribe()
+    }
+
+    pub fn append_event(&self, kind: &str, session_id: Option<&str>, payload: Value) -> Result<()> {
+        self.write(|tx| emit_session(tx, kind, session_id, payload))
     }
 
     pub fn cursor(&self) -> Result<HostCursor> {
@@ -198,12 +229,18 @@ impl Store {
         after_seq: i64,
         limit: usize,
     ) -> Result<EventsResponse> {
-        self.event_page(owner_node, Some(log_epoch), after_seq, limit)
+        self.event_page(owner_node, Some(log_epoch), after_seq, limit, false)
     }
 
     /// On v1 only, zero requests the oldest available page, even after pruning.
     pub fn v1_events_since(&self, after_seq: i64, limit: usize) -> Result<EventsResponse> {
-        self.event_page(self.owner(), None, after_seq, limit)
+        self.event_page(self.owner(), None, after_seq, limit, false)
+    }
+
+    /// Gateway replay. Zero starts a fresh log. After pruning even the cursor
+    /// immediately preceding the first retained event needs a new snapshot.
+    pub fn events_after(&self, after_seq: i64, limit: usize) -> Result<EventsResponse> {
+        self.event_page(self.owner(), None, after_seq, limit, true)
     }
 
     fn event_page(
@@ -212,6 +249,7 @@ impl Store {
         peer_epoch: Option<u64>,
         after_seq: i64,
         limit: usize,
+        gateway: bool,
     ) -> Result<EventsResponse> {
         if after_seq < 0 {
             return Err(Error::Invalid("negative after_seq"));
@@ -233,6 +271,7 @@ impl Store {
                 min_retained_seq: min,
                 resync_required: log_epoch != current.log_epoch
                     || after_seq > current.seq
+                    || (gateway && min > 1 && after_seq < min)
                     || (after_seq < min - 1 && !(peer_epoch.is_none() && after_seq == 0)),
                 ..Default::default()
             };
@@ -241,9 +280,16 @@ impl Store {
             }
             let mut stmt = tx.prepare(
                 "SELECT seq,ts,type,session_id,payload_json FROM events
-                 WHERE owner_node=? AND log_epoch=? AND seq>? ORDER BY seq LIMIT ?",
+                 WHERE owner_node=? AND log_epoch=? AND seq>?
+                 AND (? OR origin_node IS NULL) ORDER BY seq LIMIT ?",
             )?;
-            let mut rows = stmt.query(params![owner_node, log_epoch, after_seq, limit + 1])?;
+            let mut rows = stmt.query(params![
+                owner_node,
+                log_epoch,
+                after_seq,
+                peer_epoch.is_none(),
+                limit + 1
+            ])?;
             while let Some(row) = rows.next()? {
                 if page.events.len() == limit {
                     page.has_more = true;
@@ -275,6 +321,7 @@ impl Store {
             return Err(Error::Invalid("peer snapshot"));
         }
         self.write(|tx| {
+            let previous = cached_peer(tx, &health.node_id)?;
             let (rev, mark) = snapshot.unwrap_or((0, HostCursor { log_epoch: 0, seq: 0 }));
             let changed = tx.execute(
                 "INSERT INTO peers_cache(node_id,online,rtt_ms,boot_id,version,snapshot_complete,snapshot_rev,
@@ -305,10 +352,15 @@ impl Store {
                 ],
             )?;
             if changed != 0 {
-                let mut stmt = tx.prepare("SELECT * FROM peers_cache WHERE node_id=?")?;
-                let mut rows = stmt.query([&health.node_id])?;
-                let host = decode_peer(rows.next()?.ok_or(Error::NotFound)?)?;
-                emit(tx, "host.status", serde_json::to_value(host)?)?;
+                // Compare the effective values after SQL has preserved the
+                // last known boot ID. RTT and cursor updates are cache-only.
+                let host = cached_peer(tx, &health.node_id)?.ok_or(Error::NotFound)?;
+                if previous.is_none_or(|old| {
+                    (old.online, old.snapshot_complete, &old.boot_id, &old.error)
+                        != (host.online, host.snapshot_complete, &host.boot_id, &host.error)
+                }) {
+                    emit(tx, "host.status", json!(HostStatusEvent::from(&host)))?;
+                }
             }
             Ok(())
         })
@@ -320,6 +372,12 @@ impl Store {
             stmt.query([])?.and_then(decode_peer).collect()
         })
     }
+}
+
+fn cached_peer(tx: &Transaction<'_>, node: &str) -> Result<Option<HostSummary>> {
+    let mut stmt = tx.prepare_cached("SELECT * FROM peers_cache WHERE node_id=?")?;
+    let mut rows = stmt.query([node])?;
+    rows.next()?.map(decode_peer).transpose()
 }
 
 fn decode_peer(r: &rusqlite::Row<'_>) -> Result<HostSummary> {
@@ -355,11 +413,20 @@ fn cursor(tx: &Transaction<'_>) -> Result<HostCursor> {
 }
 
 pub(crate) fn emit(tx: &Transaction<'_>, kind: &str, payload: Value) -> Result<()> {
+    emit_session(tx, kind, None, payload)
+}
+
+pub(crate) fn emit_session(
+    tx: &Transaction<'_>,
+    kind: &str,
+    session_id: Option<&str>,
+    payload: Value,
+) -> Result<()> {
     tx.execute("UPDATE meta SET latest_seq=latest_seq+1", [])?;
     tx.execute(
-        "INSERT INTO events(owner_node,log_epoch,seq,ts,type,payload_json)
-        SELECT owner_node_id,log_epoch,latest_seq,unixepoch(),?,? FROM meta",
-        params![kind, serde_json::to_string(&payload)?],
+        "INSERT INTO events(owner_node,log_epoch,seq,ts,type,session_id,payload_json)
+        SELECT owner_node_id,log_epoch,latest_seq,unixepoch(),?,?,? FROM meta",
+        params![kind, session_id, serde_json::to_string(&payload)?],
     )?;
     Ok(())
 }

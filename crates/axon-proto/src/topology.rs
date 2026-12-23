@@ -1,4 +1,6 @@
 //! Nekox topology snapshot for GET /v1/topology.
+mod control;
+pub use control::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

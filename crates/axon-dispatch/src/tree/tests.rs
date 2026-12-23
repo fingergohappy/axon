@@ -42,6 +42,26 @@ fn exit(pane: &PaneInstance) -> ShimExitRecord {
 }
 
 #[test]
+fn initial_window_and_session_share_one_launch_intent() -> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let tree = WorkspaceTreeService::new(store.clone());
+    tree.create_initial_window("s", Some("Project"), "w", "Editor", "p", (80, 24))?;
+    let before = store.snapshot()?;
+    let first = &before.workspace.windows[0];
+    assert_eq!(first.revision, 1);
+    assert_eq!(first.summary.pane_rects[0].width, 80);
+    assert_eq!(first.summary.pane_rects[0].height, 24);
+    // The pane reservation fails after both session and window insertion.
+    assert!(
+        tree.create_initial_window("s2", Some("Other"), "w2", "Other", "p", (80, 24))
+            .is_err()
+    );
+    assert_eq!(tree.snapshot()?, before.workspace);
+    assert_eq!(store.cursor()?, before.cursor);
+    Ok(())
+}
+
+#[test]
 fn optimistic_window_edits_move_atomically_and_keep_identity() -> Result<()> {
     let store = Store::open(":memory:", "owner")?;
     let (tree, first) = workspace(store.clone())?;

@@ -3,7 +3,7 @@
 use crate::{Mesh, Private};
 use anyhow::{Result, bail, ensure};
 use axon_mux::{Mux, MuxError};
-use axon_proto::address::{PaneBackend, PaneKey};
+use axon_proto::address::{InstanceId, PaneBackend, PaneKey};
 use axon_proto::term_frame::{
     FrameHeader, HEADER_LEN, MAX_PAYLOAD_LEN, Payload, StreamError, StreamState, StreamStatus,
     Subscribe, TermFrame,
@@ -345,6 +345,50 @@ async fn error(out: &Output, id: u32, code: &str) -> Result<()> {
     Ok(())
 }
 
+// Bind the proxy stream to one launch for its entire lifetime. In
+// particular, a stale ACK after a restart cannot authorize old input.
+fn peer_generation(
+    sub: &Subscribe,
+    instance: &mut Option<InstanceId>,
+    state: &StreamState,
+) -> Result<u64> {
+    ensure!(
+        state
+            .pane_key
+            .as_ref()
+            .is_none_or(|key| key == &sub.pane_key),
+        "unexpected peer pane"
+    );
+    if state.state != StreamStatus::Connected {
+        return Ok(0);
+    }
+    let launch = state
+        .instance_id
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing launch"))?;
+    ensure!(
+        instance.get_or_insert_with(|| launch.clone()) == launch,
+        "peer launch changed"
+    );
+    if state.lease_granted == Some(true) {
+        ensure!(sub.is_owner && generation(state) > 0, "unexpected lease");
+    }
+    Ok(generation(state))
+}
+
+struct Attachment(Mesh, InstanceId);
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        let mut count = self.0.attachments.lock().unwrap();
+        if let Some(n) = count.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                count.remove(&self.1);
+            }
+        }
+    }
+}
+
 struct Stream {
     id: u32,
     grant: Grant,
@@ -398,6 +442,13 @@ impl Stream {
             stream.ack.instance_id.as_ref() == Some(&pane.instance_id),
             "unverified launch"
         );
+        *mesh
+            .attachments
+            .lock()
+            .unwrap()
+            .entry(pane.instance_id.clone())
+            .or_default() += 1;
+        let _attachment = Attachment(mesh, pane.instance_id);
         self.state(stream.ack.clone()).await?;
         loop {
             tokio::select! {
@@ -450,8 +501,12 @@ impl Stream {
             .encode()
             .map(|v| PeerMessage::Binary(v.into()))
         };
-        let key = sub.pane_key.clone();
-        timeout(WRITE_TIMEOUT, ws.send(encode(Payload::Subscribe(sub))?)).await??;
+        let mut instance = None;
+        timeout(
+            WRITE_TIMEOUT,
+            ws.send(encode(Payload::Subscribe(sub.clone()))?),
+        )
+        .await??;
         let mut active = 0;
         let mut deadline = Instant::now() + WS_IDLE;
         loop {
@@ -468,12 +523,14 @@ impl Stream {
                     ensure!(frame.stream_id == self.id, "unexpected peer stream");
                     let done = match &frame.payload {
                         Payload::StreamState(state) => {
-                            ensure!(state.pane_key.as_ref().is_none_or(|id| id == &key), "unexpected peer pane");
-                            active = generation(state);
+                            active = peer_generation(&sub, &mut instance, state)?;
+                            if active == 0 {
+                                self.grant.store(0, Ordering::Release);
+                            }
                             state.state != StreamStatus::Connected
                         }
                         Payload::Error(_) => true,
-                        Payload::Output(_) | Payload::HydrateSnapshot { .. } => false,
+                        Payload::Output(_) | Payload::HydrateSnapshot { .. } if instance.is_some() => false,
                         _ => bail!("unexpected peer frame"),
                     };
                     self.send(frame).await?;
@@ -490,5 +547,39 @@ impl Stream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_rejects_unrequested_zero_and_cross_instance_grants() {
+        let mut sub = Subscribe {
+            pane_key: "peer:p".parse().unwrap(),
+            cols: 80,
+            rows: 24,
+            is_owner: false,
+        };
+        let mut state = StreamState {
+            state: StreamStatus::Connected,
+            pane_key: Some(sub.pane_key.clone()),
+            instance_id: Some(InstanceId::fresh()),
+            lease_granted: Some(true),
+            lease_gen: Some(4),
+            reason: None,
+        };
+        let mut launch = None;
+        assert!(peer_generation(&sub, &mut launch, &state).is_err());
+        sub.is_owner = true;
+        assert_eq!(peer_generation(&sub, &mut launch, &state).unwrap(), 4);
+        state.lease_gen = Some(0);
+        assert!(peer_generation(&sub, &mut launch, &state).is_err());
+        state.lease_gen = Some(5);
+        state.instance_id = Some(InstanceId::fresh());
+        assert!(peer_generation(&sub, &mut launch, &state).is_err());
+        state.state = StreamStatus::Reconnecting;
+        assert_eq!(peer_generation(&sub, &mut launch, &state).unwrap(), 0);
     }
 }

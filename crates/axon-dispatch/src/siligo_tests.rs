@@ -1,0 +1,446 @@
+use super::*;
+use axon_proto::v1::*;
+use chrono::DateTime;
+use serde_json::json;
+use std::sync::Barrier;
+
+fn session(store: &Store) -> Result<SessionRecord> {
+    let record = SessionRecord {
+        pane_key: "node:p".into(),
+        instance_id: "i".into(),
+        run_id: "run".into(),
+        native_session_id: "provider-id".into(),
+        active: true,
+        transcript_path: "/private/transcript".into(),
+        session: serde_json::from_value(json!({
+            "id": "node:s", "title": "", "shortTitle": "", "taskTitle": "", "provider": "codex",
+            "machineId": "node", "branch": "", "paneId": "p", "paneCoord": "", "cwd": "",
+            "modelId": "code", "modelLabel": "", "modelShort": "", "effort": "",
+            "ctxPct": 12, "quotaText": "", "quotaPct": 0, "quotas": [], "status": "waiting",
+            "attached": true, "pinned": false, "muted": false, "preview": "", "unreadCount": 0,
+            "updatedAt": "2026-01-02T03:04:05Z", "queuePaused": false, "queue": [],
+            "supportsSendNow": false
+        }))?,
+    };
+    SessionService::new(store.clone()).upsert(&record)?;
+    Ok(record)
+}
+
+fn approval() -> PendingApproval {
+    PendingApproval {
+        perm_id: "p".into(),
+        session_id: "node:s".into(),
+        command: "ls".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn approval_only_one_connection_claims_and_restart_never_reopens() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("state.db");
+    {
+        let store = Store::open(&path, "node")?;
+        session(&store)?;
+        let first = ApprovalService::new(store.clone());
+        let second = ApprovalService::new(Store::open(&path, "node")?);
+        assert!(first.create("run", &approval())?);
+        assert!(!second.create("run", &approval())?);
+        assert!(
+            first
+                .resolve("node:s", "run", "p", ApprovalStatus::Approved)
+                .is_err()
+        );
+        let barrier = Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let claim = |svc: ApprovalService| {
+                barrier.wait();
+                svc.claim("node:s", "run", "p")
+            };
+            let handle = scope.spawn(move || claim(first));
+            [claim(second), handle.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(Error::Conflict(_))))
+                .count(),
+            1
+        );
+        let page = store.events_after(0, 10)?;
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|e| e.event_type.as_str())
+                .collect::<Vec<_>>(),
+            ["session.upsert", "approval.requested", "approval.applying"]
+        );
+    }
+    let store = Store::open(&path, "node")?;
+    let svc = ApprovalService::new(store);
+    assert_eq!(
+        svc.get("node:s", "run", "p")?.unwrap().0,
+        PromptState::Applying
+    );
+    assert!(!svc.create("run", &approval())?);
+    assert!(svc.claim("node:s", "run", "p").is_err());
+    svc.resolve("node:s", "run", "p", ApprovalStatus::Denied)?;
+    assert!(
+        svc.resolve("node:s", "run", "p", ApprovalStatus::Approved)
+            .is_err()
+    );
+    let (state, item) = svc.get("node:s", "run", "p")?.unwrap();
+    assert_eq!(state, PromptState::Resolved);
+    assert_eq!(item.status, ApprovalStatus::Denied);
+    assert!(item.resolved_at.is_some());
+    Ok(())
+}
+
+#[test]
+fn replacing_run_expires_claims_and_preserves_answers() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    let sessions = SessionService::new(store.clone());
+    let approvals = ApprovalService::new(store.clone());
+    let questions = QuestionService::new(store.clone());
+    let mut q = PendingQuestion {
+        ask_id: "a".into(),
+        session_id: "node:s".into(),
+        ..Default::default()
+    };
+    questions.create("run", &q)?;
+    let answers = QuestionAnswers::from([(
+        "one".to_owned(),
+        QuestionAnswer {
+            selected_ids: vec!["x".to_owned()],
+            ..Default::default()
+        },
+    )]);
+    assert!(
+        questions
+            .answer("node:s", "run", "a", answers.clone())
+            .is_err()
+    );
+    questions.claim("node:s", "run", "a")?;
+    assert!(questions.claim("node:s", "run", "a").is_err());
+    questions.answer("node:s", "run", "a", answers.clone())?;
+    assert!(!sessions.has_pending("node:s", "run")?);
+    q.ask_id = "b".into();
+    questions.create("run", &q)?;
+    approvals.create("run", &approval())?;
+    approvals.claim("node:s", "run", "p")?;
+    assert!(sessions.has_pending("node:s", "run")?);
+    record.run_id = "next".into();
+    sessions.upsert(&record)?;
+    assert!(!sessions.has_pending("node:s", "run")?);
+    assert_eq!(
+        questions.get("node:s", "run", "a")?.unwrap().1.answers,
+        Some(answers)
+    );
+    assert_eq!(
+        questions.get("node:s", "run", "b")?.unwrap().0,
+        PromptState::Expired
+    );
+    assert_eq!(
+        approvals.get("node:s", "run", "p")?.unwrap().0,
+        PromptState::Expired
+    );
+    assert!(
+        approvals
+            .resolve("node:s", "run", "p", ApprovalStatus::Approved)
+            .is_err()
+    );
+    assert!(approvals.claim("node:s", "run", "p").is_err());
+    assert!(questions.claim("node:s", "run", "b").is_err());
+    assert!(approvals.create("run", &approval()).is_err());
+    assert!(approvals.create("next", &approval())?);
+    assert_eq!(approvals.claim("node:s", "next", "p")?, approval());
+    Ok(())
+}
+
+#[test]
+fn session_and_timeline_preserve_order_extensions_and_event_atomicity() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    let sessions = SessionService::new(store.clone());
+    let timeline = TimelineService::new(store.clone());
+    assert_eq!(sessions.by_instance("i")?.unwrap(), record);
+    assert_eq!(sessions.by_pane("node:p")?.unwrap(), record);
+    let mut item = TimelineItem {
+        id: "i1".into(),
+        item_type: TimelineItemType::Assistant,
+        tool_diffs: vec![DiffFile::default()],
+        questions: vec![PromptQuestion::default()],
+        background_events: vec![json!({"action":"stop"})],
+        ..Default::default()
+    };
+    assert!(timeline.append("node:s", &item)?);
+    assert!(!timeline.append("node:s", &item)?);
+    assert_eq!(timeline.list("node:s", None, 10)?, [item.clone()]);
+    item.id = "i2".into();
+    assert!(timeline.append("node:s", &item)?);
+    assert_eq!(timeline.list("node:s", None, 1)?, [item]);
+    assert_eq!(timeline.list("node:s", Some("i2"), 10)?[0].id, "i1");
+    let page = store.events_after(0, 10)?;
+    assert_eq!(page.events.len(), 3);
+    assert!(!serde_json::to_string(&page)?.contains("/private/transcript"));
+    assert_eq!(page.events[2].payload["item"]["id"], "i2");
+    assert!(
+        page.events
+            .iter()
+            .all(|e| e.session_id.as_deref() == Some("node:s"))
+    );
+    store.write(|tx| {
+        Ok(tx.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON events WHEN NEW.type='pane.state'
+        BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        )?)
+    })?;
+    record.session.model_id = "other".into();
+    assert!(
+        sessions
+            .upsert_with_events(&record, &[("pane.state", json!({}))])
+            .is_err()
+    );
+    assert_eq!(sessions.get("node:s")?.unwrap().session.model_id, "code");
+    assert_eq!(store.cursor()?.seq, 3);
+    Ok(())
+}
+
+#[test]
+fn device_merge_is_idempotent_per_field_and_never_revives_revoked_tokens() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let svc = DeviceService::new(store.clone());
+    let original = DeviceRecord {
+        device_id: "phone".into(),
+        apns_token: "private-a".into(),
+        bark_url: "private-b".into(),
+        field_versions: DeviceFieldVersions {
+            apns_token: 4,
+            bark_url: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut peer = original.clone();
+    peer.apns_token = "private-stale".into();
+    peer.field_versions.apns_token = 2;
+    peer.bark_url = "private-new".into();
+    peer.field_versions.bark_url = 3;
+    assert_eq!(svc.merge(&original)?, original);
+    let merged = svc.merge(&peer)?;
+    assert_eq!(merged.apns_token, original.apns_token);
+    assert_eq!(merged.bark_url, peer.bark_url);
+    assert_eq!(svc.merge(&peer)?, merged);
+    let tomb = svc.revoke("phone", 4, DateTime::UNIX_EPOCH)?;
+    assert!(tomb.apns_token.is_empty() && tomb.bark_url.is_empty());
+    assert_eq!(svc.merge(&original)?, tomb);
+    assert_eq!(store.cursor()?.seq, 3);
+    peer.field_versions.apns_token = 5;
+    peer.apns_token = "private-fresh".into();
+    let fresh = svc.merge(&peer)?;
+    assert_eq!(fresh.apns_token, peer.apns_token);
+    assert!(fresh.bark_url.is_empty());
+    assert_eq!(fresh.revoked_version, 4);
+    assert_eq!(svc.merge(&tomb)?, fresh);
+    assert_eq!(svc.get("phone")?.unwrap(), fresh);
+    assert!(!serde_json::to_string(&store.events_after(0, 10)?)?.contains("private"));
+    let reverse = DeviceService::new(Store::open(":memory:", "peer")?);
+    reverse.merge(&peer)?;
+    reverse.merge(&tomb)?;
+    assert_eq!(reverse.merge(&original)?, fresh);
+    Ok(())
+}
+
+#[test]
+fn media_rejects_unsafe_paths_and_foreign_owners() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    session(&store)?;
+    let svc = MediaService::new(store.clone());
+    for path in [
+        "",
+        "../outside",
+        "/absolute",
+        "x/../y",
+        "./file",
+        "x//y",
+        "a\\b",
+    ] {
+        assert!(svc.create("node:s", "image/png", 1, path).is_err());
+    }
+    let m = svc.create("node:s", "image/png", 12, "private/image.png")?;
+    assert!(uuid::Uuid::parse_str(m.id.strip_prefix("node:").unwrap()).is_ok());
+    assert_eq!(svc.get(&m.id)?.unwrap(), m);
+    assert!(matches!(
+        svc.get(&m.id.replace("node:", "remote:")),
+        Err(Error::Forbidden)
+    ));
+    assert!(svc.get("node:../file").is_err());
+    let page = store.events_after(1, 10)?;
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].payload["id"], m.id);
+    assert!(!serde_json::to_string(&page)?.contains("private"));
+    Ok(())
+}
+
+#[test]
+fn read_and_pin_mirror_active_session_without_dismissing_a_prompt() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    let sessions = SessionService::new(store.clone());
+    let reads = ReadStateService::new(store.clone());
+    let key = record.pane_key.parse()?;
+    record.session.unread_count = 2;
+    sessions.upsert(&record)?;
+    reads.mark_done(&key)?;
+    reads.mark_read(&key, 1)?;
+    let current = || sessions.get("node:s").unwrap().unwrap().session;
+    assert_eq!(current().unread_count, 2);
+    record.session.status = SessionStatus::Idle;
+    sessions.upsert(&record)?;
+    reads.mark_done(&key)?;
+    reads.mark_read(&key, 1)?;
+    assert_eq!(current().unread_count, 2);
+    let start = store.cursor()?.seq;
+    reads.mark_read(&key, 2)?;
+    assert_eq!(current().unread_count, 0);
+    reads.mark_read(&key, 2)?;
+    reads.mark_read(&key, 1)?;
+    reads.patch(
+        &key,
+        read_state::MetaPatch {
+            pinned: Some(read_state::Change {
+                expected_version: 0,
+                value: true,
+            }),
+            custom_name: None,
+        },
+    )?;
+    assert!(current().pinned);
+    let events = store.events_after(start, 10)?.events;
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.event_type.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "pane.read",
+            "session.upsert",
+            "pane.read",
+            "pane.meta",
+            "session.upsert"
+        ]
+    );
+    assert_eq!(events[1].payload["session"]["unreadCount"], 0);
+    assert_eq!(events[4].payload["session"]["pinned"], true);
+    Ok(())
+}
+
+#[test]
+fn session_events_match_v1_on_replacement_and_deactivation() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let svc = SessionService::new(store.clone());
+    let first = session(&store)?;
+    let mut replacement = first.clone();
+    replacement.session.id = "node:next".into();
+    replacement.run_id = "next-run".into();
+    svc.upsert(&replacement)?;
+    replacement.active = false;
+    svc.upsert(&replacement)?;
+    let events = store.events_after(0, 10)?.events;
+    assert_eq!(events.len(), 4);
+    for (pair, session) in events
+        .chunks_exact(2)
+        .zip([first.session, replacement.session])
+    {
+        assert_eq!(pair[0].event_type, "session.upsert");
+        assert_eq!(pair[0].session_id.as_deref(), Some(session.id.as_str()));
+        assert_eq!(pair[0].payload, json!({"session":session}));
+        assert_eq!(pair[1].event_type, "session.remove");
+        assert_eq!(pair[1].session_id.as_deref(), Some(session.id.as_str()));
+        assert_eq!(pair[1].payload, json!({"sessionId":session.id}));
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_observation_rolls_back_done_prompt_timeline_and_cursor() -> Result<()> {
+    use axon_proto::topology::{AgentProvider, AgentState, PaneStateEvent};
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    let state = PaneStateEvent {
+        pane_key: record.pane_key.parse()?,
+        provider: AgentProvider::Codex,
+        state: AgentState::Waiting,
+        unread_done: false,
+        hook_msg: "waiting".into(),
+        updated_at: record.session.updated_at,
+    };
+    let prompt = TimelineItem {
+        id: "approval".into(),
+        item_type: TimelineItemType::Approval,
+        approval: Some(approval()),
+        ..Default::default()
+    };
+    let service = SessionService::new(store.clone());
+    let prompts = ApprovalService::new(store.clone());
+    let timeline = TimelineService::new(store.clone());
+    let cursor = store.cursor()?;
+    store.write(|tx| {
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER reject_state BEFORE INSERT ON events
+            WHEN NEW.type='pane.state' BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        )?;
+        Ok(())
+    })?;
+    record.session.preview = "waiting".into();
+    assert!(matches!(
+        service.ingest(&record, &state, false, std::slice::from_ref(&prompt)),
+        Err(Error::Sql(_))
+    ));
+    assert!(prompts.get("node:s", "run", "p")?.is_none());
+    assert!(timeline.list("node:s", None, 10)?.is_empty());
+    assert!(service.get("node:s")?.unwrap().session.preview.is_empty());
+    assert_eq!(store.cursor()?, cursor);
+    store.write(|tx| Ok(tx.execute_batch("DROP TRIGGER reject_state")?))?;
+    service.ingest(&record, &state, false, &[prompt])?;
+    let cursor = store.cursor()?;
+    store.write(|tx| {
+        Ok(tx.execute_batch(
+            "CREATE TEMP TRIGGER reject_done BEFORE INSERT ON events
+        WHEN NEW.type='timeline.append' BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        )?)
+    })?;
+    record.session.status = SessionStatus::Idle;
+    let state = PaneStateEvent {
+        unread_done: true,
+        state: AgentState::Done,
+        ..state
+    };
+    let answer = TimelineItem {
+        id: "final".into(),
+        item_type: TimelineItemType::Assistant,
+        ..Default::default()
+    };
+    assert!(matches!(
+        service.ingest(&record, &state, true, &[answer]),
+        Err(Error::Sql(_))
+    ));
+    assert_eq!(store.cursor()?, cursor);
+    assert_eq!(
+        ReadStateService::new(store.clone())
+            .get(&state.pane_key)?
+            .done_rev,
+        0
+    );
+    assert_eq!(
+        prompts.get("node:s", "run", "p")?.unwrap().0,
+        PromptState::Pending
+    );
+    assert_eq!(
+        service.get("node:s")?.unwrap().session.status,
+        SessionStatus::Waiting
+    );
+    Ok(())
+}

@@ -65,14 +65,12 @@ impl ReadStateService {
     }
 
     pub fn mark_done(&self, key: &PaneKey) -> Result<PaneMeta> {
-        self.update(key, "pane.done", |meta| {
-            meta.done_rev += 1;
-            Ok(())
-        })
+        self.check(key)?;
+        self.0.write(|tx| mark_done(tx, key))
     }
 
     pub fn mark_read(&self, key: &PaneKey, through: u64) -> Result<PaneMeta> {
-        self.update(key, "pane.read", |meta| {
+        self.update(key, "pane.read", Some(through), |_, meta| {
             // Never acknowledge a completion that the owner hasn't produced yet.
             meta.read_through = meta.read_through.max(through.min(meta.done_rev));
             Ok(())
@@ -80,12 +78,26 @@ impl ReadStateService {
     }
 
     pub fn patch(&self, key: &PaneKey, patch: MetaPatch) -> Result<PaneMeta> {
+        self.patch_with_window(key, patch, None)
+    }
+
+    /// Apply the optional (window ID, revision, name) and pane changes in
+    /// one transaction. A stale metadata version rolls back the layout too.
+    pub fn patch_with_window(
+        &self,
+        key: &PaneKey,
+        patch: MetaPatch,
+        rename: Option<(&str, u64, &str)>,
+    ) -> Result<PaneMeta> {
         if let Some(name) = patch.custom_name.as_ref().and_then(|c| c.value.as_deref())
             && (name.trim().is_empty() || name.chars().any(char::is_control))
         {
             return Err(Error::Invalid("invalid custom name"));
         }
-        self.update(key, "pane.meta", |meta| {
+        self.update(key, "pane.meta", None, |tx, meta| {
+            if let Some((id, revision, name)) = rename {
+                crate::tree::rename_window(tx, id, revision, name, Some(key))?;
+            }
             if patch.pinned.is_none() && patch.custom_name.is_none() {
                 return Ok(());
             }
@@ -112,17 +124,37 @@ impl ReadStateService {
         &self,
         key: &PaneKey,
         kind: &str,
-        mutate: impl FnOnce(&mut PaneMeta) -> Result<()>,
+        through: Option<u64>,
+        mutate: impl FnOnce(&Transaction<'_>, &mut PaneMeta) -> Result<()>,
     ) -> Result<PaneMeta> {
         self.check(key)?;
-        self.0.write(|tx| {
-            let old = load(tx, key)?;
-            let mut m = old.clone();
-            mutate(&mut m)?;
-            if old == m {
-                return Ok(m);
-            }
-            tx.execute(
+        self.0.write(|tx| update(tx, key, kind, through, mutate))
+    }
+}
+
+pub(crate) fn mark_done(tx: &Transaction<'_>, key: &PaneKey) -> Result<PaneMeta> {
+    update(tx, key, "pane.done", None, |_, meta| {
+        meta.done_rev += 1;
+        Ok(())
+    })
+}
+
+fn update(
+    tx: &Transaction<'_>,
+    key: &PaneKey,
+    kind: &str,
+    through: Option<u64>,
+    mutate: impl FnOnce(&Transaction<'_>, &mut PaneMeta) -> Result<()>,
+) -> Result<PaneMeta> {
+    let old = load(tx, key)?;
+    let mut m = old.clone();
+    mutate(tx, &mut m)?;
+    // A current receipt acknowledges the read even when already caught up.
+    // A stale receipt must not produce a new event.
+    if through.is_some_and(|rev| rev < old.read_through) {
+        return Ok(m);
+    }
+    tx.execute(
                 "INSERT INTO pane_meta(pane_key,done_rev,read_through,pinned,custom_name,
                 meta_version,pin_version,name_version,updated_at) VALUES(?,?,?,?,?,?,?,?,unixepoch())
                 ON CONFLICT(pane_key) DO UPDATE SET done_rev=excluded.done_rev,read_through=excluded.read_through,
@@ -139,33 +171,36 @@ impl ReadStateService {
                     m.name_version
                 ],
             )?;
-            let mut payload = json!({
-                "paneKey":key,"doneRev":m.done_rev,"readThrough":m.read_through,
-                "unreadDone":m.unread_done(),"pinned":m.pinned,"displayName":m.custom_name,
-                "metaVersion":m.meta_version,"pinVersion":m.pin_version,"nameVersion":m.name_version
-            });
-            if m.read_through > old.read_through {
-                payload["readAt"] = json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-            }
-            if kind == "pane.meta" {
-                let names = tx
-                    .query_row(
-                        "SELECT w.window_name,s.name FROM pane_instances p JOIN windows w USING(window_id)
+    let mut payload = json!({
+        "paneKey":key,"doneRev":m.done_rev,"readThrough":m.read_through,
+        "unreadDone":m.unread_done(),"pinned":m.pinned,"displayName":m.custom_name.as_deref().unwrap_or_default(),
+        "metaVersion":m.meta_version,"pinVersion":m.pin_version,"nameVersion":m.name_version
+    });
+    if kind == "pane.read" {
+        payload["readAt"] =
+            json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    if kind == "pane.meta" {
+        let names = tx
+            .query_row(
+                "SELECT w.window_name,s.name FROM pane_instances p JOIN windows w USING(window_id)
                      JOIN workspace_sessions s USING(session_id)
                      WHERE p.pane_key=? AND p.lifecycle_state IN ('creating','live')",
-                        [key.to_string()],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    )
-                    .optional()?;
-                if let Some((window, session)) = names {
-                    payload["session"] = json!(session);
-                    payload["windowName"] = json!(window);
-                }
-            }
-            emit(tx, kind, payload)?;
-            Ok(m)
-        })
+                [key.to_string()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let (window, session) = names.unwrap_or_default();
+        payload["session"] = json!(session);
+        payload["windowName"] = json!(window);
     }
+    emit(tx, kind, payload)?;
+    let pin = (old.pin_version != m.pin_version).then_some(m.pinned);
+    let read_done = through.is_some() && !m.unread_done();
+    if pin.is_some() || read_done {
+        crate::session::sync_pane(tx, key, pin, read_done)?;
+    }
+    Ok(m)
 }
 
 const SELECT: &str = "SELECT pane_key,done_rev,read_through,pinned,custom_name,meta_version,pin_version,name_version FROM pane_meta";
@@ -209,6 +244,76 @@ pub(crate) fn snapshot(tx: &Transaction<'_>) -> Result<Vec<PaneMeta>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axon_proto::{topology::PaneMetaEvent, v2::ShimExitRecord};
+
+    #[test]
+    fn meta_for_local_and_exited_panes_has_empty_window_and_session() -> Result<()> {
+        let store = Store::open(":memory:", "host")?;
+        let svc = ReadStateService::new(store.clone());
+        let tree = crate::WorkspaceTreeService::new(store.clone());
+        tree.create_session("s", "workspace")?;
+        let pane = tree.create_window("s", "w", "editor", "p")?;
+        tree.record_exit(&ShimExitRecord {
+            pane_id: "p".into(),
+            instance_id: pane.instance_id,
+            exit_code: Some(0),
+            exit_reason: "finished".into(),
+            final_offset: 0,
+            exited_at: chrono::Utc::now(),
+        })?;
+        for key in ["host:local:p".parse()?, pane.pane_key] {
+            let cursor = store.cursor()?;
+            svc.patch(
+                &key,
+                MetaPatch {
+                    pinned: Some(Change {
+                        expected_version: 0,
+                        value: true,
+                    }),
+                    ..Default::default()
+                },
+            )?;
+            let event = store.events_after(cursor.seq, 1)?.events.pop().unwrap();
+            assert_eq!(event.event_type, "pane.meta");
+            let meta: PaneMetaEvent = serde_json::from_value(event.payload)?;
+            assert_eq!(meta.pane_key, key);
+            assert!(meta.pinned);
+            assert!(meta.window_name.is_empty() && meta.session.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_pin_rolls_back_window_and_both_events() -> Result<()> {
+        let store = Store::open(":memory:", "host")?;
+        let svc = ReadStateService::new(store.clone());
+        let tree = crate::WorkspaceTreeService::new(store.clone());
+        tree.create_session("s", "workspace")?;
+        let key = tree.create_window("s", "w", "old", "p")?.pane_key;
+        let cursor = store.cursor()?;
+        let stale = MetaPatch {
+            pinned: Some(Change {
+                expected_version: 1,
+                value: true,
+            }),
+            ..MetaPatch::default()
+        };
+        let rename = Some(("w", 1, "new"));
+        assert!(matches!(
+            svc.patch_with_window(&key, stale, rename),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(store.cursor()?, cursor);
+        assert_eq!(tree.snapshot()?.windows[0].summary.window_name, "old");
+        svc.patch_with_window(&key, MetaPatch::default(), rename)?;
+        let events = store.v1_events_since(cursor.seq, 10)?.events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type, "pane.layout");
+        assert_eq!(events[1].event_type, "pane.meta");
+        assert_eq!(events[1].payload["windowName"], "new");
+        assert_eq!(events[1].payload["session"], "workspace");
+        Ok(())
+    }
     #[test]
     fn late_read_does_not_consume_a_new_completion() -> Result<()> {
         let store = Store::open(":memory:", "host")?;

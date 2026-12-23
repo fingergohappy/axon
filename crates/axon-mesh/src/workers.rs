@@ -1,7 +1,7 @@
 //! Durable queues own the work. Dropping these loops on shutdown cannot leave
 //! detached PTY writers behind. M3 fences interrupted attempts on restart.
 #[path = "gate.rs"]
-mod gate;
+pub(crate) mod gate;
 pub use gate::Observer;
 
 use std::{collections::HashMap, time::Duration};

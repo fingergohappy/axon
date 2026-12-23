@@ -3,9 +3,13 @@
 mod adapter;
 mod auth;
 mod bus;
+mod control;
+mod events;
 mod origins;
 mod panes;
 mod peers;
+mod projection;
+mod runtime;
 mod term;
 mod workers;
 
@@ -24,7 +28,7 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     middleware,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
     serve::Listener,
 };
 use http::StatusCode;
@@ -123,6 +127,10 @@ struct Inner {
     http: reqwest::Client,
     nonces: Mutex<HashMap<(String, String), i64>>,
     dispatch_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    providers: runtime::Providers,
+    topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
+    attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
+    presence: events::Presence,
     views: Mutex<HashMap<String, Value>>,
     adapters: Mutex<adapter::Registry>,
     notify: Notify,
@@ -247,12 +255,14 @@ impl Mesh {
     }
 
     fn routes(&self, private: bool) -> Router {
+        let control = Router::new()
+            .nest("/v1", control::routes())
+            .route("/v1/events", get(events::page))
+            .route("/v1/ws", get(events::upgrade))
+            .route_layer(middleware::from_fn_with_state(self.clone(), auth::client));
         let clients = Router::new()
             .route("/v1/peers", get(peers::list))
             .route("/v1/panes", get(peers::panes).post(panes::create))
-            .route("/v1/panes/{key}/split", post(panes::split))
-            .route("/v1/panes/{key}", delete(panes::kill))
-            .route("/v1/panes/{key}/read", post(panes::read))
             .route("/v1/dispatch", post(bus::dispatch))
             .route("/v1/reply", post(bus::reply))
             .route("/v1/channels", post(bus::create))
@@ -265,12 +275,21 @@ impl Mesh {
                     "/internal/node",
                     get(|State(m): State<Mesh>| async move { Json(m.config.node_id.clone()) }),
                 )
+                .route("/internal/hook", post(runtime::hook))
+                // CLI uses the same handlers over the uid-checked socket,
+                // without distributing the client bearer to child processes.
+                .route("/internal/cli/panes/{key}/split", post(panes::split))
+                .route(
+                    "/internal/cli/panes/{key}",
+                    axum::routing::delete(panes::kill),
+                )
                 .route("/internal/adapter", get(adapter::upgrade))
                 .layer(Extension(Private))
         } else {
             clients.route_layer(middleware::from_fn_with_state(self.clone(), auth::client))
         };
         let peers = Router::new()
+            .nest("/peer/v1", control::routes())
             .route("/peer/v1/health", get(peers::health))
             .route("/peer/v1/snapshot", get(peers::snapshot))
             .route("/peer/v1/events", get(peers::events))
@@ -281,11 +300,9 @@ impl Mesh {
             .route("/peer/v1/channels/{owner}/{id}/append", post(bus::append))
             .route("/peer/v1/watchdog/alert", post(bus::push))
             .route("/peer/v1/term", get(term::peer))
-            .route("/peer/v1/panes/{key}/split", post(panes::split))
-            .route("/peer/v1/panes/{key}", delete(panes::kill))
-            .route("/peer/v1/panes/{key}/read", post(panes::read))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::peer));
         clients
+            .merge(control)
             .merge(peers)
             .route("/v1/health", get(health))
             .layer(DefaultBodyLimit::max(auth::MAX_BODY))
@@ -366,20 +383,23 @@ pub async fn serve(
         !config.auth_token.is_empty() || tcp.local_addr()?.ip().is_loopback(),
         "unsafe listener"
     );
-    let socket = Path::new(&config.unix_socket);
-    let (uds, _guard) = bind_local(socket)?;
-    let mux = NativePtyBackend::new(
-        &config.node_id,
-        socket.parent().unwrap().join("shims"),
-        socket,
-        env::current_exe()?,
-    )?;
-    let (config, store, channels) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let store = Store::open(&config.db_path, &config.node_id)?;
-        let channels = ChannelService::new(store.clone(), &config.allowed_workspaces)?;
-        Ok((config, store, channels))
-    })
-    .await??;
+    let (config, store, channels, mux, uds, _guard) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            // Cache the OS boot identifier here before any heartbeat or topology reads.
+            axon_mux::boot_id();
+            let socket = Path::new(&config.unix_socket);
+            let (uds, _guard) = bind_local(socket)?;
+            let mux = NativePtyBackend::new(
+                &config.node_id,
+                socket.parent().unwrap().join("shims"),
+                socket,
+                env::current_exe()?,
+            )?;
+            let store = Store::open(&config.db_path, &config.node_id)?;
+            let channels = ChannelService::new(store.clone(), &config.allowed_workspaces)?;
+            Ok((config, store, channels, mux, uds, _guard))
+        })
+        .await??;
     let (stop, wait) = tokio::sync::watch::channel(false);
     let mesh = Mesh(Arc::new(Inner {
         config,
@@ -396,6 +416,10 @@ pub async fn serve(
             .build()?,
         nonces: Mutex::default(),
         dispatch_locks: Mutex::default(),
+        providers: runtime::Providers::default(),
+        topologies: Mutex::default(),
+        attachments: Mutex::default(),
+        presence: events::Presence::default(),
         views: Mutex::default(),
         adapters: Mutex::default(),
         notify: Notify::new(),
@@ -427,6 +451,8 @@ pub async fn serve(
                     result?;
                 }
             }
+            result = mesh.collect_providers() => { result?; anyhow::bail!("provider worker stopped") },
+            _ = mesh.project() => anyhow::bail!("event projection stopped"),
             _ = mesh.workers() => anyhow::bail!("delivery workers stopped"),
             _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
             _ = mesh.outbox() => anyhow::bail!("outbox stopped"),

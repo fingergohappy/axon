@@ -225,6 +225,330 @@ pub struct ResyncRequiredPayload {
     pub latest_seq: i64,
 }
 
+/// Optional timestamps still use the whole-second wire format.
+fn serialize_optional_time<S: serde::Serializer>(
+    time: &Option<DateTime<Utc>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match time {
+        Some(t) => crate::rfc3339_secs::serialize(t, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    #[default]
+    Pending,
+    Approved,
+    Denied,
+    ResolvedTerminal,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApproval {
+    pub perm_id: String,
+    pub session_id: String,
+    pub command: String,
+    pub summary: String,
+    pub screen_tail: String,
+    pub status: ApprovalStatus,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_optional_time")]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    #[default]
+    Pending,
+    Submitted,
+    ResolvedTerminal,
+    Cancelled,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptQuestionOption {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub multi_select: bool,
+    pub options: Vec<PromptQuestionOption>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionAnswer {
+    pub selected_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_text: String,
+}
+
+pub type QuestionAnswers = std::collections::BTreeMap<String, QuestionAnswer>;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuestion {
+    pub ask_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub questions: Vec<PromptQuestion>,
+    pub status: QuestionStatus,
+    pub answers: Option<QuestionAnswers>,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_optional_time")]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    pub kind: String,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunk {
+    pub header: String,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub hunks: Vec<DiffHunk>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSummary {
+    pub summary: String,
+    pub file_count: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<DiffFile>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommand {
+    pub cmd: String,
+    pub description: String,
+    pub group: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimelineItemType {
+    #[default]
+    User,
+    Steps,
+    Assistant,
+    Approval,
+    Question,
+    Live,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepItem {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    pub id: String,
+    pub kind: AttachmentKind,
+    pub name: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub url: String,
+    pub local_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub created_at: DateTime<Utc>,
+}
+
+/// SiliGo's flat tagged union. Preserve provider extensions for transcript replay.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineItem {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub item_type: TimelineItemType,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub ts: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<StepItem>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub markdown: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_final: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<DiffSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<PendingApproval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<PendingQuestion>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_name: String,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_time"
+    )]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<PromptQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_diffs: Vec<DiffFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_events: Vec<Value>,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchPreset {
+    pub id: String,
+    pub label: String,
+    pub provider: ProviderId,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_id: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapResponse {
+    pub protocol_version: i64,
+    pub latest_seq: i64,
+    pub min_retained_seq: i64,
+    pub machines: Vec<MachineInfo>,
+    pub sessions: Vec<AgentSession>,
+    pub bare_panes: Vec<PaneInfo>,
+    pub pending_approvals: Vec<PendingApproval>,
+    pub pending_questions: Vec<PendingQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_presets: Vec<LaunchPreset>,
+}
+
+/// A zero version means the field has never been written. A newer version
+/// with an empty value explicitly clears just that field.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DeviceFieldVersions {
+    pub apns_token: u64,
+    pub environment: u64,
+    pub live_activity_token: u64,
+    pub session_id: u64,
+    pub bark_url: u64,
+    pub relay_token: u64,
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRecord {
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub apns_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub live_activity_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bark_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay_token: String,
+    pub field_versions: DeviceFieldVersions,
+    pub revoked_version: u64,
+    #[serde(serialize_with = "serialize_optional_time")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for DeviceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceRecord")
+            .field("device_id", &self.device_id)
+            .field("field_versions", &self.field_versions)
+            .field("revoked_version", &self.revoked_version)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaRecord {
+    pub id: String,
+    pub session_id: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub storage_path: String,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub created_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +753,104 @@ mod tests {
         assert_snapshot(session, snapshot.clone());
         snapshot["queue"] = Value::Null;
         assert!(from_value::<AgentSession>(snapshot).is_err());
+    }
+
+    fn round_trip<T: Serialize + serde::de::DeserializeOwned + std::fmt::Debug + PartialEq>(
+        expected: Value,
+    ) {
+        assert_snapshot(from_value::<T>(expected.clone()).unwrap(), expected);
+    }
+
+    #[test]
+    fn bootstrap_prompts_preserve_empty_lists_nulls_and_terminal_statuses() {
+        let ts = "2026-12-17T19:45:00Z";
+        let approval = json!({"permId":"p","sessionId":"s","command":"ls","summary":"show","screenTail":"ok",
+                            "status":"pending","createdAt":ts,"resolvedAt":null});
+        let question = json!({"askId":"a","sessionId":"s","title":"pick","questions":[
+            {"id":"q","header":"Title","question":"Which?","multiSelect":false,
+             "options":[{"id":"o","label":"Yes","description":"ok"}]}],
+            "status":"pending","answers":null,"createdAt":ts,"resolvedAt":null});
+        let preset = json!({"id":"p","label":"Code","provider":"opencode","command":"opencode",
+                          "description":"test","machineId":"dev"});
+        round_trip::<BootstrapResponse>(
+            json!({"protocolVersion":1,"latestSeq":8,"minRetainedSeq":1,
+            "machines":[],"sessions":[],"barePanes":[],"pendingApprovals":[approval],
+            "pendingQuestions":[question],"launchPresets":[preset]}),
+        );
+        round_trip::<BootstrapResponse>(
+            json!({"protocolVersion":1,"latestSeq":0,"minRetainedSeq":0,
+            "machines":[],"sessions":[],"barePanes":[],"pendingApprovals":[],"pendingQuestions":[]}),
+        );
+        round_trip::<PromptQuestion>(
+            json!({"id":"i","header":"","question":"","multiSelect":true,"options":[]}),
+        );
+        round_trip::<QuestionAnswer>(json!({"selectedIds":[],"customText":"ok"}));
+        round_trip::<Vec<ApprovalStatus>>(json!([
+            "pending",
+            "approved",
+            "denied",
+            "resolved_terminal"
+        ]));
+        round_trip::<Vec<QuestionStatus>>(json!([
+            "pending",
+            "submitted",
+            "resolved_terminal",
+            "cancelled"
+        ]));
+        round_trip::<TimelineItem>(json!({"id":"t","type":"question","ts":ts,"question":question}));
+        round_trip::<TimelineItem>(json!({"id":"u","type":"approval","ts":ts,"approval":approval}));
+    }
+
+    #[test]
+    fn transcript_items_round_trip_diff_tools_attachments_and_live_data() {
+        let ts = "2026-12-17T19:45:00Z";
+        let file = json!({"path":"a.rs","status":"added","additions":1,"deletions":0,"hunks":[
+            {"header":"@@ -0,0 +1 @@","lines":[{"kind":"add","oldLine":null,"newLine":1,"text":"1"}]}]});
+        let diff = json!({"summary":"+1","fileCount":1,"additions":1,"deletions":0,"files":[file]});
+        round_trip::<TimelineItem>(
+            json!({"id":"a","ts":ts,"type":"assistant","markdown":"hi","isFinal":false,
+            "diffSummary":diff,"toolDiffs":[file],"backgroundEvents":[{"action":"done"}]}),
+        );
+        round_trip::<TimelineItem>(
+            json!({"id":"b","ts":ts,"type":"user","text":"see","origin":"iphone",
+            "attachments":[{"id":"media","kind":"image","name":"photo","mimeType":"image/jpeg","size":5,
+                "url":"url","localPath":"photo","width":10,"height":8,"createdAt":ts}]}),
+        );
+        round_trip::<TimelineItem>(
+            json!({"id":"c","ts":ts,"type":"steps","summary":"tool","durationMs":12,
+            "items":[{"id":"1","kind":"tool","label":"ls","detail":"ok","status":"running","badge":"1"}]}),
+        );
+        round_trip::<TimelineItem>(
+            json!({"id":"d","ts":ts,"type":"live","stepText":"start","toolName":"ls","startedAt":ts}),
+        );
+        round_trip::<DiffHunk>(json!({"header":"","lines":[]}));
+        round_trip::<DiffFile>(
+            json!({"path":"a","status":"renamed","additions":0,"deletions":0,"hunks":[]}),
+        );
+        round_trip::<SlashCommand>(json!({"cmd":"/clear","description":"reset","group":"builtin"}));
+    }
+
+    #[test]
+    fn device_media_and_optional_timestamps_use_whole_seconds() {
+        let ts = "2026-12-17T19:45:00Z";
+        round_trip::<DeviceRecord>(
+            json!({"deviceId":"d","apnsToken":"a","environment":"sandbox",
+            "liveActivityToken":"b","sessionId":"s","barkUrl":"u","relayToken":"r","updatedAt":ts,
+            "fieldVersions":{"apnsToken":5,"environment":6,"liveActivityToken":5,"sessionId":5,"barkUrl":6,"relayToken":9},
+            "revokedVersion":2,"revokedAt":ts}),
+        );
+        round_trip::<MediaRecord>(
+            json!({"id":"node:m","sessionId":"s","contentType":"image/jpeg","sizeBytes":123,
+            "storagePath":"a/b","createdAt":ts}),
+        );
+        let dt = DateTime::<Utc>::from_timestamp(0, 123_456_789).unwrap();
+        let payload = to_value(PendingApproval {
+            created_at: dt,
+            resolved_at: Some(dt),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(payload["createdAt"], "1970-01-01T00:00:00Z");
+        assert_eq!(payload["resolvedAt"], payload["createdAt"]);
     }
 }
