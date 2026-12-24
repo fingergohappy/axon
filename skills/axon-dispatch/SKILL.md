@@ -19,7 +19,7 @@ Leave the other agent a document, tell its pane where it is, then get on with so
 
 Take it from the arguments or from what the user said: an exact key (`ffl:p-4af34355b49b4d75`), a unique prefix, or `[host:]session/window`. `axon tree` lists what is live. If the user's words fit more than one pane, or none, ask in plain prose: a wrong guess drops the task into someone else's session.
 
-`%7`, or a bare number, is a tmux pane. Axon can't reach it; use the `tmux-dispatch` skill.
+`%7`, or a bare number, is a tmux pane. Axon can't reach it: say so, and ask which Axon window should take the task.
 
 ## The document
 

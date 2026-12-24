@@ -73,8 +73,6 @@ Deliver each brief with the **`axon-dispatch`** skill and follow its rules for t
 
 Dispatch them all, then do something else. They knock back when done; don't poll. If you are not in an Axon pane yourself, nothing can knock: use the background wait in `axon-dispatch`, one loop over all the documents.
 
-A pane id like `%523` belongs to a crew started in tmux: finish that job with `tmux-dispatch` and `tmux kill-pane`.
-
 ## 5. Check what comes back
 
 - **Delegate / split**: `DONE` is a claim. Read the diff and run the tests yourself. Have the brief ask what was skipped or worked around, or you won't hear about it.
