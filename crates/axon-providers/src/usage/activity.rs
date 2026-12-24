@@ -14,7 +14,7 @@ pub enum ScreenActivity {
 static WORKING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?ix)^[\u2801-\u28ff]|",
-        r"\b(?:esc\s+to\s+(?:interrupt|cancel|abort)|ctrl\+c\s+to\s+(?:interrupt|cancel|stop))\b|",
+        r"\b(?:esc\s+to\s+(?:interrupt|cancel|abort|stop)|ctrl\+c\s+to\s+(?:interrupt|cancel|stop))\b|",
         r"^[✻✳✽✢✶✹•]\s+(?:working|thinking|planning|generating|executing|running|searching|",
         r"reading|writing|evaluating|compacting|brewing|hatching|pondering)\b.*(?:…|\.\.\.|\(\s*[0-9]+[smh])"
     )).unwrap()
@@ -24,7 +24,8 @@ static WAITING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?ix)^(?:[●•⚠›❯>]\s*)?(?:",
         r"(?:waiting\s+for|awaiting)\s+(?:(?:user|your)\s+)?(?:input|approval|confirmation|permission)\b|",
-        r"(?:do|would)\s+you\s+(?:want|like)\s+to\s+(?:proceed|allow|run|approve|continue|make\s+the\s+following\s+edits)\b.*\?|",
+        r"(?:do|would)\s+you\s+(?:want|like)\s+to\s+(?:proceed|allow|run|approve|continue|make\s+(?:this\s+edit|the\s+following\s+edits))\b|",
+        r"allow\s+this\s+action\b|",
         r"1\.\s+(?:yes,\s+proceed|allow\s+once)\b|",
         r"(?:permission|approval)\s+(?:required|needed|requested)\b)|",
         r"\benter\s+to\s+(?:confirm|select|approve|continue)\b|",

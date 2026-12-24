@@ -545,37 +545,10 @@ fn classify(rows: &[ProcessInfo], screen: &str) -> (&'static str, GateState, Opt
 }
 
 pub(crate) fn activity(screen: &str, provider: &str) -> GateState {
-    use GateState::*;
-    let activity = detect_screen_activity(screen, provider);
-    // Preserve M4's conservative approval and interrupt hints too.
-    let text = screen.to_ascii_lowercase();
-    if activity == ScreenActivity::Waiting
-        || [
-            "waiting for approval",
-            "awaiting approval",
-            "would you like to run",
-            "do you want to proceed",
-            "allow this action",
-            "[y/n]",
-            "(y/n)",
-        ]
-        .iter()
-        .any(|s| text.contains(s))
-    {
-        return Waiting;
-    }
-    let running = [
-        "esc to interrupt",
-        "esc to cancel",
-        "esc to stop",
-        "ctrl+c to interrupt",
-    ]
-    .iter()
-    .any(|s| text.contains(s));
-    if running || activity == ScreenActivity::Working {
-        Running
-    } else {
-        Idle
+    match detect_screen_activity(screen, provider) {
+        ScreenActivity::Waiting => GateState::Waiting,
+        ScreenActivity::Working => GateState::Running,
+        ScreenActivity::Idle | ScreenActivity::Interrupted => GateState::Idle,
     }
 }
 
@@ -988,5 +961,38 @@ mod tests {
             .1,
             Idle
         );
+    }
+
+    #[test]
+    fn stale_approval_wording_in_completed_answer_does_not_block_idle_prompt() {
+        let claude = process("claude");
+        for prose in [
+            "The CLI prompts with (y/n) before deleting files.",
+            "Example: Do you want to proceed with the migration?",
+            "Users must click Allow this action in the modal.",
+            "Use [y/n] or waiting for approval in the docs.",
+        ] {
+            let screen = format!("{prose}\n────────────────────\n❯\n────────────────────\nctx 12%");
+            assert_eq!(
+                classify(std::slice::from_ref(&claude), &screen).1,
+                Idle,
+                "prose above idle prompt should be Idle: {prose}"
+            );
+        }
+        // Active approval/working prompts without a returning idle prompt still classify properly.
+        for waiting in [
+            "Allow this action?",
+            "Would you like to run cargo test",
+            "Do you want to proceed",
+            "Confirm [y/N]",
+            "Continue (y/n)",
+        ] {
+            assert_eq!(
+                classify(std::slice::from_ref(&claude), waiting).1,
+                Waiting,
+                "active prompt should be Waiting: {waiting}"
+            );
+        }
+        assert_eq!(classify(&[claude], "Working (Esc to stop)").1, Running);
     }
 }
