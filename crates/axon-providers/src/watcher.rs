@@ -174,6 +174,7 @@ impl CursorFile {
 struct Subscription {
     target: WatchTarget,
     awaiting_file: bool,
+    moved_cursor: Option<StreamCursor>,
     turn: crate::TurnDiffAccumulator,
 }
 
@@ -252,8 +253,10 @@ impl State {
                 });
                 // Compare against the resolved path, not the last hint. A
                 // provider may have found the file before the caller did.
-                let cursor = self.cursors.cursors.get(&pane);
-                let rotated = cursor.is_some_and(|c| !path.is_empty() && c.file != *path);
+                let cursor = self.cursors.cursors.get(&pane).cloned();
+                let rotated = cursor
+                    .as_ref()
+                    .is_some_and(|c| !path.is_empty() && c.file != *path);
                 // A hook may fill in a native ID after cwd discovery. Keep
                 // unread bytes when the same pane session still uses this file.
                 let same_file = same.is_some() && cursor.is_some() && !rotated && !path.is_empty();
@@ -263,15 +266,37 @@ impl State {
                         *old_id == target.transcript.session_id
                             || (old_id.is_empty() && cursor.is_some() && !rotated)
                     });
-                let awaiting_file = same.is_some_and(|s| s.awaiting_file)
-                    || (same_native && rotated)
-                    || (!same_file && !path.is_empty() && !Path::new(path).exists())
-                    || (path.is_empty() && target.transcript.session_id.is_empty());
-                let changed = (prev.is_some() && !same_native) || rotated;
-                if changed || awaiting_file {
+                let mut adopted_move = false;
+                let mut moved_cursor = None;
+                if same_native && rotated && !target.transcript.session_id.is_empty()
+                    && let Some(old_cursor) = cursor.as_ref()
+                {
+                    match crate::transcript_io::adopt_moved_cursor(Path::new(path), old_cursor) {
+                        Ok(Some(adopted)) => {
+                            self.cursors.cursors.insert(pane.clone(), adopted);
+                            self.dirty = true;
+                            adopted_move = true;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            moved_cursor = Some(old_cursor.clone());
+                        }
+                        Ok(None) | Err(_) => {}
+                    }
+                }
+                let awaiting_file = if adopted_move {
+                    false
+                } else {
+                    same.is_some_and(|s| s.awaiting_file)
+                        || (same_native && rotated)
+                        || (!same_file && !path.is_empty() && !Path::new(path).exists())
+                        || (path.is_empty() && target.transcript.session_id.is_empty())
+                };
+                let changed = (prev.is_some() && !same_native) || (rotated && !adopted_move);
+                if (changed || awaiting_file) && !adopted_move {
                     self.dirty |= self.cursors.cursors.remove(&pane).is_some();
                 }
-                let turn = if !changed && !awaiting_file {
+                let turn = if (!changed && !awaiting_file) || adopted_move || moved_cursor.is_some()
+                {
                     self.targets
                         .remove(&pane)
                         .map(|s| s.turn)
@@ -284,6 +309,7 @@ impl State {
                     Subscription {
                         target,
                         awaiting_file,
+                        moved_cursor,
                         turn,
                     },
                 );
@@ -303,6 +329,26 @@ impl State {
             return;
         };
         let reference = &sub.target.transcript;
+        if let Some(old_cursor) = sub.moved_cursor.as_ref()
+            && !reference.transcript_path.is_empty()
+        {
+            match crate::transcript_io::adopt_moved_cursor(
+                Path::new(&reference.transcript_path),
+                old_cursor,
+            ) {
+                Ok(Some(adopted)) => {
+                    self.cursors.cursors.insert(pane.to_owned(), adopted);
+                    self.dirty = true;
+                    sub.moved_cursor = None;
+                    sub.awaiting_file = false;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Ok(None) | Err(_) => {
+                    sub.moved_cursor = None;
+                    sub.turn.reset();
+                }
+            }
+        }
         let zero = StreamCursor {
             file: reference.transcript_path.clone(),
             ..Default::default()
@@ -790,6 +836,67 @@ mod tests {
         watcher.upsert_target(target(&path)).await.unwrap();
         let last = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
         assert_eq!(last.entries[0].diff_summary.as_ref().unwrap().additions, 1);
+        watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_native_session_moved_across_dirs_does_not_replay_history() {
+        let home = TempDir::new().unwrap();
+        let dir_a = home.path().join("proj-a");
+        let dir_b = home.path().join("proj-b");
+        let dir_c = home.path().join("proj-c");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&dir_c).unwrap();
+        let path_a = dir_a.join("11111111-1111-1111-1111-111111111111.jsonl");
+        let path_b = dir_b.join("11111111-1111-1111-1111-111111111111.jsonl");
+        let path_c = dir_c.join("11111111-1111-1111-1111-111111111111.jsonl");
+        fs::write(&path_a, line("initial")).unwrap();
+
+        let (watcher, mut updates) = start(&home, SLOW);
+        let mut session = target(&path_a);
+        session.transcript.session_id = "11111111-1111-1111-1111-111111111111".into();
+        watcher.upsert_target(session.clone()).await.unwrap();
+        // Record an in-progress edit to verify turn diff accumulator survives the move.
+        let mut f = fs::OpenOptions::new().append(true).open(&path_a).unwrap();
+        f.write_all(write_call("moved.rs").as_bytes()).unwrap();
+        drop(f);
+        watcher.upsert_target(session.clone()).await.unwrap();
+        let edit_update = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(edit_update.entries[0].tool_diffs[0].path, "moved.rs");
+
+        // 1) Same-inode rename across directories (worktree move).
+        fs::rename(&path_a, &path_b).unwrap();
+        session.transcript.transcript_path = path_b.display().to_string();
+        watcher.upsert_target(session.clone()).await.unwrap();
+        assert!(updates.try_recv().is_err(), "move must not replay old entries");
+
+        // Appending after move delivers only the new entry and preserves turn diff summary.
+        append(&path_b, "after-rename");
+        watcher.upsert_target(session.clone()).await.unwrap();
+        let after = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(after.entries.len(), 1);
+        assert_eq!(after.entries[0].text, "after-rename");
+        assert_eq!(
+            after.entries[0]
+                .diff_summary
+                .as_ref()
+                .unwrap()
+                .files[0]
+                .path,
+            "moved.rs"
+        );
+
+        // 2) Cross-dir copy (different inode, identical prefix) with deferred appearance.
+        session.transcript.transcript_path = path_c.display().to_string();
+        watcher.upsert_target(session.clone()).await.unwrap();
+        fs::copy(&path_b, &path_c).unwrap();
+        append(&path_c, "after-copy");
+        watcher.kick();
+        let copied = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(copied.entries.len(), 1);
+        assert_eq!(copied.entries[0].text, "after-copy");
+
         watcher.stop().await.unwrap();
     }
 }

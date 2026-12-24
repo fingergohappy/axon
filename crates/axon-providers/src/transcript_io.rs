@@ -182,6 +182,34 @@ pub(crate) struct IncrementalBatch {
     pub complete_from_start: bool,
 }
 
+pub(crate) fn adopt_moved_cursor(
+    path: &Path,
+    cursor: &StreamCursor,
+) -> io::Result<Option<StreamCursor>> {
+    if cursor.offset == 0 {
+        return Ok(None);
+    }
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    if cursor.offset > meta.len() {
+        return Ok(None);
+    }
+    let same_inode = cursor.inode != 0 && cursor.inode == meta.ino() && cursor.device == meta.dev();
+    let offset = if cursor.fingerprint.is_empty() {
+        if !same_inode {
+            return Ok(None);
+        }
+        last_complete_offset(&mut file, cursor.offset)?
+    } else if fingerprint(&mut file, cursor.offset)? == cursor.fingerprint {
+        cursor.offset
+    } else {
+        return Ok(None);
+    };
+    let mut next = checkpoint(path, &mut file, &meta, offset)?;
+    next.last_step_index = cursor.last_step_index;
+    Ok(Some(next))
+}
+
 pub(crate) fn read_batch_until(
     path: &Path,
     cursor: Option<&StreamCursor>,
