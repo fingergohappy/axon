@@ -468,6 +468,30 @@ done"#;
     let mut short = Attached::start(a.cmd().args(["wrap", "/usr/bin/true"]));
     short.wait();
     assert!(!short.remaining_stderr().contains("Detached from"));
+
+    // `--fallback` must exec the command directly when the daemon socket is unavailable.
+    let dead_cfg = root.join("dead-axon.toml");
+    fs::write(
+        &dead_cfg,
+        format!(
+            "node_id = \"dead\"\nlisten = \"127.0.0.1:0\"\ntoken = \"t\"\ncluster_secret = \"s\"\nunix_socket = \"{}\"\n",
+            root.join("missing.sock").display()
+        ),
+    )
+    .unwrap();
+    let mut direct = Attached::start(Command::new(AXON).args([
+        "--config",
+        dead_cfg.to_str().unwrap(),
+        "wrap",
+        "--fallback",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf DIRECT_FALLBACK_OK",
+    ]));
+    expect_pty(&mut direct.master, "DIRECT_FALLBACK_OK");
+    direct.wait();
+    assert!(direct.remaining_stderr().contains("axon wrap fallback"));
 }
 
 // Only the stand-in is on PATH. Each simulated tmux pane owns a separate

@@ -410,18 +410,32 @@ async fn run(cli: Cli) -> Result<()> {
     if let Wrap(options) = &cli.command {
         options.check_nested(env::var_os("AXON_PANE_ID").as_deref())?;
     }
-    let endpoint = resolve_endpoint(
+    let api = match resolve_endpoint(
         cli.url.as_deref(),
         cli.token.as_deref(),
         cli.quic_addr.as_deref(),
         cli.config.as_deref(),
-    )?;
-    let api = ApiClient::new(endpoint)?;
+    )
+    .and_then(ApiClient::new)
+    {
+        Ok(api) => api,
+        Err(err) => {
+            if let Wrap(options) = &cli.command
+                && options.fallback
+            {
+                return Err(options.exec_fallback(&err));
+            }
+            return Err(err);
+        }
+    };
     if let Grep(options) = cli.command {
         return options.run(&api).await;
     }
     if let History(options) = cli.command {
         return options.run(&api).await;
+    }
+    if let Wrap(options) = cli.command {
+        return options.run_with_client(&api).await;
     }
     let node = api.node_id().await?;
     let sender = || -> Result<Option<PaneKey>> {
@@ -506,7 +520,7 @@ async fn run(cli: Cli) -> Result<()> {
             eprintln!("{key}");
             attach::attach(&api.attach_endpoint(), key, detach, false).await?;
         }
-        Wrap(options) => options.run(&api, &node).await?,
+        Wrap(_) => unreachable!("handled above"),
         Split {
             pane,
             axis,

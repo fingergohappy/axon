@@ -12,13 +12,15 @@ use axon_proto::{
 use clap::Args;
 use reqwest::Method;
 use serde_json::json;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::{
     cmp::Reverse,
-    collections::HashSet,
     env,
     ffi::OsStr,
     io::{self, IsTerminal, Write},
     ops::Range,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -41,6 +43,10 @@ pub(crate) struct Wrap {
     /// Allow nesting inside an existing Axon pane.
     #[arg(long)]
     force: bool,
+    /// If the local daemon is unavailable or stalls for >2s before creating a pane,
+    /// exec the command/shell directly instead of blocking tmux.
+    #[arg(long)]
+    pub(crate) fallback: bool,
     /// Command and arguments (defaults to $SHELL).
     #[arg(trailing_var_arg = true)]
     cmd: Vec<String>,
@@ -180,59 +186,59 @@ fn rank(me: &TmuxPane, s: &TmuxPane) -> (Rank, SplitAxis) {
     )
 }
 
+fn ranked_split_targets(
+    me: &TmuxPane,
+    siblings: &[TmuxPane],
+    target_host: &str,
+) -> Vec<(PaneKey, SplitAxis)> {
+    let mut ranked: Vec<_> = siblings
+        .iter()
+        .filter_map(|s| {
+            let key = s.key.as_ref()?;
+            if s.id == me.id || key.node_id() != target_host || key.backend() != PaneBackend::Native
+            {
+                return None;
+            }
+            let (rank, axis) = rank(me, s);
+            Some(((rank, Reverse(s.id)), key.clone(), axis))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked
+        .into_iter()
+        .map(|(_, key, axis)| (key, axis))
+        .collect()
+}
+
+#[cfg(test)]
 fn find_split_target(
     me: &TmuxPane,
     siblings: &[TmuxPane],
     live_panes: &HashSet<PaneKey>,
     target_host: &str,
 ) -> Option<(PaneKey, SplitAxis)> {
-    siblings
-        .iter()
-        .filter_map(|s| {
-            let key = s.key.as_ref()?;
-            if s.id == me.id
-                || key.node_id() != target_host
-                || key.backend() != PaneBackend::Native
-                || !live_panes.contains(key)
-            {
-                return None;
-            }
-            let (rank, axis) = rank(me, s);
-            Some(((rank, Reverse(s.id)), key, axis))
-        })
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, key, axis)| (key.clone(), axis))
+    ranked_split_targets(me, siblings, target_host)
+        .into_iter()
+        .find(|(key, _)| live_panes.contains(key))
 }
 
-async fn split_target(
-    api: &ApiClient,
-    pane: &str,
-    host: &str,
-    local: bool,
-) -> Option<(PaneKey, SplitAxis)> {
-    let output = tmux(&[
+async fn split_targets(pane: &str, host: &str) -> Vec<(PaneKey, SplitAxis)> {
+    let Some(output) = tmux(&[
         "list-panes",
         "-t",
         pane,
         "-F",
         "#{pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{@axon_pane}",
     ])
-    .await?;
-    let panes: Vec<_> = output.lines().filter_map(TmuxPane::parse).collect();
-    let me = panes.iter().find(|p| p.id == pane)?;
-    if !panes.iter().any(|p| p.id != pane && p.key.is_some()) {
-        return None;
-    }
-    let topo = if local {
-        api.local_topology().await.ok()?
-    } else {
-        api.topology().await.ok()?
+    .await
+    else {
+        return Vec::new();
     };
-    // An unrelated pane may be starting or closing. Only proving absence
-    // in already_exited requires a complete snapshot.
-    topo.hosts.iter().find(|h| h.id == host && h.online)?;
-    let live = topo.panes.into_iter().map(|p| p.key).collect();
-    find_split_target(me, &panes, &live, host)
+    let panes: Vec<_> = output.lines().filter_map(TmuxPane::parse).collect();
+    let Some(me) = panes.iter().find(|p| p.id == pane) else {
+        return Vec::new();
+    };
+    ranked_split_targets(me, &panes, host)
 }
 
 fn basename(path: &Path) -> Option<&str> {
@@ -310,7 +316,13 @@ impl Wrap {
             && tmux.is_some_and(|t| t.panes > 1)
     }
 
-    async fn launch(mut self, api: &ApiClient, node: &str, pane: Option<&str>) -> Result<PaneKey> {
+    async fn launch_with_probe(
+        mut self,
+        api: &ApiClient,
+        node: &str,
+        pane: Option<&str>,
+        probe: Option<Tmux>,
+    ) -> Result<PaneKey> {
         if self.create.parent.is_none() {
             self.create.standalone = true;
         }
@@ -318,7 +330,6 @@ impl Wrap {
         let host = target_host(node, self.create.host.as_deref())?;
         let local = !api.is_remote() && host == node;
         let cwd = self.naming_cwd(local);
-        let probe = Tmux::probe(pane).await;
         let candidate = pane.filter(|_| self.auto_split(probe.as_ref()));
         self.infer_names(probe.as_ref(), cwd.as_deref());
         let argv = if !self.cmd.is_empty() {
@@ -331,11 +342,11 @@ impl Wrap {
         } else {
             None
         };
-        let split = match candidate {
-            Some(id) => split_target(api, id, &host, local).await,
-            None => None,
+        let splits = match candidate {
+            Some(id) => split_targets(id, &host).await,
+            None => Vec::new(),
         };
-        Self::split_or_create(api, node, self.create, argv, split).await
+        Self::split_or_create(api, node, self.create, argv, splits).await
     }
 
     async fn split_or_create(
@@ -343,9 +354,9 @@ impl Wrap {
         node: &str,
         create: Create,
         argv: Option<Vec<String>>,
-        split: Option<(PaneKey, SplitAxis)>,
+        splits: Vec<(PaneKey, SplitAxis)>,
     ) -> Result<PaneKey> {
-        if let Some((target, axis)) = split {
+        for (target, axis) in splits {
             match api
                 .split_pane(
                     node,
@@ -366,7 +377,30 @@ impl Wrap {
         api.create(node, create, None, argv).await
     }
 
-    pub(crate) async fn run(self, api: &ApiClient, node: &str) -> Result<()> {
+    fn fallback_argv(&self) -> Vec<String> {
+        if !self.cmd.is_empty() {
+            return self.cmd.clone();
+        }
+        let shell = env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into());
+        vec![shell]
+    }
+
+    pub(crate) fn exec_fallback(&self, err: &anyhow::Error) -> anyhow::Error {
+        let argv = self.fallback_argv();
+        let _ = writeln!(
+            io::stderr(),
+            "axon wrap fallback ({err}); starting shell directly"
+        );
+        std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .exec()
+            .into()
+    }
+
+    pub(crate) async fn run_with_client(self, api: &ApiClient) -> Result<()> {
         let detach = attach::parse_detach_key(&self.detach_key)?;
         ensure!(
             io::stdin().is_terminal(),
@@ -376,15 +410,40 @@ impl Wrap {
             .ok()
             .filter(|id| valid_pane_id(id) && env::var_os("TMUX").is_some_and(|s| !s.is_empty()));
         let pane = pane.as_deref();
+        let fallback = self.fallback;
+        let fallback_argv = fallback.then(|| self.fallback_argv());
         // Don't cancel an in-flight create on hangup: we need its key to close it.
         let mut signals = attach::Signals::listen()?;
-        let (key, patch_error) = match self.launch(api, node, pane).await {
-            Ok(key) => (key, None),
+        let startup = async move {
+            let (node_res, probe) = tokio::join!(api.node_id(), Tmux::probe(pane));
+            let node = node_res?;
+            let key = self.launch_with_probe(api, &node, pane, probe).await?;
+            Ok::<_, anyhow::Error>((node, key))
+        };
+        let launched = if fallback {
+            match timeout(Duration::from_secs(2), startup).await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!("timed out waiting for local axon daemon")),
+            }
+        } else {
+            startup.await
+        };
+        let (node, key, patch_error) = match launched {
+            Ok((node, key)) => (node, key, None),
             Err(err) => {
-                let Some(NamePatchFailed(key)) = err.downcast_ref() else {
+                if let Some(NamePatchFailed(key)) = err.downcast_ref() {
+                    let node = key.node_id().to_owned();
+                    (node, key.clone(), Some(err))
+                } else if let Some(argv) = fallback_argv {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "axon wrap fallback ({err}); starting shell directly"
+                    );
+                    let exec_err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
+                    return Err(exec_err.into());
+                } else {
                     return Err(err);
-                };
-                (key.clone(), Some(err))
+                }
             }
         };
         let local = !api.is_remote() && key.node_id() == node;
@@ -636,7 +695,7 @@ mod tests {
                 "a",
                 wrap(&["--name", "backend.1"]).create,
                 Some(vec!["/bin/sh".into()]),
-                Some(("a:p1".parse().unwrap(), SplitAxis::Horizontal)),
+                vec![("a:p1".parse().unwrap(), SplitAxis::Horizontal)],
             )
             .await
         };
@@ -650,6 +709,34 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(key.to_string(), "a:p2");
+
+        // Stale first candidate falls through to second ranked candidate without creating a new window.
+        let second = with_responses(
+            &[
+                (post, "404 Not Found", missing),
+                (
+                    "POST /internal/cli/panes/a:p9/split",
+                    "200 OK",
+                    r#"{"paneKey":"a:p3","displayName":"backend.1"}"#,
+                ),
+            ],
+            async |api: &ApiClient| {
+                Wrap::split_or_create(
+                    api,
+                    "a",
+                    wrap(&["--name", "backend.1"]).create,
+                    Some(vec!["/bin/sh".into()]),
+                    vec![
+                        ("a:p1".parse().unwrap(), SplitAxis::Horizontal),
+                        ("a:p9".parse().unwrap(), SplitAxis::Vertical),
+                    ],
+                )
+                .await
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.to_string(), "a:p3");
 
         let err = with_responses(
             &[
