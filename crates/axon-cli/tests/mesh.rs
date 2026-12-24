@@ -184,7 +184,7 @@ unix_socket = "{}/axon.sock"
 
     fn agent(&self) -> PaneKey {
         let key: PaneKey = self
-            .cli(None, &["new", "--cmd", "exec ./codex"])
+            .cli(None, &["new", "--cmd", "printf '› \\n'; exec ./codex"])
             .parse()
             .unwrap();
         assert_eq!(key.node_id(), self.id);
@@ -808,7 +808,11 @@ fn check_back_to_shell(a: &Node, b: &Node, sender: &PaneKey, local: &mut Termina
     let target: PaneKey = b
         .cli(
             None,
-            &["new", "--cmd", "./codex; echo shell-resumed; exec /bin/sh"],
+            &[
+                "new",
+                "--cmd",
+                "printf '› \\n'; ./codex; echo shell-resumed; exec /bin/sh",
+            ],
         )
         .parse()
         .unwrap();

@@ -174,6 +174,27 @@ fn classify_screen_activity() {
         (">\n● [02:41:19] server running", Idle),
         ("\x1b]0;esc to interrupt\x07\n❯", Idle),
         ("", Idle),
+        (
+            "      ▄▀▀▄        Antigravity CLI 1.6.4\n     ▀▀▀▀▀▀       Orchestrator (Neon)\n                  ~/code/mycode/axon",
+            Working,
+        ),
+        (
+            "      ▄▀▀▄        Antigravity CLI 1.6.4\n────────────────────\n> Auto mode: edits & safe commands\n────────────────────\nctx 0%",
+            Idle,
+        ),
+        ("Loading...", Working),
+        ("Signing in...", Working),
+        ("Initializing...", Working),
+        ("Loading...\n❯", Idle),
+        ("Claude Code finished\n❯", Idle),
+        (
+            "You are currently not signed in\nPress Enter to sign in",
+            Waiting,
+        ),
+        (
+            "Do you trust the files in this folder?\n1. Yes, I trust this folder",
+            Waiting,
+        ),
     ] {
         assert_eq!(
             detect_screen_activity(screen, "claude"),

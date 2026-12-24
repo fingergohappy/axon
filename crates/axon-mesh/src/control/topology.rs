@@ -185,11 +185,13 @@ impl Mesh {
                 && read_start_time(pane.pane_pid) == p.child_start_time
                 && let Some(root) = ps.get(pane.pane_pid)
             {
-                let rows: Vec<_> = ps.subtree(pane.pane_pid).into_iter().cloned().collect();
+                let rows = ps.pane_processes(pane.pane_pid, &root.tty);
                 let fg = rows
                     .iter()
                     .rev()
-                    .find(|r| r.tty == root.tty && r.stat.contains('+'))
+                    .find(|r| {
+                        r.tty == root.tty && r.stat.contains('+') && r.holds_tty != Some(false)
+                    })
                     .unwrap_or(root);
                 pane.pane_tty = root.tty.clone();
                 pane.fg_command = fg.comm.clone();

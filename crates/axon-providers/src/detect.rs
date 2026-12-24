@@ -95,6 +95,7 @@ fn foreground(p: &ProcNode, pane_tty: &str) -> bool {
     !p.stat.starts_with(['T', 't', 'Z'])
         && p.stat.contains('+')
         && tty(&p.tty).is_some_and(|t| Some(t) == tty(pane_tty))
+        && p.holds_tty != Some(false)
 }
 
 pub fn is_bare_shell(fg_command: &str, tree: &[ProcNode], pane_tty: &str) -> bool {
@@ -186,6 +187,8 @@ mod tests {
             stat: "Ss+".into(),
             comm: comm.into(),
             args: args.into(),
+            holds_tty: None,
+            tty_raw: None,
         }
     }
     fn context(tree: Vec<ProcNode>) -> DetectContext {
@@ -238,6 +241,13 @@ mod tests {
             assert!(is_bare_shell("-zsh", &ctx.process_tree, &ctx.pane_tty));
         }
         assert!(!is_bare_shell("bash", &[proc(1, "less", "")], "pts/1"));
+        let mut pipe_child = proc(2, "jq", "jq .");
+        pipe_child.holds_tty = Some(false);
+        assert!(is_bare_shell(
+            "bash",
+            &[proc(1, "bash", ""), pipe_child],
+            "pts/1"
+        ));
         assert!(!is_bare_shell("less", &[], "pts/1"));
         assert!(is_bare_shell("nu", &[proc(1, "-nu", "")], "pts/1"));
     }

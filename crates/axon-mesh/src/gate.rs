@@ -21,10 +21,34 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::Mesh;
 
-const PASTE_SUBMIT_DELAY: Duration = Duration::from_millis(150);
-const ADMISSION_BUSY_GRACE: Duration = Duration::from_millis(500);
-const SUBMIT_BUSY_GRACE: Duration = Duration::from_millis(1500);
-const BUSY_RETRY_POLL: Duration = Duration::from_millis(50);
+const PASTE_SUBMIT_DELAY: Duration = Duration::from_millis(50);
+const ADMISSION_BUSY_GRACE: Duration = Duration::from_millis(150);
+const SUBMIT_BUSY_GRACE: Duration = Duration::from_millis(250);
+const BUSY_RETRY_POLL: Duration = Duration::from_millis(25);
+
+fn needs_tty_fd_fill(rows: &[ProcessInfo]) -> bool {
+    let Some(root) = rows.first() else {
+        return false;
+    };
+    let tty = root.tty.trim_start_matches("/dev/");
+    if matches!(tty, "" | "?" | "??" | "-") {
+        return false;
+    }
+    let mut fg_count = 0usize;
+    let mut missing_non_root = false;
+    for p in rows {
+        if p.tty.trim_start_matches("/dev/") == tty
+            && p.stat.contains('+')
+            && !p.stat.starts_with('Z')
+        {
+            fg_count += 1;
+            if p.pid != root.pid && p.holds_tty.is_none() {
+                missing_non_root = true;
+            }
+        }
+    }
+    fg_count > 1 && missing_non_root
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TransientBusy {
@@ -117,7 +141,15 @@ impl Mesh {
             if let Some(observer) = &self.observer {
                 return Some((observer.observe(key, instance).await, None));
             }
-            let processes = self.mux.inspect_pane_processes(key.pane_id()).await.ok()?;
+            let mut processes = self.mux.inspect_pane_processes(key.pane_id()).await.ok()?;
+            if needs_tty_fd_fill(&processes) {
+                processes = tokio::task::spawn_blocking(move || {
+                    axon_mux::proc::fill_foreground_tty_fds(&mut processes);
+                    processes
+                })
+                .await
+                .ok()?;
+            }
             let screen = self.mux.peek_capture(key.pane_id(), 20, false).await.ok()?;
             let (source, state, run_id, busy) = classify_detailed(&processes, &screen);
             Some((
@@ -360,7 +392,10 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
         return Unknown;
     }
     let mut jobs = rows.iter().filter(|p| {
-        p.tty.trim_start_matches("/dev/") == tty && p.stat.contains('+') && !p.stat.starts_with('Z')
+        p.tty.trim_start_matches("/dev/") == tty
+            && p.stat.contains('+')
+            && !p.stat.starts_with('Z')
+            && p.holds_tty != Some(false)
     });
     let Some(mut process) = jobs.next() else {
         return Unknown;
@@ -460,12 +495,21 @@ fn classify_detailed(
                 screen_state: activity(screen, &agent.label),
             }),
         ),
-        Foreground::Agent(agent) => (
-            "process",
-            activity(screen, &agent.label),
-            Some(format!("{:?}-{}", agent.provider_id, agent.pid)),
-            None,
-        ),
+        Foreground::Agent(agent) => {
+            let mut state = activity(screen, &agent.label);
+            if state == GateState::Idle
+                && screen.trim().is_empty()
+                && rows.first().and_then(|r| r.tty_raw) == Some(false)
+            {
+                state = GateState::Running;
+            }
+            (
+                "process",
+                state,
+                Some(format!("{:?}-{}", agent.provider_id, agent.pid)),
+                None,
+            )
+        }
     }
 }
 
@@ -523,6 +567,8 @@ mod tests {
             tty: "pts/1".into(),
             comm: comm.into(),
             args: comm.into(),
+            holds_tty: None,
+            tty_raw: None,
         }
     }
     #[test]
@@ -863,5 +909,59 @@ mod tests {
         assert!(same_run(None, None, true));
         assert!(!same_run(Some("Codex-206"), None, true));
         assert!(!same_run(None, Some("Codex-206"), true));
+    }
+
+    #[test]
+    fn pipe_only_child_does_not_block_agent_while_tty_child_still_blocks() {
+        let agy = process("agy");
+        let mut statusline = process("jq");
+        statusline.pid = 8;
+        statusline.ppid = 7;
+        statusline.holds_tty = Some(false);
+        let (source, state, run_id, busy) = classify_detailed(&[agy.clone(), statusline], "");
+        assert_eq!(source, "process");
+        assert_eq!(state, Idle);
+        assert_eq!(run_id.as_deref(), Some("Agy-7"));
+        assert_eq!(busy, None);
+
+        for holds in [Some(true), None] {
+            let mut vim = process("vim");
+            vim.pid = 9;
+            vim.ppid = 7;
+            vim.holds_tty = holds;
+            let (_, state, run_id, busy) = classify_detailed(&[agy.clone(), vim], "");
+            assert_eq!(state, Unknown, "holds={holds:?}");
+            assert_eq!(run_id, None, "holds={holds:?}");
+            assert!(busy.is_some(), "holds={holds:?}");
+        }
+    }
+
+    #[test]
+    fn startup_readiness_holds_until_raw_tui_and_prompt_ready() {
+        let mut agy = process("agy");
+        agy.tty_raw = Some(false);
+        assert_eq!(classify(&[agy.clone()], "").1, Running);
+
+        agy.tty_raw = Some(true);
+        assert_eq!(
+            classify(&[agy.clone()], "Antigravity CLI 1.6.4\nOrchestrator (Neon)").1,
+            Running
+        );
+        assert_eq!(
+            classify(
+                &[agy.clone()],
+                "You are currently not signed in\nPress Enter to sign in"
+            )
+            .1,
+            Waiting
+        );
+        assert_eq!(
+            classify(
+                &[agy],
+                "Antigravity CLI 1.6.4\n────────────────────\n> Auto mode\n────────────────────\nctx 0%"
+            )
+            .1,
+            Idle
+        );
     }
 }

@@ -220,6 +220,10 @@ pub struct ProcessInfo {
     pub tty: String,
     pub comm: String,
     pub args: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds_tty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty_raw: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -274,6 +278,8 @@ impl ProcessSnapshot {
                 tty,
                 comm,
                 args,
+                holds_tty: None,
+                tty_raw: None,
             };
             if info.tty.is_empty() || snapshot.by_pid.insert(pid, info).is_some() {
                 return Err(invalid());
@@ -319,7 +325,9 @@ impl ProcessSnapshot {
 
     /// Return owned rows for one pane without taking another process snapshot.
     pub fn pane_processes(&self, root_pid: u32, tty: &str) -> Vec<ProcessInfo> {
-        self.pane(root_pid, tty).into_iter().cloned().collect()
+        let mut rows: Vec<ProcessInfo> = self.pane(root_pid, tty).into_iter().cloned().collect();
+        fill_foreground_tty_fds(&mut rows);
+        rows
     }
 
     /// A terminal alone never establishes pane ownership. Only extend a rooted
@@ -354,6 +362,167 @@ fn tty_name(tty: &str) -> Option<&str> {
 
 pub fn inspect_pane_processes(root_pid: u32, tty: &str) -> io::Result<Vec<ProcessInfo>> {
     Ok(ProcessSnapshot::capture()?.pane_processes(root_pid, tty))
+}
+
+/// Returns `Some(true)` when the open PTY descriptor is in non-canonical
+/// (raw) mode (`ICANON == 0`), `Some(false)` when canonical, or `None` on error.
+pub fn is_pty_raw(fd: std::os::fd::RawFd) -> Option<bool> {
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr reads terminal attributes for a valid open PTY fd.
+    if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let termios = unsafe { termios.assume_init() };
+    Some((termios.c_lflag & libc::ICANON) == 0)
+}
+
+/// Positively checks whether `pid` holds any open file descriptor pointing to
+/// `/dev/<tty>` or `/dev/tty`. Returns `None` on any inspection error or
+/// truncation so callers fail closed.
+pub fn process_holds_tty(pid: u32, tty: &str) -> Option<bool> {
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return None;
+    }
+    let short = tty_name(tty)?;
+    let expected = format!("/dev/{short}");
+    platform_process_holds_tty(pid, &expected)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
+    use std::path::Path;
+
+    let expected_path = Path::new(expected);
+    let dev_tty = Path::new("/dev/tty");
+    let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        match std::fs::read_link(entry.path()) {
+            Ok(target) => {
+                if target == expected_path || target == dev_tty {
+                    return Some(true);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
+    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+    const VIP_PATH_OFFSET: usize = 176;
+
+    #[repr(C, align(8))]
+    struct RawVnodeFdInfoWithPath([u8; 1200]);
+
+    // SAFETY: probing required buffer size for PROC_PIDLISTFDS with null buffer.
+    let needed = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDLISTFDS,
+            0,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let fd_size = size_of::<libc::proc_fdinfo>();
+    let cap = (needed as usize / fd_size).saturating_add(16);
+    // SAFETY: proc_fdinfo is a plain C struct of integers.
+    let mut fds = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; cap];
+    let buf_bytes = i32::try_from(fds.len().checked_mul(fd_size)?).ok()?;
+    // SAFETY: fds has space for buf_bytes bytes.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            buf_bytes,
+        )
+    };
+    if got <= 0 {
+        return None;
+    }
+    let count = (got as usize) / fd_size;
+    if count >= fds.len() {
+        // Buffer may have truncated concurrently opened FDs; fail closed.
+        return None;
+    }
+    let raw_size = size_of::<RawVnodeFdInfoWithPath>() as libc::c_int;
+    for fd in &fds[..count] {
+        if fd.proc_fdtype as libc::c_int != libc::PROX_FDTYPE_VNODE {
+            continue;
+        }
+        let mut raw = RawVnodeFdInfoWithPath([0u8; 1200]);
+        // SAFETY: raw matches Darwin's 1200-byte struct vnode_fdinfowithpath ABI.
+        let rc = unsafe {
+            libc::proc_pidfdinfo(
+                pid as libc::c_int,
+                fd.proc_fd,
+                PROC_PIDFDVNODEPATHINFO,
+                raw.0.as_mut_ptr().cast(),
+                raw_size,
+            )
+        };
+        if rc == raw_size {
+            let tail = &raw.0[VIP_PATH_OFFSET..];
+            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            if let Ok(path) = std::str::from_utf8(&tail[..end])
+                && (path == expected || path == "/dev/tty")
+            {
+                return Some(true);
+            }
+        } else if io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    Some(false)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn platform_process_holds_tty(_pid: u32, _expected: &str) -> Option<bool> {
+    None
+}
+
+/// Populate `holds_tty` for non-root foreground (`+`) processes on the pane's
+/// controlling TTY when multiple foreground processes share that TTY.
+pub fn fill_foreground_tty_fds(rows: &mut [ProcessInfo]) {
+    let Some(root) = rows.first() else {
+        return;
+    };
+    let root_pid = root.pid;
+    let Some(short) = tty_name(&root.tty).map(str::to_owned) else {
+        return;
+    };
+    let fg_count = rows
+        .iter()
+        .filter(|p| {
+            tty_name(&p.tty) == Some(short.as_str())
+                && p.stat.contains('+')
+                && !p.stat.starts_with('Z')
+        })
+        .count();
+    if fg_count <= 1 {
+        return;
+    }
+    for row in rows.iter_mut() {
+        if row.pid != root_pid
+            && row.holds_tty.is_none()
+            && tty_name(&row.tty) == Some(short.as_str())
+            && row.stat.contains('+')
+            && !row.stat.starts_with('Z')
+        {
+            row.holds_tty = process_holds_tty(row.pid, &short);
+        }
+    }
 }
 
 pub(crate) fn in_session(pid: u32, sid: u32) -> bool {
@@ -511,5 +680,70 @@ mod tests {
         }
         assert!(process_ancestors(0).0.is_empty());
         assert!(process_ancestors(1).0.is_empty());
+    }
+
+    #[test]
+    fn is_pty_raw_tracks_icanon_on_real_pty() {
+        let pty = portable_pty::native_pty_system()
+            .openpty(crate::layout::size(80, 24).unwrap())
+            .unwrap();
+        let master_fd = pty.master.as_raw_fd().expect("master fd");
+        assert_eq!(is_pty_raw(master_fd), Some(false));
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: master_fd is a valid open PTY descriptor.
+        assert_eq!(
+            unsafe { libc::tcgetattr(master_fd, termios.as_mut_ptr()) },
+            0
+        );
+        let mut termios = unsafe { termios.assume_init() };
+        termios.c_lflag &= !libc::ICANON;
+        // SAFETY: updating termios on our own test PTY master.
+        assert_eq!(
+            unsafe { libc::tcsetattr(master_fd, libc::TCSANOW, &termios) },
+            0
+        );
+        assert_eq!(is_pty_raw(master_fd), Some(true));
+    }
+
+    #[test]
+    fn process_holds_tty_distinguishes_pty_from_pipe_child() {
+        use std::process::Stdio;
+
+        let pty = portable_pty::native_pty_system()
+            .openpty(crate::layout::size(80, 24).unwrap())
+            .unwrap();
+        let tty = pty
+            .master
+            .tty_name()
+            .expect("tty name")
+            .to_string_lossy()
+            .into_owned();
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sleep");
+        cmd.arg("5");
+        let mut pty_child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+        let pty_pid = pty_child.process_id().expect("pty child pid");
+
+        let mut pipe_child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pipe_pid = pipe_child.id();
+
+        let pty_result = process_holds_tty(pty_pid, &tty);
+        let pipe_result = process_holds_tty(pipe_pid, &tty);
+
+        let _ = pty_child.kill();
+        let _ = pty_child.wait();
+        let _ = pipe_child.kill();
+        let _ = pipe_child.wait();
+
+        assert_eq!(pty_result, Some(true), "tty={tty}");
+        assert_eq!(pipe_result, Some(false), "tty={tty}");
+        assert_eq!(process_holds_tty(0, &tty), None);
+        assert_eq!(process_holds_tty(pty_pid, "??"), None);
     }
 }

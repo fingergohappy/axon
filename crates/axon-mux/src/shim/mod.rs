@@ -452,9 +452,13 @@ impl Pane {
             Action::Inspect => {
                 let pid = self.hello.child_pid;
                 let tty = self.tty.clone();
-                let rows = spawn_blocking(move || proc::inspect_pane_processes(pid, &tty))
+                let raw = proc::is_pty_raw(self.fd.get_ref().as_raw_fd());
+                let mut rows = spawn_blocking(move || proc::inspect_pane_processes(pid, &tty))
                     .await
                     .map_err(|e| MuxError::Rejected(e.to_string()))??;
+                if let Some(root) = rows.first_mut() {
+                    root.tty_raw = raw;
+                }
                 send(&mut s, &rows).await
             }
             Action::Kill(id, grace) => {

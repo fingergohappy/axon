@@ -43,19 +43,55 @@ static INTERRUPTED: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+static STARTUP_WAITING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?ix)\b(?:",
+        r"you\s+are\s+currently\s+not\s+signed\s+in|",
+        r"not\s+signed\s+in|",
+        r"please\s+sign\s+in|",
+        r"sign\s+in\s+to\s+continue|",
+        r"login\s+required|",
+        r"select\s+login\s+method|",
+        r"choose\s+a\s+(?:theme|text\s+style)|",
+        r"do\s+you\s+trust\s+(?:the\s+files\s+in\s+)?this\s+(?:folder|directory|workspace)|",
+        r"trust\s+this\s+(?:folder|directory|workspace|project)|",
+        r"yes,\s+i\s+trust\s+this|",
+        r"press\s+enter\s+to\s+(?:continue|sign\s+in|log\s*in)",
+        r")\b"
+    ))
+    .unwrap()
+});
+
+static STARTUP_LOADING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?ix)^(?:[●•◦○▸▹⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:",
+        r"(?:loading|initializing|starting|connecting|authenticating|signing\s+in|",
+        r"restoring|booting|fetching|updating|checking\s+for\s+updates)\b|",
+        r".*\b(?:antigravity\s+cli|claude\s+code|openai\s+codex)\b)"
+    ))
+    .unwrap()
+});
+
 /// A permission prompt can overlay an existing spinner. A cancellation marker
 /// only applies immediately above the input box and before new work begins.
 pub fn detect_screen_activity(screen: &str, _provider: &str) -> ScreenActivity {
     let clean = strip_ansi(screen);
     let lines = tail_lines(&clean, 18);
     let recent = &lines[lines.len().saturating_sub(12)..];
+    let prompt_idx = input_prompt(recent);
     // Approval wording in a completed answer is stale once input returns.
     // A spinner, however, can still be active above the prompt.
-    let waiting_area = &recent[input_prompt(recent).unwrap_or(0)..];
+    let waiting_area = &recent[prompt_idx.unwrap_or(0)..];
     if waiting_area.iter().any(|line| WAITING.is_match(line)) {
         return ScreenActivity::Waiting;
     }
+    if prompt_idx.is_none() && recent.iter().any(|line| STARTUP_WAITING.is_match(line)) {
+        return ScreenActivity::Waiting;
+    }
     if recent.iter().any(|line| WORKING.is_match(line)) {
+        return ScreenActivity::Working;
+    }
+    if prompt_idx.is_none() && recent.iter().any(|line| STARTUP_LOADING.is_match(line)) {
         return ScreenActivity::Working;
     }
     let mut top = lines

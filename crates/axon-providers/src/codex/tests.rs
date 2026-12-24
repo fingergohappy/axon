@@ -211,6 +211,8 @@ fn commands_detection_and_input() {
         stat: "S+".into(),
         comm: "node".into(),
         args: "node /bin/codex.js".into(),
+        holds_tty: None,
+        tty_raw: None,
     };
     let context = DetectContext {
         pane_tty: "/dev/pts/1".into(),
