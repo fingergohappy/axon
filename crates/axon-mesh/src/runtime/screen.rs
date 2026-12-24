@@ -7,7 +7,7 @@ use axon_proto::{
     v1::SessionStatus,
     v2::{GateState, PaneLifecycleState},
 };
-use axon_providers::{ModelStateSnapshot, usage};
+use axon_providers::{ModelStateSnapshot, NativeSession, usage};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use tokio::{
@@ -221,21 +221,17 @@ impl Mesh {
                         record.session.cwd = cwd;
                     }
                 }
-                if record.transcript_path.is_empty()
-                    && let Some(native) = adapter
-                        .resolve_native_session(
-                            name,
-                            agent.pid,
-                            &record.session.cwd,
-                            false,
-                            &self.providers.env,
-                        )
-                        .await
-                    && (record.native_session_id.is_empty()
-                        || record.native_session_id == native.session_id)
+                if let Some(native) = adapter
+                    .resolve_native_session(
+                        name,
+                        agent.pid,
+                        &record.session.cwd,
+                        false,
+                        &self.providers.env,
+                    )
+                    .await
                 {
-                    record.native_session_id = native.session_id;
-                    record.transcript_path = native.transcript_path;
+                    apply_native_session(&mut record, native);
                 }
                 record
             }
@@ -289,7 +285,11 @@ impl Mesh {
                     current => current,
                 };
                 record.session.status = merge_activity(previous, activity, locked, age);
-                done = previous == SessionStatus::Running
+                let same_run = before
+                    .as_ref()
+                    .is_none_or(|old| old.run_id == record.run_id);
+                done = same_run
+                    && previous == SessionStatus::Running
                     && record.session.status == SessionStatus::Idle;
                 update_usage(&mut record, &screen, id);
                 let background = usage::detect_screen_background_tasks(&screen, id);
@@ -306,6 +306,36 @@ impl Mesh {
             Ok(())
         })
         .await
+    }
+}
+
+fn apply_native_session(record: &mut SessionRecord, native: NativeSession) {
+    if native.session_id.is_empty() {
+        if record.transcript_path.is_empty() && !native.transcript_path.is_empty() {
+            record.transcript_path = native.transcript_path;
+        }
+        return;
+    }
+    if record.native_session_id.is_empty() {
+        record.native_session_id = native.session_id;
+        if !native.transcript_path.is_empty() {
+            record.transcript_path = native.transcript_path;
+        }
+        return;
+    }
+    if record.native_session_id == native.session_id {
+        if !native.transcript_path.is_empty() && record.transcript_path != native.transcript_path {
+            record.transcript_path = native.transcript_path;
+        }
+        return;
+    }
+    record.run_id = super::fresh_id();
+    record.native_session_id = native.session_id;
+    record.transcript_path = native.transcript_path;
+    record.session.background_tasks.clear();
+    record.session.preview.clear();
+    if record.session.status != SessionStatus::Waiting {
+        record.session.status = SessionStatus::Idle;
     }
 }
 
@@ -519,5 +549,93 @@ mod tests {
         assert_eq!(record.session.ctx_pct, 27);
         assert_eq!(record.session.quota_pct, 75);
         assert_eq!(record.session.quotas[1].remaining_pct, 80);
+    }
+
+    #[tokio::test]
+    async fn native_session_id_change_switches_run_and_same_id_move_updates_path() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let proc_root = root.join("proc");
+        let pid = 4242u32;
+        std::fs::create_dir_all(proc_root.join(pid.to_string())).unwrap();
+        std::fs::write(
+            proc_root.join(pid.to_string()).join("environ"),
+            format!("HOME={}\0", root.display()),
+        )
+        .unwrap();
+        let sessions_dir = root.join(".claude/sessions");
+        let proj_a = root.join(".claude/projects/-tmp-a");
+        let proj_b = root.join(".claude/projects/-tmp-b");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let id1 = "11111111-1111-1111-1111-111111111111";
+        let id2 = "22222222-2222-2222-2222-222222222222";
+        let path1 = proj_a.join(format!("{id1}.jsonl"));
+        let path1_moved = proj_b.join(format!("{id1}.jsonl"));
+        let path2 = proj_b.join(format!("{id2}.jsonl"));
+        std::fs::write(&path1, "").unwrap();
+        std::fs::write(&path2, "").unwrap();
+
+        let env = axon_providers::EnvMap::from([
+            ("HOME".into(), root.display().to_string()),
+            ("AXON_PROC_ROOT".into(), proc_root.display().to_string()),
+        ]);
+        let adapter = axon_providers::default_registry()
+            .get(axon_proto::v1::ProviderId::Claude)
+            .unwrap();
+        let mut record = crate::runtime::fixture();
+        record.session.status = SessionStatus::Running;
+        record.session.preview = "old preview".into();
+        let original_run = record.run_id.clone();
+
+        // 1) Initial session binding from sessions/<pid>.json.
+        std::fs::write(
+            sessions_dir.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"{id1}","cwd":"/tmp/a"}}"#),
+        )
+        .unwrap();
+        let first = adapter
+            .resolve_native_session("p1", pid, "/tmp/a", false, &env)
+            .await
+            .unwrap();
+        apply_native_session(&mut record, first);
+        assert_eq!(record.run_id, original_run);
+        assert_eq!(record.native_session_id, id1);
+        assert_eq!(record.transcript_path, path1.to_string_lossy());
+
+        // 2) Same session moved to a new project directory keeps run_id and updates transcript_path.
+        std::fs::rename(&path1, &path1_moved).unwrap();
+        std::fs::write(
+            sessions_dir.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"{id1}","cwd":"/tmp/b"}}"#),
+        )
+        .unwrap();
+        let moved = adapter
+            .resolve_native_session("p1", pid, "/tmp/b", false, &env)
+            .await
+            .unwrap();
+        apply_native_session(&mut record, moved);
+        assert_eq!(record.run_id, original_run);
+        assert_eq!(record.native_session_id, id1);
+        assert_eq!(record.transcript_path, path1_moved.to_string_lossy());
+
+        // 3) /clear updates sessions/<pid>.json to a new sessionId -> switches run_id & resets state.
+        std::fs::write(
+            sessions_dir.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"{id2}","cwd":"/tmp/b"}}"#),
+        )
+        .unwrap();
+        let cleared = adapter
+            .resolve_native_session("p1", pid, "/tmp/b", false, &env)
+            .await
+            .unwrap();
+        apply_native_session(&mut record, cleared);
+        assert_ne!(record.run_id, original_run);
+        assert_eq!(record.native_session_id, id2);
+        assert_eq!(record.transcript_path, path2.to_string_lossy());
+        assert_eq!(record.session.status, SessionStatus::Idle);
+        assert!(record.session.preview.is_empty());
     }
 }
