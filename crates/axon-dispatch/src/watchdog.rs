@@ -152,7 +152,23 @@ impl State {
         self.report_stored && self.notification_delivered
     }
 
+    fn external_fields(&self) -> (bool, bool, bool) {
+        (
+            self.peer_unreachable,
+            self.report_stored,
+            self.notification_delivered,
+        )
+    }
+
     fn save(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT state_json FROM watchdog_state WHERE dispatch_id=?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let old_external = Self::decode(previous)?.external_fields();
         let changed = tx.execute(
             "INSERT INTO watchdog_state(dispatch_id, state_json) VALUES(?1, ?2)
              ON CONFLICT(dispatch_id) DO UPDATE SET state_json=excluded.state_json
@@ -167,14 +183,16 @@ impl State {
                     [id],
                 )? > 0;
             }
-            emit(
-                tx,
-                "watchdog.state",
-                json!({
-                    "dispatchId": id, "peerUnreachable": self.peer_unreachable,
-                    "reportStored": self.report_stored, "notificationDelivered": self.notification_delivered
-                }),
-            )?;
+            if self.external_fields() != old_external {
+                emit(
+                    tx,
+                    "watchdog.state",
+                    json!({
+                        "dispatchId": id, "peerUnreachable": self.peer_unreachable,
+                        "reportStored": self.report_stored, "notificationDelivered": self.notification_delivered
+                    }),
+                )?;
+            }
             if closed_now {
                 dispatch::emit_dispatch_status(tx, id)?;
             }

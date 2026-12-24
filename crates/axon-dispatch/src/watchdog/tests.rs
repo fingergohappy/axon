@@ -654,3 +654,140 @@ fn ordinary_writes_and_watchdog_share_the_partial_write_fence() -> Result<()> {
     assert!(dispatch.claim(&pane, &idle)?.is_some());
     Ok(())
 }
+
+#[test]
+fn watchdog_state_event_emits_only_when_external_fields_change() -> Result<()> {
+    let watchdog_events = |store: &Store, after: i64| -> Result<Vec<serde_json::Value>> {
+        Ok(store
+            .events_after(after, 100)?
+            .events
+            .into_iter()
+            .filter(|e| e.event_type == "watchdog.state")
+            .map(|e| e.payload)
+            .collect())
+    };
+    let state_json = |store: &Store, id: &str| -> Result<String> {
+        store.read(|tx| {
+            Ok(tx.query_row(
+                "SELECT state_json FROM watchdog_state WHERE dispatch_id=?",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+    };
+
+    // 1. Target observations persist state_json changes without emitting watchdog.state.
+    let svc = target()?;
+    let after_deliver = svc.store.cursor()?.seq;
+    assert!(tick(&svc, 1, Gate(Running), true)?.is_empty());
+    let first_json = state_json(&svc.store, "d1")?;
+    assert!(tick(&svc, 2, Gate(Idle), false)?.is_empty());
+    assert!(tick(&svc, 3, Gate(Waiting), false)?.is_empty());
+    assert!(tick(&svc, 4, Shell, false)?.is_empty());
+    let later_json = state_json(&svc.store, "d1")?;
+    assert_ne!(first_json, later_json);
+    assert!(watchdog_events(&svc.store, after_deliver)?.is_empty());
+
+    // 2. Exited closes watch_closed and emits dispatch.status + watchdog.alert, but 0 watchdog.state.
+    let before_exit = svc.store.cursor()?.seq;
+    assert_eq!(tick(&svc, 5, Exited, false)?, [Kind::ProcessExited]);
+    assert!(svc.active_dispatches()?.is_empty());
+    let exit_events = svc.store.events_after(before_exit, 20)?.events;
+    assert!(exit_events.iter().any(|e| e.event_type == "dispatch.status"));
+    assert!(exit_events.iter().any(|e| e.event_type == "watchdog.alert"));
+    assert!(
+        exit_events.iter().all(|e| e.event_type != "watchdog.state"),
+        "expected no watchdog.state on exit when external fields did not change"
+    );
+
+    // 3. Peer reachability flips emit watchdog.state only on transition.
+    let sender = origin()?;
+    let after_reg = sender.store.cursor()?.seq;
+    let offline = PeerHealth {
+        node_id: "edge".into(),
+        online: false,
+        rtt_ms: 0,
+        boot_id: String::new(),
+        version: String::new(),
+        updated_at: Utc::now(),
+        error: "down".into(),
+    };
+    let online = PeerHealth {
+        online: true,
+        boot_id: "boot-1".into(),
+        error: String::new(),
+        ..offline.clone()
+    };
+    assert!(
+        sender
+            .observe_peer("d1", &offline, Pending, START + 1)?
+            .is_none()
+    );
+    assert!(
+        sender
+            .observe_peer("d1", &offline, Pending, START + 2)?
+            .is_none()
+    );
+    assert_eq!(
+        watchdog_events(&sender.store, after_reg)?,
+        vec![json!({
+            "dispatchId": "d1",
+            "peerUnreachable": true,
+            "reportStored": false,
+            "notificationDelivered": false
+        })]
+    );
+    let after_down = sender.store.cursor()?.seq;
+    assert!(
+        sender
+            .observe_peer("d1", &online, InstanceLive, START + 3)?
+            .is_none()
+    );
+    assert!(
+        sender
+            .observe_peer("d1", &online, InstanceLive, START + 4)?
+            .is_none()
+    );
+    assert_eq!(
+        watchdog_events(&sender.store, after_down)?,
+        vec![json!({
+            "dispatchId": "d1",
+            "peerUnreachable": false,
+            "reportStored": false,
+            "notificationDelivered": false
+        })]
+    );
+
+    // 4. Reply confirmations emit once each and still close watch + emit dispatch.status.
+    let before_reply = sender.store.cursor()?.seq;
+    let inst: InstanceId = "targetInstance".parse()?;
+    sender.confirm_reply("d1", &inst, Some(2), ReportStored)?;
+    sender.confirm_reply("d1", &inst, Some(2), ReportStored)?;
+    sender.confirm_reply("d1", &inst, Some(2), NotificationDelivered)?;
+    sender.confirm_reply("d1", &inst, Some(2), NotificationDelivered)?;
+    assert_eq!(
+        watchdog_events(&sender.store, before_reply)?,
+        vec![
+            json!({
+                "dispatchId": "d1",
+                "peerUnreachable": false,
+                "reportStored": true,
+                "notificationDelivered": false
+            }),
+            json!({
+                "dispatchId": "d1",
+                "peerUnreachable": false,
+                "reportStored": true,
+                "notificationDelivered": true
+            }),
+        ]
+    );
+    assert!(sender.active_dispatches()?.is_empty());
+    let reply_events = sender.store.events_after(before_reply, 20)?.events;
+    assert!(
+        reply_events
+            .iter()
+            .any(|e| e.event_type == "dispatch.status" && e.payload["watchClosed"] == true)
+    );
+    Ok(())
+}
