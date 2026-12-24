@@ -183,16 +183,8 @@ impl Mesh {
         let unread_done = done || meta.unread_done();
         let session = &mut record.session;
         session.pinned = meta.pinned;
-        if let Some(name) = meta.custom_name.as_deref().filter(|s| !s.is_empty())
-            && session.title != name
-            && session.short_title != name
-        {
-            session.short_title = name.to_owned();
-            session.title = if session.task_title.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{name} · {}", session.task_title)
-            };
+        if let Some(name) = meta.custom_name.as_deref() {
+            axon_dispatch::apply_custom_name(session, Some(name));
         }
         session.updated_at = Utc::now();
         if done {

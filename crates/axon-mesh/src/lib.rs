@@ -9,6 +9,8 @@ mod events;
 mod files;
 mod history;
 mod interaction;
+#[cfg(test)]
+mod naming_tests;
 mod origins;
 mod panes;
 mod peers;

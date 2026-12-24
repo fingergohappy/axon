@@ -21,7 +21,7 @@ pub use prompts::{ApprovalService, PromptState, QuestionService};
 pub use push_dedup::PushDedupService;
 pub use read_state::ReadStateService;
 pub use registry::{DeviceService, MediaService};
-pub use session::{SessionRecord, SessionService, TimelineService};
+pub use session::{SessionRecord, SessionService, TimelineService, apply_custom_name};
 use store::emit;
 pub use store::{Snapshot, Store, resync_event};
 pub use tree::WorkspaceTreeService;

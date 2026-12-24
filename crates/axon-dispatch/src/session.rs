@@ -174,12 +174,27 @@ fn default_short_title(session: &AgentSession) -> String {
     .to_owned()
 }
 
-fn format_session_title(short: &str, task: &str) -> String {
-    [short, task]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+/// A pane name is the entire title. Never append a previous task to it.
+/// A default derived from the working directory is always a single component.
+pub fn apply_custom_name(session: &mut AgentSession, name: Option<&str>) -> bool {
+    let default;
+    let (title, short, task) = match name {
+        Some(title) => {
+            let (short, task) = title.split_once(" · ").unwrap_or((title, ""));
+            (title, short, task)
+        }
+        None => {
+            default = default_short_title(session);
+            (default.as_str(), default.as_str(), "")
+        }
+    };
+    if session.title == title && session.short_title == short && session.task_title == task {
+        return false;
+    }
+    title.clone_into(&mut session.title);
+    short.clone_into(&mut session.short_title);
+    task.clone_into(&mut session.task_title);
+    true
 }
 
 /// Mirror pane changes into the active SiliGo snapshot in the caller's
@@ -201,38 +216,10 @@ pub(crate) fn sync_pane(
     } else {
         session.unread_count
     };
-    let (next_short, next_title) = match custom_name {
-        Some(Some(name)) => {
-            if session.title == name {
-                (session.short_title.clone(), session.title.clone())
-            } else {
-                let short = name.to_owned();
-                let title = format_session_title(&short, &session.task_title);
-                (short, title)
-            }
-        }
-        Some(None) => {
-            let short = default_short_title(&session);
-            let title = format_session_title(&short, &session.task_title);
-            (short, title)
-        }
-        None => (session.short_title.clone(), session.title.clone()),
-    };
-    if (
-        session.pinned,
-        session.unread_count,
-        session.short_title.as_str(),
-        session.title.as_str(),
-    ) != (
-        next_pin,
-        next_count,
-        next_short.as_str(),
-        next_title.as_str(),
-    ) {
+    let renamed = custom_name.is_some_and(|name| apply_custom_name(&mut session, name));
+    if renamed || session.pinned != next_pin || session.unread_count != next_count {
         session.pinned = next_pin;
         session.unread_count = next_count;
-        session.short_title = next_short;
-        session.title = next_title;
         session.updated_at = chrono::Utc::now();
         tx.execute(
             "UPDATE sessions SET session_json=? WHERE id=?",
@@ -340,7 +327,7 @@ impl SessionService {
         message: Option<(&TimelineItem, bool)>,
     ) -> Result<i64> {
         self.0.write(|tx| {
-            self.save(tx, record)?;
+            self.save(tx, record, edits.rename)?;
             edits.apply(tx, &record.pane_key.parse()?, &record.session)?;
             if let Some((item, notify)) = message {
                 TimelineService::insert_event(
@@ -360,7 +347,7 @@ impl SessionService {
         events: &[(&str, Value)],
     ) -> Result<()> {
         self.0.write(|tx| {
-            self.save(tx, record)?;
+            self.save(tx, record, false)?;
             for (kind, payload) in events {
                 emit_session(tx, kind, Some(&record.session.id), payload.clone())?;
             }
@@ -386,7 +373,7 @@ impl SessionService {
             return Err(Error::Invalid("observation pane"));
         }
         self.0.write(|tx| {
-            self.save(tx, record)?;
+            self.save(tx, record, false)?;
             let mut seq = cursor(tx)?.seq; // session.upsert (or removal)
             if done {
                 crate::read_state::mark_done(tx, &state.pane_key)?;
@@ -416,10 +403,14 @@ impl SessionService {
         })
     }
 
-    fn save(&self, tx: &Transaction<'_>, record: &SessionRecord) -> Result<()> {
+    fn save(&self, tx: &Transaction<'_>, record: &SessionRecord, rename: bool) -> Result<()> {
         let key = record.pane_key.parse::<PaneKey>()?;
         let mut session = record.session.clone();
         let s = &mut session;
+        if rename {
+            let title = record.session.title.as_str();
+            apply_custom_name(s, (!title.is_empty()).then_some(title));
+        }
         if key.node_id() != self.0.owner() || s.machine_id != self.0.owner() {
             return Err(Error::Forbidden);
         }

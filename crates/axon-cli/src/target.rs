@@ -85,8 +85,10 @@ pub(crate) fn format_panes_table(
             ))
     });
 
-    let headers = ["HOST", "PANE", "SESSION", "WINDOW", "AGENT", "STATE", "CWD"];
-    let mut rows: Vec<[String; 7]> = Vec::with_capacity(panes.len());
+    let headers = [
+        "HOST", "PANE", "SESSION", "WINDOW", "NAME", "AGENT", "STATE", "CWD",
+    ];
+    let mut rows = Vec::with_capacity(panes.len());
     for p in panes {
         let host_id = p.key.node_id();
         let host_col = if stale.get(host_id).copied().unwrap_or(false) {
@@ -103,23 +105,21 @@ pub(crate) fn format_panes_table(
             pane_col,
             non_empty_or_dash(&p.session),
             non_empty_or_dash(&p.window_name),
+            non_empty_or_dash(&p.display_name),
             p.provider.as_str().to_owned(),
             state_label(p.state, p.unread_done),
             abbreviate_home(&p.cwd, home),
         ]);
     }
 
-    let mut widths = [0usize; 7];
-    for (i, h) in headers.iter().enumerate() {
-        widths[i] = UnicodeWidthStr::width(*h);
-    }
+    let mut widths = headers.map(UnicodeWidthStr::width);
     for row in &rows {
         for (i, cell) in row.iter().enumerate() {
             widths[i] = widths[i].max(UnicodeWidthStr::width(cell.as_str()));
         }
     }
 
-    let format_row = |cells: &[&str; 7]| -> String {
+    let format_row = |cells: &[&str; 8]| -> String {
         let mut line = String::new();
         for (i, cell) in cells.iter().enumerate() {
             if i > 0 {
@@ -139,16 +139,7 @@ pub(crate) fn format_panes_table(
     let mut lines = Vec::with_capacity(rows.len() + 1);
     lines.push(format_row(&headers));
     for row in &rows {
-        let refs = [
-            row[0].as_str(),
-            row[1].as_str(),
-            row[2].as_str(),
-            row[3].as_str(),
-            row[4].as_str(),
-            row[5].as_str(),
-            row[6].as_str(),
-        ];
-        lines.push(format_row(&refs));
+        lines.push(format_row(&row.each_ref().map(String::as_str)));
     }
     lines.join("\n")
 }
@@ -669,7 +660,7 @@ mod tests {
 
     #[test]
     fn panes_table_aligns_marks_stale_unread_and_abbreviates_home() {
-        let topo = TopologyResponse {
+        let mut topo = TopologyResponse {
             hosts: vec![
                 sample_host("ffl", true, true),
                 sample_host("mini", false, false),
@@ -696,10 +687,18 @@ mod tests {
             ],
             ..Default::default()
         };
+        topo.panes[0].display_name = "核对任务".into();
         let table = format_panes_table(&topo, None, Some("/home/finger"));
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3, "{table}");
-        assert!(lines[0].starts_with("HOST"), "{table}");
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            [
+                "HOST", "PANE", "SESSION", "WINDOW", "NAME", "AGENT", "STATE", "CWD"
+            ]
+        );
+        assert!(lines[1].contains("hello   核对任务  codex"), "{table}");
+        assert!(lines[2].contains("中文    -         agy"), "{table}");
         assert!(lines[1].contains("ffl") && !lines[1].contains("(stale)"));
         assert!(lines[1].contains("done*"), "{table}");
         assert!(lines[1].contains("~/code/axon"), "{table}");

@@ -136,6 +136,9 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
         &pane,
         json!({"windowName":"Tools","displayName":"Inspect","pinned":true}),
     );
+    let renamed = event(&mut live, "window.renamed", |p| p["windowId"] == window);
+    assert_eq!(renamed["hostId"], "b");
+    assert_eq!(renamed["windowName"], "Tools");
     let patch: PaneMetaEvent =
         from_value(event(&mut live, "pane.meta", |p| p["paneKey"] == key)).unwrap();
     assert_eq!(patch.display_name, "Inspect");

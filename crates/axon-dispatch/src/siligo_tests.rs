@@ -556,6 +556,46 @@ fn daemon_startup_only_expires_abandoned_prompt_claims() -> Result<()> {
 }
 
 #[test]
+fn failed_meta_event_rolls_back_session_and_window_rename() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    let tree = WorkspaceTreeService::new(store.clone());
+    tree.create_session("s", "workspace")?;
+    // Use a separate pane so the new session has its actual launch identity.
+    let pane = tree.create_window("s", "w", "old", "main")?;
+    record.pane_key = pane.pane_key.to_string();
+    record.instance_id = pane.instance_id.to_string();
+    record.session.id = "node:main".into();
+    record.session.pane_id = "main".into();
+    let sessions = SessionService::new(store.clone());
+    sessions.upsert(&record)?;
+    let before = store.snapshot()?;
+    store.write(|tx| {
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER reject_meta BEFORE INSERT ON events
+             WHEN NEW.type='pane.meta' BEGIN SELECT RAISE(ABORT,'test'); END;",
+        )?;
+        Ok(())
+    })?;
+    let original = sessions.get("node:main")?;
+    record.session.title = "new · task".into();
+    let edits = read_state::PaneEdits {
+        rename: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        sessions.edit(&record, edits, None),
+        Err(Error::Sql(_))
+    ));
+    assert_eq!(sessions.get("node:main")?, original);
+    let after = store.snapshot()?;
+    assert_eq!(after.workspace, before.workspace);
+    assert_eq!(after.pane_meta, before.pane_meta);
+    assert_eq!(after.cursor, before.cursor);
+    Ok(())
+}
+
+#[test]
 fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
     use crate::read_state::{Change, MetaPatch, PaneEdits};
     use axon_proto::address::PaneKey;
@@ -584,7 +624,8 @@ fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
     )?;
     let updated = sessions.get("node:s")?.unwrap().session;
     assert_eq!(updated.short_title, "Auth");
-    assert_eq!(updated.title, "Auth · v2");
+    assert_eq!(updated.title, "Auth");
+    assert!(updated.task_title.is_empty());
     let events1 = store.events_after(seq1, 10)?.events;
     assert_eq!(
         events1
@@ -608,7 +649,8 @@ fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
     )?;
     let cleared = sessions.get("node:s")?.unwrap().session;
     assert_eq!(cleared.short_title, "proj");
-    assert_eq!(cleared.title, "proj · v2");
+    assert_eq!(cleared.title, "proj");
+    assert!(cleared.task_title.is_empty());
     let events2 = store.events_after(seq2, 10)?.events;
     assert_eq!(
         events2
@@ -634,6 +676,8 @@ fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
     )?;
     assert_eq!(reads.get(&key)?.custom_name.as_deref(), Some("Ship · v2"));
     let events3 = store.events_after(seq3, 10)?.events;
+    assert_eq!(events3[0].payload["session"]["shortTitle"], "Ship");
+    assert_eq!(events3[0].payload["session"]["taskTitle"], "v2");
     assert_eq!(
         events3
             .iter()

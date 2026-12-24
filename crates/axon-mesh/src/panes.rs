@@ -2,7 +2,7 @@ use crate::{Api, Mesh, auth::Sender};
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
     Error, ReadStateService, WorkspaceTreeService,
-    read_state::{Change, MetaPatch, PaneMeta},
+    read_state::PaneMeta,
     tree::{PaneInstance, WindowRecord},
 };
 use axon_mux::{Mux, SpawnRequest};
@@ -49,7 +49,7 @@ impl Create {
             return Ok(None);
         };
         let name = trimmed_name(raw)?;
-        ensure!(name.chars().count() <= 128, "display name too long");
+        axon_dispatch::read_state::validate_display_name(name)?;
         Ok(Some(name.to_owned()))
     }
 
@@ -67,13 +67,11 @@ impl Create {
     }
 }
 
-fn trimmed_name(raw: &str) -> Result<&str> {
+pub(super) fn trimmed_name(raw: &str) -> Result<&str> {
     // Check the original input so trimming cannot hide a tab or newline.
+    ensure!(!raw.chars().any(char::is_control), "invalid workspace name");
     let name = raw.trim();
-    ensure!(
-        !name.is_empty() && !raw.chars().any(char::is_control),
-        "invalid workspace name"
-    );
+    ensure!(!name.is_empty(), "invalid workspace name");
     Ok(name)
 }
 
@@ -153,6 +151,7 @@ impl Mesh {
     }
     pub(super) async fn spawn(&self, req: Create, destination: Destination) -> Result<Value> {
         let display_name = req.display_name()?;
+        let window_name = req.window.or_else(|| display_name.clone());
         let argv = match (req.argv, req.command) {
             (Some(args), None) if !args.is_empty() => args,
             (None, Some(cmd)) => vec!["/bin/sh".into(), "-c".into(), cmd],
@@ -188,7 +187,7 @@ impl Mesh {
                     )?;
                     (intent, w.summary.session_id)
                 } else {
-                    let mut window = req.window.as_deref().unwrap_or(&launch.pane_id);
+                    let mut window = window_name.as_deref().unwrap_or(&launch.pane_id);
                     let (session, name) = match destination {
                         Destination::Session(name) => (Uuid::new_v4().to_string(), Some(name)),
                         Destination::Window(id) => (id, None),
@@ -277,14 +276,7 @@ impl Mesh {
                 value["sessionId"] = json!(session_id);
                 if let Some(name) = display_name {
                     let metadata = ReadStateService::new(m.store.clone());
-                    let patch = MetaPatch {
-                        pinned: None,
-                        custom_name: Some(Change {
-                            expected_version: metadata.get(&p.pane_key)?.name_version,
-                            value: Some(name),
-                        }),
-                    };
-                    let updated = metadata.patch_with_window(&p.pane_key, patch, None)?;
+                    let updated = metadata.set_initial_name(&p.pane_key, name)?;
                     value["displayName"] = json!(updated.custom_name);
                 }
                 Ok(value)

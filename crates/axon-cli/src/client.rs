@@ -406,14 +406,14 @@ impl ApiClient {
             &topo,
             &target_host,
             c.session.as_deref(),
-            c.window,
+            c.window.clone(),
             command,
             c.cwd,
         )?;
         let pane = self
             .control_request(Method::POST, &plan.sub_path, plan.body)
             .await?;
-        self.finish_creation(pane, name).await
+        self.finish_creation(pane, name, c.window.as_deref()).await
     }
 
     pub(crate) async fn split_pane(
@@ -439,19 +439,26 @@ impl ApiClient {
                 json!({"axis": axis, "cwd": cwd, "command": command}),
             )
             .await?;
-        self.finish_creation(pane, name).await
+        self.finish_creation(pane, name, None).await
     }
 
-    async fn finish_creation(&self, pane: Value, name: Option<&str>) -> Result<PaneKey> {
+    async fn finish_creation(
+        &self,
+        pane: Value,
+        name: Option<&str>,
+        window: Option<&str>,
+    ) -> Result<PaneKey> {
         let key: PaneKey = serde_json::from_value(pane["paneKey"].clone())?;
         if let Some(name) = name {
-            self.control_request(
-                Method::PATCH,
-                &format!("/panes/{key}"),
-                json!({"displayName": name}),
-            )
-            .await
-            .with_context(|| NamePatchFailed(key.clone()))?;
+            // Preserve an explicit --window when the owner mirrors displayName
+            // into a single-pane window. Splits never rename the shared window.
+            let mut patch = json!({"displayName": name});
+            if let Some(window) = window {
+                patch["windowName"] = json!(window.trim());
+            }
+            self.control_request(Method::PATCH, &format!("/panes/{key}"), patch)
+                .await
+                .with_context(|| NamePatchFailed(key.clone()))?;
         }
         Ok(key)
     }

@@ -108,7 +108,7 @@ pub struct PaneInstance {
     pub exited_at: Option<i64>,
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     if name.trim().is_empty() || name.chars().any(char::is_control) {
         return Err(Error::Invalid("invalid workspace name"));
     }
@@ -450,7 +450,14 @@ pub(crate) fn rename_window(
         return Err(Error::NotFound);
     }
     window.summary.window_name = name.into();
-    save_window(tx, window)
+    let window = save_window(tx, window)?;
+    emit(
+        tx,
+        "window.renamed",
+        json!({"hostId":window.summary.host_id, "windowId":window_id,
+               "windowName":name, "revision":window.revision}),
+    )?;
+    Ok(window)
 }
 
 fn emit_layout(tx: &Transaction<'_>, window: &WindowRecord) -> Result<()> {

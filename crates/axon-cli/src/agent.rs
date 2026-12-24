@@ -1,4 +1,4 @@
-use crate::{client::ApiClient, target::resolve_pane_target};
+use crate::{RenamePane, client::ApiClient, target::resolve_pane_target};
 use anyhow::{Context, Result, ensure};
 use axon_proto::address::PaneBackend;
 use clap::{Args, Subcommand};
@@ -31,9 +31,13 @@ pub(super) enum Action {
         #[command(flatten)]
         target: Target,
     },
-    /// Rename the SiliGo workbench display title for an agent (use rename-session / rename-window for workspace names).
+    /// Set or clear a pane's display name. Use rename NAME [--task TASK] [--pane PANE]
+    /// [--json] to rename the SiliGo workbench title.
+    #[command(group(clap::ArgGroup::new("change").args(["new_name", "clear"])
+        .conflicts_with_all(["task", "pane", "json"])))]
     Rename {
-        name: String,
+        #[command(flatten)]
+        rename: RenamePane,
         #[arg(long)]
         task: Option<String>,
         #[command(flatten)]
@@ -61,6 +65,11 @@ pub(super) enum Action {
 
 impl Action {
     pub(super) async fn run(self, api: &ApiClient, node: &str) -> Result<()> {
+        if let Self::Rename { rename, .. } = &self
+            && rename.is_pane_rename()
+        {
+            return rename.run(api, node).await;
+        }
         let target = match &self {
             Self::Join { target, .. }
             | Self::Leave { target }
@@ -102,8 +111,8 @@ impl Action {
         };
         let response = match self {
             Self::Join { name, task, .. } => api.agent_session(control("join", name, task)).await?,
-            Self::Rename { name, task, .. } => {
-                api.agent_session(control("rename", Some(name), task))
+            Self::Rename { rename, task, .. } => {
+                api.agent_session(control("rename", Some(rename.target), task))
                     .await?
             }
             Self::Leave { .. } => api.agent_session(control("leave", None, None)).await?,

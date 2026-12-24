@@ -45,12 +45,73 @@ pub struct MetaPatch {
     pub custom_name: Option<Change<Option<String>>>,
 }
 
+pub fn validate_display_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err(Error::Invalid("invalid display name"));
+    }
+    Ok(())
+}
+
+/// Resolve both membership and revision under the same write lock as the edit.
+/// A closing instance reserves its ID, but no longer shares the window.
+fn single_pane_window(
+    tx: &Transaction<'_>,
+    key: &PaneKey,
+) -> Result<Option<(String, u64, String)>> {
+    Ok(tx
+        .query_row(
+            "SELECT w.window_id,w.revision,w.window_name
+             FROM pane_instances p JOIN windows w USING(window_id)
+             WHERE p.pane_id=? AND p.pane_key=? AND p.lifecycle_state IN ('creating','live')
+             AND w.closed_at IS NULL AND (SELECT count(*) FROM pane_instances
+                 WHERE window_id=w.window_id AND lifecycle_state IN ('creating','live'))=1",
+            params![key.pane_id(), key.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
 impl MetaPatch {
-    fn apply(self, meta: &mut PaneMeta) -> Result<()> {
-        if let Some(name) = self.custom_name.as_ref().and_then(|c| c.value.as_deref())
-            && (name.trim().is_empty() || name.chars().any(char::is_control))
+    fn apply_with_window(
+        mut self,
+        tx: &Transaction<'_>,
+        meta: &mut PaneMeta,
+        rename: Option<(&str, u64, &str)>,
+    ) -> Result<()> {
+        let key = &meta.pane_key;
+        if let Some((id, revision, name)) = rename {
+            let single = single_pane_window(tx, key)?;
+            // A matching name cannot waive the target and revision checks.
+            let unchanged = single.as_ref().is_some_and(|(current_id, rev, current)| {
+                current_id == id && *rev == revision && current == name
+            });
+            if !unchanged {
+                crate::tree::rename_window(tx, id, revision, name, Some(key))?;
+            }
+            // Explicit displayName (including clear) always wins for the pane.
+            let trimmed = name.trim();
+            if self.custom_name.is_none()
+                && single.is_some()
+                && validate_display_name(trimmed).is_ok()
+            {
+                self.custom_name = Some(Change {
+                    expected_version: meta.name_version,
+                    value: Some(trimmed.into()),
+                });
+            }
+        } else if let Some(name) = self.custom_name.as_ref().and_then(|c| c.value.as_deref())
+            && crate::tree::check_name(name).is_ok()
+            && let Some((id, revision, current)) = single_pane_window(tx, key)?
+            && current != name
         {
-            return Err(Error::Invalid("invalid custom name"));
+            crate::tree::rename_window(tx, &id, revision, name, Some(key))?;
+        }
+        self.apply(meta)
+    }
+
+    fn apply(self, meta: &mut PaneMeta) -> Result<()> {
+        if let Some(name) = self.custom_name.as_ref().and_then(|c| c.value.as_deref()) {
+            validate_display_name(name)?;
         }
         if self.pinned.is_none() && self.custom_name.is_none() {
             return Ok(());
@@ -90,7 +151,7 @@ impl PaneEdits {
         session: &axon_proto::v1::AgentSession,
     ) -> Result<()> {
         if self.pin || self.rename {
-            update(tx, key, "pane.meta", None, |_, meta| {
+            update(tx, key, "pane.meta", None, |tx, meta| {
                 MetaPatch {
                     pinned: self.pin.then_some(Change {
                         expected_version: meta.pin_version,
@@ -101,7 +162,7 @@ impl PaneEdits {
                         value: (!session.title.is_empty()).then(|| session.title.clone()),
                     }),
                 }
-                .apply(meta)
+                .apply_with_window(tx, meta, None)
             })?;
         }
         if self.mark_read {
@@ -145,10 +206,26 @@ impl ReadStateService {
             meta.read_through = meta.read_through.max(through.min(meta.done_rev));
             Ok(())
         })
+        .map(|(meta, _)| meta)
     }
 
     pub fn patch(&self, key: &PaneKey, patch: MetaPatch) -> Result<PaneMeta> {
         self.patch_with_window(key, patch, None)
+    }
+
+    /// Creation may already have assigned a distinct, explicit window name.
+    pub fn set_initial_name(&self, key: &PaneKey, name: String) -> Result<PaneMeta> {
+        self.update(key, "pane.meta", None, |_, meta| {
+            MetaPatch {
+                custom_name: Some(Change {
+                    expected_version: meta.name_version,
+                    value: Some(name),
+                }),
+                pinned: None,
+            }
+            .apply(meta)
+        })
+        .map(|(meta, _)| meta)
     }
 
     /// Apply the optional (window ID, revision, name) and pane changes in
@@ -159,11 +236,19 @@ impl ReadStateService {
         patch: MetaPatch,
         rename: Option<(&str, u64, &str)>,
     ) -> Result<PaneMeta> {
+        self.patch_and_describe(key, patch, rename)
+            .map(|(meta, _)| meta)
+    }
+
+    /// Also return the exact window name published in pane.meta.
+    pub fn patch_and_describe(
+        &self,
+        key: &PaneKey,
+        patch: MetaPatch,
+        rename: Option<(&str, u64, &str)>,
+    ) -> Result<(PaneMeta, String)> {
         self.update(key, "pane.meta", None, |tx, meta| {
-            if let Some((id, revision, name)) = rename {
-                crate::tree::rename_window(tx, id, revision, name, Some(key))?;
-            }
-            patch.apply(meta)
+            patch.apply_with_window(tx, meta, rename)
         })
     }
 
@@ -173,7 +258,7 @@ impl ReadStateService {
         kind: &str,
         through: Option<u64>,
         mutate: impl FnOnce(&Transaction<'_>, &mut PaneMeta) -> Result<()>,
-    ) -> Result<PaneMeta> {
+    ) -> Result<(PaneMeta, String)> {
         self.check(key)?;
         self.0.write(|tx| update(tx, key, kind, through, mutate))
     }
@@ -184,6 +269,7 @@ pub(crate) fn mark_done(tx: &Transaction<'_>, key: &PaneKey) -> Result<PaneMeta>
         meta.done_rev += 1;
         Ok(())
     })
+    .map(|(meta, _)| meta)
 }
 
 fn update(
@@ -192,14 +278,14 @@ fn update(
     kind: &str,
     through: Option<u64>,
     mutate: impl FnOnce(&Transaction<'_>, &mut PaneMeta) -> Result<()>,
-) -> Result<PaneMeta> {
+) -> Result<(PaneMeta, String)> {
     let old = load(tx, key)?;
     let mut m = old.clone();
     mutate(tx, &mut m)?;
     // A current receipt acknowledges the read even when already caught up.
     // A stale receipt must not produce a new event.
     if through.is_some_and(|rev| rev < old.read_through) {
-        return Ok(m);
+        return Ok((m, String::new()));
     }
     tx.execute(
                 "INSERT INTO pane_meta(pane_key,done_rev,read_through,pinned,custom_name,
@@ -227,6 +313,7 @@ fn update(
         payload["readAt"] =
             json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     }
+    let mut window_name = String::new();
     if kind == "pane.meta" {
         let names = tx
             .query_row(
@@ -240,6 +327,7 @@ fn update(
         let (window, session) = names.unwrap_or_default();
         payload["session"] = json!(session);
         payload["windowName"] = json!(window);
+        window_name = window;
     }
     emit(tx, kind, payload)?;
     let pin = (old.pin_version != m.pin_version).then_some(m.pinned);
@@ -248,7 +336,7 @@ fn update(
     if pin.is_some() || custom_name.is_some() || read_done {
         crate::session::sync_pane(tx, key, pin, custom_name, read_done)?;
     }
-    Ok(m)
+    Ok((m, window_name))
 }
 
 const SELECT: &str = "SELECT pane_key,done_rev,read_through,pinned,custom_name,meta_version,pin_version,name_version FROM pane_meta";
@@ -332,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_pin_rolls_back_window_and_both_events() -> Result<()> {
+    fn stale_pin_rolls_back_window_and_all_events() -> Result<()> {
         let store = Store::open(":memory:", "host")?;
         let svc = ReadStateService::new(store.clone());
         let tree = crate::WorkspaceTreeService::new(store.clone());
@@ -355,13 +443,68 @@ mod tests {
         assert_eq!(tree.snapshot()?.windows[0].summary.window_name, "old");
         svc.patch_with_window(&key, MetaPatch::default(), rename)?;
         let events = store.v1_events_since(cursor.seq, 10)?.events;
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert_eq!(events[0].event_type, "pane.layout");
-        assert_eq!(events[1].event_type, "pane.meta");
+        assert_eq!(events[1].event_type, "window.renamed");
         assert_eq!(events[1].payload["windowName"], "new");
-        assert_eq!(events[1].payload["session"], "workspace");
+        assert_eq!(events[2].event_type, "pane.meta");
+        assert_eq!(events[2].payload["windowName"], "new");
+        assert_eq!(events[2].payload["displayName"], "new");
+        assert_eq!(events[2].payload["session"], "workspace");
         Ok(())
     }
+    #[test]
+    fn same_name_does_not_bypass_window_revision_or_target_checks() -> Result<()> {
+        let store = Store::open(":memory:", "host")?;
+        let svc = ReadStateService::new(store.clone());
+        let tree = crate::WorkspaceTreeService::new(store.clone());
+        tree.create_session("s", "workspace")?;
+        let key = tree.create_window("s", "w", "Editor", "p")?.pane_key;
+        tree.create_window("s", "other", "Editor", "side")?;
+        let before = store.cursor()?;
+        let rename = |id, revision| {
+            svc.patch_with_window(&key, MetaPatch::default(), Some((id, revision, "Editor")))
+        };
+        assert!(matches!(rename("w", 0), Err(Error::RevisionConflict)));
+        assert!(matches!(rename("other", 1), Err(Error::NotFound)));
+        assert_eq!(store.cursor()?, before);
+        assert_eq!(svc.get(&key)?.custom_name, None);
+        Ok(())
+    }
+
+    #[test]
+    fn creating_sibling_shares_the_window_but_closing_sibling_does_not() -> Result<()> {
+        let store = Store::open(":memory:", "host")?;
+        let svc = ReadStateService::new(store.clone());
+        let tree = crate::WorkspaceTreeService::new(store);
+        tree.create_session("s", "workspace")?;
+        let key = tree.create_window("s", "w", "shared", "p")?.pane_key;
+        tree.split_pane(
+            "w",
+            1,
+            "p",
+            "side",
+            axon_proto::layout::SplitAxis::Horizontal,
+            0.5,
+        )?;
+        let rename = |expected_version, name: &str| MetaPatch {
+            custom_name: Some(Change {
+                expected_version,
+                value: Some(name.into()),
+            }),
+            ..Default::default()
+        };
+        svc.patch(&key, rename(0, "private"))?;
+        assert_eq!(tree.snapshot()?.windows[0].summary.window_name, "shared");
+        let meta = svc.patch_with_window(&key, MetaPatch::default(), Some(("w", 2, "both")))?;
+        assert_eq!(meta.custom_name.as_deref(), Some("private"));
+        assert_eq!(meta.name_version, 1);
+        tree.close_pane("w", 3, "side")?;
+        svc.patch(&key, rename(1, "alone"))?;
+        assert_eq!(tree.snapshot()?.windows[0].summary.window_name, "alone");
+        Ok(())
+    }
+
     #[test]
     fn late_read_does_not_consume_a_new_completion() -> Result<()> {
         let store = Store::open(":memory:", "host")?;

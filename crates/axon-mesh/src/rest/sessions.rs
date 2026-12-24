@@ -161,15 +161,30 @@ impl Patch {
             self.unread_count.unwrap_or(0) == 0,
             "unreadCount can only be reset"
         );
+        for field in [&self.title, &self.short_title, &self.task_title]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                !field.chars().any(char::is_control),
+                "invalid session title"
+            );
+        }
+        let title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let short = self
+            .short_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let task = self.task_title.as_deref().map(str::trim);
         let s = &mut r.session;
         let edits = PaneEdits {
             pin: self.pinned.is_some(),
-            rename: self
-                .short_title
-                .as_ref()
-                .is_some_and(|v| !v.trim().is_empty())
-                || self.title.as_ref().is_some_and(|v| !v.trim().is_empty())
-                || self.task_title.is_some(),
+            rename: title.is_some() || short.is_some() || task.is_some(),
             mark_read: self.unread_count == Some(0) || self.attached == Some(false),
         };
         if let Some(pin) = self.pinned {
@@ -184,21 +199,20 @@ impl Patch {
         if edits.mark_read {
             s.unread_count = 0;
         }
-        if let Some(v) = self.short_title.filter(|v| !v.trim().is_empty()) {
-            s.short_title = v.trim().into();
-        }
-        if let Some(v) = self.task_title {
-            s.task_title = v.trim().into();
-        }
-        if let Some(v) = self.title.filter(|v| !v.trim().is_empty()) {
-            s.title = v.trim().into();
-        } else if edits.rename {
-            s.title = [&s.short_title, &s.task_title]
-                .into_iter()
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
+        if edits.rename {
+            // A complete title takes precedence over component edits.
+            let title = title.map(str::to_owned).unwrap_or_else(|| {
+                let short = short.unwrap_or(&s.short_title);
+                let task = task.unwrap_or(&s.task_title);
+                match (short, task) {
+                    ("", task) => task.to_owned(),
+                    (short, "") => short.to_owned(),
+                    _ => format!("{short} · {task}"),
+                }
+            });
+            ensure!(!title.is_empty(), "invalid session title");
+            ensure!(title.chars().count() <= 128, "session title too long");
+            axon_dispatch::apply_custom_name(s, Some(&title));
         }
         s.updated_at = Utc::now();
         Ok(edits)

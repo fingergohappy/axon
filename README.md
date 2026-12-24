@@ -59,7 +59,10 @@
 # 守护进程与集群状态
 axon daemon [--config ~/.config/axon/config.toml]
 axon peers                                     # 查看对等节点在线状态、RTT、boot_id
-axon panes [--host <id>] [--json]              # 列出本机或全网 axon 原生会话与状态
+axon panes [--host <id>] [--json]              # 列出原生会话与状态，WINDOW 和 NAME 分别显示窗口名和 pane 自定义名
+axon rename <target> "<newName>"               # 别名 rename-pane，单 pane 窗口同步改名，分屏保留共享窗口名
+axon rename <target> --clear                   # 清除自定义名，保留窗口名
+axon rename-window <target> "<newName>"        # 单 pane 窗口同步更新 pane 名和 SiliGo 标题
 axon run <cmd> [--session <s>] [--window <w>] [--cwd <p>]  # 在任意 shell / tmux pane 中起 axon-shim 并原地自动 attach
 axon new [--session <s>] [--window <w>] [--cwd <p>] [--cmd <c>]  # 后台拉起原生 PTY 会话（遵循 Session → Window → Pane）
 axon split <pane> [--axis horizontal|vertical] [--cmd <c>] # 在所属 Window 的 SplitTree 内新增分屏 Pane

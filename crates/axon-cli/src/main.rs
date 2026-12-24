@@ -60,6 +60,36 @@ pub(crate) struct Create {
     pub(crate) name: Option<String>,
 }
 
+#[derive(Args)]
+struct RenamePane {
+    /// Target pane (exact key, unique prefix, or [host:]session/window).
+    target: String,
+    /// New pane display name.
+    new_name: Option<String>,
+    /// Clear the custom pane name.
+    #[arg(long)]
+    clear: bool,
+}
+
+impl RenamePane {
+    fn is_pane_rename(&self) -> bool {
+        self.new_name.is_some() || self.clear
+    }
+
+    fn patch(&self) -> Value {
+        json!({"displayName": self.new_name.as_deref().unwrap_or_default()})
+    }
+
+    async fn run(&self, api: &ApiClient, node: &str) -> Result<()> {
+        let key = resolve_target(api, node, &self.target).await?;
+        let data = api
+            .control_request(Method::PATCH, &format!("/panes/{key}"), self.patch())
+            .await?;
+        println!("{}", data["displayName"].as_str().unwrap_or_default());
+        Ok(())
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     #[command(flatten)]
@@ -171,6 +201,10 @@ enum Command {
         #[arg(long, default_value = "esc", value_parser = ["esc", "ctrl_c"])]
         kind: String,
     },
+    /// Set or clear a pane's display name (alias for rename).
+    #[command(override_usage = "axon rename-pane [OPTIONS] <TARGET> <NEW_NAME|--clear>")]
+    #[command(group(clap::ArgGroup::new("change").args(["new_name", "clear"]).required(true)))]
+    RenamePane(RenamePane),
     /// Rename a workspace session (accepts --host <node> <session> or <host>:<session>).
     RenameSession {
         /// Host node ID (optional if <SESSION> uses <host>:<session> form).
@@ -506,6 +540,7 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await?;
         }
+        RenamePane(options) => options.run(&api, &node).await?,
         RenameSession {
             host,
             session,
@@ -634,4 +669,68 @@ async fn run(cli: Cli) -> Result<()> {
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_pane_help_shows_target_before_name_or_clear() {
+        let Err(help) = Cli::try_parse_from(["axon", "rename-pane", "--help"]) else {
+            panic!("expected rename-pane help");
+        };
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(
+            help.to_string()
+                .contains("Usage: axon rename-pane [OPTIONS] <TARGET> <NEW_NAME|--clear>"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn rename_and_alias_patch_only_the_display_name() {
+        for command in ["rename", "rename-pane"] {
+            for (arg, expected) in [("测试 · build", "测试 · build"), ("--clear", "")] {
+                let cli = Cli::try_parse_from(["axon", command, "mini:p-123", arg]).unwrap();
+                let (Command::RenamePane(options)
+                | Command::Agent(agent::Action::Rename {
+                    rename: options, ..
+                })) = cli.command
+                else {
+                    panic!("expected rename");
+                };
+                assert!(options.is_pane_rename());
+                assert_eq!(options.target, "mini:p-123");
+                assert_eq!(options.patch(), json!({"displayName": expected}));
+            }
+        }
+    }
+
+    #[test]
+    fn rename_preserves_siligo_syntax_and_rejects_mixed_arguments() {
+        for args in [
+            vec![],
+            vec!["--task", "v2", "--pane", "mini:p-123", "--json"],
+        ] {
+            let cli =
+                Cli::try_parse_from(["axon", "rename", "ship"].into_iter().chain(args)).unwrap();
+            let Command::Agent(agent::Action::Rename { rename, .. }) = cli.command else {
+                panic!("expected SiliGo rename");
+            };
+            assert!(!rename.is_pane_rename());
+            assert_eq!(rename.target, "ship");
+        }
+        assert!(Cli::try_parse_from(["axon", "rename-pane", "p-123"]).is_err());
+        for command in ["rename", "rename-pane"] {
+            assert!(Cli::try_parse_from(["axon", command, "p-123", "demo", "--clear"]).is_err());
+        }
+        for arg in ["demo", "--clear"] {
+            assert!(Cli::try_parse_from(["axon", "rename", "p-123", arg, "--task", "v2"]).is_err());
+            assert!(
+                Cli::try_parse_from(["axon", "rename", "p-123", arg, "--pane", "p-456"]).is_err()
+            );
+            assert!(Cli::try_parse_from(["axon", "rename", "p-123", arg, "--json"]).is_err());
+        }
+    }
 }

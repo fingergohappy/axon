@@ -716,20 +716,29 @@ fn cli_six_ergonomics_end_to_end() {
 
     // 2. `axon panes` human-readable table + `--json` backward compatibility.
     let table = a.cli(&["panes"]);
-    assert!(table.lines().next().unwrap().starts_with("HOST"), "{table}");
-    assert!(
-        table.contains("PANE")
-            && table.contains("SESSION")
-            && table.contains("WINDOW")
-            && table.contains("AGENT")
-            && table.contains("STATE")
-            && table.contains("CWD"),
+    assert_eq!(
+        table
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        [
+            "HOST", "PANE", "SESSION", "WINDOW", "NAME", "AGENT", "STATE", "CWD"
+        ],
         "{table}"
     );
-    assert!(
-        table.contains("demo") && table.contains("hi") && table.contains("two"),
-        "{table}"
-    );
+    let check_row = |table: &str, key: &PaneKey, window: &str, name: &str| {
+        let expected = ["b", key.pane_id(), "demo", window, name];
+        assert!(
+            table
+                .lines()
+                .any(|row| row.split_whitespace().take(5).eq(expected)),
+            "missing {expected:?} in {table}"
+        );
+    };
+    check_row(&table, &key1, "hi", "-");
+    check_row(&table, &key2, "two", "远程窗口");
 
     let raw_json = a.cli(&["panes", "--json"]);
     let parsed_json: Value = serde_json::from_str(&raw_json).unwrap();
@@ -760,8 +769,32 @@ fn cli_six_ergonomics_end_to_end() {
     a.cli(&["interrupt", "b:demo/hi"]);
     a.cli(&["interrupt", "b:demo/hi", "--kind", "ctrl_c"]);
 
-    let renamed_win = a.cli(&["rename-window", "b:demo/hi", "renamed-hi"]);
+    // Check the owner's stored names and the caller's WINDOW and NAME cells
+    // independently. A successful PATCH response alone cannot verify either.
+    let check_names = |window: &str, name: &str| {
+        let topo: TopologyResponse = serde_json::from_str(&b.cli(&["tree", "--json"])).unwrap();
+        let pane = topo.panes.iter().find(|p| p.key == key1).unwrap();
+        assert_eq!(pane.window_name, window);
+        assert_eq!(pane.display_name, name);
+
+        let table = a.cli(&["panes", "--host", "b"]);
+        let cell = if name.is_empty() { "-" } else { name };
+        check_row(&table, &key1, window, cell);
+        check_row(&table, &key2, "two", "远程窗口");
+    };
+    let renamed = a.cli(&["rename", "b:demo/hi", "  远程任务  "]);
+    assert_eq!(renamed.trim_end_matches('\n'), "远程任务");
+    check_names("远程任务", "远程任务");
+    let alias = a.cli(&["rename-pane", &key1_str, "via-alias"]);
+    assert_eq!(alias.trim_end_matches('\n'), "via-alias");
+    check_names("via-alias", "via-alias");
+    let cleared = a.cli(&["rename", &key1_str, "--clear"]);
+    assert!(cleared.trim().is_empty(), "{cleared}");
+    check_names("via-alias", "");
+
+    let renamed_win = a.cli(&["rename-window", "b:demo/via-alias", "renamed-hi"]);
     assert_eq!(renamed_win.trim(), "renamed-hi");
+    check_names("renamed-hi", "renamed-hi");
 
     let renamed_sess = a.cli(&["rename-session", "--host", "b", "demo", "demo-v2"]);
     assert_eq!(renamed_sess.trim(), "demo-v2");
@@ -798,16 +831,11 @@ fn cli_six_ergonomics_end_to_end() {
     assert!(tree_json["windows"].as_array().unwrap().len() >= 2);
     assert!(tree_json["panes"].as_array().unwrap().len() >= 2);
 
-    // Verify `axon rename --help` clarifies SiliGo workbench display title, and `axon attach --help` mentions Ctrl+] & --detach-key.
-    let rename_help = String::from_utf8(
-        Command::new(AXON)
-            .args(["rename", "--help"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    assert!(rename_help.contains("SiliGo"), "{rename_help}");
+    // Help covers both pane names and the existing SiliGo workbench command.
+    let rename_help = a.cli(&["rename", "--help"]);
+    for term in ["TARGET", "NEW_NAME", "--clear", "SiliGo"] {
+        assert!(rename_help.contains(term), "{rename_help}");
+    }
 
     let attach_help = String::from_utf8(
         Command::new(AXON)

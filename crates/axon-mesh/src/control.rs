@@ -11,7 +11,7 @@ use crate::{
 use anyhow::Result;
 use axon_dispatch::{
     Error, ReadStateService, WorkspaceTreeService,
-    read_state::{Change, MetaPatch},
+    read_state::{Change, MetaPatch, validate_display_name},
 };
 use axon_mux::Mux;
 use axon_proto::{
@@ -152,6 +152,26 @@ async fn patch_pane(
     if req == PatchPaneRequest::default() {
         return Err(Error::Invalid("empty pane patch").into());
     }
+    let display_name = req
+        .display_name
+        .map(|raw| -> axon_dispatch::Result<_> {
+            if raw.chars().any(char::is_control) {
+                return Err(Error::Invalid("invalid display name"));
+            }
+            let name = raw.trim();
+            if name.is_empty() {
+                return Ok(None);
+            }
+            validate_display_name(name)?;
+            Ok(Some(name.to_owned()))
+        })
+        .transpose()?;
+    let window_name = req
+        .window_name
+        .as_deref()
+        .map(panes::trimmed_name)
+        .transpose()?
+        .map(str::to_owned);
     let _guard = m.lifecycle.lock().await;
     let result = m
         .db(move |m| {
@@ -163,19 +183,18 @@ async fn patch_pane(
                     expected_version: current.pin_version,
                     value,
                 }),
-                custom_name: req.display_name.map(|s| Change {
+                custom_name: display_name.map(|value| Change {
                     expected_version: current.name_version,
-                    value: (!s.is_empty()).then_some(s),
+                    value,
                 }),
             };
-            let rename = req
-                .window_name
+            let rename = window_name
                 .as_deref()
                 .map(|name| (window.summary.window_id.as_str(), window.revision, name));
-            let updated = metadata.patch_with_window(&key, patch, rename)?;
+            let (updated, window_name) = metadata.patch_and_describe(&key, patch, rename)?;
             Ok(json!({
                 "paneKey":key,
-                "windowName":req.window_name.unwrap_or(window.summary.window_name),
+                "windowName":window_name,
                 "displayName":updated.custom_name.unwrap_or_default(),
                 "pinned":updated.pinned
             }))

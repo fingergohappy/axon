@@ -83,7 +83,7 @@ fn delta(previous: Option<&TopologyResponse>, view: &TopologyResponse) -> Topolo
 fn from_owner(node: &str, e: &EventEnvelope) -> bool {
     let p = &e.payload;
     match e.event_type.as_str() {
-        "pane.layout" => p["hostId"] == node,
+        "pane.layout" | "window.renamed" => p["hostId"] == node,
         "pane.exited" | "pane.state" | "pane.meta" | "pane.read" => p["paneKey"]
             .as_str()
             .and_then(|s| s.parse::<PaneKey>().ok())
@@ -361,6 +361,19 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_rename_must_come_from_its_host() {
+        let event = EventEnvelope {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            event_type: "window.renamed".into(),
+            session_id: None,
+            payload: serde_json::json!({"hostId":"a","windowId":"w","windowName":"Editor","revision":2}),
+        };
+        assert!(from_owner("a", &event));
+        assert!(!from_owner("b", &event));
+    }
 
     #[test]
     fn only_short_empty_pages_need_legacy_poll_delay() {
