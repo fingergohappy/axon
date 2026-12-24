@@ -39,13 +39,6 @@ pub trait AgentProvider: Send + Sync {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<(Vec<ChatEntry>, String)>;
-    async fn fetch_background_tasks(
-        &self,
-        _transcript: &TranscriptRef,
-        _env: &EnvMap,
-    ) -> anyhow::Result<Vec<BackgroundTaskItem>> {
-        Ok(Vec::new())
-    }
     /// Prefer PID evidence. Only a caller explicitly requesting a fallback
     /// may select a transcript by the working directory alone.
     async fn resolve_native_session(
@@ -62,7 +55,6 @@ pub trait AgentProvider: Send + Sync {
     fn uninstall_hook(&self, ctx: &HookInstallContext) -> Vec<HookInstallReport> {
         crate::hook_fs::configure(self.id(), ctx, false)
     }
-    fn format_input(&self, text: &str, immediate: bool, env: &EnvMap) -> FormattedInput;
     fn send_now_capability(&self, env: &EnvMap) -> SendNowInfo;
     fn dismiss_question_esc_count(&self, question_count: usize) -> usize;
     async fn inspect_model_state(
@@ -300,15 +292,6 @@ pub struct ModelStateSnapshot {
     pub available_efforts: Vec<String>,
     pub supports_model_switch: bool,
     pub supports_effort_switch: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct FormattedInput {
-    pub keys: String,
-    pub enter: bool,
-    pub enter_delay_ms: u64,
-    pub submit_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

@@ -51,7 +51,11 @@ async fn anchor_append_partial_truncate_and_replay() {
             .summary,
         "demo.txt"
     );
-    let tasks = p.fetch_background_tasks(&r, &env).await.unwrap();
+    let mut tracker = crate::BackgroundTaskTracker::new();
+    for event in entries.iter().flat_map(|e| &e.background_events) {
+        tracker.apply(event, chrono::Utc::now());
+    }
+    let tasks = tracker.items();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].id, "sample");
     assert_eq!(tasks[0].status, BackgroundTaskStatus::Done);
@@ -222,15 +226,6 @@ async fn config_dedup_scoped_commands_and_cwd_fallback() {
             .transcript_path,
         file.to_string_lossy()
     );
-    assert_eq!(
-        p.format_input("text\r\nnext  ", false, &env).keys,
-        "text\nnext"
-    );
-    assert_eq!(
-        p.format_input("text\r\nnext", false, &env).enter_delay_ms,
-        400
-    );
-    assert_eq!(p.format_input("short", false, &env).enter_delay_ms, 150);
     assert!(!p.send_now_capability(&env).supports_trigger);
     assert_eq!(p.dismiss_question_esc_count(2), 1);
     assert!(p.builtin_commands().iter().any(|c| c.cmd == "/model"));

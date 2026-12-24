@@ -16,9 +16,9 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::{
-    AgentProvider, ChatEntry, EnvMap, FormattedInput, ModelFamilyOption, ModelStateSnapshot,
-    NativeSession, NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo,
-    Shortcut, SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
+    AgentProvider, ChatEntry, EnvMap, ModelFamilyOption, ModelStateSnapshot, NativeSession,
+    NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo, Shortcut,
+    SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
     commands::CommandList,
     shortcuts::{primary, with_controls},
     user_home,
@@ -190,14 +190,6 @@ impl AgentProvider for AgyProvider {
         .await?
     }
 
-    async fn fetch_background_tasks(
-        &self,
-        transcript: &TranscriptRef,
-        env: &EnvMap,
-    ) -> anyhow::Result<Vec<crate::BackgroundTaskItem>> {
-        crate::background_tasks::from_history(self, transcript, env).await
-    }
-
     async fn resolve_native_session(
         &self,
         _: &str,
@@ -226,21 +218,6 @@ impl AgentProvider for AgyProvider {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         })
-    }
-
-    fn format_input(&self, text: &str, immediate: bool, env: &EnvMap) -> FormattedInput {
-        let keys = text.replace("\r\n", "\n").replace('\r', "\n");
-        let heavy = keys.contains('\n') || keys.chars().count() > 400;
-        FormattedInput {
-            keys,
-            enter: true,
-            enter_delay_ms: if heavy { 300 } else { 150 },
-            submit_keys: if immediate {
-                self.send_now_capability(env).trigger_keys
-            } else {
-                vec![]
-            },
-        }
     }
 
     fn send_now_capability(&self, env: &EnvMap) -> SendNowInfo {

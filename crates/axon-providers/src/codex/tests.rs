@@ -118,10 +118,15 @@ async fn subagent_task_history() {
         transcript_path: path.display().to_string(),
         ..Default::default()
     };
-    let tasks = CodexProvider
-        .fetch_background_tasks(&r, &env)
+    let (entries, _) = CodexProvider
+        .fetch_history(&r, usize::MAX, &env)
         .await
         .unwrap();
+    let mut tracker = crate::BackgroundTaskTracker::new();
+    for event in entries.iter().flat_map(|e| &e.background_events) {
+        tracker.apply(event, chrono::Utc::now());
+    }
+    let tasks = tracker.items();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title, "review");
     assert_eq!(tasks[0].id, "a1");
@@ -256,9 +261,6 @@ fn commands_detection_and_input() {
             .iter()
             .any(|s| s.tmux_keys == ["C-t"])
     );
-    let input = CodexProvider.format_input("foo\r\nbar \r", true, &env);
-    assert_eq!(input.keys, "foo\nbar");
-    assert_eq!(input.enter_delay_ms, 400);
     assert!(!CodexProvider.send_now_capability(&env).supports_trigger);
     assert_eq!(CodexProvider.dismiss_question_esc_count(2), 1);
 }
@@ -512,10 +514,15 @@ async fn item_completed_file_change_and_subagent_activity_track_diffs_and_tasks(
             .any(|f| f.path == "src/new.rs" && f.status == "added")
     );
 
-    let tasks = CodexProvider
-        .fetch_background_tasks(&r, &env)
+    let (entries, _) = CodexProvider
+        .fetch_history(&r, usize::MAX, &env)
         .await
         .unwrap();
+    let mut tracker = crate::BackgroundTaskTracker::new();
+    for event in entries.iter().flat_map(|e| &e.background_events) {
+        tracker.apply(event, chrono::Utc::now());
+    }
+    let tasks = tracker.items();
     assert_eq!(tasks.len(), 2);
     let t1 = tasks.iter().find(|t| t.id == "thread-sub-1").unwrap();
     assert_eq!(t1.title, "client");

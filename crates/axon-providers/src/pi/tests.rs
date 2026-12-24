@@ -77,9 +77,6 @@ fn interactive_only_and_command_precedence() {
     assert_eq!(cmds[0].description, "project");
     assert!(p.builtin_commands().iter().any(|s| s.cmd == "/thinking"));
     assert!(p.shortcuts().iter().any(|s| s.tmux_keys == ["BTab"]));
-    let formatted = p.format_input("one\r\ntwo\t ", true, &env);
-    assert_eq!(formatted.keys, "one\ntwo");
-    assert_eq!(formatted.enter_delay_ms, 400);
     assert!(!p.send_now_capability(&env).supports_trigger);
     assert_eq!(p.dismiss_question_esc_count(4), 1);
 }
@@ -327,10 +324,15 @@ async fn explicit_background_task_result_correlates_by_call_id() {
         transcript_path: file.display().to_string(),
         ..Default::default()
     };
-    let tasks = PiProvider::default()
-        .fetch_background_tasks(&t, &env)
+    let (entries, _) = PiProvider::default()
+        .fetch_history(&t, usize::MAX, &env)
         .await
         .unwrap();
+    let mut tracker = crate::BackgroundTaskTracker::new();
+    for event in entries.iter().flat_map(|e| &e.background_events) {
+        tracker.apply(event, chrono::Utc::now());
+    }
+    let tasks = tracker.items();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].id, "a");
     assert_eq!(tasks[0].status, BackgroundTaskStatus::Error);
@@ -430,7 +432,11 @@ async fn silent_tool_results_keep_lifecycle_without_empty_bubbles() {
     assert_eq!(history[2].background_events[0].alias_id, "ordinary");
     assert_eq!(history[3].text, "执行失败");
     assert_eq!(history[4].text, "done");
-    let tasks = p.fetch_background_tasks(&t, &env).await.unwrap();
+    let mut tracker = crate::BackgroundTaskTracker::new();
+    for event in history.iter().flat_map(|e| &e.background_events) {
+        tracker.apply(event, chrono::Utc::now());
+    }
+    let tasks = tracker.items();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].status, BackgroundTaskStatus::Done);
 }

@@ -188,10 +188,7 @@ fn hooks_commands_and_immediate_input() {
     assert_eq!(p.shortcuts()[1].tmux_keys, ["M-m"]);
     assert_eq!(p.dismiss_question_esc_count(0), 1);
     assert_eq!(p.dismiss_question_esc_count(3), 3);
-    let fi = p.format_input("a\r\nb\rc", true, &env);
-    assert_eq!(fi.keys, "a\nb\nc");
-    assert_eq!(fi.enter_delay_ms, 300);
-    assert_eq!(fi.submit_keys, ["M-m"]);
+    assert_eq!(p.send_now_capability(&env).trigger_keys, ["M-m"]);
     let settings = tmp.path().join(".gemini/antigravity-cli");
     fs::create_dir_all(&settings).unwrap();
     fs::write(
@@ -200,7 +197,6 @@ fn hooks_commands_and_immediate_input() {
     )
     .unwrap();
     assert!(!p.send_now_capability(&env).supports_trigger);
-    assert!(p.format_input("x", true, &env).submit_keys.is_empty());
 
     assert!(p.normalize_hook(&json!({})).is_none());
     let tool=p.normalize_hook(&json!({"hookEventName":"PostToolUse","conversationId":"session","toolCall":{"name":"read_file"}})).unwrap();
@@ -290,7 +286,11 @@ async fn background_starts_and_finishes() {
         Some(BackgroundTaskStatus::Error)
     );
     assert_eq!(e[1].background_events[0].detail, "exit 2 · 1s");
-    let tasks = p.fetch_background_tasks(&r, &env).await.unwrap();
+    let mut tracker = crate::BackgroundTaskTracker::new();
+    for event in e.iter().flat_map(|item| &item.background_events) {
+        tracker.apply(event, chrono::Utc::now());
+    }
+    let tasks = tracker.items();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title, "checking");
     assert_eq!(tasks[0].status, BackgroundTaskStatus::Error);

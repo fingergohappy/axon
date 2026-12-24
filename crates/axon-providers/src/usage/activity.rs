@@ -94,7 +94,11 @@ pub fn detect_screen_activity(screen: &str, _provider: &str) -> ScreenActivity {
     if waiting_area.iter().any(|line| WAITING.is_match(line)) {
         return ScreenActivity::Waiting;
     }
-    if prompt_idx.is_none() && recent.iter().any(|line| MODAL_WITHOUT_PROMPT.is_match(line)) {
+    if prompt_idx.is_none()
+        && recent
+            .iter()
+            .any(|line| MODAL_WITHOUT_PROMPT.is_match(line))
+    {
         return ScreenActivity::Waiting;
     }
     if recent.iter().any(|line| WORKING.is_match(line)) {

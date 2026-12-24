@@ -2,9 +2,9 @@
 use std::{fs, path::Path};
 
 use crate::{
-    AgentProvider, ChatEntry, EnvMap, FormattedInput, ModelFamilyOption, ModelStateSnapshot,
-    NativeSession, NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo,
-    Shortcut, SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef, clip_line,
+    AgentProvider, ChatEntry, EnvMap, ModelFamilyOption, ModelStateSnapshot, NativeSession,
+    NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo, Shortcut,
+    SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef, clip_line,
     parse_ask_questions, transcript_io,
 };
 use async_trait::async_trait;
@@ -188,14 +188,6 @@ impl AgentProvider for ClaudeProvider {
         .await?
     }
 
-    async fn fetch_background_tasks(
-        &self,
-        transcript: &TranscriptRef,
-        env: &EnvMap,
-    ) -> anyhow::Result<Vec<crate::BackgroundTaskItem>> {
-        crate::background_tasks::from_history(self, transcript, env).await
-    }
-
     async fn resolve_native_session(
         &self,
         _pane: &str,
@@ -205,10 +197,6 @@ impl AgentProvider for ClaudeProvider {
         env: &EnvMap,
     ) -> Option<NativeSession> {
         session::native(pid, cwd, fallback, env).await
-    }
-
-    fn format_input(&self, text: &str, _immediate: bool, _env: &EnvMap) -> FormattedInput {
-        crate::commands::paste(text)
     }
 
     fn send_now_capability(&self, _env: &EnvMap) -> SendNowInfo {

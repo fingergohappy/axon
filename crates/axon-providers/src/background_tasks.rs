@@ -1,10 +1,10 @@
 //! Session-local task state. Transcript IDs are authoritative, while the
 //! footer supplies temporary placeholders and evidence of missed completions.
 use crate::{
-    AgentProvider, BackgroundTaskEvent as Event, BackgroundTaskItem as Item,
+    BackgroundTaskEvent as Event, BackgroundTaskItem as Item,
     BackgroundTaskKind::{self as Kind, Shell, Subagent},
     BackgroundTaskStatus::{Done, Error, Running},
-    EnvMap, TranscriptRef, clip_line,
+    clip_line,
     usage::{ScreenBackgroundShell, ScreenBackgroundSnapshot},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -603,24 +603,6 @@ fn running(id: &str, kind: Kind, ts: String) -> Item {
         log_path: None,
         detail: None,
     }
-}
-
-pub(crate) async fn from_history(
-    provider: &dyn AgentProvider,
-    transcript: &TranscriptRef,
-    env: &EnvMap,
-) -> anyhow::Result<Vec<Item>> {
-    let (entries, _) = provider.fetch_history(transcript, usize::MAX, env).await?;
-    let now = Utc::now();
-    tokio::task::spawn_blocking(move || {
-        let mut tracker = BackgroundTaskTracker::new();
-        for event in entries.into_iter().flat_map(|e| e.background_events) {
-            tracker.process(&event, now);
-        }
-        tracker.items()
-    })
-    .await
-    .map_err(Into::into)
 }
 
 #[cfg(test)]

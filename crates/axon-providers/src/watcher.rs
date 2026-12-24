@@ -319,7 +319,9 @@ impl State {
                     });
                 let mut adopted_move = false;
                 let mut moved_cursor = None;
-                if same_native && rotated && !target.transcript.session_id.is_empty()
+                if same_native
+                    && rotated
+                    && !target.transcript.session_id.is_empty()
                     && let Some(old_cursor) = cursor.as_ref()
                 {
                     match crate::transcript_io::adopt_moved_cursor(Path::new(path), old_cursor) {
@@ -346,17 +348,15 @@ impl State {
                 if (changed || awaiting_file) && !adopted_move {
                     self.dirty |= self.cursors.cursors.remove(&pane).is_some();
                 }
-                let (turn, in_flight) = if (!changed && !awaiting_file)
-                    || adopted_move
-                    || moved_cursor.is_some()
-                {
-                    self.targets
-                        .remove(&pane)
-                        .map(|s| (s.turn, s.in_flight))
-                        .unwrap_or_default()
-                } else {
-                    (Default::default(), None)
-                };
+                let (turn, in_flight) =
+                    if (!changed && !awaiting_file) || adopted_move || moved_cursor.is_some() {
+                        self.targets
+                            .remove(&pane)
+                            .map(|s| (s.turn, s.in_flight))
+                            .unwrap_or_default()
+                    } else {
+                        (Default::default(), None)
+                    };
                 self.targets.insert(
                     pane.clone(),
                     Subscription {
@@ -984,7 +984,10 @@ mod tests {
         fs::rename(&path_a, &path_b).unwrap();
         session.transcript.transcript_path = path_b.display().to_string();
         watcher.upsert_target(session.clone()).await.unwrap();
-        assert!(updates.try_recv().is_err(), "move must not replay old entries");
+        assert!(
+            updates.try_recv().is_err(),
+            "move must not replay old entries"
+        );
 
         // Appending after move delivers only the new entry and preserves turn diff summary.
         append(&path_b, "after-rename");
@@ -993,12 +996,7 @@ mod tests {
         assert_eq!(after.entries.len(), 1);
         assert_eq!(after.entries[0].text, "after-rename");
         assert_eq!(
-            after.entries[0]
-                .diff_summary
-                .as_ref()
-                .unwrap()
-                .files[0]
-                .path,
+            after.entries[0].diff_summary.as_ref().unwrap().files[0].path,
             "moved.rs"
         );
 

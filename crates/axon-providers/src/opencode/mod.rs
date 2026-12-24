@@ -1,8 +1,8 @@
 //! Passive OpenCode support. No private database or hook is required.
 use crate::{
-    AgentProvider, ChatEntry, EnvMap, FormattedInput, HookInstallContext, HookInstallReport,
-    ModelFamilyOption, ModelStateSnapshot, NativeSession, NormalizedHookEvent, ProviderId,
-    SendNowInfo, Shortcut, SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
+    AgentProvider, ChatEntry, EnvMap, HookInstallContext, HookInstallReport, ModelFamilyOption,
+    ModelStateSnapshot, NativeSession, NormalizedHookEvent, ProviderId, SendNowInfo, Shortcut,
+    SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
     commands::CommandList,
     get_env,
     shortcuts::{primary, with_controls},
@@ -127,9 +127,6 @@ impl AgentProvider for OpenCodeProvider {
     fn uninstall_hook(&self, ctx: &HookInstallContext) -> Vec<HookInstallReport> {
         self.install_hook(ctx)
     }
-    fn format_input(&self, text: &str, _: bool, _: &EnvMap) -> FormattedInput {
-        crate::commands::paste(text)
-    }
     fn send_now_capability(&self, _: &EnvMap) -> SendNowInfo {
         SendNowInfo::default()
     }
@@ -191,7 +188,6 @@ mod tests {
             Default::default()
         );
         assert_eq!(p.resolve_native_session("", 42, "", true, &env).await, None);
-        assert!(p.fetch_background_tasks(&t, &env).await.unwrap().is_empty());
         assert_eq!(p.install_hook(&ctx)[0].action, "unchanged");
         assert_eq!(p.uninstall_hook(&ctx), p.install_hook(&ctx));
         assert_eq!(temp.path().read_dir().unwrap().count(), 0);
@@ -211,7 +207,6 @@ mod tests {
             p.build_switch_model_command(&ModelFamilyOption::default(), "")
                 .is_empty()
         );
-        assert_eq!(p.format_input("one\r\ntwo", true, &env).keys, "one\ntwo");
         assert!(!p.send_now_capability(&env).supports_trigger);
         assert_eq!(p.dismiss_question_esc_count(3), 1);
     }

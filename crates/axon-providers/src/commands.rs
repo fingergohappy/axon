@@ -1,20 +1,5 @@
 use std::{fs::File, io::Read, path::Path};
 
-/// Shared paste behavior for agents that submit with Enter and have no
-/// separate immediate-send shortcut. Keep whitespace-only input intact.
-pub(crate) fn paste(text: &str) -> crate::FormattedInput {
-    let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-    let keys = clean.trim_end_matches([' ', '\t', '\n']);
-    let keys = if keys.is_empty() { text } else { keys };
-    let heavy = keys.contains('\n') || keys.len() > 400;
-    crate::FormattedInput {
-        keys: keys.into(),
-        enter: true,
-        enter_delay_ms: if heavy { 400 } else { 150 },
-        ..Default::default()
-    }
-}
-
 pub fn clip_line(s: &str, limit: usize) -> String {
     let limit = if limit == 0 { 80 } else { limit };
     let mut line = s.split_whitespace().collect::<Vec<_>>().join(" ");

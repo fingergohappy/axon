@@ -2,10 +2,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    AgentProvider, BackgroundTaskItem, ChatEntry, EnvMap, FormattedInput, ModelFamilyOption,
-    ModelStateSnapshot, NativeSession, NormalizedHookEvent, NormalizedHookEventType as Event,
-    ProviderId, SendNowInfo, Shortcut, SlashCommand, StreamCursor, TranscriptPollResult,
-    TranscriptRef, clip_line, expand_tilde, get_env,
+    AgentProvider, ChatEntry, EnvMap, ModelFamilyOption, ModelStateSnapshot, NativeSession,
+    NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo, Shortcut,
+    SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef, clip_line, expand_tilde,
+    get_env,
     shortcuts::{primary, with_controls},
     transcript_io, user_home,
 };
@@ -213,14 +213,6 @@ impl AgentProvider for CodexProvider {
         .await?
     }
 
-    async fn fetch_background_tasks(
-        &self,
-        transcript: &TranscriptRef,
-        env: &EnvMap,
-    ) -> anyhow::Result<Vec<BackgroundTaskItem>> {
-        crate::background_tasks::from_history(self, transcript, env).await
-    }
-
     async fn resolve_native_session(
         &self,
         _: &str,
@@ -234,10 +226,6 @@ impl AgentProvider for CodexProvider {
         tokio::task::spawn_blocking(move || session::native(files, &cwd, fallback, &env))
             .await
             .ok()?
-    }
-
-    fn format_input(&self, text: &str, _: bool, _: &EnvMap) -> FormattedInput {
-        crate::commands::paste(text)
     }
 
     fn send_now_capability(&self, _: &EnvMap) -> SendNowInfo {

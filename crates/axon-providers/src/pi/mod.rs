@@ -17,10 +17,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::{
-    AgentProvider, BackgroundTaskItem, ChatEntry, EnvMap, FormattedInput, HookInstallContext,
-    HookInstallReport, ModelFamilyOption, ModelStateSnapshot, NativeSession, NormalizedHookEvent,
-    ProviderId, SendNowInfo, Shortcut, SlashCommand, StreamCursor, TranscriptPollResult,
-    TranscriptRef,
+    AgentProvider, ChatEntry, EnvMap, HookInstallContext, HookInstallReport, ModelFamilyOption,
+    ModelStateSnapshot, NativeSession, NormalizedHookEvent, ProviderId, SendNowInfo, Shortcut,
+    SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
     commands::CommandList,
     expand_tilde, get_env,
     shortcuts::{primary, with_controls},
@@ -256,14 +255,6 @@ impl AgentProvider for PiProvider {
         tokio::task::spawn_blocking(move || history::fetch(&transcript, limit, &env)).await?
     }
 
-    async fn fetch_background_tasks(
-        &self,
-        transcript: &TranscriptRef,
-        env: &EnvMap,
-    ) -> anyhow::Result<Vec<BackgroundTaskItem>> {
-        crate::background_tasks::from_history(self, transcript, env).await
-    }
-
     async fn resolve_native_session(
         &self,
         _: &str,
@@ -280,10 +271,6 @@ impl AgentProvider for PiProvider {
     }
     fn uninstall_hook(&self, ctx: &HookInstallContext) -> Vec<HookInstallReport> {
         hooks::configure(ctx, false)
-    }
-
-    fn format_input(&self, text: &str, _: bool, _: &EnvMap) -> FormattedInput {
-        crate::commands::paste(text)
     }
 
     fn send_now_capability(&self, _: &EnvMap) -> SendNowInfo {
