@@ -414,14 +414,12 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
                     .or_default()
                     .push(info.pbi_pid);
             }
-        } else if let Some(id) = platform_identity_sysctl(pid)
-            && id.zombie
-        {
+        } else if let Some(id) = platform_identity_sysctl(pid) {
             let row = ProcessInfo {
                 pid,
                 ppid: id.ppid,
                 pgid: id.pgid,
-                stat: "Z".into(),
+                stat: if id.zombie { "Z".into() } else { "S".into() },
                 tty: "??".into(),
                 comm: String::new(),
                 args: String::new(),
@@ -1074,7 +1072,20 @@ mod tests {
         drop(pty.slave);
         let pid = child.process_id().expect("child pid");
 
-        let rows = inspect_pane_processes(pid, &tty).unwrap();
+        // Wait briefly for the forked child to complete exec("/bin/sleep")
+        // because native process capture can outrace fork->exec on macOS.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rows = loop {
+            let rows = inspect_pane_processes(pid, &tty).unwrap();
+            if rows
+                .first()
+                .is_some_and(|r| r.pid == pid && r.comm == "sleep")
+                || Instant::now() >= deadline
+            {
+                break rows;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let _ = child.kill();
         let _ = child.wait();
 
