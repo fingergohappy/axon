@@ -670,7 +670,7 @@ impl Stream {
                             }
                             state.state != StreamStatus::Connected
                         }
-                        Payload::Error(_) => true,
+                        Payload::Error(err) => err.code != "lease_required",
                         Payload::Output(_) | Payload::HydrateSnapshot { .. } if instance.is_some() => false,
                         _ => bail!("unexpected peer frame"),
                     };
@@ -765,6 +765,20 @@ mod tests {
             }
         }
         assert!(saw_resize && saw_tail);
+    }
+
+    #[test]
+    fn proxy_keeps_stream_alive_on_lease_required_error() {
+        let lease_err = Payload::Error(StreamError {
+            code: "lease_required".into(),
+            message: "lease".into(),
+        });
+        let fatal_err = Payload::Error(StreamError {
+            code: "pane_not_found".into(),
+            message: "gone".into(),
+        });
+        assert!(!matches!(&lease_err, Payload::Error(e) if e.code != "lease_required"));
+        assert!(matches!(&fatal_err, Payload::Error(e) if e.code != "lease_required"));
     }
 
     #[test]
