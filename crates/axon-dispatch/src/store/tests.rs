@@ -408,3 +408,71 @@ fn events_after_requires_resync_for_every_pruned_cursor_and_skips_rolled_back_wa
     assert!(store.events_after(-1, 1).is_err());
     Ok(())
 }
+
+#[test]
+fn prune_events_before_deletes_only_continuous_prefix_and_handles_out_of_order_peer_ts()
+-> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let epoch = store.cursor()?.log_epoch;
+    let t0 = 1_800_000_000_i64;
+    let cutoff = t0 - EVENT_RETENTION_SECS;
+
+    // seq 1, 2: old local events (< cutoff)
+    // seq 3: recent local event (>= cutoff)
+    // seq 4: late-arriving peer event with old timestamp (< cutoff)
+    // seq 5: recent local event (>= cutoff)
+    store.write(|tx| {
+        for (seq, ts, origin) in [
+            (1, cutoff - 3600, None),
+            (2, cutoff - 1800, None),
+            (3, cutoff + 60, None),
+            (4, cutoff - 7200, Some("peer")),
+            (5, t0, None),
+        ] {
+            tx.execute(
+                "INSERT INTO events(owner_node,log_epoch,seq,ts,type,session_id,payload_json,origin_node)
+                 VALUES('owner',?1,?2,?3,'test',NULL,?4,?5)",
+                params![epoch, seq, ts, json!({"n": seq}).to_string(), origin],
+            )?;
+        }
+        tx.execute("UPDATE meta SET latest_seq=5", [])?;
+        Ok(())
+    })?;
+
+    // Only prefix seq 1..=2 is pruned; seq 4 (old ts after seq 3) stays to avoid holes.
+    assert_eq!(store.prune_events_before(cutoff)?, 2);
+    let remaining: Vec<i64> = store.read(|tx| {
+        let mut stmt = tx.prepare("SELECT seq FROM events ORDER BY seq")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    assert_eq!(remaining, vec![3, 4, 5]);
+    assert!(store.events_after(2, 10)?.resync_required);
+    assert!(store.events_since("owner", epoch, 1, 10)?.resync_required);
+    let peer_page = store.events_since("owner", epoch, 2, 10)?;
+    assert!(!peer_page.resync_required);
+    assert_eq!(
+        peer_page
+            .events
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        vec![3, 5]
+    );
+    let gw_page = store.events_after(3, 10)?;
+    assert!(!gw_page.resync_required);
+    assert_eq!(
+        gw_page.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+
+    // Pruning all remaining events empties the table without allowing silent skips.
+    assert_eq!(store.prune_events_before(t0 + 1)?, 3);
+    assert!(store.events_after(3, 10)?.resync_required);
+    assert!(store.events_since("owner", epoch, 3, 10)?.resync_required);
+    assert!(!store.events_after(5, 10)?.resync_required);
+    assert!(!store.events_since("owner", epoch, 5, 10)?.resync_required);
+    assert!(!store.v1_events_since(0, 10)?.resync_required);
+    Ok(())
+}

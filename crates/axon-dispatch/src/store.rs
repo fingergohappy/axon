@@ -17,6 +17,9 @@ use tokio::sync::broadcast;
 
 use crate::{Error, Result, channel, dispatch, outbox, read_state, tree, watchdog};
 
+/// Retain only the most recent 24 hours of events (continuous prefix).
+pub const EVENT_RETENTION_SECS: i64 = 24 * 60 * 60;
+
 const CORE: &str = "
 CREATE TABLE meta (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -261,6 +264,35 @@ impl Store {
         })
     }
 
+    /// Delete only a continuous prefix strictly before the first event whose
+    /// timestamp is at or after `cutoff_ts`. Late-arriving peer events with
+    /// older timestamps after that point stay intact so `min_retained_seq`
+    /// never hides holes.
+    pub fn prune_events_before(&self, cutoff_ts: i64) -> Result<usize> {
+        self.write(|tx| {
+            let current = cursor(tx)?;
+            let first_keep: Option<i64> = tx.query_row(
+                "SELECT min(seq) FROM events
+                 WHERE owner_node=?1 AND log_epoch=?2 AND ts>=?3",
+                params![self.owner(), current.log_epoch, cutoff_ts],
+                |r| r.get(0),
+            )?;
+            let deleted = match first_keep {
+                Some(keep_seq) => tx.execute(
+                    "DELETE FROM events
+                     WHERE owner_node=?1 AND log_epoch=?2 AND seq<?3",
+                    params![self.owner(), current.log_epoch, keep_seq],
+                )?,
+                None => tx.execute(
+                    "DELETE FROM events
+                     WHERE owner_node=?1 AND log_epoch=?2",
+                    params![self.owner(), current.log_epoch],
+                )?,
+            };
+            Ok(deleted)
+        })
+    }
+
     /// Strict peer catch-up, including a cursor issued at an empty snapshot.
     pub fn events_since(
         &self,
@@ -306,11 +338,15 @@ impl Store {
                 |r| r.get(0),
             )?;
             let log_epoch = peer_epoch.unwrap_or(current.log_epoch);
+            let pruned_all = min == 0 && current.seq > 0;
             let mut page = EventsResponse {
                 latest_seq: current.seq,
                 min_retained_seq: min,
                 resync_required: log_epoch != current.log_epoch
                     || after_seq > current.seq
+                    || (pruned_all
+                        && after_seq < current.seq
+                        && !(peer_epoch.is_none() && !gateway && after_seq == 0))
                     || (gateway && min > 1 && after_seq < min)
                     || (after_seq < min - 1 && !(peer_epoch.is_none() && after_seq == 0)),
                 ..Default::default()

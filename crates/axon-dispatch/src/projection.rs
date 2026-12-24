@@ -299,4 +299,97 @@ mod tests {
         assert!(!feed.has_more);
         Ok(())
     }
+
+    #[test]
+    fn pruning_events_neither_falsely_reports_nor_misses_pane_close() -> Result<()> {
+        use crate::WorkspaceTreeService;
+        use axon_proto::v2::{SHIM_PROTOCOL_VERSION, ShimHandshake};
+
+        let db = Store::open(":memory:", "owner")?;
+        let tree = WorkspaceTreeService::new(db.clone());
+        let empty = || TopologyDeltaEvent {
+            reason: "pane_closed".into(),
+            upserted_panes: vec![],
+            removed_pane_keys: vec![],
+        };
+        let t0 = 1_800_000_000_i64;
+        let t_new = t0 + crate::EVENT_RETENTION_SECS + 3600;
+        let set_all_ts = |ts: i64| -> Result<()> {
+            db.write(|tx| {
+                tx.execute("UPDATE events SET ts=?", [ts])?;
+                Ok(())
+            })
+        };
+
+        // 1. Live pane: pruning pane.lifecycle drops revision to 0, but publish_topology emits 0 deltas.
+        tree.create_session("s1", "work")?;
+        let live = tree.create_window("s1", "w1", "win", "live")?;
+        tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_VERSION,
+            boot_id: "b1".into(),
+            pane_id: "live".into(),
+            instance_id: live.instance_id,
+            child_pid: 100,
+            child_start_time: 200,
+            control_gen: 1,
+            output_offset: 0,
+        })?;
+        assert!(db.topology_revision()? > 0);
+        set_all_ts(t0)?;
+        assert!(db.prune_events_before(t0 + 1)? > 0);
+        assert_eq!(db.topology_revision()?, 0);
+        let cursor = db.cursor()?.seq;
+        assert!(db.publish_topology(0, empty())?);
+        assert!(db.events_after(cursor, 10)?.events.is_empty());
+
+        // 2. Already-published exited pane: pruning both pane.exited and topology.delta does not re-emit.
+        db.append_event("pane.exited", None, json!({"paneKey":"owner:old"}))?;
+        let rev = db.topology_revision()?;
+        assert!(db.publish_topology(rev, empty())?);
+        set_all_ts(t0)?;
+        assert!(db.prune_events_before(t0 + 1)? >= 2);
+        let cursor = db.cursor()?.seq;
+        assert!(db.publish_topology(0, empty())?);
+        assert!(db.events_after(cursor, 10)?.events.is_empty());
+
+        // 3. Earlier topology.delta pruned while newer unpublished pane.exited remains: never misses close.
+        db.append_event(
+            "topology.delta",
+            None,
+            serde_json::to_value(TopologyDeltaEvent {
+                reason: "pane_closed".into(),
+                upserted_panes: vec![],
+                removed_pane_keys: vec!["owner:ancient".parse()?],
+            })?,
+        )?;
+        set_all_ts(t0)?;
+        db.append_event("pane.exited", None, json!({"paneKey":"owner:new"}))?;
+        db.write(|tx| {
+            tx.execute(
+                "UPDATE events SET ts=? WHERE seq=(SELECT latest_seq FROM meta)",
+                [t_new],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(db.prune_events_before(t0 + 3600)?, 1);
+        let rev = db.topology_revision()?;
+        let before_pub = db.cursor()?.seq;
+        assert!(db.publish_topology(rev, empty())?);
+        let emitted = db.events_after(before_pub, 10)?.events;
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].event_type, "topology.delta");
+        assert_eq!(emitted[0].payload["removedPaneKeys"], json!(["owner:new"]));
+        let after_pub = db.cursor()?.seq;
+        assert!(db.publish_topology(rev, empty())?);
+        assert!(db.events_after(after_pub, 10)?.events.is_empty());
+
+        // 4. Reopened pane key with a live instance is never falsely reported closed.
+        db.append_event("pane.exited", None, json!({"paneKey":"owner:live"}))?;
+        let rev = db.topology_revision()?;
+        let before_pub = db.cursor()?.seq;
+        assert!(db.publish_topology(rev, empty())?);
+        assert!(db.events_after(before_pub, 10)?.events.is_empty());
+        Ok(())
+    }
 }

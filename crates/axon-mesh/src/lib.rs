@@ -32,7 +32,9 @@ pub use tls::http_client_builder;
 pub use workers::Observer;
 
 use anyhow::{Context, Result, ensure};
-use axon_dispatch::{ChannelService, Store, WorkspaceTreeService};
+use axon_dispatch::{ChannelService, DispatchService, EVENT_RETENTION_SECS, Store, WorkspaceTreeService};
+
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 use axon_mux::{Mux, NativePtyBackend};
 use axon_proto::{
     address::ChannelId,
@@ -505,7 +507,47 @@ impl Mesh {
             }
         }
         self.db(|m| Ok(m.channels.recover_pending()?)).await?;
+        let pruned_events = self
+            .db(|m| {
+                let cutoff = chrono::Utc::now().timestamp() - EVENT_RETENTION_SECS;
+                Ok(m.store.prune_events_before(cutoff)?)
+            })
+            .await?;
+        if pruned_events > 0 {
+            tracing::info!(pruned_events, "startup event retention cleanup");
+        }
         Ok(())
+    }
+
+    async fn maintenance(&self) {
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + MAINTENANCE_INTERVAL,
+            MAINTENANCE_INTERVAL,
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut stop = self.stop.clone();
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return,
+                _ = tick.tick() => {}
+            }
+            if let Err(error) = self
+                .db(|m| {
+                    let now = chrono::Utc::now().timestamp();
+                    let pruned_events = m.store.prune_events_before(now - EVENT_RETENTION_SECS)?;
+                    let retired =
+                        DispatchService::new(m.store.clone()).retire_exited_instances(now)?;
+                    if pruned_events > 0 || retired > 0 {
+                        tracing::info!(pruned_events, retired, "periodic retention cleanup");
+                    }
+                    Ok(())
+                })
+                .await
+            {
+                tracing::warn!(%error, "periodic retention cleanup failed");
+            }
+        }
     }
 }
 
@@ -644,6 +686,7 @@ pub async fn serve(
             _ = mesh.sync_presence() => anyhow::bail!("presence sync stopped"),
             _ = mesh.sync_desktop_presence() => anyhow::bail!("desktop presence sync stopped"),
             _ = mesh.outbox() => anyhow::bail!("outbox stopped"),
+            _ = mesh.maintenance() => anyhow::bail!("maintenance stopped"),
         }
     }
     // Hyper may finish the HTTP handshake before the upgraded task exits.
