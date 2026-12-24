@@ -461,3 +461,152 @@ fn list_edges_excludes_replies_and_dispatch_status_includes_graph_fields() -> Re
     assert!(status_ev.payload["updatedAt"].is_string());
     Ok(())
 }
+
+#[test]
+fn exited_pane_retires_queued_to_pane_not_found_and_drops_unknown_queue_keeping_status() -> Result<()>
+{
+    use crate::WorkspaceTreeService;
+    use axon_proto::v2::{SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake};
+
+    let store = Store::open(":memory:", "worker")?;
+    let tree = WorkspaceTreeService::new(store.clone());
+    let svc = DispatchService::new(store.clone());
+    tree.create_session("s1", "work")?;
+    let pane = tree.create_window("s1", "w1", "win", "p")?;
+    let live = tree.mark_live(&ShimHandshake {
+        min_protocol_version: SHIM_PROTOCOL_VERSION,
+        max_protocol_version: SHIM_PROTOCOL_VERSION,
+        boot_id: "boot-1".into(),
+        pane_id: "p".into(),
+        instance_id: pane.instance_id.clone(),
+        child_pid: 123,
+        child_start_time: 456,
+        control_gen: 1,
+        output_offset: 0,
+    })?;
+    let idle = GateObservation {
+        instance_id: live.instance_id.clone(),
+        source: "hook".into(),
+        state: GateState::Idle,
+        run_id: None,
+        observed_at: Utc::now(),
+    };
+
+    // 1. Enqueue an unknown dispatch, a queued dispatch, and a queued prompt.
+    let d_unknown = request("d-unknown");
+    let d_queued = request("d-queued");
+    svc.submit(&d_unknown, Some(&idle))?;
+    let claim_u = svc.claim(&d_unknown.target, &idle)?.unwrap();
+    svc.finish(&claim_u, WriteOutcome::UnknownPartialWrite, 100)?;
+    svc.submit(&d_queued, Some(&idle))?;
+    svc.submit_prompt(
+        &d_queued.target,
+        &Prompt {
+            text: "hi".into(),
+            delivery_mode: PromptDeliveryMode::Queue,
+        },
+        &idle,
+    )?;
+
+    // Also test a concurrent claim that finishes after pane exit.
+    let pane2 = tree.create_window("s1", "w2", "win2", "p2")?;
+    let live2 = tree.mark_live(&ShimHandshake {
+        min_protocol_version: SHIM_PROTOCOL_VERSION,
+        max_protocol_version: SHIM_PROTOCOL_VERSION,
+        boot_id: "boot-1".into(),
+        pane_id: "p2".into(),
+        instance_id: pane2.instance_id.clone(),
+        child_pid: 124,
+        child_start_time: 457,
+        control_gen: 1,
+        output_offset: 0,
+    })?;
+    let idle2 = GateObservation {
+        instance_id: live2.instance_id.clone(),
+        ..idle.clone()
+    };
+    let mut d_race = request("d-race");
+    d_race.target = "worker:p2".parse()?;
+    svc.submit(&d_race, Some(&idle2))?;
+    let claim_race = svc.claim(&d_race.target, &idle2)?.unwrap();
+
+    // Record exit for p and p2.
+    let before_exit = store.cursor()?.seq;
+    tree.record_exit(&ShimExitRecord {
+        pane_id: "p".into(),
+        instance_id: live.instance_id.clone(),
+        exit_code: Some(0),
+        exit_reason: "eof".into(),
+        final_offset: 10,
+        exited_at: Utc::now(),
+    })?;
+    tree.record_exit(&ShimExitRecord {
+        pane_id: "p2".into(),
+        instance_id: live2.instance_id.clone(),
+        exit_code: Some(0),
+        exit_reason: "eof".into(),
+        final_offset: 10,
+        exited_at: Utc::now(),
+    })?;
+
+    // All queued + unknown rows for p must be gone from delivery_queue.
+    assert!(svc.pending(&d_queued.target)?.is_empty());
+    assert!(svc.unknown(&d_queued.target)?.is_empty());
+    assert_eq!(svc.receipt("d-queued")?.status, Status::PaneNotFound);
+    assert_eq!(svc.receipt("d-unknown")?.status, Status::Unknown);
+    let events = store.events_after(before_exit, 50)?.events;
+    assert!(events.iter().any(|e| {
+        e.event_type == "dispatch.status"
+            && e.payload["dispatchId"] == "d-queued"
+            && e.payload["status"] == "pane_not_found"
+    }));
+
+    // Finishing the in-flight claim on already-exited p2 must not re-queue onto exited pane.
+    svc.finish(&claim_race, WriteOutcome::ZeroWritten, 120)?;
+    assert!(svc.pending(&d_race.target)?.is_empty());
+    assert_eq!(svc.receipt("d-race")?.status, Status::PaneNotFound);
+
+    // Pre-existing dirty rows (already-exited pane with queued + unknown queue rows) are cleaned on reconcile_startup.
+    let mut d_dirty_q = request("d-dirty-q");
+    d_dirty_q.target = "worker:p".parse()?;
+    let mut d_dirty_u = request("d-dirty-u");
+    d_dirty_u.target = "worker:p".parse()?;
+    store.write(|tx| {
+        let now = Utc::now().timestamp();
+        for (req, status) in [(&d_dirty_q, Status::Queued), (&d_dirty_u, Status::Unknown)] {
+            let raw = serde_json::to_string(req)?;
+            let receipt = DispatchReceipt {
+                dispatch_id: req.dispatch_id.clone(),
+                status,
+                target_gate: Some(GateState::Idle),
+                target_instance_id: Some(live.instance_id.clone()),
+            };
+            insert(tx, req, &raw, &sha256_hex(&raw), &receipt, now)?;
+            let q_status = if status == Status::Queued {
+                "queued"
+            } else {
+                "unknown"
+            };
+            let claim_token = (status == Status::Unknown).then_some("tok-dirty");
+            tx.execute(
+                "INSERT INTO delivery_queue(pane_key,instance_id,dispatch_id,prompt_json,position,status,claim_token,created_at)
+                 VALUES(?1,?2,?3,NULL,0,?4,?5,?6)",
+                params![
+                    req.target.to_string(),
+                    live.instance_id.as_str(),
+                    req.dispatch_id,
+                    q_status,
+                    claim_token,
+                    now
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+    tree.reconcile_startup(&[], &[])?;
+    assert!(svc.pending(&d_dirty_q.target)?.is_empty());
+    assert!(svc.unknown(&d_dirty_u.target)?.is_empty());
+    assert_eq!(svc.receipt("d-dirty-q")?.status, Status::PaneNotFound);
+    assert_eq!(svc.receipt("d-dirty-u")?.status, Status::Unknown);
+    Ok(())
+}

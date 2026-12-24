@@ -1,9 +1,11 @@
 use crate::{Api, Mesh, auth::Sender, panes::meta};
 use anyhow::{Result, ensure};
-use axon_dispatch::{WatchdogService, watchdog::PeerReconciliation as Reconciliation};
+use axon_dispatch::{
+    DispatchService, WatchdogService, watchdog::PeerReconciliation as Reconciliation,
+};
 use axon_proto::{
     v1::EventsResponse,
-    v2::{HostCursor, PeerHealth},
+    v2::{DispatchStatus, HostCursor, PeerHealth},
 };
 use axum::{
     Extension, Json,
@@ -172,6 +174,13 @@ impl Mesh {
         };
         h.rtt_ms = start.elapsed().as_millis() as u64;
         h.updated_at = Utc::now();
+        let pre_queued = {
+            let target_node = node.to_owned();
+            self.db(move |m| {
+                Ok(DispatchService::new(m.store.clone()).queued_remote_for_node(&target_node)?)
+            })
+            .await?
+        };
         let mut view = None;
         if h.online {
             view = self.fetch_view(node).await.ok();
@@ -227,6 +236,29 @@ impl Mesh {
                     Ok(None) => {}
                     Err(error) => {
                         tracing::warn!(%error, dispatch = %task.dispatch_id, "peer observation failed")
+                    }
+                }
+            }
+            if let Some(panes) = view
+                .as_ref()
+                .and_then(|v| v["snapshot"]["workspace"]["paneInstances"].as_array())
+            {
+                let service = DispatchService::new(m.store.clone());
+                for (req, old_receipt) in pre_queued {
+                    let missing = old_receipt
+                        .target_instance_id
+                        .as_ref()
+                        .is_some_and(|id| !panes.iter().any(|p| p["instanceId"] == id.as_str()));
+                    if !missing {
+                        continue;
+                    }
+                    if let Ok(mut current) = service.receipt(&req.dispatch_id)
+                        && current.status == DispatchStatus::Queued
+                    {
+                        current.status = DispatchStatus::PaneNotFound;
+                        if let Err(error) = m.origins().record(&req, &current, None) {
+                            tracing::warn!(%error, dispatch = %req.dispatch_id, "failed retiring remote queued dispatch");
+                        }
                     }
                 }
             }
@@ -526,6 +558,128 @@ mod tests {
         };
         tokio::select! {
             _ = axum::serve(listener, routes) => anyhow::bail!("server stopped early"),
+            result = verify => result,
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_node_queued_dispatch_retires_on_both_target_and_sender_when_pane_exits()
+    -> Result<()> {
+        use crate::origins::Origin;
+        use axon_dispatch::WorkspaceTreeService;
+        use axon_proto::v2::{
+            DispatchRequest, GateObservation, GateState, SHIM_PROTOCOL_VERSION, ShimExitRecord,
+            ShimHandshake,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (_owner_dir, owner, _stop_owner) = fixture()?;
+        let sender_dir = tempfile::tempdir()?;
+        let sender_cfg = NodeConfig {
+            node_id: "gateway".into(),
+            cluster_secret: "test-secret".into(),
+            unix_socket: sender_dir.path().join("axon.sock").display().to_string(),
+            ..Default::default()
+        };
+        let sender_store = Store::open(":memory:", "gateway")?;
+        let sender_channels = ChannelService::new(sender_store.clone(), &[])?;
+        let sender_mux = NativePtyBackend::new(
+            "gateway",
+            sender_dir.path().join("shims"),
+            sender_dir.path().join("socket"),
+            "unused",
+        )?;
+        let (_stop_sender, wait_sender) = watch::channel(false);
+        let peer_entry = PeerEntry {
+            id: "owner".into(),
+            url: format!("http://{}", listener.local_addr()?),
+            quic_addr: String::new(),
+        };
+        let (gateway, _) = Mesh::new(
+            sender_cfg,
+            [("owner".into(), peer_entry)].into(),
+            sender_store,
+            sender_channels,
+            sender_mux,
+            wait_sender,
+            None,
+        )?;
+
+        // Create a live pane on owner and queue a cross-node dispatch from gateway.
+        let tree = WorkspaceTreeService::new(owner.store.clone());
+        tree.create_session("s1", "work")?;
+        let pane = tree.create_window("s1", "w1", "win", "p1")?;
+        let live = tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_VERSION,
+            boot_id: "boot-1".into(),
+            pane_id: "p1".into(),
+            instance_id: pane.instance_id.clone(),
+            child_pid: 123,
+            child_start_time: 456,
+            control_gen: 1,
+            output_offset: 0,
+        })?;
+        let gate = GateObservation {
+            instance_id: live.instance_id.clone(),
+            source: "hook".into(),
+            state: GateState::Running,
+            run_id: None,
+            observed_at: Utc::now(),
+        };
+        let req: DispatchRequest = serde_json::from_value(json!({
+            "dispatchId": "cross-q1",
+            "target": "owner:p1",
+            "channelId": "gateway/task",
+            "headline": "check",
+            "senderNodeId": "gateway",
+            "senderPaneKey": "gateway:s1"
+        }))?;
+        let receipt = DispatchService::new(owner.store.clone()).submit(&req, Some(&gate))?;
+        assert_eq!(receipt.status, DispatchStatus::Queued);
+        gateway.origins().record(
+            &req,
+            &receipt,
+            Some(Origin {
+                sender: Some("sender-inst".parse()?),
+                boot_id: "boot-1".into(),
+            }),
+        )?;
+        assert_eq!(
+            DispatchService::new(gateway.store.clone())
+                .receipt("cross-q1")?
+                .status,
+            DispatchStatus::Queued
+        );
+
+        // Target pane exits before delivery.
+        tree.record_exit(&ShimExitRecord {
+            pane_id: "p1".into(),
+            instance_id: live.instance_id,
+            exit_code: Some(0),
+            exit_reason: "eof".into(),
+            final_offset: 0,
+            exited_at: Utc::now(),
+        })?;
+        let owner_dispatch = DispatchService::new(owner.store.clone());
+        assert!(owner_dispatch.pending(&req.target)?.is_empty());
+        assert_eq!(
+            owner_dispatch.receipt("cross-q1")?.status,
+            DispatchStatus::PaneNotFound
+        );
+
+        let verify = async {
+            gateway.heartbeat("owner").await?;
+            assert_eq!(
+                DispatchService::new(gateway.store.clone())
+                    .receipt("cross-q1")?
+                    .status,
+                DispatchStatus::PaneNotFound
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            _ = axum::serve(listener, owner.routes(false)) => anyhow::bail!("server stopped early"),
             result = verify => result,
         }
     }

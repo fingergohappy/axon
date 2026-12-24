@@ -289,18 +289,7 @@ pub(super) async fn receipts(
 ) -> Api<Updates> {
     Ok(Json(
         m.db(move |m| {
-            let service = DispatchService::new(m.store.clone());
-            let mut result = vec![];
-            for (r, _) in WatchdogService::new(m.store.clone()).active_dispatches()? {
-                if r.sender_node_id == peer
-                    && r.target.node_id() == m.store.owner()
-                    && !r.dispatch_id.starts_with("reply-")
-                {
-                    let receipt = service.receipt(&r.dispatch_id)?;
-                    result.push((r, receipt));
-                }
-            }
-            Ok(result)
+            Ok(DispatchService::new(m.store.clone()).settled_receipts_for_sender(&peer)?)
         })
         .await?,
     ))

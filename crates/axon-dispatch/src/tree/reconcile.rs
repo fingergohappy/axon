@@ -73,6 +73,7 @@ impl WorkspaceTreeService {
                     report.unmatched_exits.push(exit.clone());
                 }
             }
+            crate::dispatch::retire_exited_instances(tx, chrono::Utc::now().timestamp())?;
             let mut verified = HashSet::new();
             for h in live_handshakes {
                 if counts[&h.instance_id] == 1
@@ -172,6 +173,12 @@ fn accept_exit(tx: &Transaction<'_>, exit: &ShimExitRecord) -> Result<bool> {
         "pane.exited",
         json!({"paneKey":pane.pane_key,"instanceId":exit.instance_id,
         "exitCode":exit.exit_code,"reason":exit.exit_reason,"finalOffset":exit.final_offset}),
+    )?;
+    crate::dispatch::retire_exited_instance(
+        tx,
+        &pane.pane_key.to_string(),
+        exit.instance_id.as_str(),
+        exit.exited_at.timestamp(),
     )?;
 
     // Explicit closes already detached the leaf. A spontaneous exit must also

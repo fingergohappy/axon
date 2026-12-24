@@ -357,6 +357,10 @@ impl Mesh {
         {
             return Ok(feed.backoff());
         }
+        let dispatch_or_exit = page
+            .events
+            .iter()
+            .any(|e| matches!(e.event_type.as_str(), "dispatch.status" | "pane.exited"));
         if expected != Some(next) {
             let owner = node.to_owned();
             let events = page.events;
@@ -364,6 +368,19 @@ impl Mesh {
             self.db(move |m| Ok(m.store.project_peer(&owner, expected, next, &to_project)?))
                 .await?;
             self.apply_bootstrap_events(node, next, &events);
+        }
+        if dispatch_or_exit {
+            let owner = node.to_owned();
+            let has_queued = self
+                .db(move |m| {
+                    Ok(!axon_dispatch::DispatchService::new(m.store.clone())
+                        .queued_remote_for_node(&owner)?
+                        .is_empty())
+                })
+                .await?;
+            if has_queued && let Err(error) = self.refresh_receipts(node).await {
+                tracing::debug!(node, %error, "immediate receipt refresh failed");
+            }
         }
         Ok(delay)
     }

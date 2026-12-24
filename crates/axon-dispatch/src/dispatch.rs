@@ -21,7 +21,10 @@ use crate::{Error, Result, Store, emit};
 
 mod queue;
 pub use queue::{Claim, Delivery, PromptContext, QueueItem, WriteOutcome};
-pub(crate) use queue::{recover_applying, retire_prompts, write_blocked};
+pub(crate) use queue::{
+    recover_applying, retire_exited_instance, retire_exited_instances, retire_prompts,
+    write_blocked,
+};
 #[cfg(test)]
 mod tests;
 
@@ -274,6 +277,60 @@ impl DispatchService {
     /// Delivery history, including closed tasks. Use WatchdogService::active_dispatches for polling.
     pub fn delivered(&self) -> Result<Vec<(DispatchRequest, InstanceId)>> {
         self.0.read(|tx| list_delivered(tx, false))
+    }
+
+    pub fn retire_exited_instances(&self, now: i64) -> Result<usize> {
+        self.0.write(|tx| queue::retire_exited_instances(tx, now))
+    }
+
+    /// Settled target-owned receipts for a given remote sender node.
+    pub fn settled_receipts_for_sender(
+        &self,
+        sender_node: &str,
+    ) -> Result<Vec<(DispatchRequest, DispatchReceipt)>> {
+        let prefix = format!("{}:%", self.0.owner());
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT request_json, receipt_json FROM dispatches
+                 WHERE sender_node_id=?1 AND target_pane_key LIKE ?2
+                   AND dispatch_id NOT LIKE 'reply-%'
+                   AND status IN ('delivered','pane_not_found','blocked_waiting','unknown')
+                 ORDER BY updated_at DESC, dispatch_id DESC",
+            )?;
+            stmt.query(params![sender_node, prefix])?
+                .and_then(|r| -> Result<_> {
+                    Ok((
+                        serde_json::from_str(&r.get::<_, String>(0)?)?,
+                        serde_json::from_str(&r.get::<_, String>(1)?)?,
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    /// Remote dispatches originated by this node that are still queued on `target_node`.
+    pub fn queued_remote_for_node(
+        &self,
+        target_node: &str,
+    ) -> Result<Vec<(DispatchRequest, DispatchReceipt)>> {
+        let prefix = format!("{target_node}:%");
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT request_json, receipt_json FROM dispatches
+                 WHERE sender_node_id=?1 AND target_pane_key LIKE ?2
+                   AND dispatch_id NOT LIKE 'reply-%'
+                   AND status='queued' AND target_instance_id IS NOT NULL
+                 ORDER BY created_at, dispatch_id",
+            )?;
+            stmt.query(params![self.0.owner(), prefix])?
+                .and_then(|r| -> Result<_> {
+                    Ok((
+                        serde_json::from_str(&r.get::<_, String>(0)?)?,
+                        serde_json::from_str(&r.get::<_, String>(1)?)?,
+                    ))
+                })
+                .collect()
+        })
     }
 
     /// List dispatch edges for the graph view, excluding internal reply-* notifications.

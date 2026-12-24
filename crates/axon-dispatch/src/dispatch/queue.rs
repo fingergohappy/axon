@@ -402,16 +402,31 @@ fn load_items(
         .collect()
 }
 
+fn instance_exited(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pane_instances WHERE pane_key=?1 AND instance_id=?2 AND lifecycle_state='exited')",
+        [pane, instance],
+        |r| r.get(0),
+    )?)
+}
+
 fn settle(tx: &Transaction<'_>, item: &QueueItem, status: Status, now: i64) -> Result<()> {
+    let exited = matches!(status, Status::Queued | Status::Unknown)
+        && instance_exited(tx, &item.target.to_string(), item.instance_id.as_str())?;
+    let effective_status = if exited && status == Status::Queued {
+        Status::PaneNotFound
+    } else {
+        status
+    };
     if let Delivery::Dispatch(req) = &item.delivery {
         let mut receipt = cached(tx, &req.dispatch_id, None)?.ok_or(Error::NotFound)?;
-        receipt.status = status;
+        receipt.status = effective_status;
         save_receipt(tx, &receipt, now)?;
     }
-    if status == Status::Queued || status == Status::Unknown {
+    if !exited && (effective_status == Status::Queued || effective_status == Status::Unknown) {
         tx.execute(
             "UPDATE delivery_queue SET status=?1,claim_token=CASE WHEN ?1='unknown' THEN claim_token END WHERE id=?2",
-            params![literal(status)?, item.id],
+            params![literal(effective_status)?, item.id],
         )?;
     } else {
         tx.execute("DELETE FROM delivery_queue WHERE id=?", [item.id])?;
@@ -420,13 +435,13 @@ fn settle(tx: &Transaction<'_>, item: &QueueItem, status: Status, now: i64) -> R
         let delivered = item
             .context
             .as_deref()
-            .filter(|_| status == Status::Delivered);
+            .filter(|_| effective_status == Status::Delivered);
         sync_prompts(tx, &item.target, delivered)?;
     }
     emit(
         tx,
         "queue.status",
-        json!({"paneKey":item.target,"itemId":item.id,"status":status}),
+        json!({"paneKey":item.target,"itemId":item.id,"status":effective_status}),
     )
 }
 
@@ -463,6 +478,105 @@ pub(crate) fn retire_prompts(tx: &Transaction<'_>, pane: &str, instance: &str) -
     )?;
     tx.execute("DELETE FROM paused_queues WHERE pane_key=?", [pane])?;
     Ok(())
+}
+
+/// Retire queued and unknown delivery_queue rows for an exited pane instance.
+/// Queued dispatches transition to `pane_not_found`; unknown rows are removed
+/// from the queue while keeping their dispatch status as `unknown`.
+pub(crate) fn retire_exited_instance(
+    tx: &Transaction<'_>,
+    pane: &str,
+    instance: &str,
+    now: i64,
+) -> Result<usize> {
+    let rows: Vec<(i64, Option<String>, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, dispatch_id, status FROM delivery_queue
+             WHERE pane_key=?1 AND instance_id=?2 AND status IN ('queued','unknown')
+             ORDER BY id",
+        )?;
+        stmt.query_map([pane, instance], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut had_prompt = false;
+    let mut retired = 0;
+    for (id, dispatch_id, row_status) in rows {
+        tx.execute("DELETE FROM delivery_queue WHERE id=?", [id])?;
+        retired += 1;
+        if dispatch_id.is_none() {
+            had_prompt = true;
+        }
+        let event_status = if row_status == "queued" {
+            if let Some(did) = dispatch_id {
+                let mut receipt = cached(tx, &did, None)?.ok_or(Error::NotFound)?;
+                if receipt.status == Status::Queued {
+                    receipt.status = Status::PaneNotFound;
+                    save_receipt(tx, &receipt, now)?;
+                }
+            }
+            Status::PaneNotFound
+        } else {
+            Status::Unknown
+        };
+        emit(
+            tx,
+            "queue.status",
+            json!({"paneKey": pane, "itemId": id, "status": event_status}),
+        )?;
+    }
+    let orphaned: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT dispatch_id FROM dispatches
+             WHERE target_pane_key=?1 AND target_instance_id=?2 AND status='queued'
+             ORDER BY dispatch_id",
+        )?;
+        stmt.query_map([pane, instance], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for did in orphaned {
+        let mut receipt = cached(tx, &did, None)?.ok_or(Error::NotFound)?;
+        if receipt.status == Status::Queued {
+            receipt.status = Status::PaneNotFound;
+            save_receipt(tx, &receipt, now)?;
+            retired += 1;
+        }
+    }
+    let still_live: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pane_instances WHERE pane_key=?1 AND lifecycle_state<>'exited')",
+        [pane],
+        |r| r.get(0),
+    )?;
+    if !still_live {
+        tx.execute("DELETE FROM paused_queues WHERE pane_key=?", [pane])?;
+    }
+    if had_prompt && let Ok(key) = pane.parse::<PaneKey>() {
+        sync_prompts(tx, &key, None)?;
+    }
+    Ok(retired)
+}
+
+pub(crate) fn retire_exited_instances(tx: &Transaction<'_>, now: i64) -> Result<usize> {
+    let pairs: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT q.pane_key, q.instance_id
+             FROM delivery_queue q
+             JOIN pane_instances p ON p.instance_id=q.instance_id AND p.pane_key=q.pane_key
+             WHERE p.lifecycle_state='exited' AND q.status IN ('queued','unknown')
+             UNION
+             SELECT DISTINCT d.target_pane_key, d.target_instance_id
+             FROM dispatches d
+             JOIN pane_instances p ON p.instance_id=d.target_instance_id AND p.pane_key=d.target_pane_key
+             WHERE p.lifecycle_state='exited' AND d.status='queued'
+             ORDER BY 1, 2",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut total = 0;
+    for (pane, instance) in pairs {
+        total += retire_exited_instance(tx, &pane, &instance, now)?;
+    }
+    Ok(total)
 }
 
 /// Project the physical queue in its own transaction, so a bootstrap or
