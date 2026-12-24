@@ -1,7 +1,7 @@
 //! Interactive attach over the daemon's private Unix socket, WSS, or QUIC.
 use anyhow::{Context, Result, bail, ensure};
 use axon_proto::{
-    address::PaneKey,
+    address::{InstanceId, PaneKey},
     term_frame::{
         FrameHeader, HEADER_LEN, MAX_COLS, MAX_ROWS, Payload, StreamStatus, Subscribe, TermFrame,
     },
@@ -18,10 +18,12 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, unix::AsyncFd},
     net::UnixStream,
     signal::unix::{Signal, SignalKind, signal},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 const STREAM: u32 = 1;
+const RECONNECT_INITIAL_MS: u64 = 150;
+const RECONNECT_MAX_MS: u64 = 2000;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum AttachEndpoint {
@@ -315,19 +317,44 @@ fn fd_hung_up(fd: RawFd) -> bool {
     }
 }
 
-pub(crate) async fn session(
+enum SubOutcome {
+    Connected(Transport),
+    Reconnecting,
+    Exited,
+    Detached,
+    PaneNotFound,
+}
+
+enum DrainOutcome<T> {
+    Done(T),
+    Detached,
+    HostClosed,
+}
+
+fn write_stderr_notice(always: bool, msg: &str) {
+    if always || io::stderr().is_terminal() {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(msg.as_bytes());
+        let _ = err.flush();
+    }
+}
+
+fn format_detach_hint(detach_key: &Option<DetachKey>) -> String {
+    match detach_key {
+        Some(dk) => format!("detach: {}", dk.label),
+        None => "detach key disabled".into(),
+    }
+}
+
+async fn subscribe_once(
     endpoint: &AttachEndpoint,
-    key: PaneKey,
-    detach_key: Option<DetachKey>,
+    key: &PaneKey,
+    cols: u16,
+    rows: u16,
     read_only: bool,
-    detaching: &mut bool,
-) -> Result<AttachEnd> {
-    let mut resize = signal(SignalKind::window_change())?;
-    let _raw = RawTerminal::enter().context("attach requires a terminal on stdin")?;
-    let fd = io::stdin().as_fd().try_clone_to_owned()?;
-    // SAFETY: AsyncFd exclusively owns this duplicate until it unregisters it.
-    let stdin = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)? };
-    let (cols, rows) = dimensions()?;
+    expected_instance: &mut Option<InstanceId>,
+    is_reconnect: bool,
+) -> Result<SubOutcome> {
     let mut transport = connect_and_subscribe(
         endpoint,
         Subscribe {
@@ -342,106 +369,292 @@ pub(crate) async fn session(
     let ack = timeout(Duration::from_secs(10), transport.recv()).await??;
     match ack {
         Payload::StreamState(state) if state.state == StreamStatus::Exited => {
-            return Ok(AttachEnd::Exited);
+            Ok(SubOutcome::Exited)
         }
         Payload::StreamState(state) if state.state == StreamStatus::Reconnecting => {
-            bail!(PaneUnavailable("terminal connection lost"));
+            Ok(SubOutcome::Reconnecting)
         }
-        Payload::Error(e) if e.code == "pane_not_found" => {
-            bail!(PaneUnavailable("pane not found"));
-        }
+        Payload::Error(e) if e.code == "pane_not_found" => Ok(SubOutcome::PaneNotFound),
         Payload::StreamState(state) => {
             ensure!(
                 state.state == StreamStatus::Connected,
                 "terminal connection lost"
             );
+            let Some(instance_id) = state.instance_id else {
+                bail!("unexpected terminal identity");
+            };
             ensure!(
-                state.pane_key.as_ref() == Some(&key) && state.instance_id.is_some(),
+                state.pane_key.as_ref() == Some(key),
                 "unexpected terminal identity"
             );
-            ensure!(
-                read_only || (state.lease_granted == Some(true) && state.lease_gen.is_some()),
-                "another client owns the interactive lease"
-            );
+            if let Some(expected) = expected_instance.as_ref() {
+                if expected != &instance_id {
+                    let _ = timeout(
+                        Duration::from_millis(200),
+                        transport.send(Payload::Unsubscribe),
+                    )
+                    .await;
+                    return Ok(SubOutcome::Exited);
+                }
+            } else {
+                *expected_instance = Some(instance_id);
+            }
+            if !(read_only || (state.lease_granted == Some(true) && state.lease_gen.is_some())) {
+                if is_reconnect {
+                    let _ = timeout(
+                        Duration::from_millis(200),
+                        transport.send(Payload::Unsubscribe),
+                    )
+                    .await;
+                    return Ok(SubOutcome::Detached);
+                }
+                bail!("another client owns the interactive lease");
+            }
+            Ok(SubOutcome::Connected(transport))
         }
         Payload::Error(e) => bail!("{}", e.message),
         _ => bail!("expected terminal subscription acknowledgement"),
     }
+}
 
-    if read_only || io::stderr().is_terminal() {
-        let mut err = io::stderr().lock();
-        let mode = if read_only { "read-only, " } else { "" };
-        let hint = match &detach_key {
-            Some(dk) => format!("Attached to {key} ({mode}detach: {})\r\n", dk.label),
-            None => format!("Attached to {key} ({mode}detach key disabled)\r\n"),
-        };
-        let _ = err.write_all(hint.as_bytes());
-        let _ = err.flush();
-    }
-
-    let detach_byte = detach_key.as_ref().map(|d| d.byte);
-    let mut buf = [0; 8192];
+async fn drain_keys_until<F, T>(
+    stdin: &AsyncFd<OwnedFd>,
+    resize: &mut Signal,
+    detach_byte: Option<u8>,
+    detaching: &mut bool,
+    buf: &mut [u8],
+    fut: F,
+) -> Result<DrainOutcome<T>>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
     loop {
         tokio::select! {
-            frame = transport.recv() => {
-                match frame? {
-                    Payload::HydrateSnapshot { raw_bytes, .. } | Payload::Output(raw_bytes) => {
-                        let mut out = io::stdout().lock();
-                        out.write_all(&raw_bytes)?;
-                        out.flush()?;
-                    }
-                    Payload::StreamState(state) => match state.state {
-                        StreamStatus::Exited => return Ok(AttachEnd::Exited),
-                        StreamStatus::Reconnecting => bail!(PaneUnavailable("terminal connection lost")),
-                        StreamStatus::Connected if !read_only && state.lease_granted != Some(true) => return Ok(AttachEnd::Detached),
-                        StreamStatus::Connected => {}
-                    },
-                    Payload::Error(e) => bail!("{}", e.message),
-                    _ => bail!("unexpected terminal frame"),
-                }
+            out = &mut fut => return Ok(DrainOutcome::Done(out)),
+            _ = resize.recv() => {
+                // Fresh outer dimensions will be sent once reconnected.
             }
-            _ = resize.recv(), if !read_only => {
-                let (cols, rows) = dimensions()?;
-                transport.send(Payload::Resize {cols, rows}).await?;
-            }
-            count = read_keys(&stdin, &mut buf) => {
-                if matches!(count, Ok(0)) || count.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EIO)) {
-                    let _ = timeout(Duration::from_millis(200), async {
-                        let _ = transport.send(Payload::Pause).await;
-                        let _ = transport.send(Payload::Unsubscribe).await;
-                    }).await;
-                    return Ok(AttachEnd::HostClosed);
+            count = read_keys(stdin, buf) => {
+                if matches!(count, Ok(0))
+                    || count.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EIO))
+                {
+                    return Ok(DrainOutcome::HostClosed);
                 }
                 let bytes = &buf[..count?];
-                let end = match detach_byte {
-                    Some(b) => bytes.iter().position(|&c| c == b).unwrap_or(bytes.len()),
-                    None => bytes.len(),
-                };
-                *detaching = end < bytes.len();
-                if !read_only && end != 0 {
-                    transport.send(Payload::Input(bytes[..end].to_vec())).await?;
+                if let Some(b) = detach_byte
+                    && bytes.contains(&b)
+                {
+                    *detaching = true;
+                    return Ok(DrainOutcome::Detached);
                 }
-                if *detaching {
-                    // Pause is ordered after preceding input. Give the owner
-                    // a chance to acknowledge it before dropping the socket.
-                    transport.send(Payload::Pause).await?;
-                    let _ = timeout(Duration::from_secs(1), async {
-                        loop {
-                            match transport.recv().await {
-                                Ok(Payload::StreamState(s))
-                                    if s.state == StreamStatus::Exited
-                                        || s.lease_granted != Some(true) =>
-                                {
-                                    break;
-                                }
-                                Ok(_) => {}
-                                Err(_) => break,
+                // Discard keys typed while disconnected; never buffer or replay.
+            }
+        }
+    }
+}
+
+pub(crate) async fn session(
+    endpoint: &AttachEndpoint,
+    key: PaneKey,
+    detach_key: Option<DetachKey>,
+    read_only: bool,
+    detaching: &mut bool,
+) -> Result<AttachEnd> {
+    let mut resize = signal(SignalKind::window_change())?;
+    let _raw = RawTerminal::enter().context("attach requires a terminal on stdin")?;
+    let fd = io::stdin().as_fd().try_clone_to_owned()?;
+    // SAFETY: AsyncFd exclusively owns this duplicate until it unregisters it.
+    let stdin = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)? };
+    let (cols, rows) = dimensions()?;
+    let mut expected_instance: Option<InstanceId> = None;
+    let detach_byte = detach_key.as_ref().map(|d| d.byte);
+    let detach_hint = format_detach_hint(&detach_key);
+    let mode = if read_only { "read-only, " } else { "" };
+    let mut buf = [0; 8192];
+    let mut printed_attached = false;
+
+    // Initial subscribe fails fast on connection error so `axon attach` against a stopped daemon
+    // reports the error immediately, while `Reconnecting` transitions into the reconnect loop.
+    let mut active_transport = match subscribe_once(
+        endpoint,
+        &key,
+        cols,
+        rows,
+        read_only,
+        &mut expected_instance,
+        false,
+    )
+    .await?
+    {
+        SubOutcome::Connected(transport) => {
+            write_stderr_notice(
+                read_only,
+                &format!("Attached to {key} ({mode}{detach_hint})\r\n"),
+            );
+            printed_attached = true;
+            Some(transport)
+        }
+        SubOutcome::Reconnecting => None,
+        SubOutcome::Exited => return Ok(AttachEnd::Exited),
+        SubOutcome::Detached => return Ok(AttachEnd::Detached),
+        SubOutcome::PaneNotFound => bail!(PaneUnavailable("pane not found")),
+    };
+
+    loop {
+        if let Some(mut transport) = active_transport.take() {
+            loop {
+                tokio::select! {
+                    frame = transport.recv() => {
+                        match frame {
+                            Ok(Payload::HydrateSnapshot { raw_bytes, .. } | Payload::Output(raw_bytes)) => {
+                                let mut out = io::stdout().lock();
+                                out.write_all(&raw_bytes)?;
+                                out.flush()?;
                             }
+                            Ok(Payload::StreamState(state)) => match state.state {
+                                StreamStatus::Exited => return Ok(AttachEnd::Exited),
+                                StreamStatus::Reconnecting => break,
+                                StreamStatus::Connected if !read_only && state.lease_granted != Some(true) => {
+                                    return Ok(AttachEnd::Detached);
+                                }
+                                StreamStatus::Connected => {}
+                            },
+                            Ok(Payload::Error(e)) if e.code == "pane_not_found" => {
+                                return Ok(AttachEnd::Exited);
+                            }
+                            Ok(Payload::Error(e)) => bail!("{}", e.message),
+                            Ok(_) => bail!("unexpected terminal frame"),
+                            Err(_) => break,
                         }
-                    })
-                    .await;
-                    let _ = transport.send(Payload::Unsubscribe).await;
-                    return Ok(AttachEnd::Detached);
+                    }
+                    _ = resize.recv(), if !read_only => {
+                        let (cols, rows) = dimensions()?;
+                        if transport.send(Payload::Resize { cols, rows }).await.is_err() {
+                            break;
+                        }
+                    }
+                    count = read_keys(&stdin, &mut buf) => {
+                        if matches!(count, Ok(0)) || count.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EIO)) {
+                            let _ = timeout(Duration::from_millis(200), async {
+                                let _ = transport.send(Payload::Pause).await;
+                                let _ = transport.send(Payload::Unsubscribe).await;
+                            }).await;
+                            return Ok(AttachEnd::HostClosed);
+                        }
+                        let bytes = &buf[..count?];
+                        let end = match detach_byte {
+                            Some(b) => bytes.iter().position(|&c| c == b).unwrap_or(bytes.len()),
+                            None => bytes.len(),
+                        };
+                        *detaching = end < bytes.len();
+                        if !read_only && end != 0 && transport.send(Payload::Input(bytes[..end].to_vec())).await.is_err() {
+                            if *detaching {
+                                return Ok(AttachEnd::Detached);
+                            }
+                            break;
+                        }
+                        if *detaching {
+                            // Pause is ordered after preceding input. Give the owner
+                            // a chance to acknowledge it before dropping the socket.
+                            let _ = timeout(Duration::from_secs(1), async {
+                                if transport.send(Payload::Pause).await.is_err() {
+                                    return;
+                                }
+                                loop {
+                                    match transport.recv().await {
+                                        Ok(Payload::StreamState(s))
+                                            if s.state == StreamStatus::Exited
+                                                || s.lease_granted != Some(true) =>
+                                        {
+                                            break;
+                                        }
+                                        Ok(_) => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                            })
+                            .await;
+                            let _ = transport.send(Payload::Unsubscribe).await;
+                            return Ok(AttachEnd::Detached);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Reconnect loop with exponential backoff while keeping stdin drained and detach responsive.
+        write_stderr_notice(
+            read_only,
+            &format!("Connection lost to {key}; reconnecting... ({detach_hint})\r\n"),
+        );
+        let mut backoff_ms = RECONNECT_INITIAL_MS;
+        loop {
+            match drain_keys_until(
+                &stdin,
+                &mut resize,
+                detach_byte,
+                detaching,
+                &mut buf,
+                sleep(Duration::from_millis(backoff_ms)),
+            )
+            .await?
+            {
+                DrainOutcome::Done(()) => {}
+                DrainOutcome::Detached => return Ok(AttachEnd::Detached),
+                DrainOutcome::HostClosed => return Ok(AttachEnd::HostClosed),
+            }
+            let (cols, rows) = dimensions()?;
+            let attempt = drain_keys_until(
+                &stdin,
+                &mut resize,
+                detach_byte,
+                detaching,
+                &mut buf,
+                subscribe_once(
+                    endpoint,
+                    &key,
+                    cols,
+                    rows,
+                    read_only,
+                    &mut expected_instance,
+                    true,
+                ),
+            )
+            .await?;
+            match attempt {
+                DrainOutcome::Detached => return Ok(AttachEnd::Detached),
+                DrainOutcome::HostClosed => return Ok(AttachEnd::HostClosed),
+                DrainOutcome::Done(Ok(SubOutcome::Connected(mut transport))) => {
+                    if !read_only {
+                        let (cols, rows) = dimensions()?;
+                        if transport
+                            .send(Payload::Resize { cols, rows })
+                            .await
+                            .is_err()
+                        {
+                            backoff_ms = (backoff_ms * 2).min(RECONNECT_MAX_MS);
+                            continue;
+                        }
+                    }
+                    if !printed_attached {
+                        write_stderr_notice(
+                            read_only,
+                            &format!("Attached to {key} ({mode}{detach_hint})\r\n"),
+                        );
+                        printed_attached = true;
+                    } else {
+                        write_stderr_notice(read_only, &format!("Reconnected to {key}\r\n"));
+                    }
+                    active_transport = Some(transport);
+                    break;
+                }
+                DrainOutcome::Done(Ok(SubOutcome::Exited | SubOutcome::PaneNotFound)) => {
+                    return Ok(AttachEnd::Exited);
+                }
+                DrainOutcome::Done(Ok(SubOutcome::Detached)) => return Ok(AttachEnd::Detached),
+                DrainOutcome::Done(Ok(SubOutcome::Reconnecting) | Err(_)) => {
+                    backoff_ms = (backoff_ms * 2).min(RECONNECT_MAX_MS);
                 }
             }
         }
@@ -702,5 +915,123 @@ mod tests {
         assert!(panic::catch_unwind(|| panic!("simulate attach failure")).is_err());
         assert_eq!(attrs(), before);
         drop(raw);
+    }
+
+    #[test]
+    fn reconnect_rejects_mismatched_instance_id() {
+        use axon_proto::term_frame::StreamState;
+        use tokio::net::UnixListener;
+
+        const CHILD: &str = "AXON_TEST_RECONNECT_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "attach::tests::reconnect_rejects_mismatched_instance_id",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        let (_master, slave) = open_pty();
+        let slave = slave.as_raw_fd();
+        // SAFETY: the child owns stdin and holds both PTY ends open.
+        unsafe {
+            assert_eq!(libc::dup2(slave, libc::STDIN_FILENO), libc::STDIN_FILENO);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mock.sock");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let key: PaneKey = "a:p-11111111".parse().unwrap();
+            let server_key = key.clone();
+            let server = tokio::spawn(async move {
+                let id1 = InstanceId::new("inst-one").unwrap();
+                let id2 = InstanceId::new("inst-two").unwrap();
+                for (attempt, inst) in [id1, id2].into_iter().enumerate() {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        req.push(stream.read_u8().await.unwrap());
+                    }
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: axon-term\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    // Read Subscribe frame.
+                    let mut hdr = [0u8; HEADER_LEN];
+                    stream.read_exact(&mut hdr).await.unwrap();
+                    let h = TermFrame::decode_header(&hdr).unwrap();
+                    let mut body = vec![0u8; h.payload_len as usize];
+                    stream.read_exact(&mut body).await.unwrap();
+
+                    let ack = TermFrame {
+                        stream_id: STREAM,
+                        flags: 0,
+                        payload: Payload::StreamState(StreamState {
+                            state: StreamStatus::Connected,
+                            pane_key: Some(server_key.clone()),
+                            instance_id: Some(inst),
+                            lease_granted: Some(true),
+                            lease_gen: Some((attempt + 1) as u64),
+                            reason: None,
+                        }),
+                    };
+                    stream.write_all(&ack.encode().unwrap()).await.unwrap();
+
+                    if attempt == 0 {
+                        let rec = TermFrame {
+                            stream_id: STREAM,
+                            flags: 0,
+                            payload: Payload::StreamState(StreamState {
+                                state: StreamStatus::Reconnecting,
+                                pane_key: Some(server_key.clone()),
+                                instance_id: None,
+                                lease_granted: Some(false),
+                                lease_gen: None,
+                                reason: None,
+                            }),
+                        };
+                        stream.write_all(&rec.encode().unwrap()).await.unwrap();
+                        drop(stream);
+                    } else {
+                        // Client must send Unsubscribe and exit rather than attaching to inst-two.
+                        let mut hdr = [0u8; HEADER_LEN];
+                        stream.read_exact(&mut hdr).await.unwrap();
+                        let h = TermFrame::decode_header(&hdr).unwrap();
+                        let mut body = vec![0u8; h.payload_len as usize];
+                        stream.read_exact(&mut body).await.unwrap();
+                        let mut full = hdr.to_vec();
+                        full.extend_from_slice(&body);
+                        let frame = TermFrame::decode(&full).unwrap();
+                        assert!(matches!(frame.payload, Payload::Unsubscribe), "{frame:?}");
+                    }
+                }
+            });
+
+            let endpoint = AttachEndpoint::Unix {
+                socket: sock_path.to_str().unwrap().to_owned(),
+            };
+            let mut detaching = false;
+            let end = session(&endpoint, key, None, false, &mut detaching)
+                .await
+                .unwrap();
+            assert!(matches!(end, AttachEnd::Exited));
+            server.await.unwrap();
+        });
     }
 }

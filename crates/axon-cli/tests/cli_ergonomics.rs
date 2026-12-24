@@ -133,6 +133,35 @@ unix_socket = \"{}/axon.sock\"\n",
             let _ = c.wait();
         }
     }
+
+    fn restart(&mut self) {
+        self.stop();
+        let sock = self.dir.join("axon.sock");
+        let _ = fs::remove_file(&sock);
+        let child = Command::new(AXON)
+            .env_clear()
+            .env("HOME", &self.dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AXON_TLS_CA_FILE", &self.ca_file)
+            .args([
+                "--config",
+                self.dir.join("config.toml").to_str().unwrap(),
+                "daemon",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        self.child = Some(child);
+        eventually("restarted daemon unix socket", || sock.exists());
+        eventually("restarted daemon ready", || {
+            self.cmd()
+                .args(["tree", "--json"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+    }
 }
 
 impl Drop for Daemon {
@@ -1527,5 +1556,111 @@ fn server_auto_identifies_caller_pane_without_env() {
 
     a.cli(&["kill", &p2_key]);
     a.cli(&["kill", &p1_key]);
+    a.stop();
+}
+
+#[test]
+fn wrap_reconnects_across_daemon_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut a = single_daemon(root);
+    let keys_path = a.dir.join("keys");
+    let record = r#"stty raw -echo
+printf 'WRAP_READY\n'
+while IFS= read -r line; do
+    echo "$line" >> keys
+    if [ "$line" = "exit" ]; then
+        printf 'BYE\n'
+        exit 0
+    fi
+    echo "seen-$line"
+    stty size
+done"#;
+    let mut wrapped = Attached::start(
+        a.cmd()
+            .current_dir(&a.dir)
+            .args(["wrap", "/bin/sh", "-c", record]),
+    );
+    expect_pty(&mut wrapped.master, "WRAP_READY");
+    wrapped.master.write_all(b"before\n").unwrap();
+    expect_pty(&mut wrapped.master, "seen-before");
+
+    // Stop daemon: wrap must stay alive, announce reconnecting, and discard keys.
+    a.stop();
+    wrapped.expect_stderr("reconnecting");
+    assert!(
+        wrapped.child.try_wait().unwrap().is_none(),
+        "wrap exited when daemon stopped"
+    );
+    wrapped.master.write_all(b"dropped-while-down\n").unwrap();
+    sleep(Duration::from_millis(100));
+
+    // Resize outer PTY while disconnected: must sync fresh dimensions after reconnect.
+    let size = libc::winsize {
+        ws_col: 103,
+        ws_row: 31,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: only this test's PTY and child are targeted.
+    unsafe {
+        assert_eq!(
+            libc::ioctl(wrapped.master.as_raw_fd(), libc::TIOCSWINSZ, &size),
+            0
+        );
+        assert_eq!(libc::kill(wrapped.child.id() as i32, libc::SIGWINCH), 0);
+    }
+
+    a.restart();
+    assert!(
+        wrapped.child.try_wait().unwrap().is_none(),
+        "wrap exited before daemon restarted"
+    );
+    wrapped.expect_stderr("Reconnected to");
+
+    wrapped.master.write_all(b"after\n").unwrap();
+    let seen = expect_pty(&mut wrapped.master, "seen-after");
+    assert!(
+        seen.contains("31 103"),
+        "expected resized dims 31 103 after reconnect, got: {seen}"
+    );
+    assert_eq!(fs::read_to_string(&keys_path).unwrap(), "before\nafter\n");
+
+    wrapped.master.write_all(b"exit\n").unwrap();
+    wrapped.wait();
+    assert!(!wrapped.remaining_stderr().contains("Detached from"));
+    a.stop();
+}
+
+#[test]
+fn wrap_detaches_while_waiting_for_reconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut a = single_daemon(root);
+    let mut wrapped = Attached::start(a.cmd().current_dir(&a.dir).args([
+        "wrap",
+        "/bin/sh",
+        "-c",
+        "printf 'WRAP_READY\\n'; exec /bin/sleep 60",
+    ]));
+    expect_pty(&mut wrapped.master, "WRAP_READY");
+
+    a.stop();
+    wrapped.expect_stderr("reconnecting");
+    assert!(
+        wrapped.child.try_wait().unwrap().is_none(),
+        "wrap exited when daemon stopped"
+    );
+
+    // While daemon is still down, Ctrl+] must detach cleanly without killing the pane.
+    wrapped.detach();
+    let stderr = wrapped.remaining_stderr();
+    assert!(stderr.contains("Detached from"), "{stderr}");
+
+    a.restart();
+    let topo: TopologyResponse = serde_json::from_str(&a.cli(&["tree", "--json"])).unwrap();
+    assert_eq!(topo.panes.len(), 1, "{topo:?}");
+    let key = topo.panes[0].key.to_string();
+    a.cli(&["kill", &key]);
     a.stop();
 }
