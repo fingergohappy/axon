@@ -391,6 +391,20 @@ impl WatchdogService {
             {
                 return Ok(Vec::new());
             }
+            if observation.state == TargetState::Exited {
+                let reply_in_flight: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM reply_outbox
+                        WHERE status IN ('pending_owner', 'acked')
+                          AND json_extract(report_json, '$.dispatchId') = ?1
+                    )",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if reply_in_flight {
+                    return Ok(Vec::new());
+                }
+            }
             let previous_activity = task.last_activity;
             let causes = task.observe(observation);
             task.state.save(tx, id)?;

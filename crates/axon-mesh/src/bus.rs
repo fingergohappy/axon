@@ -713,6 +713,12 @@ impl Mesh {
                     let _ = m.prune_dispatches_in_db();
                 }
                 Err(error) if error.is::<PermanentNotice>() => {
+                    tracing::warn!(
+                        channel = %item.channel_id,
+                        section = %item.report.section_id,
+                        error = %error,
+                        "outbox reply notification permanently rejected"
+                    );
                     out.mark_failed(&item, now(), &error.to_string())?;
                     let _ = m.prune_dispatches_in_db();
                 }
@@ -731,6 +737,12 @@ impl Mesh {
                             )
                         ) =>
                 {
+                    tracing::warn!(
+                        channel = %item.channel_id,
+                        section = %item.report.section_id,
+                        error = %error,
+                        "outbox reply permanently rejected by owner or sender"
+                    );
                     out.mark_failed(&item, now(), "owner or sender rejected reply")?;
                     let _ = m.prune_dispatches_in_db();
                 }

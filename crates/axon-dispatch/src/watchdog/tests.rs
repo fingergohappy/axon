@@ -870,3 +870,34 @@ fn resolve_in_flight_and_startup_recovery_unblock_sender_pane() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn process_exited_suppressed_while_reply_outbox_has_pending_reply() -> Result<()> {
+    let store = Store::open(":memory:", "edge")?;
+    let req = request();
+    deliver(&store, &req)?;
+    let outbox = crate::OutboxService::new(store.clone());
+    let channel: axon_proto::address::ChannelId = "origin/task".parse()?;
+    let report: axon_proto::v2::ChannelAppendRequest = serde_json::from_value(json!({
+        "dispatchId": "d1",
+        "round": 2,
+        "sectionId": "s1",
+        "kind": "report",
+        "heading": "## Report",
+        "body": "done",
+        "statusLine": "DONE: ok"
+    }))?;
+    outbox.enqueue(&channel, &report, req.sender_pane_key.as_ref(), START)?;
+
+    let svc = WatchdogService::new(store.clone());
+    // While reply_outbox holds a pending_owner reply for d1, exiting must NOT emit ProcessExited.
+    assert!(tick(&svc, 5, Exited, false)?.is_empty());
+    assert!(svc.pending()?.is_empty());
+
+    // Once the outbox entry permanently fails, the next Exited observation emits ProcessExited.
+    let due = outbox.due(START + 10, 10)?;
+    assert_eq!(due.len(), 1);
+    outbox.mark_failed(&due[0], START + 10, "rejected")?;
+    assert_eq!(tick(&svc, 11, Exited, false)?, [Kind::ProcessExited]);
+    Ok(())
+}
