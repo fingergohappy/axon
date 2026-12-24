@@ -357,6 +357,11 @@ enum Channel {
         #[arg(long)]
         section_id: Option<String>,
     },
+    /// Adopt external on-disk edits to a channel document so pending replies can proceed.
+    Accept {
+        /// Channel ID (`<owner>/<id>`) or local document path.
+        target: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -929,6 +934,19 @@ async fn run(cli: Cli) -> Result<()> {
                 api.post(&format!("/v1/channels/{channel}/append"), section)
                     .await?;
                 println!("{id}");
+            }
+            self::Channel::Accept { target } => {
+                let meta = if let Ok(channel) = target.parse::<ChannelId>() {
+                    api.post(&format!("/v1/channels/{channel}/accept"), json!({}))
+                        .await?
+                } else {
+                    api.post(
+                        "/v1/channels/accept",
+                        json!({"docPath": axon_mesh::expand(&target)?}),
+                    )
+                    .await?
+                };
+                println!("{}", field(&meta, "channelId"));
             }
         },
     }

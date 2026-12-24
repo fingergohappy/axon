@@ -187,6 +187,7 @@ impl IntoResponse for ApiError {
             Some(NotFound) => StatusCode::NOT_FOUND,
             Some(Forbidden) => StatusCode::FORBIDDEN,
             Some(Conflict(_) | RevisionConflict) => StatusCode::CONFLICT,
+            _ if self.0.is::<bus::ExternalEditConflict>() => StatusCode::CONFLICT,
             Some(Sql(_) | Io(_) | Poisoned) => StatusCode::INTERNAL_SERVER_ERROR,
             _ if self.0.is::<auth::PeerHttpError>() => self
                 .0
@@ -389,8 +390,10 @@ impl Mesh {
             .route("/v1/dispatch", post(bus::dispatch))
             .route("/v1/reply", post(bus::reply))
             .route("/v1/channels", post(bus::create))
+            .route("/v1/channels/accept", post(bus::accept_by_path))
             .route("/v1/channels/{owner}/{id}", get(bus::read))
             .route("/v1/channels/{owner}/{id}/append", post(bus::append))
+            .route("/v1/channels/{owner}/{id}/accept", post(bus::accept))
             .route("/v1/ws/term", get(term::client));
         let clients = if private {
             clients
@@ -426,6 +429,7 @@ impl Mesh {
             .route("/peer/v1/notify", post(bus::notify_sender))
             .route("/peer/v1/channels/{owner}/{id}", get(bus::read))
             .route("/peer/v1/channels/{owner}/{id}/append", post(bus::append))
+            .route("/peer/v1/channels/{owner}/{id}/accept", post(bus::accept))
             .route("/peer/v1/watchdog/alert", post(bus::push))
             .route("/peer/v1/term", get(term::peer))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::peer));

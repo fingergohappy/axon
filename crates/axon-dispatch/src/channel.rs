@@ -210,6 +210,156 @@ impl ChannelService {
         self.store.write(|tx| Ok(self.project(tx, id)?.1))
     }
 
+    /// Adopt the current on-disk contents of an externally edited channel
+    /// document while preserving recorded section IDs for idempotency. If a
+    /// pending section had not yet been published to disk, it is materialized
+    /// on top of the accepted disk content.
+    pub fn accept_external_edit(&self, id: &ChannelId) -> Result<ChannelMeta> {
+        let owner = self.store.owner();
+        if id.owner_node_id() != owner {
+            return Err(Error::Forbidden);
+        }
+        self.store.write(|tx| self.accept_in_tx(tx, id))
+    }
+
+    /// Resolve a local channel document by path (without running `project()`)
+    /// and adopt its current on-disk contents.
+    pub fn accept_external_edit_by_path(&self, path: impl AsRef<Path>) -> Result<ChannelMeta> {
+        let owner = self.store.owner();
+        self.store.write(|tx| {
+            let file = self.open_doc(path.as_ref(), false)?;
+            let doc_path = file.path();
+            let id: Option<String> = tx
+                .query_row(
+                    "SELECT channel_id FROM channels WHERE owner_node_id=? AND doc_path=?",
+                    params![owner, &doc_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let id = id.ok_or(Error::NotFound)?;
+            let cid = ChannelId::new(owner, id)?;
+            self.accept_in_tx(tx, &cid)
+        })
+    }
+
+    fn accept_in_tx(&self, tx: &Transaction<'_>, id: &ChannelId) -> Result<ChannelMeta> {
+        let owner = self.store.owner();
+        let key = [owner, id.id()];
+        let (doc_path, created, pending): (String, i64, bool) = tx
+            .query_row(
+                "SELECT doc_path,created_at,pending FROM channels
+                 WHERE owner_node_id=? AND channel_id=?",
+                key,
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        let file = self.open_doc(Path::new(&doc_path), false)?;
+        let disk = file.load()?.ok_or(Error::NotFound)?;
+        check_size(disk.text.len())?;
+
+        let now = Utc::now().timestamp();
+        let max_ordinal: i64 = tx.query_row(
+            "SELECT coalesce(max(ordinal), 0) FROM channel_sections
+             WHERE owner_node_id=? AND channel_id=?",
+            key,
+            |r| r.get(0),
+        )?;
+
+        if !pending || max_ordinal == 0 {
+            tx.execute(
+                "UPDATE channel_sections SET markdown=''
+                 WHERE owner_node_id=? AND channel_id=? AND ordinal>0",
+                key,
+            )?;
+            tx.execute(
+                "UPDATE channel_sections SET markdown=?3
+                 WHERE owner_node_id=?1 AND channel_id=?2 AND ordinal=0",
+                params![owner, id.id(), &disk.text],
+            )?;
+            tx.execute(
+                "UPDATE channels SET disk_stamp=?3, pending=0, updated_at=?4
+                 WHERE owner_node_id=?1 AND channel_id=?2",
+                params![owner, id.id(), &disk.stamp, now],
+            )?;
+            emit(tx, "channel.accepted", json!({"channelId": id}))?;
+            return Ok(ChannelMeta {
+                channel_id: id.clone(),
+                owner_node_id: owner.to_owned(),
+                doc_path,
+                created_at: DateTime::from_timestamp(created, 0)
+                    .ok_or(Error::Invalid("channel creation time"))?,
+                updated_at: DateTime::from_timestamp(now, 0)
+                    .ok_or(Error::Invalid("channel update time"))?,
+            });
+        }
+
+        // Pending projection: preserve the unprojected trailing section on top
+        // of the accepted disk text unless the disk already ends with it.
+        let last_markdown: String = tx.query_row(
+            "SELECT markdown FROM channel_sections
+             WHERE owner_node_id=?1 AND channel_id=?2 AND ordinal=?3",
+            params![owner, id.id(), max_ordinal],
+            |r| r.get(0),
+        )?;
+        let trimmed_last = last_markdown.trim_start_matches('\n');
+        let already_on_disk = !trimmed_last.is_empty() && disk.text.ends_with(trimmed_last);
+        tx.execute(
+            "UPDATE channel_sections SET markdown=''
+             WHERE owner_node_id=?1 AND channel_id=?2 AND ordinal>0 AND ordinal<?3",
+            params![owner, id.id(), max_ordinal],
+        )?;
+        tx.execute(
+            "UPDATE channel_sections SET markdown=?3
+             WHERE owner_node_id=?1 AND channel_id=?2 AND ordinal=0",
+            params![owner, id.id(), &disk.text],
+        )?;
+        if already_on_disk {
+            tx.execute(
+                "UPDATE channel_sections SET markdown=''
+                 WHERE owner_node_id=?1 AND channel_id=?2 AND ordinal=?3",
+                params![owner, id.id(), max_ordinal],
+            )?;
+            tx.execute(
+                "UPDATE channels SET disk_stamp=?3, pending=0, updated_at=?4
+                 WHERE owner_node_id=?1 AND channel_id=?2",
+                params![owner, id.id(), &disk.stamp, now],
+            )?;
+            emit(tx, "channel.accepted", json!({"channelId": id}))?;
+            return Ok(ChannelMeta {
+                channel_id: id.clone(),
+                owner_node_id: owner.to_owned(),
+                doc_path,
+                created_at: DateTime::from_timestamp(created, 0)
+                    .ok_or(Error::Invalid("channel creation time"))?,
+                updated_at: DateTime::from_timestamp(now, 0)
+                    .ok_or(Error::Invalid("channel update time"))?,
+            });
+        }
+        let separator = if disk.text.ends_with("\n\n") {
+            ""
+        } else if disk.text.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let normalized_last = format!("{separator}{trimmed_last}");
+        check_size(disk.text.len() + normalized_last.len())?;
+        tx.execute(
+            "UPDATE channel_sections SET markdown=?4
+             WHERE owner_node_id=?1 AND channel_id=?2 AND ordinal=?3",
+            params![owner, id.id(), max_ordinal, &normalized_last],
+        )?;
+        tx.execute(
+            "UPDATE channels SET disk_stamp=?3, pending=1, updated_at=?4
+             WHERE owner_node_id=?1 AND channel_id=?2",
+            params![owner, id.id(), &disk.stamp, now],
+        )?;
+        let (meta, _) = self.project(tx, id)?;
+        emit(tx, "channel.accepted", json!({"channelId": id}))?;
+        Ok(meta)
+    }
+
     /// Retry with the original request (including section_id) after any I/O
     /// failure. Success confirms the log and its durable file projection.
     pub fn append(&self, id: &ChannelId, req: &ChannelAppendRequest) -> Result<()> {

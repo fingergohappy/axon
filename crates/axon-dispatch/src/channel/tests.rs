@@ -472,3 +472,52 @@ fn recover_pending_isolates_missing_dir_and_external_edit_failures() {
     assert!(failed_ids.contains(&id_edited));
     assert!(fs::read_to_string(&healthy).unwrap().contains("DONE: ok"));
 }
+
+#[test]
+fn accept_external_edit_adopts_disk_content_for_idle_and_pending_channels() {
+    let (_temp, root, svc) = fixture();
+    let doc = root.join(DOC);
+    let id = svc.create(DOC, TASK).unwrap().channel_id;
+    let first = report();
+    svc.append(&id, &first).unwrap();
+
+    // Case 1: external edit while pending=0 -> append fails with Conflict;
+    // accept_external_edit adopts disk content and preserves first.section_id dedup.
+    let edited = format!("{TASK}\n\n## Manual Note\n\nuser edit\n");
+    fs::write(&doc, &edited).unwrap();
+    let mut second = report();
+    second.section_id = "sec-2".into();
+    second.body = "after manual edit".into();
+    assert!(matches!(
+        svc.append(&id, &second),
+        Err(Error::Conflict("external document edit"))
+    ));
+
+    let meta = svc.accept_external_edit_by_path(&doc).unwrap();
+    assert_eq!(meta.channel_id, id);
+    // Replaying `first` is still idempotent (no duplicate appended).
+    svc.append(&id, &first).unwrap();
+    assert_eq!(svc.read(&id).unwrap(), edited);
+    // Retrying `second` now succeeds on top of the accepted manual edit!
+    svc.append(&id, &second).unwrap();
+    let after_second = svc.read(&id).unwrap();
+    assert!(after_second.contains("## Manual Note"));
+    assert!(after_second.contains("after manual edit"));
+
+    // Case 2: external edit while pending=1 -> accept_external_edit adopts disk
+    // content AND materializes the pending trailing section on top.
+    let mut third = report();
+    third.section_id = "sec-3".into();
+    third.body = "pending section".into();
+    svc.record(&id, &third).unwrap();
+    fs::write(&doc, format!("{after_second}\n## Concurrent User Note\n")).unwrap();
+    assert!(matches!(
+        svc.read(&id),
+        Err(Error::Conflict("external edit during channel projection"))
+    ));
+    svc.accept_external_edit(&id).unwrap();
+    let final_doc = svc.read(&id).unwrap();
+    assert!(final_doc.contains("## Concurrent User Note"));
+    assert!(final_doc.contains("pending section"));
+    assert_eq!(fs::read_to_string(&doc).unwrap(), final_doc);
+}

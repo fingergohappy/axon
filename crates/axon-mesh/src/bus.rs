@@ -34,6 +34,17 @@ const APPEND_RETRY_DELAYS: [Duration; 1] = [Duration::from_millis(250)];
 
 const UNMATCHED_LATE_REPLY: &str = "unmatched dispatch for late reply";
 
+#[derive(Debug)]
+pub(crate) struct ExternalEditConflict(String);
+
+impl std::fmt::Display for ExternalEditConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ExternalEditConflict {}
+
 fn is_retryable_transport_error(err: &anyhow::Error) -> bool {
     crate::auth::peer_http_status(err).is_none()
         && err
@@ -120,6 +131,66 @@ pub(super) async fn append(
     let id = channel(&m, path, peer)?;
     m.append(&id, &req).await?;
     Ok(Json(json!({"ok":true})))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AcceptPath {
+    doc_path: Option<String>,
+    channel_id: Option<ChannelId>,
+}
+pub(super) async fn accept(
+    State(m): State<Mesh>,
+    Path(path): Path<(String, String)>,
+    peer: Option<Extension<Sender>>,
+) -> Api<ChannelMeta> {
+    let id = channel(&m, path, peer)?;
+    let meta = if id.owner_node_id() == m.store.owner() {
+        let meta = m
+            .db(move |m| Ok(m.channels.accept_external_edit(&id)?))
+            .await?;
+        m.outbox_wake.notify_one();
+        meta
+    } else {
+        m.post(
+            id.owner_node_id(),
+            &format!("/peer/v1/channels/{id}/accept"),
+            &json!({}),
+        )
+        .await?
+    };
+    Ok(Json(meta))
+}
+pub(super) async fn accept_by_path(
+    State(m): State<Mesh>,
+    Json(req): Json<AcceptPath>,
+) -> Api<ChannelMeta> {
+    let meta = match (req.channel_id, req.doc_path) {
+        (Some(id), None) => {
+            if id.owner_node_id() == m.store.owner() {
+                let meta = m
+                    .db(move |m| Ok(m.channels.accept_external_edit(&id)?))
+                    .await?;
+                m.outbox_wake.notify_one();
+                meta
+            } else {
+                m.post(
+                    id.owner_node_id(),
+                    &format!("/peer/v1/channels/{id}/accept"),
+                    &json!({}),
+                )
+                .await?
+            }
+        }
+        (None, Some(path)) => {
+            let meta = m
+                .db(move |m| Ok(m.channels.accept_external_edit_by_path(path)?))
+                .await?;
+            m.outbox_wake.notify_one();
+            meta
+        }
+        _ => return Err(Error::Invalid("expected channelId or docPath").into()),
+    };
+    Ok(Json(meta))
 }
 pub(super) async fn push(
     State(m): State<Mesh>,
@@ -348,25 +419,110 @@ impl Mesh {
     async fn append(&self, id: &ChannelId, req: &ChannelAppendRequest) -> Result<()> {
         if id.owner_node_id() == self.store.owner() {
             let (id, req) = (id.clone(), req.clone());
-            self.db(move |m| {
-                m.channels.append(&id, &req)?;
-                Ok(())
+            self.db(move |m| match m.channels.append(&id, &req) {
+                Ok(()) => Ok(()),
+                Err(Error::Conflict(msg)) if msg.contains("external") => {
+                    Err(ExternalEditConflict(msg.to_owned()).into())
+                }
+                Err(err) => Err(err.into()),
             })
             .await?;
         } else {
             let owner = id.owner_node_id();
             let path = format!("/peer/v1/channels/{id}/append");
-            let ack: Value = retry_transport(
+            let ack: Value = match retry_transport(
                 "peer channel append",
                 owner,
                 &req.section_id,
                 &APPEND_RETRY_DELAYS,
                 || self.post(owner, &path, req),
             )
-            .await?;
+            .await
+            {
+                Ok(v) => v,
+                Err(err)
+                    if err
+                        .downcast_ref::<crate::auth::PeerHttpError>()
+                        .is_some_and(|e| {
+                            e.status == reqwest::StatusCode::CONFLICT && e.body.contains("external")
+                        }) =>
+                {
+                    return Err(ExternalEditConflict(err.to_string()).into());
+                }
+                Err(err) => return Err(err),
+            };
             ensure!(ack["ok"] == true, "missing append ACK");
         }
         Ok(())
+    }
+
+    async fn notify_channel_conflict(&self, item: &PendingReply) {
+        let Some(sender) = item.notify.clone() else {
+            return;
+        };
+        let digest = sha256_hex(format!(
+            "channel-conflict:{}:{}",
+            item.channel_id, item.report.section_id
+        ));
+        let headline = format!(
+            "BLOCKED: [channel] external edit conflict channel={} | review disk changes then run: axon channel accept {}",
+            item.channel_id, item.channel_id
+        );
+        if sender.node_id() == self.store.owner() {
+            let notice = DispatchRequest {
+                dispatch_id: format!("reply-{}", &digest[..48]),
+                target: sender.clone(),
+                round: item.report.round,
+                channel_id: Some(item.channel_id.clone()),
+                doc_path: None,
+                headline,
+                delivery_mode: DispatchDeliveryMode::Queue,
+                stall_timeout_sec: 300,
+                max_timeout_sec: None,
+                idle_grace_sec: 30,
+                sender_node_id: self.config.node_id.clone(),
+                sender_pane_key: None,
+            };
+            if let Err(error) = self.submit(&notice).await {
+                tracing::debug!(
+                    channel = %item.channel_id,
+                    sender = %sender,
+                    %error,
+                    "failed to notify local sender of channel external edit conflict"
+                );
+            }
+        } else {
+            let notice = DispatchRequest {
+                dispatch_id: format!("chconf-{}", &digest[..48]),
+                target: sender.clone(),
+                round: item.report.round,
+                channel_id: Some(item.channel_id.clone()),
+                doc_path: None,
+                headline,
+                delivery_mode: DispatchDeliveryMode::Queue,
+                stall_timeout_sec: 300,
+                max_timeout_sec: None,
+                idle_grace_sec: 30,
+                sender_node_id: self.config.node_id.clone(),
+                sender_pane_key: None,
+            };
+            if let Err(error) = self
+                .post_with_timeout::<PeerReceipt>(
+                    sender.node_id(),
+                    "/peer/v1/dispatch",
+                    &notice,
+                    DISPATCH_RPC_TIMEOUT,
+                )
+                .await
+            {
+                tracing::debug!(
+                    channel = %item.channel_id,
+                    sender = %sender,
+                    %error,
+                    "failed to notify remote sender of channel external edit conflict"
+                );
+            }
+        }
     }
     async fn submit(&self, req: &DispatchRequest) -> Result<DispatchReceipt> {
         req.validate_for_peer()?;
@@ -737,6 +893,13 @@ impl Mesh {
     }
     async fn deliver_reply(&self, item: PendingReply) -> Result<()> {
         let result = self.send_reply(&item).await;
+        let is_external_conflict = result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.is::<ExternalEditConflict>());
+        if is_external_conflict {
+            self.notify_channel_conflict(&item).await;
+        }
         let key = (item.channel_id.clone(), item.report.section_id.clone());
         self.db(move |m| {
             let out = OutboxService::new(m.store.clone());
@@ -744,6 +907,19 @@ impl Mesh {
                 Ok(()) => {
                     out.mark_acked(item.id, now())?;
                     let _ = m.prune_dispatches_in_db();
+                }
+                Err(error) if error.is::<ExternalEditConflict>() => {
+                    tracing::warn!(
+                        channel = %item.channel_id,
+                        section = %item.report.section_id,
+                        error = %error,
+                        "channel document externally modified; keeping reply pending for retry"
+                    );
+                    out.retry(
+                        &item,
+                        now(),
+                        "channel document externally modified; run axon channel accept",
+                    )?;
                 }
                 Err(error) if error.is::<PermanentNotice>() => {
                     tracing::warn!(

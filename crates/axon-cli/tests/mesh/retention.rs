@@ -639,3 +639,55 @@ fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
     a.stop(false);
     b.stop(false);
 }
+
+#[test]
+fn external_channel_edit_notifies_sender_retries_and_succeeds_after_accept() {
+    let root = tempfile::tempdir().unwrap();
+    let addr_a = free_addr();
+    let addr_b = free_addr();
+    let peers = format!(
+        "[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n\n[[peers]]\nid = \"b\"\nurl = \"http://{addr_b}\"\n"
+    );
+    let mut a = Node::configure(root.path(), "a", addr_a, &peers);
+    let mut b = Node::configure(root.path(), "b", addr_b, &peers);
+    b.start();
+    a.start();
+    eventually("peer b online on a", || a.host("b")["online"] == true);
+
+    let sender = a.agent();
+    let worker = b.agent();
+    let (mut local, _) = Terminal::open(&a, &sender);
+    let task = Task::dispatch(&a, &b, &sender, &worker, "ext-edit-test");
+
+    // Simulate external manual edit on a's channel document.
+    let mut doc = fs::read_to_string(&task.path).unwrap();
+    doc.push_str("\n## Manual Edit\n\nuser added context\n");
+    fs::write(&task.path, &doc).unwrap();
+
+    // Worker replies -> hits external edit conflict -> must stay pending_owner (NOT failed)
+    // and notify sender pane.
+    assert_eq!(
+        task.reply(&b, &worker, &sender, "DONE: after accept"),
+        DispatchStatus::PendingOwner
+    );
+    local.expect("BLOCKED: [channel] external edit conflict");
+    assert!(
+        b.exists(
+            "SELECT 1 FROM reply_outbox WHERE channel_id=? AND status='pending_owner'",
+            &task.channel
+        ),
+        "reply_outbox must stay pending_owner on external edit conflict"
+    );
+
+    // Accept the external edit via CLI -> outbox retry succeeds and delivers DONE.
+    let accepted = a.cli(None, &["channel", "accept", &task.channel]);
+    assert_eq!(accepted, task.channel);
+    local.expect("DONE: after accept");
+    let final_doc = fs::read_to_string(&task.path).unwrap();
+    assert!(final_doc.contains("## Manual Edit"));
+    assert!(final_doc.contains("DONE: after accept"));
+
+    drop(local);
+    a.stop(false);
+    b.stop(false);
+}
