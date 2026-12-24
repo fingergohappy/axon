@@ -184,6 +184,7 @@ pub async fn connect_prefer_quic(
             Auth::Client {
                 token: token.into(),
                 zstd,
+                single_stream_events: false,
             },
         )
         .await

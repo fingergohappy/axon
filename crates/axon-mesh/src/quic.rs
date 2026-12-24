@@ -1,5 +1,5 @@
-//! Authenticate stream zero before granting credit for independent terminal
-//! tabs and one optional client event stream.
+//! Authenticate stream zero, then reuse it for events or grant credit for
+//! independent terminal tabs and one optional client event stream.
 mod client;
 pub(crate) mod codec;
 mod events;
@@ -100,6 +100,13 @@ enum Auth {
         token: String,
         #[serde(default)]
         zstd: bool,
+        // Older servers reject unknown fields, even when set to false.
+        #[serde(
+            default,
+            rename = "singleStreamEvents",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        single_stream_events: bool,
     },
     Peer {
         #[serde(rename = "nodeId")]
@@ -152,7 +159,12 @@ async fn write_frame(tx: &mut SendStream, msg: &impl Serialize, max: usize) -> R
     Ok(())
 }
 
-async fn authenticate(mesh: &Mesh, conn: &Connection) -> Result<(bool, bool)> {
+enum Authenticated {
+    Multiplex { local_only: bool, zstd: bool },
+    SingleStreamEvents { tx: SendStream, rx: RecvStream },
+}
+
+async fn authenticate(mesh: &Mesh, conn: &Connection) -> Result<Authenticated> {
     check_alpn(conn)?;
     let (mut tx, mut rx) = conn.accept_bi().await?;
     ensure!(
@@ -160,11 +172,28 @@ async fn authenticate(mesh: &Mesh, conn: &Connection) -> Result<(bool, bool)> {
         "missing control stream"
     );
     let (local_only, zstd) = match read_json(&mut rx).await? {
-        Auth::Client { token, zstd } => {
+        Auth::Client {
+            token,
+            zstd,
+            single_stream_events,
+        } => {
             ensure!(
                 check_bearer(&mesh.config.auth_token, None, Some(&token)),
                 "invalid bearer"
             );
+            if single_stream_events {
+                write_frame(
+                    &mut tx,
+                    &Ack {
+                        ok: true,
+                        zstd: false,
+                        events: true,
+                    },
+                    MAX_CONTROL,
+                )
+                .await?;
+                return Ok(Authenticated::SingleStreamEvents { tx, rx });
+            }
             (false, zstd)
         }
         Auth::Peer {
@@ -214,7 +243,7 @@ async fn authenticate(mesh: &Mesh, conn: &Connection) -> Result<(bool, bool)> {
         },
     )
     .await?;
-    Ok((local_only, zstd))
+    Ok(Authenticated::Multiplex { local_only, zstd })
 }
 
 pub(super) struct Server {
@@ -282,7 +311,7 @@ async fn accept(mesh: Mesh, reloader: Arc<tls::CertReloader>, incoming: quinn::I
             _ => return,
         },
     };
-    let (local_only, zstd) = tokio::select! {
+    let authenticated = tokio::select! {
         _ = stop.wait_for(|v| *v) => return,
         result = timeout(HANDSHAKE, authenticate(&mesh, &conn)) => match result {
             Ok(Ok(options)) => options,
@@ -292,7 +321,14 @@ async fn accept(mesh: Mesh, reloader: Arc<tls::CertReloader>, incoming: quinn::I
             }
         },
     };
-    serve_tabs(mesh, conn, local_only, zstd).await;
+    match authenticated {
+        Authenticated::Multiplex { local_only, zstd } => {
+            serve_tabs(mesh, conn, local_only, zstd).await;
+        }
+        Authenticated::SingleStreamEvents { tx, rx } => {
+            let _ = events::serve_stream0(mesh, tx, rx, Instant::now() + HANDSHAKE).await;
+        }
+    }
 }
 
 // QUIC accepts streams in index order, but the Subscribe bytes can arrive in

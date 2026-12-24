@@ -44,12 +44,13 @@ the sender in its own inventory. Control RPCs continue over HTTP(S).
 
 ## Nekox connection setup
 
-Use [Network.framework multiplexing](https://developer.apple.com/videos/play/wwdc2021/10094/)
-with one `NWMultiplexGroup` for the tailnet endpoint, one `NWConnectionGroup`
-and a fresh `NWConnection(from: group)` for each client-initiated bidirectional
-stream. Use the certificate DNS name as the endpoint host. Preserve normal
+For native iOS and macOS events, use a standalone Network.framework
+`NWConnection(host:port:using:)` with `singleStreamEvents: true` on UDP
+**:7421**. This exposes stream 0 directly. An `NWMultiplexGroup` can reserve
+stream 0 internally and expose stream 4 first, which cannot authenticate.
+Use the certificate DNS name as the endpoint host and preserve normal
 trust and hostname checks. Configure these [QUIC options](https://developer.apple.com/documentation/network/nwprotocolquic/options)
-on the group before starting it.
+before starting the connection.
 
 ```swift
 let options = NWProtocolQUIC.Options(alpn: ["axon-term-quic-v1"])
@@ -71,8 +72,26 @@ QUIC can segment a much larger terminal frame.
 
 Within 5 seconds of handshake completion send one UTF-8 JSON object prefixed
 by its byte count (unsigned 32-bit big-endian, 1–8192 bytes, prefix excluded).
-Finish the write side and read a reply with the same framing. The token is
-the raw bearer secret. Never log these messages.
+The token is the raw bearer secret. Never log these messages. Read the
+reply with the same framing.
+
+For **single-stream events**, send the first frame below and **keep the
+write side open (no FIN)**. Wait for the second frame, then send
+`events.subscribe` on the same bidirectional stream 0 within 5 seconds.
+
+```text
+[len:u32 BE]{"mode":"client","token":"<token>","zstd":false,"singleStreamEvents":true}
+[len:u32 BE]{"ok":true,"zstd":false,"events":true}
+```
+
+Each bracketed prefix represents four binary bytes. The server always
+replies with `zstd:false` in this mode and keeps `max_concurrent_bi_streams`
+at 1. This connection serves only events on stream 0. Older servers reject
+the unknown field during authentication. Use the 900 ms WSS fallback below.
+
+For **multiplexed clients** and peers, finish the write side after the
+authentication frame. Omitting `singleStreamEvents` defaults to false and
+preserves compatibility with older servers. A multiplexed client sends
 
 ```json
 {"mode":"client","token":"<token>","zstd":true}
@@ -102,7 +121,7 @@ and compute HMAC-SHA256 with the cluster secret, using lowercase hex.
 Clock skew is limited to ±300 seconds. The HTTP and QUIC paths share nonce
 tracking. Peer sessions may only subscribe to panes on the destination.
 The server closes failed or timed-out authentication with an application
-close. Wait for the stream 0 Ack before opening other streams.
+close. In multiplexed mode wait for the stream 0 Ack before opening other streams.
 For example, `{"ok":true,"zstd":true,"events":true}` allows compressed
 terminal data and an events stream. Omitting `zstd` in the request disables
 compression. Client sessions receive `events:true`, peers receive
@@ -110,13 +129,16 @@ compression. Client sessions receive `events:true`, peers receive
 
 ## Events stream
 
-On UDP **:7421** with ALPN `axon-term-quic-v1`, open one bidirectional
-events stream alongside up to 64 terminal tabs. Each frame in either
+On UDP **:7421** with ALPN `axon-term-quic-v1`, continue on stream 0 after
+the single-stream Ack. In multiplexed mode open one new bidirectional
+events stream alongside up to 64 terminal tabs. Both modes use the same
+protocol from `events.subscribe` through FIN. Each frame in either
 direction is a four-byte unsigned big-endian length followed by exactly
 that many bytes of uncompressed UTF-8 JSON. Handle fragmented and coalesced
-reads. The first byte of the length is always `0x00`. A terminal starts with
-version `0x01`. Events consume no terminal `streamId`. Other first bytes
-close only that stream.
+reads. Send all four length bytes, including the leading `0x00`. Events
+consume no terminal `streamId`. On new multiplexed streams the server uses
+the first byte to distinguish JSON from terminal version `0x01`. Other
+first bytes close only that stream.
 
 | Frame | JSON bytes, excluding prefix |
 | --- | --- |
@@ -151,8 +173,10 @@ Send `{"type":"ping"}` for the current cursor in a `pong`.
 Persist the last applied positive sequence. On `resync.required` refresh
 the snapshot and resume from its cursor. Send `{"type":"events.unsubscribe"}`
 or FIN to release presence. Drain any in-flight frames and wait for the
-server FIN before opening another events stream on the same connection.
-If a race returns `duplicate_events_stream`, wait for the old stream's FIN
+server FIN. In single-stream mode the connection then closes. Reconnect
+to subscribe again. Multiplexed clients may open another events stream
+on the same connection after FIN. If a race returns
+`duplicate_events_stream`, wait for the old stream's FIN
 and retry. On shutdown the server tries to send
 `{"type":"events.closing","reason":"daemon stopping"}` and FIN within 500 ms.
 An admission error such as
@@ -160,8 +184,9 @@ An admission error such as
 finishes only the rejected stream. Other codes are `forbidden` for peers
 and `invalid_request` for malformed subscriptions or invalid fields.
 
-On iOS use the same `NWProtocolQUIC` group as the tabs. Allow 900 ms for
-QUIC dial and authentication. If UDP fails or Ack lacks `events:true`,
+On iOS use a standalone `NWConnection` and send `"singleStreamEvents":true`.
+Allow 900 ms total for QUIC dial and authentication. If UDP fails,
+authentication is rejected or times out, or the Ack lacks `events:true`,
 open a TLS-verified `URLSessionWebSocketTask` with
 `Authorization: Bearer <token>` at
 `wss://alpha.example.ts.net:7420/v1/ws?after_seq=123&device_id=iphone-1`.
@@ -189,7 +214,7 @@ connection can immediately open another events stream.
 
 ## Tabs and framing
 
-Each QUIC connection permits only one active bidirectional stream per
+Each multiplexed QUIC connection permits only one active bidirectional stream per
 absolute `paneKey`, with at most 64 active tab streams in total.
 Assign strictly increasing nonzero application `streamId` values in stream
 creation order. Never reuse IDs. Send a single Subscribe first, within

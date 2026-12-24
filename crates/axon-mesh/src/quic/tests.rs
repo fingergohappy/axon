@@ -105,6 +105,170 @@ fn loopback() -> Result<()> {
 }
 
 #[test]
+fn single_stream_events_is_client_opt_in_only() -> Result<()> {
+    for request in [
+        json!({"mode":"client","token":"token","zstd":true}),
+        json!({"mode":"client","token":"token","zstd":true,"singleStreamEvents":false}),
+    ] {
+        assert!(matches!(
+            serde_json::from_value::<Auth>(request)?,
+            Auth::Client {
+                single_stream_events: false,
+                zstd: true,
+                ..
+            }
+        ));
+    }
+    let mut peer =
+        json!({"mode":"peer","nodeId":"edge","timestamp":"0","nonce":"n","signature":"s"});
+    assert!(serde_json::from_value::<Auth>(peer.clone()).is_ok());
+    peer["singleStreamEvents"] = json!(true);
+    assert!(serde_json::from_value::<Auth>(peer).is_err());
+    Ok(())
+}
+
+#[test]
+fn single_stream_events() -> Result<()> {
+    isolated("single_stream_events", exercise_stream0())
+}
+
+async fn stream0_auth(
+    addr: &str,
+    token: &str,
+    zstd: bool,
+) -> Result<(Connection, SendStream, RecvStream)> {
+    let conn = dial(addr, &Url::parse("wss://127.0.0.1/v1/ws")?).await?;
+    let (mut tx, rx) = conn.open_bi().await?;
+    assert_eq!(rx.id().index(), 0);
+    // Use the native client's wire format and keep the write side open.
+    write_frame(
+        &mut tx,
+        &json!({"mode":"client","token":token,"zstd":zstd,"singleStreamEvents":true}),
+        MAX_CONTROL,
+    )
+    .await?;
+    Ok((conn, tx, rx))
+}
+
+async fn stream0_subscribe(
+    addr: &str,
+    latest: i64,
+) -> Result<(Connection, SendStream, RecvStream)> {
+    let (conn, mut tx, mut rx) = stream0_auth(addr, "token", true).await?;
+    assert_eq!(
+        read_json::<Value>(&mut rx).await?,
+        json!({"ok":true,"zstd":false,"events":true})
+    );
+    write_frame(
+        &mut tx,
+        &json!({"type":"events.subscribe","deviceId":"iphone"}),
+        MAX_CONTROL,
+    )
+    .await?;
+    assert_eq!(
+        read_json::<Value>(&mut rx).await?,
+        json!({"type":"events.subscribed","latestSeq":latest,"afterSeq":latest})
+    );
+    Ok((conn, tx, rx))
+}
+
+async fn exercise_stream0() -> Result<()> {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let identity = generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+    fs::write(env::var("AXON_TLS_CA_FILE")?, identity.cert.pem())?;
+    replace(root, &identity)?;
+    let config = node_config(root);
+    let server = Server::bind(&config, tls::acceptor(&config)?.as_ref())
+        .await?
+        .unwrap();
+    let addr = server.endpoint.local_addr()?.to_string();
+    let (stop, wait) = watch::channel(false);
+    let store = Store::open(root.join("store"), "owner")?;
+    let channels = ChannelService::new(store.clone(), &[])?;
+    let mux = NativePtyBackend::new("owner", root.join("s"), root.join("sock"), "unused")?;
+    let (mesh, _) = Mesh::new(config, Default::default(), store, channels, mux, wait, None)?;
+    let task = tokio::spawn(serve(Some(server), mesh.clone()));
+
+    let (conn, _tx, mut rx) = stream0_auth(&addr, "bad", false).await?;
+    assert!(read_json::<Value>(&mut rx).await.is_err());
+    assert!(
+        matches!(conn.closed().await, ConnectionError::ApplicationClosed(close)
+        if close.error_code == 1u32.into() && close.reason == b"authentication failed"[..])
+    );
+
+    for len in [None, Some(0u32), Some(MAX_CONTROL as u32 + 1)] {
+        let (_conn, mut tx, mut rx) = stream0_auth(&addr, "token", false).await?;
+        assert_eq!(
+            read_json::<Value>(&mut rx).await?,
+            json!({"ok":true,"zstd":false,"events":true})
+        );
+        if let Some(len) = len {
+            tx.write_all(&len.to_be_bytes()).await?;
+        } else {
+            write_frame(
+                &mut tx,
+                &json!({"type":"events.subscribe","afterSeq":-1}),
+                MAX_CONTROL,
+            )
+            .await?;
+        }
+        let error: Value = read_json(&mut rx).await?;
+        assert_eq!(error["type"], "events.error");
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(rx.read(&mut [0]).await?, None);
+    }
+
+    let latest = mesh.store.cursor()?.seq;
+    let (conn, mut tx, mut rx) = stream0_subscribe(&addr, latest).await?;
+    assert!(mesh.presence.active(Some("iphone")));
+    assert!(
+        timeout(Duration::from_millis(100), conn.open_bi())
+            .await
+            .is_err()
+    );
+    mesh.store
+        .append_event("pane.read", Some("s"), json!({"paneKey":"owner:b"}))?;
+    let live: axon_proto::v1::EventEnvelope = read_json(&mut rx).await?;
+    assert_eq!(live.seq, latest + 1);
+    assert_eq!(live.event_type, "pane.read");
+    assert_eq!(live.session_id.as_deref(), Some("s"));
+    for state in ["background", "foreground"] {
+        write_frame(
+            &mut tx,
+            &json!({"type":"client.state","state":state}),
+            MAX_CONTROL,
+        )
+        .await?;
+        write_frame(&mut tx, &json!({"type":"ping"}), MAX_CONTROL).await?;
+        let pong: Value = read_json(&mut rx).await?;
+        assert_eq!(pong["type"], "pong");
+        assert_eq!(pong["payload"]["latestSeq"], live.seq);
+        assert_eq!(mesh.presence.active(Some("iphone")), state == "foreground");
+    }
+    write_frame(&mut tx, &json!({"type":"events.unsubscribe"}), MAX_CONTROL).await?;
+    assert_eq!(rx.read(&mut [0]).await?, None);
+    assert!(!mesh.presence.active(Some("iphone")));
+
+    let (_conn, mut tx, mut rx) = stream0_subscribe(&addr, live.seq).await?;
+    tx.finish()?;
+    assert_eq!(rx.read(&mut [0]).await?, None);
+    assert!(!mesh.presence.active(Some("iphone")));
+
+    let (_conn, _tx, mut rx) = stream0_subscribe(&addr, live.seq).await?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    stop.send_replace(true);
+    assert_eq!(
+        timeout_at(deadline, read_json::<Value>(&mut rx)).await??,
+        json!({"type":"events.closing","reason":"daemon stopping"})
+    );
+    assert_eq!(timeout_at(deadline, rx.read(&mut [0])).await??, None);
+    timeout_at(deadline, task).await???;
+    assert!(!mesh.presence.active(Some("iphone")));
+    Ok(())
+}
+
+#[test]
 fn dial_skips_unresponsive_address() -> Result<()> {
     isolated("dial_skips_unresponsive_address", async {
         let dir = TempDir::new()?;
@@ -309,6 +473,7 @@ async fn security(m: &Mesh, addr: &str, url: &Url) -> Result<()> {
         Auth::Client {
             token: "bad".into(),
             zstd: false,
+            single_stream_events: false,
         },
         bad,
         replay,
@@ -707,6 +872,7 @@ async fn exercise() -> Result<()> {
         Auth::Client {
             token: "token".into(),
             zstd: true,
+            single_stream_events: false,
         },
     )
     .await?;
@@ -944,10 +1110,10 @@ async fn event_transports(m: &Mesh, udp: &str, term_url: &Url) -> Result<()> {
     let legacy = || async {
         let conn = old.endpoint.accept().await.unwrap().await?;
         let (mut tx, mut rx) = conn.accept_bi().await?;
-        assert!(matches!(
-            read_json::<Auth>(&mut rx).await?,
-            Auth::Client { .. }
-        ));
+        assert_eq!(
+            read_json::<Value>(&mut rx).await?,
+            json!({"mode":"client","token":"token","zstd":false})
+        );
         write_json(&mut tx, &json!({"ok":true,"zstd":false})).await?;
         // The client may drop this connection as soon as it sees the old Ack.
         let _ = tx.stopped().await;

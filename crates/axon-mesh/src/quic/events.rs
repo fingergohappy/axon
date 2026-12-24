@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 const COMMAND: usize = 64 * 1024;
 const EVENT: usize = 4 * 1024 * 1024;
 const WRITE: Duration = Duration::from_secs(5);
+const DRAIN: Duration = Duration::from_millis(450);
 
 struct Active(Arc<AtomicBool>);
 
@@ -37,21 +38,36 @@ enum Request {
     },
 }
 
-async fn subscription(rx: &mut RecvStream) -> Result<(Option<i64>, String)> {
-    // The dispatcher already consumed the leading zero.
+async fn subscription(
+    rx: &mut RecvStream,
+    leading_zero_consumed: bool,
+) -> Result<(Option<i64>, String)> {
+    // Only the multiplex dispatcher consumes the first byte of the length.
     let mut prefix = [0; 4];
-    rx.read_exact(&mut prefix[1..]).await?;
+    rx.read_exact(&mut prefix[usize::from(leading_zero_consumed)..])
+        .await?;
     let Request::Subscribe { after, device } = read_body(rx, prefix, MAX_CONTROL).await?;
     ensure!(after.is_none_or(|n| n >= 0), "negative afterSeq");
     Ok((after, feed::validate_device_id(&device)?))
 }
 
-async fn reject(tx: &mut SendStream, code: &str, message: &str) -> Result<()> {
-    write_json(
+async fn finish_events(tx: &mut SendStream, wait_stopped: bool) -> Result<()> {
+    tx.finish()?;
+    if wait_stopped {
+        // Dropping the last connection handle can race the final frame and FIN.
+        timeout(DRAIN, tx.stopped()).await??;
+    }
+    Ok(())
+}
+
+async fn reject(tx: &mut SendStream, code: &str, message: &str, wait_stopped: bool) -> Result<()> {
+    write_frame(
         tx,
         &json!({"type":"events.error","code":code,"message":message}),
+        MAX_CONTROL,
     )
-    .await
+    .await?;
+    finish_events(tx, wait_stopped).await
 }
 
 async fn next_json(rx: &mut RecvStream, max: usize) -> Result<Option<Value>> {
@@ -65,16 +81,46 @@ async fn next_json(rx: &mut RecvStream, max: usize) -> Result<Option<Value>> {
 
 pub(super) async fn serve(
     mesh: Mesh,
+    tx: SendStream,
+    rx: RecvStream,
+    local_only: bool,
+    active: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<()> {
+    serve_inner(mesh, tx, rx, local_only, active, deadline, true, false).await
+}
+
+pub(super) async fn serve_stream0(
+    mesh: Mesh,
+    tx: SendStream,
+    rx: RecvStream,
+    deadline: Instant,
+) -> Result<()> {
+    let active = Arc::new(AtomicBool::new(false));
+    serve_inner(mesh, tx, rx, false, active, deadline, false, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_inner(
+    mesh: Mesh,
     mut tx: SendStream,
     mut rx: RecvStream,
     local_only: bool,
     active: Arc<AtomicBool>,
     deadline: Instant,
+    leading_zero_consumed: bool,
+    wait_stopped: bool,
 ) -> Result<()> {
     let mut stop = mesh.stop.clone();
     let start = async {
         if local_only {
-            reject(&mut tx, "forbidden", "events stream requires client auth").await?;
+            reject(
+                &mut tx,
+                "forbidden",
+                "events stream requires client auth",
+                wait_stopped,
+            )
+            .await?;
             return Ok(None);
         }
         if active.swap(true, Ordering::Acquire) {
@@ -82,16 +128,23 @@ pub(super) async fn serve(
                 &mut tx,
                 "duplicate_events_stream",
                 "duplicate events stream",
+                wait_stopped,
             )
             .await?;
             return Ok(None);
         }
         let guard = Active(active);
-        let (after, device) = match subscription(&mut rx).await {
+        let (after, device) = match subscription(&mut rx, leading_zero_consumed).await {
             Ok(pair) => pair,
             Err(_) => {
                 drop(guard);
-                reject(&mut tx, "invalid_request", "invalid events.subscribe").await?;
+                reject(
+                    &mut tx,
+                    "invalid_request",
+                    "invalid events.subscribe",
+                    wait_stopped,
+                )
+                .await?;
                 return Ok(None);
             }
         };
@@ -142,11 +195,7 @@ pub(super) async fn serve(
             )
             .await?;
         }
-        tx.finish()?;
-        if stopping {
-            tx.stopped().await?;
-        }
-        Ok(())
+        finish_events(&mut tx, stopping || wait_stopped).await
     };
     tokio::pin!(writer);
     let stopping = tokio::select! {
@@ -167,7 +216,7 @@ pub(super) async fn serve(
             _ = stop.wait_for(|s| *s) => {}
         }
     }
-    timeout(Duration::from_millis(450), writer).await?
+    timeout(DRAIN, writer).await?
 }
 
 /// Ready metadata is consumed by open_events. recv yields the original JSON
@@ -301,6 +350,7 @@ pub async fn connect_events_prefer_quic(
             Auth::Client {
                 token: token.into(),
                 zstd: false,
+                single_stream_events: false,
             },
         )
         .await
