@@ -63,6 +63,12 @@ fn record(rec: &Value) -> Option<ChatEntry> {
         ("event_msg", "item_completed") if p["item"]["type"] == "UserMessage" => {
             ("user", content(&p["item"]["content"], true))
         }
+        ("event_msg", "item_completed") if p["item"]["type"] == "FileChange" => {
+            return tools::file_change(&p["item"], ts);
+        }
+        ("event_msg", "item_completed") if p["item"]["type"] == "SubAgentActivity" => {
+            return tools::subagent_activity(&p["item"], ts);
+        }
         ("event_msg", "user_message") => {
             let count = ["images", "local_images"]
                 .iter()

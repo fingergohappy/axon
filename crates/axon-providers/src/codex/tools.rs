@@ -234,3 +234,139 @@ pub(super) fn result(p: &Value, ts: &str) -> Option<ChatEntry> {
         ..Default::default()
     })
 }
+
+pub(super) fn file_change(item: &Value, ts: &str) -> Option<ChatEntry> {
+    let changes = item["changes"].as_object()?;
+    if changes.is_empty() {
+        return None;
+    }
+    let mut keys: Vec<&String> = changes.keys().collect();
+    keys.sort();
+    let mut diffs = Vec::new();
+    for path in &keys {
+        let ch = &changes[*path];
+        match field(ch, "type") {
+            "add" => {
+                if let Some(content) = ch["content"].as_str() {
+                    if let Some(diff) = build_write_diff_file(path, content, false) {
+                        diffs.push(diff);
+                    }
+                } else if let Some(unified) = ch["unified_diff"].as_str() {
+                    let patch = format!("--- /dev/null\n+++ b/{path}\n{unified}");
+                    diffs.extend(parse_apply_patch(&patch));
+                }
+            }
+            "delete" => {
+                if let Some(unified) = ch["unified_diff"].as_str() {
+                    let patch = format!("--- a/{path}\n+++ /dev/null\n{unified}");
+                    diffs.extend(parse_apply_patch(&patch));
+                } else {
+                    let deletions = ch["content"]
+                        .as_str()
+                        .map_or(0, |s| if s.is_empty() { 0 } else { s.lines().count() });
+                    diffs.push(DiffFile {
+                        path: (*path).clone(),
+                        status: "deleted".into(),
+                        deletions,
+                        ..Default::default()
+                    });
+                }
+            }
+            _ => {
+                let move_path = field(ch, "move_path");
+                let dest = if move_path.is_empty() {
+                    path.as_str()
+                } else {
+                    move_path
+                };
+                if let Some(unified) = ch["unified_diff"].as_str() {
+                    let patch = if !move_path.is_empty() {
+                        format!(
+                            "diff --git a/{path} b/{dest}\nrename to {dest}\n--- a/{path}\n+++ b/{dest}\n{unified}"
+                        )
+                    } else {
+                        format!("--- a/{path}\n+++ b/{dest}\n{unified}")
+                    };
+                    diffs.extend(parse_apply_patch(&patch));
+                } else if !move_path.is_empty() {
+                    diffs.push(DiffFile {
+                        path: dest.to_owned(),
+                        status: "renamed".into(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+    if diffs.is_empty() {
+        return None;
+    }
+    let first_path = diffs[0].path.as_str();
+    let text = if diffs.len() == 1 {
+        format!("FileChange({})", clip_line(first_path, 80))
+    } else {
+        format!(
+            "FileChange({} +{} files)",
+            clip_line(first_path, 60),
+            diffs.len() - 1
+        )
+    };
+    Some(ChatEntry {
+        role: "tool".into(),
+        text,
+        ts: ts.into(),
+        tool_diffs: diffs,
+        ..Default::default()
+    })
+}
+
+pub(super) fn subagent_activity(item: &Value, ts: &str) -> Option<ChatEntry> {
+    let id = field(item, "agent_thread_id");
+    if id.is_empty() {
+        return None;
+    }
+    let kind = field(item, "kind");
+    let raw_path = field(item, "agent_path");
+    let title = raw_path.strip_prefix("/root/").unwrap_or(raw_path).trim();
+    let title = if title.is_empty() {
+        id.to_owned()
+    } else {
+        clip_line(title, 80)
+    };
+    let ev = match kind {
+        "started" | "interacted" => Event {
+            action: "start".into(),
+            id: id.into(),
+            kind: Some(Kind::Subagent),
+            title,
+            ts: ts.into(),
+            ..Default::default()
+        },
+        "completed" | "shutdown" => Event {
+            action: "finish".into(),
+            id: id.into(),
+            kind: Some(Kind::Subagent),
+            status: Some(Status::Done),
+            title,
+            ts: ts.into(),
+            ..Default::default()
+        },
+        "interrupted" | "errored" | "failed" => Event {
+            action: "finish".into(),
+            id: id.into(),
+            kind: Some(Kind::Subagent),
+            status: Some(Status::Error),
+            title,
+            detail: kind.into(),
+            ts: ts.into(),
+            ..Default::default()
+        },
+        _ => return None,
+    };
+    Some(ChatEntry {
+        role: "bg_event".into(),
+        ts: ts.into(),
+        background_events: vec![ev],
+        ..Default::default()
+    })
+}

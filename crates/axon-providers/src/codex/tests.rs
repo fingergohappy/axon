@@ -388,3 +388,139 @@ async fn model_config_cache_screen_and_switches() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn item_completed_file_change_and_subagent_activity_track_diffs_and_tasks() {
+    let (dir, env) = isolated();
+    let rows = [
+        json!({
+            "timestamp": "2026-12-24T11:26:19.127Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "FileChange",
+                    "id": "exec-1",
+                    "changes": {
+                        "/repo/src/lib.rs": {
+                            "type": "update",
+                            "unified_diff": "@@ -10,2 +10,3 @@\n line1\n+added\n line2",
+                            "move_path": null
+                        },
+                        "/repo/src/new.rs": {
+                            "type": "add",
+                            "content": "fn hello() {}\nfn world() {}\n"
+                        },
+                        "/repo/src/old.rs": {
+                            "type": "update",
+                            "unified_diff": "@@ -1,1 +1,1 @@\n-old\n+new",
+                            "move_path": "/repo/src/renamed.rs"
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-24T11:27:00.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "SubAgentActivity",
+                    "id": "call_1",
+                    "kind": "started",
+                    "agent_thread_id": "thread-sub-1",
+                    "agent_path": "/root/client"
+                }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-24T11:27:05.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "SubAgentActivity",
+                    "id": "call_2",
+                    "kind": "completed",
+                    "agent_thread_id": "thread-sub-1",
+                    "agent_path": "/root/client"
+                }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-24T11:27:06.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "SubAgentActivity",
+                    "id": "call_3",
+                    "kind": "started",
+                    "agent_thread_id": "thread-sub-2",
+                    "agent_path": "/root/workers"
+                }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-24T11:27:09.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "SubAgentActivity",
+                    "id": "call_4",
+                    "kind": "interrupted",
+                    "agent_thread_id": "thread-sub-2",
+                    "agent_path": "/root/workers"
+                }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-24T11:27:10.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "all done"}]
+            }
+        }),
+    ];
+    let raw: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    let file = write(dir.path(), "codex-fc.jsonl", &raw);
+    let r = TranscriptRef {
+        transcript_path: file.display().to_string(),
+        cwd: "/repo".into(),
+        ..Default::default()
+    };
+    let (history, _) = CodexProvider.fetch_history(&r, 20, &env).await.unwrap();
+    let final_msg = history.last().unwrap();
+    let summary = final_msg.diff_summary.as_ref().unwrap();
+    assert_eq!(summary.file_count, 3);
+    assert_eq!(summary.additions, 4);
+    assert_eq!(summary.deletions, 1);
+    assert!(
+        summary
+            .files
+            .iter()
+            .any(|f| f.path == "src/renamed.rs" && f.status == "renamed")
+    );
+    assert!(
+        summary
+            .files
+            .iter()
+            .any(|f| f.path == "src/new.rs" && f.status == "added")
+    );
+
+    let tasks = CodexProvider
+        .fetch_background_tasks(&r, &env)
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 2);
+    let t1 = tasks.iter().find(|t| t.id == "thread-sub-1").unwrap();
+    assert_eq!(t1.title, "client");
+    assert_eq!(t1.status, BackgroundTaskStatus::Done);
+    let t2 = tasks.iter().find(|t| t.id == "thread-sub-2").unwrap();
+    assert_eq!(t2.title, "workers");
+    assert_eq!(t2.status, BackgroundTaskStatus::Error);
+}
