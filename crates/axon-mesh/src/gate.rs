@@ -163,8 +163,24 @@ impl Mesh {
                 busy,
             ))
         };
-        let Ok(Some((mut gate, mut busy))) = timeout(Duration::from_secs(1), sample).await else {
-            return (unknown(), None);
+        let (mut gate, mut busy) = match timeout(Duration::from_secs(3), sample).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                tracing::warn!(
+                    pane = %key,
+                    instance = %instance,
+                    "gate observation sample unavailable; returning unknown"
+                );
+                return (unknown(), None);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    pane = %key,
+                    instance = %instance,
+                    "gate observation timed out after 3s; returning unknown"
+                );
+                return (unknown(), None);
+            }
         };
         // A close may have committed while process inspection was in progress.
         let id = instance.clone();
@@ -173,7 +189,7 @@ impl Mesh {
             return (unknown(), None);
         }
         let observed = self.observer.is_some();
-        let Ok((mut gate, busy)) = self
+        let (mut gate, busy) = match self
             .db(move |m| {
                 let pane = WorkspaceTreeService::new(m.store.clone()).instance(&id)?;
                 anyhow::ensure!(
@@ -220,8 +236,17 @@ impl Mesh {
                 Ok((gate, busy))
             })
             .await
-        else {
-            return (unknown(), None);
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::warn!(
+                    pane = %key,
+                    instance = %instance,
+                    %error,
+                    "gate db verification failed; returning unknown"
+                );
+                return (unknown(), None);
+            }
         };
         gate.state = effective_gate(&gate, Utc::now().timestamp());
         (gate, busy)

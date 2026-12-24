@@ -238,6 +238,32 @@ impl ProcessSnapshot {
         let args = ["-eww", "-o", "pid=,ppid=,pgid=,stat=,tty=,comm=,args="];
         #[cfg(target_os = "macos")]
         let args = ["-axww", "-o", "pid=,ppid=,pgid=,stat=,tty=,ucomm=,args="];
+        Self::capture_args(&args)
+    }
+
+    pub fn capture_tty(tty: &str) -> io::Result<Self> {
+        let short = safe_tty_arg(tty)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid tty"))?;
+        #[cfg(target_os = "linux")]
+        let args = [
+            "-ww",
+            "-t",
+            short,
+            "-o",
+            "pid=,ppid=,pgid=,stat=,tty=,comm=,args=",
+        ];
+        #[cfg(target_os = "macos")]
+        let args = [
+            "-ww",
+            "-t",
+            short,
+            "-o",
+            "pid=,ppid=,pgid=,stat=,tty=,ucomm=,args=",
+        ];
+        Self::capture_args(&args)
+    }
+
+    fn capture_args(args: &[&str]) -> io::Result<Self> {
         let output = Command::new("/bin/ps")
             .args(args)
             .env_clear()
@@ -360,7 +386,24 @@ fn tty_name(tty: &str) -> Option<&str> {
     (!matches!(name, "" | "?" | "??" | "-")).then_some(name)
 }
 
+fn safe_tty_arg(tty: &str) -> Option<&str> {
+    let short = tty_name(tty)?;
+    (!short.starts_with('-')
+        && short
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-')))
+    .then_some(short)
+}
+
 pub fn inspect_pane_processes(root_pid: u32, tty: &str) -> io::Result<Vec<ProcessInfo>> {
+    if let Some(short) = safe_tty_arg(tty)
+        && let Ok(snapshot) = ProcessSnapshot::capture_tty(short)
+    {
+        let rows = snapshot.pane_processes(root_pid, tty);
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+    }
     Ok(ProcessSnapshot::capture()?.pane_processes(root_pid, tty))
 }
 
@@ -768,5 +811,36 @@ mod tests {
         assert_eq!(process_holds_tty(0, &tty), None);
         assert_eq!(process_holds_tty(1, &tty), None);
         assert_eq!(process_holds_tty(pty_pid, "??"), None);
+    }
+
+    #[test]
+    fn inspect_pane_processes_uses_tty_fast_path_and_rejects_flag_like_tty() {
+        assert_eq!(safe_tty_arg("/dev/pts/12"), Some("pts/12"));
+        assert_eq!(safe_tty_arg("ttys003"), Some("ttys003"));
+        assert_eq!(safe_tty_arg("-e"), None);
+        assert_eq!(safe_tty_arg("??"), None);
+        assert_eq!(safe_tty_arg("pts/1;id"), None);
+
+        let pty = portable_pty::native_pty_system()
+            .openpty(crate::layout::size(80, 24).unwrap())
+            .unwrap();
+        let tty = pty
+            .master
+            .tty_name()
+            .expect("tty name")
+            .to_string_lossy()
+            .into_owned();
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sleep");
+        cmd.arg("5");
+        let mut child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+        let pid = child.process_id().expect("child pid");
+
+        let rows = inspect_pane_processes(pid, &tty).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(rows[0].pid, pid);
+        assert_eq!(rows[0].comm, "sleep");
     }
 }
