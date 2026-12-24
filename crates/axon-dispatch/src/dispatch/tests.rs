@@ -778,23 +778,44 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
     })?;
     // Before observe_target(Exited): watch_closed=0 -> must NOT prune.
     assert!(svc.prune_closed(&HashMap::new(), now)?.is_empty());
-    // Observe exit -> watch_closed=1 + pending_inbox processExited alert -> still NOT pruned.
-    watchdog.observe_target(
-        "d-closed",
-        &TargetObservation {
-            instance_id: &p_closed.instance_id,
-            round: None,
-            observed_at: now + 1,
-            state: TargetState::Exited,
-            activity: false,
-            tail_lines: &[],
-        },
-    )?;
+    // While reply_outbox holds a pending_owner reply for d-closed, observing exit
+    // must NOT emit processExited and must NOT prune d-closed.
+    assert!(
+        watchdog
+            .observe_target(
+                "d-closed",
+                &TargetObservation {
+                    instance_id: &p_closed.instance_id,
+                    round: None,
+                    observed_at: now + 1,
+                    state: TargetState::Exited,
+                    activity: false,
+                    tail_lines: &[],
+                },
+            )?
+            .is_empty()
+    );
     assert!(svc.prune_closed(&HashMap::new(), now + 2)?.is_empty());
 
-    // Ack reply_outbox -> still blocked by pending_inbox watchdog_dedup.
+    // Once reply_outbox fails permanently, observing exit emits processExited -> still blocked by pending_inbox watchdog_dedup.
     let pending_reply = outbox.due(now, 10)?.pop().unwrap();
-    outbox.mark_acked(pending_reply.id, now + 2)?;
+    outbox.mark_failed(&pending_reply, now + 2, "rejected")?;
+    assert_eq!(
+        watchdog
+            .observe_target(
+                "d-closed",
+                &TargetObservation {
+                    instance_id: &p_closed.instance_id,
+                    round: None,
+                    observed_at: now + 3,
+                    state: TargetState::Exited,
+                    activity: false,
+                    tail_lines: &[],
+                },
+            )?
+            .len(),
+        1
+    );
     assert!(svc.prune_closed(&HashMap::new(), now + 3)?.is_empty());
 
     // Ack watchdog_dedup -> now d-closed AND reply-abc AND watchdog_state/dedup/reply_outbox are pruned!
@@ -858,17 +879,73 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
             old,
         )?;
     }
-    let mut remote_live = HashMap::new();
-    remote_live.insert("peer".to_string(), HashSet::from(["peer:p1".to_string()]));
+    let mut remote_peers = HashMap::new();
+    remote_peers.insert(
+        "peer".to_string(),
+        RemotePeerState {
+            live_panes: HashSet::from(["peer:p1".to_string()]),
+            pending_dispatches: HashSet::new(),
+        },
+    );
     // Before 7d fallback: only d-rem-closed is pruned.
-    let pruned = svc.prune_closed(&remote_live, old + 60)?;
+    let pruned = svc.prune_closed(&remote_peers, old + 60)?;
     assert_eq!(pruned, vec!["d-rem-closed".to_string()]);
     assert!(svc.receipt("d-rem-live").is_ok());
     assert!(svc.receipt("d-rem-offline").is_ok());
     // After 7d fallback: d-rem-offline is pruned, d-rem-live (still live!) is kept!
-    let pruned = svc.prune_closed(&remote_live, now)?;
+    let pruned = svc.prune_closed(&remote_peers, now)?;
     assert_eq!(pruned, vec!["d-rem-offline".to_string()]);
     assert!(svc.receipt("d-rem-live").is_ok());
+    Ok(())
+}
+
+#[test]
+fn prune_closed_holds_remote_dispatch_while_peer_reports_pending_reply() -> Result<()> {
+    let store = Store::open(":memory:", "sender")?;
+    let svc = DispatchService::new(store.clone());
+    let now = 1_800_000_000_i64;
+    let mut req = request("d-pending-reply");
+    req.sender_node_id = "sender".into();
+    req.sender_pane_key = Some("sender:p-lead".parse()?);
+    req.target = "worker:p-gone".parse()?;
+    svc.record_remote(
+        &req,
+        &DispatchReceipt {
+            dispatch_id: req.dispatch_id.clone(),
+            status: Status::Delivered,
+            target_gate: Some(GateState::Idle),
+            target_instance_id: Some("i-worker".parse()?),
+        },
+        now,
+    )?;
+    // Even if sender's local watch_closed is 1 (e.g. an alert already arrived and was acked)
+    // and worker:p-gone is no longer in live_panes, sender must NOT prune while worker still
+    // reports d-pending-reply in pending_dispatches.
+    store.write(|tx| {
+        tx.execute(
+            "UPDATE dispatches SET watch_closed=1 WHERE dispatch_id='d-pending-reply'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let mut peers = HashMap::new();
+    peers.insert(
+        "worker".to_string(),
+        RemotePeerState {
+            live_panes: HashSet::new(),
+            pending_dispatches: HashSet::from(["d-pending-reply".to_string()]),
+        },
+    );
+    assert!(svc.prune_closed(&peers, now + 10)?.is_empty());
+    assert!(svc.receipt("d-pending-reply").is_ok());
+
+    // Once target confirms no pending reply for d-pending-reply, sender prunes it.
+    peers.get_mut("worker").unwrap().pending_dispatches.clear();
+    assert_eq!(
+        svc.prune_closed(&peers, now + 11)?,
+        vec!["d-pending-reply".to_string()]
+    );
+    assert!(svc.receipt("d-pending-reply").is_err());
     Ok(())
 }
 

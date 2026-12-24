@@ -122,11 +122,6 @@ pub(super) async fn panes(State(m): State<Mesh>) -> Api<Vec<Value>> {
 impl Mesh {
     fn snapshot(&self) -> Result<Value> {
         let s = self.store.snapshot()?;
-        let pending_restore: Vec<String> = axon_dispatch::PersistService::new(self.store.clone())
-            .pending_restore()?
-            .into_iter()
-            .map(|r| r.pane_key.to_string())
-            .collect();
         let surfaces = self.adapters.lock().unwrap().surfaces();
         Ok(json!({
             "nodeId": self.config.node_id, "online": true,
@@ -134,7 +129,8 @@ impl Mesh {
             "snapshot": {
                 "cursor": s.cursor, "workspace": s.workspace,
                 "paneMeta": s.pane_meta.iter().map(meta).collect::<Vec<_>>(),
-                "pendingRestorePaneKeys": pending_restore
+                "pendingRestorePaneKeys": s.pending_restore_pane_keys,
+                "pendingReplyDispatchIds": s.pending_reply_dispatch_ids
             }
         }))
     }

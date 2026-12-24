@@ -32,9 +32,13 @@ const DISPATCH_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(300), Duration::from_millis(700)];
 const APPEND_RETRY_DELAYS: [Duration; 1] = [Duration::from_millis(250)];
 
+const UNMATCHED_LATE_REPLY: &str = "unmatched dispatch for late reply";
+
 fn is_retryable_transport_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<reqwest::Error>()
-        .is_some_and(|e| e.status().is_none())
+    crate::auth::peer_http_status(err).is_none()
+        && err
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.status().is_none())
 }
 
 async fn retry_transport<T, F, Fut>(
@@ -230,10 +234,7 @@ pub(super) async fn dispatch(
         .await
         {
             Ok(r) => (r.receipt, r.boot_id),
-            Err(e)
-                if e.downcast_ref::<reqwest::Error>()
-                    .is_some_and(|e| e.status().is_some()) =>
-            {
+            Err(e) if crate::auth::peer_http_status(&e).is_some() => {
                 return Err(e.into());
             }
             Err(_) if old.is_some() => return Ok(Json(old.unwrap())),
@@ -592,10 +593,42 @@ impl Mesh {
                 "wrong notification target"
             );
             let (request, proof) = (req.clone(), receipt.clone());
+            let notice_headline = notice
+                .notification
+                .as_ref()
+                .map(|n| n.headline.clone())
+                .unwrap_or_default();
+            let peer_node = node.to_owned();
             self.db(move |m| {
                 let remote = request.target.node_id() != m.store.owner();
                 if remote {
-                    DispatchService::new(m.store.clone()).receipt(&request.dispatch_id)?;
+                    match DispatchService::new(m.store.clone()).receipt(&request.dispatch_id) {
+                        Ok(_) => {}
+                        Err(Error::NotFound) => {
+                            tracing::warn!(
+                                node = %peer_node,
+                                dispatch = %request.dispatch_id,
+                                channel = ?request.channel_id,
+                                target = %request.target,
+                                sender = ?request.sender_pane_key,
+                                "late reply notification did not match any local dispatch record; refusing unverified injection"
+                            );
+                            let _ = m.store.append_event(
+                                "reply.unmatched",
+                                None,
+                                json!({
+                                    "dispatchId": request.dispatch_id,
+                                    "channelId": request.channel_id,
+                                    "targetNodeId": peer_node,
+                                    "targetPaneKey": request.target,
+                                    "senderPaneKey": request.sender_pane_key,
+                                    "headline": notice_headline,
+                                }),
+                            );
+                            return Err(Error::Conflict(UNMATCHED_LATE_REPLY).into());
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
                     m.origins().record(&request, &proof, None)?;
                 }
                 m.confirm(&request, &proof, ReplyConfirmation::ReportStored)?;
@@ -724,8 +757,39 @@ impl Mesh {
                 }
                 Err(error)
                     if error
-                        .downcast_ref::<reqwest::Error>()
-                        .and_then(|e| e.status())
+                        .downcast_ref::<crate::auth::PeerHttpError>()
+                        .is_some_and(|e| {
+                            e.status == reqwest::StatusCode::CONFLICT
+                                && e.body.contains(UNMATCHED_LATE_REPLY)
+                        }) =>
+                {
+                    tracing::error!(
+                        channel = %item.channel_id,
+                        section = %item.report.section_id,
+                        dispatch = ?item.report.dispatch_id,
+                        error = %error,
+                        "late reply unmatched on sender after report stored in channel"
+                    );
+                    let _ = m.store.append_event(
+                        "reply.unmatched",
+                        None,
+                        json!({
+                            "channelId": item.channel_id,
+                            "sectionId": item.report.section_id,
+                            "dispatchId": item.report.dispatch_id,
+                            "notifyPaneKey": item.notify,
+                            "error": UNMATCHED_LATE_REPLY,
+                        }),
+                    );
+                    out.mark_failed(
+                        &item,
+                        now(),
+                        "unmatched dispatch for late reply (report stored in channel)",
+                    )?;
+                    let _ = m.prune_dispatches_in_db();
+                }
+                Err(error)
+                    if crate::auth::peer_http_status(&error)
                         .is_some_and(|s| matches!(s.as_u16(), 400 | 403 | 404 | 409 | 422))
                         || matches!(
                             error.downcast_ref::<Error>(),

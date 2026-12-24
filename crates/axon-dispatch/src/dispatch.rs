@@ -287,16 +287,29 @@ impl DispatchService {
     pub fn retire_exited_instances(&self, now: i64) -> Result<usize> {
         self.0.write(|tx| queue::retire_exited_instances(tx, now))
     }
+}
 
+/// Authoritative target-side liveness and pending-reply state from a peer's
+/// `/peer/v1/snapshot`. A peer is only eligible for remote dispatch pruning
+/// once it explicitly supplies both live panes and pending reply/dispatch IDs.
+#[derive(Debug, Default, Clone)]
+pub struct RemotePeerState {
+    pub live_panes: HashSet<String>,
+    pub pending_dispatches: HashSet<String>,
+}
+
+impl DispatchService {
     /// Delete dispatches whose target pane is closed (not live and not awaiting
     /// reboot restore), with no pending reply_outbox, no pending watchdog_dedup
-    /// alerts, and no delivery_queue reference. Also cleans up associated
+    /// alerts, no delivery_queue reference, and (for remote targets) explicit
+    /// confirmation from the target peer that it has no pending reply or open
+    /// target dispatch for that dispatch ID. Also cleans up associated
     /// watchdog_state, watchdog_dedup, finished reply_outbox, and reply-* rows.
     /// Dispatches whose target is not known-live and that have not updated for
     /// 7 days are pruned as a fallback (still respecting delivery_queue).
     pub fn prune_closed(
         &self,
-        remote_live_panes: &HashMap<String, HashSet<String>>,
+        remote_peers: &HashMap<String, RemotePeerState>,
         now: i64,
     ) -> Result<Vec<String>> {
         let owner = self.0.owner().to_owned();
@@ -363,8 +376,10 @@ impl DispatchService {
                     } else {
                         TargetState::ConfirmedClosed
                     }
-                } else if let Some(peer_live) = remote_live_panes.get(target_node) {
-                    if peer_live.contains(&row.target_pane_key) {
+                } else if let Some(peer) = remote_peers.get(target_node) {
+                    if peer.live_panes.contains(&row.target_pane_key)
+                        || peer.pending_dispatches.contains(&row.dispatch_id)
+                    {
                         TargetState::Live
                     } else {
                         TargetState::ConfirmedClosed
@@ -414,7 +429,7 @@ impl DispatchService {
                     tx.execute(
                         "DELETE FROM reply_outbox
                          WHERE json_extract(report_json, '$.dispatchId')=?1
-                           AND (status IN ('acked','failed') OR ?2)",
+                           AND ((status='acked' OR (status='failed' AND coalesce(last_error,'') NOT LIKE '%unmatched%')) OR ?2)",
                         params![&row.dispatch_id, fallback_ok],
                     )?;
                     tx.execute(

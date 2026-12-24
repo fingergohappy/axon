@@ -276,6 +276,32 @@ impl Mesh {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct PeerHttpError {
+    pub status: reqwest::StatusCode,
+    pub body: String,
+}
+
+impl std::fmt::Display for PeerHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.body.is_empty() {
+            write!(f, "peer HTTP status {}", self.status)
+        } else {
+            write!(f, "peer HTTP status {}: {}", self.status, self.body)
+        }
+    }
+}
+
+impl std::error::Error for PeerHttpError {}
+
+pub(crate) fn peer_http_status(err: &anyhow::Error) -> Option<reqwest::StatusCode> {
+    if let Some(http) = err.downcast_ref::<PeerHttpError>() {
+        return Some(http.status);
+    }
+    err.downcast_ref::<reqwest::Error>()
+        .and_then(|e| e.status())
+}
+
 async fn send_json_with_get_retry<T, F>(
     client: &reqwest::Client,
     method: Method,
@@ -304,9 +330,20 @@ where
                 .header("content-type", "application/json")
                 .body(body)
                 .send()
-                .await?
-                .error_for_status()?;
-            anyhow::ensure!(resp.status().is_success(), "unexpected redirect");
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let mut err_bytes = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    let take = (4096usize.saturating_sub(err_bytes.len())).min(chunk.len());
+                    err_bytes.extend_from_slice(&chunk[..take]);
+                    if err_bytes.len() >= 4096 {
+                        break;
+                    }
+                }
+                let body = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+                return Err(PeerHttpError { status, body }.into());
+            }
             let mut bytes = Vec::new();
             while let Some(chunk) = resp.chunk().await? {
                 anyhow::ensure!(

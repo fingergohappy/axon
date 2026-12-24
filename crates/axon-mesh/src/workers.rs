@@ -163,9 +163,7 @@ impl Mesh {
                 false
             }
             Err(error)
-                if error
-                    .downcast_ref::<reqwest::Error>()
-                    .and_then(|e| e.status())
+                if crate::auth::peer_http_status(&error)
                     .is_some_and(|s| permanent_push(s.as_u16(), alert.attempts)) =>
             {
                 warn!(%error, dispatch = %push.alert.dispatch_id, "watchdog push rejected");

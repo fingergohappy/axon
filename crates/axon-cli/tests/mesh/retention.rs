@@ -444,3 +444,198 @@ fn unknown_delivery_notifies_sender_and_resolves_via_queue_api() {
     a.stop(false);
     b.stop(false);
 }
+
+#[test]
+fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
+    let root = tempfile::tempdir().unwrap();
+    let addr_a = free_addr();
+    let addr_b = free_addr();
+    let peers = format!(
+        "[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n\n[[peers]]\nid = \"b\"\nurl = \"http://{addr_b}\"\n"
+    );
+    let mut a = Node::configure(root.path(), "a", addr_a, &peers);
+    let mut b = Node::configure(root.path(), "b", addr_b, &peers);
+    b.start();
+    a.start();
+    eventually("peer b online on a", || a.host("b")["online"] == true);
+
+    let sender = a.agent();
+    let (mut local, _) = Terminal::open(&a, &sender);
+
+    // --- Case 1: Cross-node reply while sender offline + immediate worker close ---
+    let worker1 = b.agent();
+    let t1 = Task::dispatch(&a, &b, &sender, &worker1, "cross-reply-close");
+    a.stop(false);
+    local.reconnecting(&sender);
+    drop(local);
+
+    assert_eq!(
+        t1.reply(&b, &worker1, &sender, "DONE: fixed order"),
+        DispatchStatus::PendingOwner
+    );
+    b.cli(None, &["kill", &worker1.to_string()]);
+    eventually("worker1 exited", || {
+        b.exists(
+            "SELECT 1 FROM pane_instances WHERE pane_key=? AND lifecycle_state='exited'",
+            &worker1.to_string(),
+        )
+    });
+    // Wait >2 supervise ticks: b MUST NOT emit processExited while reply_outbox is pending_owner.
+    sleep(Duration::from_millis(800));
+    assert!(
+        !b.exists(
+            "SELECT 1 FROM watchdog_dedup WHERE dispatch_id=? AND alert_kind='processExited'",
+            &t1.id
+        ),
+        "b must not emit processExited while reply_outbox has pending_owner"
+    );
+    // Verify b's snapshot exposes t1.id in pendingReplyDispatchIds.
+    let snap: Value = b
+        .http
+        .get(format!("http://{}/v1/panes", b.addr))
+        .bearer_auth(TOKEN)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let b_snap = snap
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["nodeId"] == "b")
+        .unwrap();
+    let pending_ids = b_snap["snapshot"]["pendingReplyDispatchIds"]
+        .as_array()
+        .unwrap();
+    assert!(
+        pending_ids.iter().any(|v| v == t1.id.as_str()),
+        "b snapshot must include pending reply dispatch id: {pending_ids:?}"
+    );
+
+    a.start();
+    let (mut local, screen) = Terminal::open(&a, &sender);
+    let mut seen = screen.clone();
+    if !seen.contains("DONE: fixed order") {
+        seen.push_str(&local.expect("DONE: fixed order"));
+    }
+    assert!(
+        !seen.contains("processExited"),
+        "sender must not see processExited when reply succeeded: {seen}"
+    );
+    t1.assert_report(&b, "DONE: fixed order");
+    eventually("both sides prune t1 after DONE delivery", || {
+        !a.exists("SELECT 1 FROM dispatches WHERE dispatch_id=?", &t1.id)
+            && !b.exists("SELECT 1 FROM dispatches WHERE dispatch_id=?", &t1.id)
+    });
+
+    // --- Case 2: Permanent reply failure after worker close still notifies sender ---
+    let worker2 = b.agent();
+    let t2 = Task::dispatch(&a, &b, &sender, &worker2, "perm-fail-after-close");
+    a.stop(false);
+    local.reconnecting(&sender);
+    drop(local);
+
+    assert_eq!(
+        t2.reply(&b, &worker2, &sender, "DONE: channel deleted"),
+        DispatchStatus::PendingOwner
+    );
+    b.cli(None, &["kill", &worker2.to_string()]);
+    eventually("worker2 exited", || {
+        b.exists(
+            "SELECT 1 FROM pane_instances WHERE pane_key=? AND lifecycle_state='exited'",
+            &worker2.to_string(),
+        )
+    });
+    // Delete the channel row on a so b's append fails permanently with 404.
+    {
+        let conn = db_rw(&a);
+        let cid = t2.channel.split_once('/').unwrap().1;
+        conn.execute("DELETE FROM channel_sections WHERE channel_id=?", [cid])
+            .unwrap();
+        conn.execute("DELETE FROM channels WHERE channel_id=?", [cid])
+            .unwrap();
+    }
+    a.start();
+    let (mut local, screen) = Terminal::open(&a, &sender);
+    let expected_alert = format!("BLOCKED: [watchdog] processExited dispatch={}", t2.id);
+    if !screen.contains(&expected_alert) {
+        local.expect(&expected_alert);
+    }
+
+    // --- Case 3: Late unmatched reply on a emits reply.unmatched without relaxing auth ---
+    let worker3 = b.agent();
+    let t3 = Task::dispatch(&a, &b, &sender, &worker3, "late-unmatched");
+    a.stop(false);
+    local.reconnecting(&sender);
+    drop(local);
+    {
+        // Simulate dispatch already missing on a (e.g. post-TTL).
+        let conn = db_rw(&a);
+        conn.execute("DELETE FROM watchdog_state WHERE dispatch_id=?", [&t3.id])
+            .unwrap();
+        conn.execute("DELETE FROM dispatches WHERE dispatch_id=?", [&t3.id])
+            .unwrap();
+    }
+    assert_eq!(
+        t3.reply(&b, &worker3, &sender, "DONE: late unmatched"),
+        DispatchStatus::PendingOwner
+    );
+    a.start();
+    let (mut local, screen) = Terminal::open(&a, &sender);
+    eventually("both nodes record reply.unmatched event", || {
+        a.exists("SELECT 1 FROM events WHERE type=?", "reply.unmatched")
+            && b.exists("SELECT 1 FROM events WHERE type=?", "reply.unmatched")
+    });
+    assert!(
+        !screen.contains("DONE: late unmatched"),
+        "a must not inject unverified late reply into sender pane"
+    );
+    assert!(
+        b.exists(
+            "SELECT 1 FROM reply_outbox WHERE status='failed' AND last_error LIKE ?",
+            "%unmatched%"
+        ),
+        "b must retain descriptive unmatched last_error"
+    );
+    b.cli(None, &["kill", &worker3.to_string()]);
+
+    // --- Case 4: Local-to-local (a -> a) reply while sender waiting + immediate close ---
+    let local_worker = a.agent();
+    let t4 = Task::dispatch(&a, &a, &sender, &local_worker, "local-reply-close");
+    local.send(Payload::Input(b"Waiting for approval\r".to_vec()));
+    local.expect("Waiting for approval");
+
+    assert_eq!(
+        t4.reply(&a, &local_worker, &sender, "DONE: local close"),
+        DispatchStatus::PendingOwner
+    );
+    a.cli(None, &["kill", &local_worker.to_string()]);
+    eventually("local_worker exited", || {
+        a.exists(
+            "SELECT 1 FROM pane_instances WHERE pane_key=? AND lifecycle_state='exited'",
+            &local_worker.to_string(),
+        )
+    });
+    sleep(Duration::from_millis(700));
+    assert!(
+        !a.exists(
+            "SELECT 1 FROM watchdog_dedup WHERE dispatch_id=? AND alert_kind='processExited'",
+            &t4.id
+        ),
+        "local-to-local must not emit processExited while reply_outbox is pending_owner"
+    );
+    assert!(a.exists("SELECT 1 FROM dispatches WHERE dispatch_id=?", &t4.id));
+
+    local.send(Payload::Input(b"\x1b[2J\x1b[Hidle\r".to_vec()));
+    let out = local.expect("DONE: local close");
+    assert!(!out.contains("processExited"), "{out}");
+    eventually("a prunes local t4 after DONE delivery", || {
+        !a.exists("SELECT 1 FROM dispatches WHERE dispatch_id=?", &t4.id)
+    });
+
+    drop(local);
+    a.stop(false);
+    b.stop(false);
+}

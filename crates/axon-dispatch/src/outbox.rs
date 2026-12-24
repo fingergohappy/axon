@@ -138,7 +138,19 @@ impl OutboxService {
             {
                 return Err(Error::Conflict("stale retry"));
             }
-            emit(tx, "reply.status", json!({"id":item.id,"status":status,"nextRetryAt":next}))
+            emit(
+                tx,
+                "reply.status",
+                json!({
+                    "id": item.id,
+                    "channelId": item.channel_id,
+                    "sectionId": item.report.section_id,
+                    "dispatchId": item.report.dispatch_id,
+                    "status": status,
+                    "nextRetryAt": next,
+                    "error": error,
+                }),
+            )
         })
     }
 

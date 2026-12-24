@@ -188,6 +188,11 @@ impl IntoResponse for ApiError {
             Some(Forbidden) => StatusCode::FORBIDDEN,
             Some(Conflict(_) | RevisionConflict) => StatusCode::CONFLICT,
             Some(Sql(_) | Io(_) | Poisoned) => StatusCode::INTERNAL_SERVER_ERROR,
+            _ if self.0.is::<auth::PeerHttpError>() => self
+                .0
+                .downcast_ref::<auth::PeerHttpError>()
+                .map(|e| e.status)
+                .unwrap_or(StatusCode::BAD_GATEWAY),
             _ if self.0.is::<reqwest::Error>() => self
                 .0
                 .downcast_ref::<reqwest::Error>()
@@ -195,7 +200,10 @@ impl IntoResponse for ApiError {
                 .unwrap_or(StatusCode::BAD_GATEWAY),
             _ => StatusCode::BAD_REQUEST,
         };
-        let msg = if status.is_server_error() || self.0.is::<reqwest::Error>() {
+        let msg = if status.is_server_error()
+            || self.0.is::<reqwest::Error>()
+            || self.0.is::<auth::PeerHttpError>()
+        {
             status
                 .canonical_reason()
                 .unwrap_or("request failed")
@@ -561,9 +569,11 @@ impl Mesh {
         Ok(())
     }
 
-    pub(crate) fn remote_live_panes(&self) -> HashMap<String, std::collections::HashSet<String>> {
+    pub(crate) fn remote_peer_states(
+        &self,
+    ) -> HashMap<String, axon_dispatch::dispatch::RemotePeerState> {
         let views = self.views.lock().unwrap();
-        let mut live = HashMap::new();
+        let mut peers = HashMap::new();
         for (node, view) in views.iter() {
             if view["online"] != true || view["snapshotComplete"] != true {
                 continue;
@@ -571,26 +581,36 @@ impl Mesh {
             let Some(panes) = view["snapshot"]["workspace"]["paneInstances"].as_array() else {
                 continue;
             };
-            let mut set = std::collections::HashSet::new();
+            // Require explicit target confirmation of pending replies / open
+            // dispatches before allowing sender-side pruning. Older peers that
+            // omit this field are treated as UnknownRemote (fallback TTL only).
+            let Some(pending_replies) = view["snapshot"]["pendingReplyDispatchIds"].as_array()
+            else {
+                continue;
+            };
+            let mut state = axon_dispatch::dispatch::RemotePeerState::default();
             for p in panes {
                 if let Some(key) = p["paneKey"].as_str() {
-                    set.insert(key.to_owned());
+                    state.live_panes.insert(key.to_owned());
                 }
             }
             if let Some(pending) = view["snapshot"]["pendingRestorePaneKeys"].as_array() {
                 for key in pending.iter().filter_map(|v| v.as_str()) {
-                    set.insert(key.to_owned());
+                    state.live_panes.insert(key.to_owned());
                 }
             }
-            live.insert(node.clone(), set);
+            for id in pending_replies.iter().filter_map(|v| v.as_str()) {
+                state.pending_dispatches.insert(id.to_owned());
+            }
+            peers.insert(node.clone(), state);
         }
-        live
+        peers
     }
 
     pub(crate) fn prune_dispatches_in_db(&self) -> Result<usize> {
-        let remote_live = self.remote_live_panes();
+        let remote_peers = self.remote_peer_states();
         let deleted = DispatchService::new(self.store.clone())
-            .prune_closed(&remote_live, chrono::Utc::now().timestamp())?;
+            .prune_closed(&remote_peers, chrono::Utc::now().timestamp())?;
         let origins = self.origins();
         for id in &deleted {
             origins.remove(id);

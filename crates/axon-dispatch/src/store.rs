@@ -83,6 +83,8 @@ pub struct Snapshot {
     pub cursor: HostCursor,
     pub workspace: tree::WorkspaceSnapshot,
     pub pane_meta: Vec<read_state::PaneMeta>,
+    pub pending_restore_pane_keys: Vec<String>,
+    pub pending_reply_dispatch_ids: Vec<String>,
 }
 
 impl Store {
@@ -234,11 +236,43 @@ impl Store {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
+        let escaped_owner = self
+            .owner
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let target_prefix = format!("{escaped_owner}:%");
         self.read(|tx| {
+            let pending_restore_pane_keys = {
+                let mut stmt = tx.prepare(
+                    "SELECT pane_key FROM persisted_agents WHERE pending_restore = 1 ORDER BY pane_key",
+                )?;
+                stmt.query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let pending_reply_dispatch_ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT json_extract(report_json, '$.dispatchId')
+                     FROM reply_outbox
+                     WHERE status = 'pending_owner'
+                       AND json_extract(report_json, '$.dispatchId') IS NOT NULL
+                     UNION
+                     SELECT dispatch_id
+                     FROM dispatches
+                     WHERE dispatch_id NOT LIKE 'reply-%'
+                       AND target_pane_key LIKE ?1 ESCAPE '\\'
+                       AND status IN ('queued', 'applying', 'delivered')
+                       AND watch_closed = 0",
+                )?;
+                stmt.query_map([&target_prefix], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
             Ok(Snapshot {
                 cursor: cursor(tx)?,
                 workspace: tree::snapshot(tx)?,
                 pane_meta: read_state::snapshot(tx)?,
+                pending_restore_pane_keys,
+                pending_reply_dispatch_ids,
             })
         })
     }
