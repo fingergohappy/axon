@@ -597,7 +597,8 @@ mod tests {
             crate::rest::bootstrap::CachedBootstrap {
                 response: axon_proto::v1::BootstrapResponse::default(),
                 log_epoch: epoch,
-                seq: initial_seq,
+                event_seq: initial_seq,
+                topology_seq: initial_seq,
                 boot_id: "old-boot".into(),
             },
         );

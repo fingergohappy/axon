@@ -15,7 +15,8 @@ pub(crate) struct CachedBootstrap {
     pub(crate) response: BootstrapResponse,
     pub(crate) log_epoch: u64,
     pub(crate) boot_id: String,
-    pub(crate) seq: i64,
+    pub(crate) event_seq: i64,
+    pub(crate) topology_seq: i64,
 }
 
 fn pane_info(node: &str, p: &PaneSummary) -> PaneInfo {
@@ -98,7 +99,7 @@ fn merge_remote_response(
         && (existing.boot_id.is_empty()
             || known_boot_id.is_empty()
             || existing.boot_id == known_boot_id)
-        && b.latest_seq < existing.seq
+        && b.latest_seq < existing.event_seq
     {
         if existing.boot_id.is_empty() && !known_boot_id.is_empty() {
             existing.boot_id = known_boot_id;
@@ -116,7 +117,8 @@ fn merge_remote_response(
             response: b.clone(),
             log_epoch: known_epoch,
             boot_id: known_boot_id,
-            seq,
+            event_seq: seq,
+            topology_seq: seq,
         },
     );
     b
@@ -143,7 +145,7 @@ fn apply_events_to_cache(
     }
     let b = &mut entry.response;
     for e in events {
-        if e.seq <= entry.seq {
+        if e.seq <= entry.event_seq {
             continue;
         }
         match e.event_type.as_str() {
@@ -249,10 +251,10 @@ fn apply_events_to_cache(
             }
             _ => {}
         }
-        entry.seq = entry.seq.max(e.seq);
+        entry.event_seq = entry.event_seq.max(e.seq);
     }
-    entry.seq = entry.seq.max(next.seq);
-    b.latest_seq = b.latest_seq.max(next.seq);
+    entry.event_seq = entry.event_seq.max(next.seq);
+    b.latest_seq = b.latest_seq.max(entry.event_seq).max(entry.topology_seq);
     sync_session_count(b);
 }
 
@@ -282,7 +284,7 @@ fn reconcile_topology_in_cache(
     if entry.boot_id.is_empty() && !host.boot_id.is_empty() {
         entry.boot_id = host.boot_id.clone();
     }
-    if host.latest_seq < entry.seq {
+    if host.latest_seq < entry.topology_seq {
         return;
     }
     let live_native: HashMap<&str, &PaneSummary> = view
@@ -313,8 +315,8 @@ fn reconcile_topology_in_cache(
         })
         .map(|p| pane_info(node, p))
         .collect();
-    entry.seq = entry.seq.max(host.latest_seq);
-    b.latest_seq = b.latest_seq.max(host.latest_seq);
+    entry.topology_seq = entry.topology_seq.max(host.latest_seq);
+    b.latest_seq = b.latest_seq.max(entry.event_seq).max(entry.topology_seq);
     sync_session_count(b);
 }
 
@@ -776,5 +778,62 @@ mod tests {
         );
         assert!(merged.sessions.is_empty());
         assert!(cache["peer"].response.sessions.is_empty());
+    }
+
+    #[test]
+    fn topology_reconcile_watermark_does_not_skip_subsequent_approval_resolved_event() {
+        let mut cache = HashMap::new();
+        let s1 = sample_session("peer", "s1", "p1");
+        let mut boot = seed_bootstrap("peer", 5, vec![s1], vec![]);
+        boot.pending_approvals.push(PendingApproval {
+            perm_id: "perm-1".into(),
+            session_id: "peer:s1".into(),
+            command: "cargo test".into(),
+            ..Default::default()
+        });
+        merge_remote_response(&mut cache, "peer", boot, 1, "boot-a".into(), 5);
+
+        // Topology refresh advances topology_seq to 10 (ahead of event_seq=5).
+        let view = TopologyResponse {
+            latest_seq: 10,
+            hosts: vec![axon_proto::topology::HostSummary {
+                id: "peer".into(),
+                label: "peer".into(),
+                os: "linux".into(),
+                online: true,
+                snapshot_complete: true,
+                rtt_ms: 5,
+                boot_id: "boot-a".into(),
+                log_epoch: 1,
+                latest_seq: 10,
+                snapshot_rev: 0,
+                updated_at: Utc::now(),
+                error: String::new(),
+            }],
+            panes: vec![sample_pane("peer", "p1", AgentProvider::Claude, "claude")],
+            ..Default::default()
+        };
+        reconcile_topology_in_cache(&mut cache, "peer", &view);
+        assert_eq!(cache["peer"].response.pending_approvals.len(), 1);
+        assert_eq!(cache["peer"].event_seq, 5);
+        assert_eq!(cache["peer"].topology_seq, 10);
+
+        // Subsequent event page delivers approval.resolved at seq 8 -> must NOT be skipped!
+        apply_events_to_cache(
+            &mut cache,
+            "peer",
+            HostCursor {
+                log_epoch: 1,
+                seq: 10,
+            },
+            &[envelope(
+                8,
+                "approval.resolved",
+                Some("peer:s1"),
+                json!({"approval": {"permId": "perm-1", "sessionId": "peer:s1"}}),
+            )],
+        );
+        assert!(cache["peer"].response.pending_approvals.is_empty());
+        assert_eq!(cache["peer"].event_seq, 10);
     }
 }
