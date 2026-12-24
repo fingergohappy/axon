@@ -361,3 +361,55 @@ fn c1_inside_match_advances_offsets_by_normalized_bytes() {
     assert_eq!(text, " a中");
     assert_eq!(text.get(start..end), Some(" a"));
 }
+
+#[test]
+fn codex_subagents_are_skipped_without_consuming_max_files_budget() {
+    let (home, env) = home();
+    // Write 1 older real main Codex session (mtime = 1).
+    let main_log = include_str!("../codex/rollout.jsonl");
+    write(
+        &home,
+        ".codex/sessions/2026/04/01/rollout-main.jsonl",
+        main_log,
+        1,
+    );
+
+    // Write MAX_FILES + 20 newer Codex subagent files (half via source.subagent,
+    // half via parent_thread_id). None should appear and none should crowd out main!
+    for i in 0..(MAX_FILES + 20) {
+        let meta = if i % 2 == 0 {
+            json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": format!("sub-a-{i}"),
+                    "cwd": "/tmp/sub",
+                    "source": {"subagent": {"thread_spawn": {"parent_thread_id": "root"}}}
+                }
+            })
+        } else {
+            json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": format!("sub-b-{i}"),
+                    "cwd": "/tmp/sub",
+                    "parent_thread_id": "root"
+                }
+            })
+        };
+        let body = format!(
+            "{meta}\n{}\n",
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"subagent prompt"}})
+        );
+        write(
+            &home,
+            &format!(".codex/sessions/2026/04/02/rollout-sub-{i}.jsonl"),
+            &body,
+            (i + 10) as u64,
+        );
+    }
+
+    let (hits, truncated) = scan(&env, "test", Some(Codex), "", 10, 1);
+    assert!(!truncated);
+    assert_eq!(hits.len(), 1, "only the main Codex session should appear");
+    assert_eq!(hits[0].0.title, "update demo");
+}

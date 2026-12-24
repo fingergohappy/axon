@@ -16,6 +16,7 @@ mod commands;
 mod history;
 mod models;
 mod session;
+pub(crate) use session::is_subagent_meta;
 #[cfg(test)]
 mod tests;
 mod tools;

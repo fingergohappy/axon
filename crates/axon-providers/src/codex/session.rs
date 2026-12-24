@@ -16,6 +16,10 @@ struct Meta {
     subagent: bool,
 }
 
+pub(crate) fn is_subagent_meta(payload: &Value) -> bool {
+    !field(payload, "parent_thread_id").is_empty() || payload["source"].get("subagent").is_some()
+}
+
 fn metadata(path: &Path) -> Option<Meta> {
     let reader = BufReader::new(File::open(path).ok()?.take(1 << 20));
     for line in reader.lines().map_while(Result::ok).take(16) {
@@ -27,8 +31,7 @@ fn metadata(path: &Path) -> Option<Meta> {
             return Some(Meta {
                 id: first(p, &["id", "session_id"]).into(),
                 cwd: field(p, "cwd").into(),
-                subagent: !field(p, "parent_thread_id").is_empty()
-                    || p["source"].get("subagent").is_some(),
+                subagent: is_subagent_meta(p),
             });
         }
     }

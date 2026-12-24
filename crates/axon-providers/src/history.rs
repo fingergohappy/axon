@@ -180,15 +180,29 @@ pub fn scan(
     }
     files.sort_unstable_by(newest_first);
     let mut sessions = vec![];
-    for (index, file) in files.into_iter().enumerate() {
-        if sessions.len() == limit || index >= MAX_FILES || Instant::now() >= deadline {
+    let mut scanned = 0usize;
+    for file in files {
+        if sessions.len() == limit || scanned >= MAX_FILES || Instant::now() >= deadline {
             return (sessions, true);
         }
-        if let Some(session) = file.read(host, tail, matcher.as_ref(), deadline) {
-            sessions.push((session, file.path));
+        match file.read_checked(host, tail, matcher.as_ref(), deadline) {
+            ReadOutcome::SkippedSubagent => continue,
+            ReadOutcome::Session(session) => {
+                scanned += 1;
+                sessions.push((session, file.path));
+            }
+            ReadOutcome::None => {
+                scanned += 1;
+            }
         }
     }
     (sessions, Instant::now() >= deadline)
+}
+
+enum ReadOutcome {
+    Session(HistorySession),
+    SkippedSubagent,
+    None,
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -429,12 +443,40 @@ fn last_field(bytes: &[u8], key: &Regex, extract: fn(&Value) -> Option<String>) 
 }
 
 impl Candidate {
+    fn read_checked(
+        &self,
+        host: &str,
+        tail: usize,
+        matcher: Option<&Regex>,
+        deadline: Instant,
+    ) -> ReadOutcome {
+        let mut skipped_subagent = false;
+        match self.read_inner(host, tail, matcher, deadline, &mut skipped_subagent) {
+            Some(s) => ReadOutcome::Session(s),
+            None if skipped_subagent => ReadOutcome::SkippedSubagent,
+            None => ReadOutcome::None,
+        }
+    }
+
+    #[cfg(test)]
     fn read(
         &self,
         host: &str,
         tail: usize,
         matcher: Option<&Regex>,
         deadline: Instant,
+    ) -> Option<HistorySession> {
+        let mut skipped = false;
+        self.read_inner(host, tail, matcher, deadline, &mut skipped)
+    }
+
+    fn read_inner(
+        &self,
+        host: &str,
+        tail: usize,
+        matcher: Option<&Regex>,
+        deadline: Instant,
+        skipped_subagent: &mut bool,
     ) -> Option<HistorySession> {
         use ProviderId::*;
         let mut options = File::options();
@@ -472,7 +514,14 @@ impl Candidate {
                     .ok()?;
                 let rec: Value = serde_json::from_slice(&header).ok()?;
                 let data = match self.provider {
-                    Codex if rec["type"] == "session_meta" => &rec["payload"],
+                    Codex if rec["type"] == "session_meta" => {
+                        let p = &rec["payload"];
+                        if codex::is_subagent_meta(p) {
+                            *skipped_subagent = true;
+                            return None;
+                        }
+                        p
+                    }
                     Pi if rec["type"] == "session" => &rec,
                     _ => return None,
                 };
