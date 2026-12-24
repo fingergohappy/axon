@@ -1,0 +1,200 @@
+<div align="center">
+
+# axon
+
+**去中心化 Rust Agent Mesh 守护进程 · 原生 PTY 宿主 (`axon-shim`) · 跨机派单总线**
+
+[English](./README.md) | 简体中文
+
+[![Release](https://img.shields.io/github/v/release/fingergohappy/axon?include_prereleases&style=flat-square)](https://github.com/fingergohappy/axon/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/fingergohappy/axon/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/fingergohappy/axon/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](./LICENSE)
+[![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg?style=flat-square)](https://www.rust-lang.org/)
+
+</div>
+
+---
+
+`axon` 是一个**零单点、单二进制（`daemon` + `CLI`）**的 Rust 常驻服务，用于在多台机器之间统一管理 AI 编程 Agent（`claude`、`codex`、`agy`、`pi`、`opencode`）与交互式终端会话。
+
+每台机器运行完全对等的 `axon` 实例——没有中心 `hub`，也不依赖共识集群。谁运行会话，谁就是真相源；任意一台机器离线，其余节点之间依然可以直连派单、托管共享 Markdown 通道、跨机搜索终端与历史对话，并持续为 **Nekox (macOS)** 与 **SiliGo (iOS)** 客户端提供服务。
+
+## 核心特性
+
+- **Owner-Authoritative 零单点 P2P Mesh**
+  - 各节点通过 Tailscale / 内网 HTTPS + WSS + HMAC 互联，可选开启 **QUIC over UDP**（`--features quic`，单流无队头阻塞，不通自动回退 WSS）。
+  - 任意在线节点都可作为网关，无状态聚合全网 `/v1/topology`、`/v1/search`、`/v1/history/sessions`、`/v1/dispatches` 与 `/v1/persisted`。
+- **原生 PTY 宿主（`axon-shim`），与用户 `tmux` 完全隔离**
+  - 每个 Pane 由极薄的独立 `axon-shim` 进程保活，内置有界环形字节缓冲与无头 `vt100` 快照；重启或升级 `axon daemon` 绝不中断正在运行的 Agent。
+  - 严格只管理 `axon` 自己创建的会话，绝不接管用户在 `tmux` 里自建的窗口。
+  - 提供 `axon wrap`，可在 `tmux` 中无缝套壳运行，自动对齐分屏布局并在关闭终端时自动同步清理。
+- **状态感知跨机派单与 Watchdog 看门狗**
+  - 通过 PTY 直接注入 bracketed paste 字节流（`axon dispatch` / `axon reply` / `axon channel`），内置门禁机制防止误触 `waiting` 审批确认弹窗。
+  - 持久化 **Dispatch Watchdog** 自动监测进程退出、完成后忘回信、审批等待超时、任务卡死与远端离线/重启 5 类异常，并按 `dispatchId` 去重唤醒发起方。
+  - 原生支持**父子 Agent 血缘标记（`parentPaneKey`）**（在 Axon Pane 内自动继承 `$AXON_PANE_KEY`，支持 `--parent` / `--standalone`）及 `GET /v1/dispatches` + 富 `dispatch.status` 实时事件，供客户端渲染子 Agent 折叠与派单关系图。
+- **多 Agent 自动识别、跨机全局搜索与历史续聊**
+  - 结合进程树检测与 Hook（`axon setup`）自动识别 `claude`、`codex`、`agy`、`pi`、`opencode` 与 `shell`，实时追踪运行状态（`waiting` / `running` / `done` / `idle`）、上下文占用与配额信息。
+  - `axon grep` 一键跨机搜索实时终端屏幕、元数据与对话时间线。
+  - `axon history` 跨机检索各家原生 JSONL 历史对话，并返回一键续聊命令。
+- **按需重启持久化（Opt-In Persistence）**
+  - 对任意 Agent Pane 执行 `axon persist <target>` 后，机器重启时自动恢复所属 Session / Window 及对应的原生 Agent 会话（支持 `axon restore` 手动查看与触发）。
+- **极致轻量单二进制**
+  - LTO + Strip 编译，空载 daemon 常驻内存约 **3–6 MB RSS**，单 shim 环形缓冲有界可控，CLI 冷启动约 **1–2 ms**。
+
+## 架构拓扑
+
+```text
+  [linux-box · axon] <─── Tailscale HTTPS/WSS/QUIC + HMAC ───> [laptop · axon]
+          ▲                                                           ▲
+          └────────────────────── 对等 P2P Mesh ──────────────────────┘
+                                       │
+                                [mac-mini · axon]
+                                │               │
+          Unix Socket / WS / QUIC               │  axon-shim（单 Pane PTY 保活）
+          /v1/ws/term           ▼               ▼
+                       [Nekox (macOS)]   [claude / codex / agy / pi / opencode]
+                       [SiliGo (iOS)]    （与用户自有 tmux 会话完全隔离）
+```
+
+## 平台支持
+
+| 平台 | 架构 | Release 产物 | 系统服务管理 | 状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **macOS** (14+) | Apple Silicon (`aarch64`) | `.tar.gz` | `launchd`（`axon service install`） | 已支持 |
+| **macOS** (14+) | Intel (`x86_64`) | `.tar.gz` | `launchd`（`axon service install`） | 已支持 |
+| **Fedora / Linux** | `x86_64` | `.rpm` 与 `.tar.gz` | `systemd --user`（`axon service install`） | 已支持 |
+| **Fedora / Linux** | `aarch64` | `.rpm` 与 `.tar.gz` | `systemd --user`（`axon service install`） | 已支持 |
+| **Windows** | `x86_64` / `aarch64` | 通过 **WSL2** 使用 Linux `.tar.gz` | WSL2 内 `systemd` | 暂通过 WSL2（原生支持见 Roadmap） |
+
+> **Windows 说明**：`axon` 当前底层依赖 POSIX PTY、Unix Domain Socket 与 POSIX 进程树检测。Windows 用户目前可在 **WSL2** 中直接安装 Linux `.tar.gz` 使用；原生 Windows（ConPTY + Named Pipe）支持已列入 [Roadmap](#roadmap)。
+
+## 安装方式
+
+### 预编译安装包（GitHub Releases）
+
+前往 [GitHub Releases](https://github.com/fingergohappy/axon/releases) 下载对应平台产物，并可使用 `SHA256SUMS.txt` 校验完整性。
+
+#### Fedora（`.rpm`）
+
+```bash
+# 将 <version> 与 <arch>（x86_64 或 aarch64）替换为实际文件名
+sudo dnf install ./axon-<version>-1.fc*.<arch>.rpm
+axon --version
+```
+
+#### macOS 与 Linux（`.tar.gz`）
+
+```bash
+# 以 macOS Apple Silicon 为例
+tar -xzf axon-v0.1.0-aarch64-apple-darwin.tar.gz
+install -m 755 axon-v0.1.0-aarch64-apple-darwin/axon ~/.local/bin/axon
+axon --version
+```
+
+### 从源码编译
+
+需要 Rust **1.88+**（Edition 2024）与 C 编译器（`gcc` 或 `clang`）。
+
+```bash
+git clone https://github.com/fingergohappy/axon.git
+cd axon
+cargo build --release --features quic -p axon-cli
+install -m 755 target/release/axon ~/.local/bin/axon
+```
+
+## 快速上手
+
+### 1. 启动守护进程与开机自启
+
+```bash
+# 前台运行（首次启动自动初始化 ~/.config/axon/config.toml）
+axon daemon
+
+# 或直接注册并启动用户级服务（Linux/Fedora 使用 systemd --user，macOS 使用 launchd）
+axon service install
+axon service status
+
+# 可选：一键安装 claude / codex / agy / pi / opencode 的状态 Hook
+axon setup --provider all
+```
+
+### 2. 工作区、窗口、分屏与接管
+
+```bash
+# 查看集群节点与会话拓扑
+axon peers
+axon tree [--host <node>]
+axon panes [--host <node>] [--json]
+
+# 在本机或远端节点创建新窗口
+axon new --session dev --window api --cwd /abs/path/to/repo --cmd "claude"
+axon new --host mac-mini --session dev --window worker --cwd /Users/me/repo --cmd "codex"
+
+# 父子血缘：在 Axon Pane 内默认自动继承 $AXON_PANE_KEY，也可手动指定或断开
+axon new --session dev --window sub --parent <target> --cmd "claude"
+axon new --session dev --window top --standalone --cmd "zsh"
+
+# 创建并立即进入终端，或在 tmux 中无缝套壳
+axon run --session dev --window shell -- zsh
+axon wrap -- claude
+
+# 分屏、查看屏幕、临时接管（Ctrl+] 无损退出）、重命名与关闭
+axon split <target> --axis horizontal --cwd /abs/path
+axon peek <target> --lines 80
+axon attach <target>
+axon rename <target> "backend-agent"
+axon interrupt <target> --kind esc
+axon kill <target>
+```
+
+### 3. 跨机派单、全局搜索、历史续聊与持久化
+
+```bash
+# 向本机或远端 Agent 派发 Markdown 任务文档并回信
+axon dispatch <node:pane_id> docs/task.md "Review auth middleware" --mode safe
+axon reply <sender_pane> <channel_id> "DONE: All tests passing"
+
+# 跨所有在线节点全局搜索（实时屏幕 / 元数据 / 对话时间线）
+axon grep "migration" --scope all -C 1
+
+# 跨节点浏览与搜索各家 Agent 原生历史会话
+axon history "oauth" --provider claude --tail 3
+
+# 按需开启 Agent 重启自动恢复
+axon persist <target>
+axon restore --list
+axon restore [--host <node>]
+
+# 接入 SiliGo 移动端工作台与文件/截图推送
+axon join --name "backend" --pin
+axon send --text "构建已完成" /abs/path/to/screenshot.png
+axon leave
+```
+
+## Workspace 模块结构
+
+| Crate | 职责 |
+| :--- | :--- |
+| [`crates/axon-proto`](./crates/axon-proto) | 共享协议模型：`Host -> Session -> Window -> Pane` 拓扑、`SplitTree`、`DispatchEdge`、SiliGo v1 `camelCase` 契约与二进制终端帧 |
+| [`crates/axon-mux`](./crates/axon-mux) | `Mux` 抽象与原生 PTY 后端（`axon-shim`、`portable-pty`、有界环形缓冲、`vt100` 快照、进程树检测与进程组干净回收） |
+| [`crates/axon-providers`](./crates/axon-providers) | 多家 Agent 识别（`agy` / `claude` / `codex` / `pi` / `opencode` / `shell`）、JSONL 日志监听、上下文与配额提取、历史检索及 Hook 安装 |
+| [`crates/axon-dispatch`](./crates/axon-dispatch) | SQLite WAL 状态库、通道文档协议、状态感知派单队列、Watchdog 监管、已读状态与按需重启持久化 |
+| [`crates/axon-mesh`](./crates/axon-mesh) | 对等 P2P Mesh（`peers.toml`、HMAC 鉴权、心跳、事件投影）、REST / WS / QUIC 服务、Owner 路由与跨节点聚合 |
+| [`crates/axon-cli`](./crates/axon-cli) | 单一 `axon` 二进制入口（`daemon`、`shim`、`service` 与全部 CLI 子命令） |
+
+## 文档与 Agent Skills
+
+- **[docs/DESIGN.md](./docs/DESIGN.md)** — 架构设计与协议规范
+- **[docs/PLAN.md](./docs/PLAN.md)** — 分阶段实现计划与设计备忘
+- **[skills/axon/SKILL.md](./skills/axon/SKILL.md)** — 供 AI Agent 使用的 Axon 工作区/搜索/持久化技能
+- **[skills/axon-dispatch/SKILL.md](./skills/axon-dispatch/SKILL.md)** — 供 AI Agent 使用的跨机派单与回信技能
+
+## Roadmap
+
+- [ ] Windows 原生支持（ConPTY + Named Pipe + 远程客户端 CLI）
+- [ ] Homebrew Formula（macOS）与 Fedora COPR 源
+- [ ] 弱网/受限网络下的端到端加密中继回退
+
+## 开源协议
+
+基于 [MIT License](./LICENSE) 开源。

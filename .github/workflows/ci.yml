@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.os == 'ubuntu-24.04' && 'rustfmt, clippy' || 'clippy' }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (quic feature)
+        run: cargo clippy --workspace --all-targets --features quic -- -D warnings
+
+      - name: Test workspace (default features)
+        run: |
+          unset TMUX TMUX_PANE AXON_PANE_ID AXON_PANE_KEY AXON_INSTANCE_ID AXON_SOCK AXON_URL AXON_TOKEN AXON_QUIC_ADDR
+          TMPHOME=$(mktemp -d)
+          trap 'rm -rf "$TMPHOME"' EXIT
+          HOME="$TMPHOME" RUST_TEST_THREADS=1 cargo test --workspace
+
+      - name: Test workspace (quic feature)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          unset TMUX TMUX_PANE AXON_PANE_ID AXON_PANE_KEY AXON_INSTANCE_ID AXON_SOCK AXON_URL AXON_TOKEN AXON_QUIC_ADDR
+          TMPHOME=$(mktemp -d)
+          trap 'rm -rf "$TMPHOME"' EXIT
+          HOME="$TMPHOME" RUST_TEST_THREADS=1 cargo test --workspace --features quic

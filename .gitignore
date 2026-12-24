@@ -1,4 +1,5 @@
 /target
+/docs/tmux-channel/
 *.swp
 .DS_Store
 .env
