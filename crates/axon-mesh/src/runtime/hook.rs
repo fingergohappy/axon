@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
     ApprovalService, QuestionService, SessionRecord, SessionService, WorkspaceTreeService,
 };
+use axon_mux::{Mux, ProcessInfo};
 use axon_proto::{
     address::{InstanceId, validate_id},
     v1::{
@@ -16,7 +17,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::fresh_id;
-use crate::{Api, Mesh};
+use crate::{
+    Api, Mesh,
+    workers::gate::{self, Foreground},
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,13 +34,52 @@ pub(crate) struct Hook {
     fields: serde_json::Map<String, Value>,
 }
 
+struct HookCaller {
+    pid: u32,
+    ancestors: Vec<u32>,
+    pane_processes: Option<Vec<ProcessInfo>>,
+}
+
 pub(crate) async fn hook(
     State(mesh): State<Mesh>,
     peer: Option<Extension<axum::extract::ConnectInfo<crate::LocalPeer>>>,
     Json(request): Json<Hook>,
 ) -> Api<Value> {
     let caller_pid = peer.and_then(|Extension(c)| c.0.pid);
-    let accepted = mesh.db(move |m| m.ingest_hook(request, caller_pid)).await?;
+    let caller = if let Some(pid) = caller_pid {
+        let ancestors = tokio::task::spawn_blocking(move || {
+            axon_mux::process_ancestors(pid)
+                .0
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let target_pane = match request.pane_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(pane_id) => Some(pane_id.to_owned()),
+            None => mesh
+                .db(move |m| {
+                    Ok(m.caller_pane_sync(pid, true)?
+                        .map(|p| p.pane_key.pane_id().to_owned()))
+                })
+                .await
+                .ok()
+                .flatten(),
+        };
+        let pane_processes = match target_pane {
+            Some(pane_id) => mesh.mux.inspect_pane_processes(&pane_id).await.ok(),
+            None => None,
+        };
+        Some(HookCaller {
+            pid,
+            ancestors,
+            pane_processes,
+        })
+    } else {
+        None
+    };
+    let accepted = mesh.db(move |m| m.ingest_hook(request, caller)).await?;
     if accepted {
         mesh.sync_targets(true).await?;
     }
@@ -44,7 +87,8 @@ pub(crate) async fn hook(
 }
 
 impl Mesh {
-    fn ingest_hook(&self, mut req: Hook, caller_pid: Option<u32>) -> Result<bool> {
+    fn ingest_hook(&self, mut req: Hook, caller: Option<HookCaller>) -> Result<bool> {
+        let caller_pid = caller.as_ref().map(|c| c.pid);
         // The CLI envelopes the provider payload. Also accept SiliGo's flat
         // provider fields, with the same mandatory native launch fence.
         let payload = req
@@ -54,9 +98,13 @@ impl Mesh {
         ensure!(payload.is_object(), "invalid hook payload");
         let mut pane_id = req.pane_id.filter(|s| !s.is_empty());
         let mut instance_id = req.instance_id.filter(|s| !s.is_empty());
+        let caller_pane = if let Some(pid) = caller_pid {
+            self.caller_pane_sync(pid, true)?
+        } else {
+            None
+        };
         if (pane_id.is_none() || instance_id.is_none())
-            && let Some(pid) = caller_pid
-            && let Some(pane) = self.caller_pane_sync(pid, true)?
+            && let Some(pane) = caller_pane.as_ref()
         {
             if pane_id.is_none() {
                 pane_id = Some(pane.pane_key.pane_id().to_owned());
@@ -77,6 +125,22 @@ impl Mesh {
                 ),
             "stale hook"
         );
+        if let Some(caller_pane) = caller_pane.as_ref()
+            && caller_pane.instance_id != pane.instance_id
+        {
+            return Ok(false);
+        }
+        if let Some(caller) = caller.as_ref()
+            && let Some(processes) = caller.pane_processes.as_deref()
+            && !hook_caller_matches_foreground(caller.pid, &caller.ancestors, processes)
+        {
+            tracing::debug!(
+                pane = %pane_id,
+                caller_pid = caller.pid,
+                "ignoring hook from non-foreground or nested agent process"
+            );
+            return Ok(false);
+        }
         for (name, expected) in [
             ("paneId", pane_id.as_str()),
             ("pane_id", &pane_id),
@@ -253,6 +317,104 @@ fn apply_hook(record: &mut SessionRecord, event: &NormalizedHookEvent) -> bool {
     }
     matches!(event.event_type, TurnDone | Error)
         && (previous != SessionStatus::Idle || session.unread_count == 0)
+}
+
+fn is_agent_process(proc: &ProcessInfo) -> bool {
+    if axon_providers::is_bare_shell(&proc.comm, &[], "") {
+        return false;
+    }
+    let prefix = {
+        let mut args = proc.args.split_whitespace();
+        let mut out = args.next().unwrap_or_default().to_owned();
+        for arg in args {
+            out.push(' ');
+            out.push_str(arg);
+            if !arg.starts_with('-') {
+                break;
+            }
+        }
+        out
+    };
+    [
+        ProviderId::Claude,
+        ProviderId::Codex,
+        ProviderId::Pi,
+        ProviderId::OpenCode,
+        ProviderId::Agy,
+    ]
+    .into_iter()
+    .any(|provider| {
+        let sig = axon_providers::signature(provider);
+        sig.comm.is_match(&proc.comm) || sig.args.is_match(&prefix)
+    })
+}
+
+fn hook_caller_matches_foreground(
+    caller_pid: u32,
+    ancestors: &[u32],
+    processes: &[ProcessInfo],
+) -> bool {
+    let fg_pid = match gate::foreground(processes) {
+        Foreground::Agent(agent) | Foreground::Busy(agent) => agent.pid,
+        Foreground::Shell | Foreground::Unknown => return false,
+    };
+    if caller_pid == fg_pid {
+        return true;
+    }
+    let Some(fg_pos) = ancestors.iter().position(|&pid| pid == fg_pid) else {
+        return false;
+    };
+    for &ancestor_pid in &ancestors[..fg_pos] {
+        if ancestor_pid == caller_pid {
+            continue;
+        }
+        if let Some(proc) = processes.iter().find(|p| p.pid == ancestor_pid)
+            && is_agent_process(proc)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn hook_caller_accepts_foreground_child_and_rejects_nested_or_sibling_agents() {
+    let proc = |pid, ppid, pgid, stat: &str, comm: &str, args: &str| ProcessInfo {
+        pid,
+        ppid,
+        pgid,
+        tty: "pts/1".into(),
+        tty_raw: None,
+        stat: stat.into(),
+        comm: comm.into(),
+        args: args.into(),
+        holds_tty: None,
+    };
+    let procs = vec![
+        proc(100, 1, 100, "Ss", "bash", "-bash"),
+        proc(200, 100, 200, "Sl+", "claude", "claude"),
+        proc(201, 200, 200, "S+", "sh", "sh -c axon hook --provider claude"),
+        proc(202, 201, 200, "R+", "axon", "axon hook --provider claude"),
+        proc(210, 200, 200, "S+", "bash", "bash -c claude -p hi"),
+        proc(211, 210, 200, "Sl+", "claude", "claude -p hi"),
+        proc(212, 211, 200, "S+", "sh", "sh -c axon hook --provider claude"),
+        proc(213, 212, 200, "R+", "axon", "axon hook --provider claude"),
+        proc(300, 100, 300, "Sl", "claude", "claude -p bg"),
+        proc(301, 300, 300, "R", "axon", "axon hook --provider claude"),
+    ];
+    // Direct hook invoked by foreground Claude -> accepted.
+    assert!(hook_caller_matches_foreground(202, &[202, 201, 200, 100, 1], &procs));
+    // Nested `claude -p` spawned under foreground Claude's Bash -> rejected.
+    assert!(!hook_caller_matches_foreground(
+        213,
+        &[213, 212, 211, 210, 200, 100, 1],
+        &procs
+    ));
+    // Sibling background `claude -p` under the same shell -> rejected.
+    assert!(!hook_caller_matches_foreground(301, &[301, 300, 100, 1], &procs));
+    // Pane with only a bare shell foreground -> rejected.
+    let shell_only = vec![proc(100, 1, 100, "Ss+", "bash", "-bash")];
+    assert!(!hook_caller_matches_foreground(202, &[202, 100, 1], &shell_only));
 }
 
 #[test]
