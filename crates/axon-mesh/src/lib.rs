@@ -170,6 +170,7 @@ struct Inner {
     heartbeat_wake: Notify,
     outbox_result: tokio::sync::broadcast::Sender<(ChannelId, String)>,
     lifecycle: tokio::sync::Mutex<()>,
+    restore_lock: tokio::sync::Mutex<()>,
     observer: Option<Arc<dyn Observer>>,
 }
 
@@ -349,6 +350,7 @@ impl Mesh {
             heartbeat_wake: Notify::new(),
             outbox_result: tokio::sync::broadcast::channel(128).0,
             lifecycle: tokio::sync::Mutex::default(),
+            restore_lock: tokio::sync::Mutex::default(),
             observer,
         }));
         Ok((mesh, worker))

@@ -174,6 +174,10 @@ async fn close_session(m: Mesh, name: String) -> Result<()> {
             {
                 panes.extend(tree.close_window(&window.summary.window_id, window.revision)?);
             }
+            let persist = axon_dispatch::PersistService::new(m.store.clone());
+            for pane in &panes {
+                let _ = persist.clear_for_pane(&pane.pane_key);
+            }
             Ok(panes)
         })
         .await?;

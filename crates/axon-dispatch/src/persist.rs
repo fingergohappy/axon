@@ -231,9 +231,13 @@ impl PersistService {
         current_boot_id: &str,
         live: &[ShimHandshake],
         ack_exits: &[ShimExitRecord],
-        _unverified: &[PaneInstance],
+        unverified: &[PaneInstance],
     ) -> Result<ReconcilePersistReport> {
         let live_ids: HashSet<&str> = live.iter().map(|h| h.instance_id.as_str()).collect();
+        let unverified_ids: HashSet<&str> = unverified
+            .iter()
+            .map(|p| p.instance_id.as_str())
+            .collect();
         let exit_by_id: std::collections::HashMap<&str, &ShimExitRecord> = ack_exits
             .iter()
             .map(|e| (e.instance_id.as_str(), e))
@@ -272,7 +276,11 @@ impl PersistService {
                     }
                     continue;
                 }
-                if live_ids.contains(row.instance_id.as_str()) {
+                if live_ids.contains(row.instance_id.as_str())
+                    || (!current_boot_id.is_empty()
+                        && row.boot_id == current_boot_id
+                        && unverified_ids.contains(row.instance_id.as_str()))
+                {
                     if row.boot_id.is_empty() && !current_boot_id.is_empty() {
                         tx.execute(
                             "UPDATE persisted_agents SET boot_id=?1, updated_at=unixepoch() WHERE pane_key=?2",
@@ -1145,6 +1153,36 @@ mod tests {
             })?,
             ExitPersistOutcome::Cleared
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_startup_keeps_same_boot_unverified_panes_live_without_duplicating() -> Result<()> {
+        let store = Store::open(":memory:", "ffl")?;
+        let persist = PersistService::new(store);
+        let row = sample_row("ffl:p-unv", "i-unv", "boot-1", "sess-unv");
+        persist.upsert(&row)?;
+        let unverified = vec![PaneInstance {
+            pane_key: "ffl:p-unv".parse()?,
+            instance_id: "i-unv".parse()?,
+            window_id: "w-1".into(),
+            pane_index: 0,
+            lifecycle_state: axon_proto::v2::PaneLifecycleState::Live,
+            operation_id: "op-1".into(),
+            boot_id: Some("boot-1".into()),
+            child_pid: Some(1234),
+            child_start_time: Some(5678),
+            control_gen: Some(1),
+            exit_code: None,
+            exit_reason: None,
+            final_offset: None,
+            exited_at: None,
+        }];
+        let report = persist.reconcile_startup("boot-1", &[], &[], &unverified)?;
+        assert_eq!(report.kept_live, 1);
+        assert_eq!(report.pending_restore, 0);
+        assert!(persist.pending_restore()?.is_empty());
+        assert_eq!(persist.list()?.len(), 1);
         Ok(())
     }
 }

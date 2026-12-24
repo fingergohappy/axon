@@ -211,6 +211,7 @@ impl Mesh {
         &self,
         include_failed: bool,
     ) -> Result<RestoreAgentsResponse> {
+        let _restore_guard = self.restore_lock.lock().await;
         let pending = self
             .db(move |m| {
                 Ok(
