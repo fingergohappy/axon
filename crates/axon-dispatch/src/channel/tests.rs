@@ -205,7 +205,7 @@ fn pending_projection_recovers_before_and_after_rename() {
     drop(svc);
     assert_eq!(fs::read_to_string(root.join(DOC)).unwrap(), TASK);
     let svc = open();
-    assert_eq!(svc.recover_pending().unwrap(), 1);
+    assert_eq!(svc.recover_pending().unwrap().recovered, 1);
     req.section_id = "s2".into();
     svc.record(&id, &req).unwrap();
     let interrupted: Result<()> = svc.store.write(|tx| {
@@ -215,8 +215,12 @@ fn pending_projection_recovers_before_and_after_rename() {
     assert!(matches!(interrupted, Err(Error::Invalid(_))));
     drop(svc);
     let svc = open();
-    assert_eq!(svc.recover_pending().unwrap(), 1);
-    assert_eq!(svc.recover_pending().unwrap(), 0);
+    let rep = svc.recover_pending().unwrap();
+    assert_eq!(rep.recovered, 1);
+    assert!(rep.failed.is_empty());
+    let rep = svc.recover_pending().unwrap();
+    assert_eq!(rep.recovered, 0);
+    assert!(rep.failed.is_empty());
     svc.append(&id, &req).unwrap();
     assert_eq!(svc.read(&id).unwrap().matches("## Report").count(), 2);
     req.section_id = "s3".into();
@@ -225,7 +229,10 @@ fn pending_projection_recovers_before_and_after_rename() {
     let other = "docs/axon-channel/second.md";
     let other_id = svc.create(other, TASK).unwrap().channel_id;
     svc.record(&other_id, &req).unwrap();
-    assert!(svc.recover_pending().is_err());
+    let rep = svc.recover_pending().unwrap();
+    assert_eq!(rep.recovered, 1);
+    assert_eq!(rep.failed.len(), 1);
+    assert_eq!(rep.failed[0].0, id);
     assert_eq!(fs::read_to_string(root.join(DOC)).unwrap(), "external");
     assert!(
         fs::read_to_string(root.join(other))
@@ -282,7 +289,9 @@ fn oversized_create_and_import_never_enter_the_log() {
         Err(Error::Invalid("channel document exceeds 8 MiB"))
     ));
     assert_eq!(svc.store.cursor().unwrap().seq, 0);
-    assert_eq!(svc.recover_pending().unwrap(), 0);
+    let rep = svc.recover_pending().unwrap();
+    assert_eq!(rep.recovered, 0);
+    assert!(rep.failed.is_empty());
 }
 
 #[test]
@@ -298,7 +307,9 @@ fn append_checks_final_byte_size_before_commit_and_retries_at_limit() {
         Err(Error::Invalid("channel document exceeds 8 MiB"))
     ));
     assert_eq!(svc.store.cursor().unwrap().seq, 1);
-    assert_eq!(svc.recover_pending().unwrap(), 0);
+    let rep = svc.recover_pending().unwrap();
+    assert_eq!(rep.recovered, 0);
+    assert!(rep.failed.is_empty());
     assert_eq!(svc.read(&id).unwrap(), TASK);
 
     // The failed request must not reserve its section ID.
@@ -402,4 +413,62 @@ fn unrestricted_deduplicates_symlinked_worktree_channel_dir() {
     assert_eq!(svc.create(&real_b, TASK).unwrap().channel_id, id_b);
     svc.append(&id_b, &report()).unwrap();
     assert!(svc.read(&id_b).unwrap().contains("DONE: ok"));
+}
+
+#[test]
+fn create_failure_rolls_back_channel_row_without_leaving_pending() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, root, svc) = fixture();
+    let dir = root.join("docs/axon-channel");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let res = svc.create(DOC, TASK);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(res.is_err(), "expected create to fail on read-only dir");
+    let (channels, sections): (i64, i64) = svc
+        .store
+        .read(|tx| {
+            Ok((
+                tx.query_row("SELECT count(*) FROM channels", [], |r| r.get(0))?,
+                tx.query_row("SELECT count(*) FROM channel_sections", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(channels, 0, "failed create must not leave channels row");
+    assert_eq!(sections, 0, "failed create must not leave section row");
+    assert_eq!(svc.store.cursor().unwrap().seq, 0);
+    let rep = svc.recover_pending().unwrap();
+    assert_eq!(rep.recovered, 0);
+    assert!(rep.failed.is_empty());
+}
+
+#[test]
+fn recover_pending_isolates_missing_dir_and_external_edit_failures() {
+    let tmp = tempdir().unwrap();
+    let svc = ChannelService::new_unrestricted(Store::open(":memory:", "origin").unwrap()).unwrap();
+    let missing = tmp.path().join("gone/a.md");
+    let edited = tmp.path().join("keep/b.md");
+    let healthy = tmp.path().join("keep/c.md");
+    let id_missing = svc.create(&missing, TASK).unwrap().channel_id;
+    let id_edited = svc.create(&edited, TASK).unwrap().channel_id;
+    let id_healthy = svc.create(&healthy, TASK).unwrap().channel_id;
+
+    let req = report();
+    svc.record(&id_missing, &req).unwrap();
+    svc.record(&id_edited, &req).unwrap();
+    svc.record(&id_healthy, &req).unwrap();
+
+    fs::remove_dir_all(missing.parent().unwrap()).unwrap();
+    fs::write(&edited, "edited outside axon").unwrap();
+
+    let rep = svc.recover_pending().unwrap();
+    assert_eq!(rep.recovered, 1);
+    assert_eq!(rep.failed.len(), 2);
+    let failed_ids: std::collections::HashSet<_> = rep.failed.iter().map(|(id, _)| id).collect();
+    assert!(failed_ids.contains(&id_missing));
+    assert!(failed_ids.contains(&id_edited));
+    assert!(fs::read_to_string(&healthy).unwrap().contains("DONE: ok"));
 }

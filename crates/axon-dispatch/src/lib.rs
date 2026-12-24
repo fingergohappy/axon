@@ -15,7 +15,7 @@ mod store;
 pub mod tree;
 pub mod watchdog;
 
-pub use channel::ChannelService;
+pub use channel::{ChannelService, RecoverReport};
 pub use dispatch::{DISPATCH_FALLBACK_RETENTION_SECS, DispatchService};
 pub use outbox::OutboxService;
 pub use persist::{PersistService, PersistedAgentRow, ReconcilePersistReport};

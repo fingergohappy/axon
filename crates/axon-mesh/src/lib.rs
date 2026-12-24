@@ -510,7 +510,27 @@ impl Mesh {
                 tracing::warn!(%error, "persisted agent startup reconciliation failed");
             }
         }
-        self.db(|m| Ok(m.channels.recover_pending()?)).await?;
+        match self.db(|m| Ok(m.channels.recover_pending()?)).await {
+            Ok(report) => {
+                for (channel_id, error) in &report.failed {
+                    tracing::warn!(
+                        %channel_id,
+                        %error,
+                        "startup channel projection recovery failed; skipping"
+                    );
+                }
+                if report.recovered > 0 || !report.failed.is_empty() {
+                    tracing::info!(
+                        recovered = report.recovered,
+                        failed = report.failed.len(),
+                        "startup channel recovery finished"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "startup channel recovery query failed");
+            }
+        }
         let (pruned_events, pruned_dispatches) = self
             .db(|m| {
                 let now = chrono::Utc::now().timestamp();
@@ -806,5 +826,60 @@ mod tests {
     #[test]
     fn smoke() {
         assert_eq!(super::crate_name(), "axon-mesh");
+    }
+
+    #[tokio::test]
+    async fn startup_succeeds_when_pending_channel_doc_is_unwritable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(":memory:", "a")?;
+        let channels = ChannelService::new_unrestricted(store.clone())?;
+        let doc = dir.path().join("removed/task.md");
+        let id = channels
+            .create(&doc, "# Test\n\n## Task — a → b\n\nbrief")?
+            .channel_id;
+        // Make parent dir read-only so append records pending=1 in SQLite
+        // while the subsequent publish fails.
+        let parent = doc.parent().unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500))?;
+        let append_res = channels.append(
+            &id,
+            &axon_proto::v2::ChannelAppendRequest {
+                dispatch_id: None,
+                round: None,
+                section_id: "s1".into(),
+                kind: axon_proto::v2::ChannelAppendKind::Report,
+                heading: "## Report".into(),
+                body: "details".into(),
+                status_line: Some("DONE: ok".into()),
+            },
+        );
+        assert!(append_res.is_err());
+
+        let config = NodeConfig {
+            node_id: "a".into(),
+            cluster_secret: "test-secret".into(),
+            ..Default::default()
+        };
+        let mux = NativePtyBackend::new(
+            "a",
+            dir.path().join("shims"),
+            dir.path().join("socket"),
+            "unused",
+        )?;
+        let (mesh, _) = Mesh::new(
+            config,
+            HashMap::new(),
+            store,
+            channels,
+            mux,
+            tokio::sync::watch::channel(false).1,
+            None,
+        )?;
+        let res = mesh.startup().await;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        res?;
+        Ok(())
     }
 }

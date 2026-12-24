@@ -49,6 +49,12 @@ CREATE TABLE channel_sections (
 ) STRICT;
 ";
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecoverReport {
+    pub recovered: usize,
+    pub failed: Vec<(ChannelId, String)>,
+}
+
 #[derive(Clone)]
 pub struct ChannelService {
     store: Store,
@@ -119,7 +125,7 @@ impl ChannelService {
 
     fn host(&self, path: &Path, initial: Option<&str>) -> Result<ChannelMeta> {
         let owner = self.store.owner();
-        let id = self.store.write(|tx| {
+        self.store.write(|tx| {
             let file = self.open_doc(path, initial.is_some())?;
             let path = file.path();
             let mut existing: Option<String> = tx
@@ -145,7 +151,7 @@ impl ChannelService {
                         .optional()?;
                 }
             }
-            if let Some(id) = existing {
+            let id = if let Some(id) = existing {
                 if let Some(task) = initial
                     && !tx.query_row(
                         "SELECT markdown=? FROM channel_sections
@@ -156,44 +162,47 @@ impl ChannelService {
                 {
                     return Err(Error::Conflict("different task registered at this path"));
                 }
-                return Ok(ChannelId::new(owner, id)?);
-            }
-            let task = match (initial, disk.as_ref()) {
-                (Some(text), Some(old)) if text != old.text => {
-                    return Err(Error::Conflict("document already exists"));
-                }
-                (Some(text), _) => text,
-                (None, Some(old)) => {
-                    markdown::validate_initial(&old.text)?;
-                    &old.text
-                }
-                (None, None) => return Err(Error::NotFound),
+                ChannelId::new(owner, id)?
+            } else {
+                let task = match (initial, disk.as_ref()) {
+                    (Some(text), Some(old)) if text != old.text => {
+                        return Err(Error::Conflict("document already exists"));
+                    }
+                    (Some(text), _) => text,
+                    (None, Some(old)) => {
+                        markdown::validate_initial(&old.text)?;
+                        &old.text
+                    }
+                    (None, None) => return Err(Error::NotFound),
+                };
+                let id = ChannelId::new(owner, Uuid::new_v4().to_string())?;
+                let now = Utc::now().timestamp();
+                tx.execute(
+                    "INSERT INTO channels(owner_node_id,channel_id,doc_path,
+                     created_at,updated_at,pending,disk_stamp) VALUES(?1,?2,?3,?4,?4,?5,?6)",
+                    params![
+                        owner,
+                        id.id(),
+                        path,
+                        now,
+                        disk.is_none(),
+                        disk.as_ref().map(|d| &d.stamp)
+                    ],
+                )?;
+                // Empty ID is reserved for the imported document. validate_id
+                // excludes it for every caller-provided section.
+                tx.execute(
+                    "INSERT INTO channel_sections(owner_node_id,channel_id,section_id,ordinal,markdown)
+                     VALUES(?,?,'',0,?)",
+                    params![owner, id.id(), task],
+                )?;
+                emit(tx, "channel.created", json!({"channelId": id}))?;
+                id
             };
-            let id = ChannelId::new(owner, Uuid::new_v4().to_string())?;
-            let now = Utc::now().timestamp();
-            tx.execute(
-                "INSERT INTO channels(owner_node_id,channel_id,doc_path,
-                 created_at,updated_at,pending,disk_stamp) VALUES(?1,?2,?3,?4,?4,?5,?6)",
-                params![
-                    owner,
-                    id.id(),
-                    path,
-                    now,
-                    disk.is_none(),
-                    disk.as_ref().map(|d| &d.stamp)
-                ],
-            )?;
-            // Empty ID is reserved for the imported document. validate_id
-            // excludes it for every caller-provided section.
-            tx.execute(
-                "INSERT INTO channel_sections(owner_node_id,channel_id,section_id,ordinal,markdown)
-                 VALUES(?,?,'',0,?)",
-                params![owner, id.id(), task],
-            )?;
-            emit(tx, "channel.created", json!({"channelId": id}))?;
-            Ok(id)
-        })?;
-        self.store.write(|tx| Ok(self.project(tx, &id)?.0))
+            // Project inside the same transaction so a failed initial write
+            // rolls back the newly inserted channel row instead of leaving pending=1.
+            Ok(self.project(tx, &id)?.0)
+        })
     }
 
     /// Peer reads return only the log contents, never local path metadata.
@@ -269,22 +278,25 @@ impl ChannelService {
         })
     }
 
-    /// Attempt every pending file before returning the first error. Individual
-    /// reads and retries also repair their own file.
-    pub fn recover_pending(&self) -> Result<usize> {
+    /// Attempt every pending file and isolate individual projection errors so
+    /// one unwritable or externally modified document never blocks others or
+    /// daemon startup.
+    pub fn recover_pending(&self) -> Result<RecoverReport> {
         let ids = self.store.read(|tx| {
             let mut stmt = tx.prepare("SELECT channel_id FROM channels WHERE pending=1")?;
             Ok(stmt
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        let mut failure = None;
+        let mut report = RecoverReport::default();
         for id in &ids {
-            if let Err(error) = self.read(&ChannelId::new(self.store.owner(), id)?) {
-                failure.get_or_insert(error);
+            let cid = ChannelId::new(self.store.owner(), id)?;
+            match self.read(&cid) {
+                Ok(_) => report.recovered += 1,
+                Err(error) => report.failed.push((cid, error.to_string())),
             }
         }
-        failure.map_or(Ok(ids.len()), Err)
+        Ok(report)
     }
 
     // Always reload the current log under BEGIN IMMEDIATE. A second caller may
