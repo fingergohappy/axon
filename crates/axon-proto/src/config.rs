@@ -155,6 +155,12 @@ pub struct NodeConfig {
     pub push_relay_token: String,
     #[serde(default)]
     pub bark_url: String,
+    #[serde(default)]
+    pub gemini_api_key: String,
+    #[serde(default)]
+    pub gemini_live_model: String,
+    #[serde(default)]
+    pub openai_api_key: String,
     pub public_url: String,
     pub question_answer_mode: String,
     /// Local roots authorized for channel documents. An empty list grants no access.
@@ -195,6 +201,9 @@ impl Default for NodeConfig {
             push_relay_url: String::new(),
             push_relay_token: String::new(),
             bark_url: String::new(),
+            gemini_api_key: String::new(),
+            gemini_live_model: String::new(),
+            openai_api_key: String::new(),
             public_url: String::new(),
             question_answer_mode: "native".into(),
             allowed_workspaces: Vec::new(),
@@ -734,5 +743,31 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn voice_config_fields_default_and_are_redacted_from_debug() {
+        let legacy: NodeConfig = "node_id = 'hub'\n".parse().unwrap();
+        assert!(legacy.gemini_api_key.is_empty());
+        assert!(legacy.gemini_live_model.is_empty());
+        assert!(legacy.openai_api_key.is_empty());
+
+        let configured: NodeConfig = r#"
+node_id = "hub"
+gemini_api_key = "gem-secret-test-value"
+gemini_live_model = "gemini-2.5-flash-native-audio-preview"
+openai_api_key = "oai-secret-test-value"
+"#
+        .parse()
+        .unwrap();
+        assert_eq!(configured.gemini_api_key, "gem-secret-test-value");
+        assert_eq!(
+            configured.gemini_live_model,
+            "gemini-2.5-flash-native-audio-preview"
+        );
+        assert_eq!(configured.openai_api_key, "oai-secret-test-value");
+        let debug = format!("{configured:?}");
+        assert!(!debug.contains("gem-secret-test-value"));
+        assert!(!debug.contains("oai-secret-test-value"));
     }
 }

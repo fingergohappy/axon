@@ -358,6 +358,7 @@ impl Mesh {
             .nest("/v1", control::routes().merge(rest::routes()))
             .route("/v1/events", get(events::page))
             .route("/v1/ws", get(events::upgrade))
+            .route("/v1/voice/config", get(rest::voice_config))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::client));
         let clients = Router::new()
             .route("/v1/peers", get(peers::list))

@@ -330,3 +330,107 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
     }
     Ok(out.body(Body::from_stream(resp.bytes_stream()))?)
 }
+
+pub(crate) async fn voice_config(State(m): State<Mesh>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "geminiApiKey": m.config.gemini_api_key.trim(),
+            "geminiLiveModel": m.config.gemini_live_model.trim(),
+            "openaiApiKey": m.config.openai_api_key.trim(),
+        })),
+    )
+}
+
+#[cfg(test)]
+mod voice_config_tests {
+    use super::*;
+    use crate::{ChannelService, NativePtyBackend, Store};
+    use axon_proto::config::NodeConfig;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn voice_config_requires_bearer_sets_no_store_and_is_not_exposed_on_peer_or_health()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = NodeConfig {
+            node_id: "hub".into(),
+            auth_token: "client-bearer".into(),
+            cluster_secret: "cluster-secret".into(),
+            gemini_api_key: "gem-test-key".into(),
+            gemini_live_model: "gemini-2.5-flash-native-audio-preview".into(),
+            openai_api_key: "oai-test-key".into(),
+            ..Default::default()
+        };
+        let store = Store::open(":memory:", "hub")?;
+        let channels = ChannelService::new(store.clone(), &[])?;
+        let mux = NativePtyBackend::new(
+            "hub",
+            dir.path().join("shims"),
+            dir.path().join("socket"),
+            "unused",
+        )?;
+        let (mesh, _) = Mesh::new(
+            config,
+            Default::default(),
+            store,
+            channels,
+            mux,
+            tokio::sync::watch::channel(false).1,
+            None,
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let client = reqwest::Client::new();
+        let check = async {
+            let unauth = client.get(format!("{base}/v1/voice/config")).send().await?;
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+            let wrong = client
+                .get(format!("{base}/v1/voice/config"))
+                .bearer_auth("wrong-token")
+                .send()
+                .await?;
+            assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+            let ok = client
+                .get(format!("{base}/v1/voice/config"))
+                .bearer_auth("client-bearer")
+                .send()
+                .await?;
+            assert_eq!(ok.status(), StatusCode::OK);
+            assert_eq!(
+                ok.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let body: Value = ok.json().await?;
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "geminiApiKey": "gem-test-key",
+                    "geminiLiveModel": "gemini-2.5-flash-native-audio-preview",
+                    "openaiApiKey": "oai-test-key",
+                })
+            );
+
+            let peer = client
+                .get(format!("{base}/peer/v1/voice/config"))
+                .send()
+                .await?;
+            assert_ne!(peer.status(), StatusCode::OK);
+
+            let health = client.get(format!("{base}/v1/health")).send().await?;
+            assert_eq!(health.status(), StatusCode::OK);
+            let health_text = health.text().await?;
+            assert!(!health_text.contains("gem-test-key"));
+            assert!(!health_text.contains("oai-test-key"));
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            _ = axum::serve(listener, mesh.routes(false)) => anyhow::bail!("server exited early"),
+            result = check => result,
+        }
+    }
+}
