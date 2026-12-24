@@ -188,6 +188,10 @@ fn classify_screen_activity() {
         ("Loading...\n❯", Idle),
         ("Claude Code finished\n❯", Idle),
         (
+            "Welcome to the Antigravity CLI. You are currently not signed in.\n\n ⣷  Signing in...\nOrchestrator (Neon) │ ctx ░░░░░░░░ 0%",
+            Working,
+        ),
+        (
             "You are currently not signed in\nPress Enter to sign in",
             Waiting,
         ),

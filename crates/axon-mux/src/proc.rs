@@ -394,16 +394,35 @@ fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
 
     let expected_path = Path::new(expected);
     let dev_tty = Path::new("/dev/tty");
-    let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let proc_dir = format!("/proc/{pid}");
+    let entries = match std::fs::read_dir(format!("{proc_dir}/fd")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
     for entry in entries {
-        let entry = entry.ok()?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !Path::new(&proc_dir).exists() {
+                    return Some(false);
+                }
+                continue;
+            }
+            Err(_) => return None,
+        };
         match std::fs::read_link(entry.path()) {
             Ok(target) => {
                 if target == expected_path || target == dev_tty {
                     return Some(true);
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !Path::new(&proc_dir).exists() {
+                    return Some(false);
+                }
+                continue;
+            }
             Err(_) => return None,
         }
     }
@@ -429,7 +448,7 @@ fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
         )
     };
     if needed <= 0 {
-        return None;
+        return (io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(false);
     }
     let fd_size = size_of::<libc::proc_fdinfo>();
     let cap = (needed as usize / fd_size).saturating_add(16);
@@ -447,7 +466,7 @@ fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
         )
     };
     if got <= 0 {
-        return None;
+        return (io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(false);
     }
     let count = (got as usize) / fd_size;
     if count >= fds.len() {
@@ -478,10 +497,12 @@ fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
             {
                 return Some(true);
             }
-        } else if io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {
-            continue;
         } else {
-            return None;
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => return Some(false),
+                Some(libc::EBADF) => continue,
+                _ => return None,
+            }
         }
     }
     Some(false)
@@ -743,7 +764,9 @@ mod tests {
 
         assert_eq!(pty_result, Some(true), "tty={tty}");
         assert_eq!(pipe_result, Some(false), "tty={tty}");
+        assert_eq!(process_holds_tty(pipe_pid, &tty), Some(false));
         assert_eq!(process_holds_tty(0, &tty), None);
+        assert_eq!(process_holds_tty(1, &tty), None);
         assert_eq!(process_holds_tty(pty_pid, "??"), None);
     }
 }
