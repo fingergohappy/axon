@@ -118,3 +118,220 @@ pub fn detect_screen_activity(screen: &str, _provider: &str) -> ScreenActivity {
     }
     ScreenActivity::Idle
 }
+
+fn is_known_placeholder(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "ask anything"
+        || lower == "ask anything..."
+        || lower == "ask codex"
+        || lower == "ask codex..."
+        || lower.starts_with("try \"")
+        || lower == "auto mode"
+        || lower.starts_with("auto mode:")
+        || lower.starts_with("type a message")
+        || lower.starts_with("type your message")
+        || lower.starts_with("write a message")
+        || lower.starts_with("send a message")
+        || lower.starts_with("ask anything ")
+        || lower.starts_with("use @ to")
+        || lower.starts_with("message ")
+}
+
+#[derive(Clone, Copy, Default)]
+struct SgrStyle {
+    dim: bool,
+    muted_fg: bool,
+    inverse: bool,
+}
+
+impl SgrStyle {
+    fn apply(&mut self, params: &str) {
+        let nums: Vec<u16> = if params.is_empty() {
+            vec![0]
+        } else {
+            params
+                .split(';')
+                .map(|p| p.parse::<u16>().unwrap_or(0))
+                .collect()
+        };
+        let mut i = 0;
+        while i < nums.len() {
+            match nums[i] {
+                0 => *self = Self::default(),
+                2 => self.dim = true,
+                7 => self.inverse = true,
+                22 => self.dim = false,
+                27 => self.inverse = false,
+                39 => self.muted_fg = false,
+                90 => self.muted_fg = true,
+                30..=37 | 91..=97 => self.muted_fg = false,
+                38 if i + 2 < nums.len() && nums[i + 1] == 5 => {
+                    let idx = nums[i + 2];
+                    // 256-color grayscale ramp (232..=248) and dark gray (8) are muted placeholder colors.
+                    self.muted_fg = idx == 8 || (232..=248).contains(&idx);
+                    i += 2;
+                }
+                38 if i + 4 < nums.len() && nums[i + 1] == 2 => {
+                    let (r, g, b) = (nums[i + 2], nums[i + 3], nums[i + 4]);
+                    let max = r.max(g).max(b);
+                    let min = r.min(g).min(b);
+                    self.muted_fg = max.saturating_sub(min) <= 24 && max <= 175;
+                    i += 4;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn is_muted(self) -> bool {
+        self.dim || self.muted_fg
+    }
+}
+
+fn line_has_user_text(raw_line: &str, strip_prompt_marker: bool) -> bool {
+    let bytes = raw_line.as_bytes();
+    let mut i = 0;
+    let mut style = SgrStyle::default();
+    let mut chars: Vec<(char, SgrStyle)> = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                let start = i + 2;
+                let mut end = start;
+                while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+                    end += 1;
+                }
+                if end < bytes.len() {
+                    let final_byte = bytes[end];
+                    let params = &raw_line[start..end];
+                    if final_byte == b'm' {
+                        style.apply(params);
+                    } else if final_byte == b'C' {
+                        let count = params.parse::<usize>().unwrap_or(1).clamp(1, 8);
+                        for _ in 0..count {
+                            chars.push((' ', style));
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = raw_line[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if !ch.is_control() {
+            chars.push((ch, style));
+        }
+    }
+
+    let mut slice = chars.as_slice();
+    while let Some(&(c, _)) = slice.first() {
+        if c.is_whitespace() || c == '\u{a0}' {
+            slice = &slice[1..];
+        } else {
+            break;
+        }
+    }
+    if strip_prompt_marker {
+        let Some(&(marker, _)) = slice.first() else {
+            return false;
+        };
+        if !matches!(marker, '>' | '❯' | '›') {
+            return false;
+        }
+        slice = &slice[1..];
+        while let Some(&(c, _)) = slice.first() {
+            if c.is_whitespace() || c == '\u{a0}' {
+                slice = &slice[1..];
+            } else {
+                break;
+            }
+        }
+    }
+    while let Some(&(c, _)) = slice.last() {
+        if c.is_whitespace() || c == '\u{a0}' {
+            slice = &slice[..slice.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if slice.is_empty() {
+        return false;
+    }
+
+    let plain: String = slice.iter().map(|(c, _)| *c).collect();
+    if is_known_placeholder(&plain) {
+        return false;
+    }
+
+    let mut normal_non_ws = 0usize;
+    let mut muted_non_ws = 0usize;
+    let mut inverse_non_ws = 0usize;
+    for &(c, st) in slice {
+        if c.is_whitespace() || c == '\u{a0}' {
+            continue;
+        }
+        if st.inverse {
+            inverse_non_ws += 1;
+        } else if st.is_muted() {
+            muted_non_ws += 1;
+        } else {
+            normal_non_ws += 1;
+        }
+    }
+    normal_non_ws > 0 || inverse_non_ws > 1 || (inverse_non_ws == 1 && muted_non_ws == 0)
+}
+
+/// Detect whether the user has typed uncommitted draft text into the agent's
+/// input box. Accepts either ANSI-styled or plain screen captures while
+/// ignoring dim/gray TUI placeholders and unbordered output below the prompt.
+pub fn has_uncommitted_input(ansi_screen: &str) -> bool {
+    let mut pairs: Vec<(&str, String)> = ansi_screen
+        .rsplit(['\r', '\n'])
+        .filter_map(|raw| {
+            let clean = strip_ansi(raw);
+            let trimmed = clean.trim();
+            (!trimmed.is_empty()).then(|| (raw, trimmed.to_owned()))
+        })
+        .take(18)
+        .collect();
+    pairs.reverse();
+    let start = pairs.len().saturating_sub(12);
+    let recent = &pairs[start..];
+    let stripped: Vec<&str> = recent.iter().map(|(_, s)| s.as_str()).collect();
+    let Some(prompt_idx) = input_prompt(&stripped) else {
+        return false;
+    };
+    if line_has_user_text(recent[prompt_idx].0, true) {
+        return true;
+    }
+    if let Some(rel_end) = stripped[prompt_idx + 1..]
+        .iter()
+        .position(|line| DIVIDER.is_match(line))
+    {
+        for (raw, _) in &recent[prompt_idx + 1..prompt_idx + 1 + rel_end] {
+            if line_has_user_text(raw, false) {
+                return true;
+            }
+        }
+    }
+    false
+}

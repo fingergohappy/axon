@@ -254,6 +254,45 @@ fn prompt_does_not_skip_interruption_after_body_divider() {
 }
 
 #[test]
+fn detect_uncommitted_input_distinguishes_drafts_from_placeholders_and_output() {
+    for idle in [
+        "",
+        "❯",
+        ">",
+        "› ",
+        "› \n[axon] dispatch=abc | hello",
+        ">\n● [02:41:19] server running",
+        "› Ask anything",
+        "❯\u{a0}Try \"refactor auth\"",
+        "────────────────────\n> Auto mode: edits & safe commands\n────────────────────\nctx 0%",
+        "\x1b[94m>\x1b[C\x1b[90mAuto mode: edits & safe commands auto-approved\x1b[m\n────────────────────\nctx 0%",
+        "\x1b[94m❯\x1b[m \x1b[7mT\x1b[27m\x1b[2mry \"fix tests\"\x1b[m",
+        "› \x1b[2mAsk anything\x1b[m",
+        "› \x1b[38;5;242mCustom gray placeholder\x1b[m",
+        "› \x1b[38;2;120;120;120mRGB muted placeholder\x1b[m",
+    ] {
+        assert!(
+            !has_uncommitted_input(idle),
+            "expected NO uncommitted input for: {idle:?}"
+        );
+    }
+
+    for draft in [
+        "❯ fix the auth bug",
+        "› refactor",
+        "\x1b[94m❯\x1b[m fix auth",
+        "\x1b[94m❯\x1b[m hello\x1b[7m \x1b[27m",
+        "────────────────────\n> half typed draft\n────────────────────\nctx 10%",
+        "────────────────────\n❯\nsecond line of draft\n────────────────────\nctx 10%",
+    ] {
+        assert!(
+            has_uncommitted_input(draft),
+            "expected uncommitted input for: {draft:?}"
+        );
+    }
+}
+
+#[test]
 fn claude_nbsp_prompt_starts_footer() {
     let screen = "3 agents\n❯\u{a0}Try \"fix...\"\n0 background tasks · 1 agent";
     let snap = detect_screen_background_tasks(screen, "claude");

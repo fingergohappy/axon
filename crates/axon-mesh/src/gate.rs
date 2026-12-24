@@ -14,7 +14,7 @@ use axon_proto::{
 };
 use axon_providers::{
     DetectContext, DetectResult, detect_best_signature, is_bare_shell,
-    usage::{ScreenActivity, detect_screen_activity},
+    usage::{ScreenActivity, detect_screen_activity, has_uncommitted_input},
 };
 use chrono::Utc;
 use tokio::time::{Instant, sleep, timeout};
@@ -107,9 +107,23 @@ pub(crate) fn format_paste_for_shim(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftPolicy {
+    /// On dispatch admission, treat a user draft as busy (`Running`) so
+    /// Safe/Auto/Queue dispatches queue cleanly instead of failing.
+    DeferToRunning,
+    /// Before pasting (`deliver_pane` and `Barrier::Paste`), block delivery so
+    /// nothing is appended to the user's draft (even in CutIn/Interrupt mode).
+    BlockPaste,
+    /// After pasting (`Barrier::Submit`), our own pasted text is in the box.
+    Ignore,
+}
+
 impl Mesh {
     pub(crate) async fn gate(&self, key: &PaneKey, instance: &InstanceId) -> GateObservation {
-        self.sample_gate(key, instance).await.0
+        self.sample_gate(key, instance, DraftPolicy::BlockPaste)
+            .await
+            .0
     }
 
     pub(crate) async fn gate_settled(
@@ -120,7 +134,7 @@ impl Mesh {
         settle_busy(
             ADMISSION_BUSY_GRACE,
             BUSY_RETRY_POLL,
-            || self.sample_gate(key, instance),
+            || self.sample_gate(key, instance, DraftPolicy::DeferToRunning),
             |gate, busy| {
                 self.observer.is_none()
                     && gate.state == GateState::Unknown
@@ -134,6 +148,7 @@ impl Mesh {
         &self,
         key: &PaneKey,
         instance: &InstanceId,
+        draft_policy: DraftPolicy,
     ) -> (GateObservation, Option<TransientBusy>) {
         let unknown = || GateObservation {
             instance_id: instance.clone(),
@@ -162,8 +177,8 @@ impl Mesh {
                 .await
                 .ok()?;
             }
-            let screen = self.mux.peek_capture(key.pane_id(), 20, false).await.ok()?;
-            let (source, state, run_id, busy) = classify_detailed(&processes, &screen);
+            let screen = self.mux.peek_capture(key.pane_id(), 20, true).await.ok()?;
+            let (source, state, run_id, busy) = classify_detailed(&processes, &screen, draft_policy);
             Some((
                 GateObservation {
                     state,
@@ -269,9 +284,12 @@ impl Mesh {
         key: &PaneKey,
         initial: &GateObservation,
         mode: DispatchDeliveryMode,
+        draft_policy: DraftPolicy,
     ) -> (GateObservation, Option<TransientBusy>) {
         use DispatchDeliveryMode::{CutIn, Interrupt};
-        let (mut gate, busy) = self.sample_gate(key, &initial.instance_id).await;
+        let (mut gate, busy) = self
+            .sample_gate(key, &initial.instance_id, draft_policy)
+            .await;
         let matches_run = same_run(
             initial.run_id.as_deref(),
             gate.run_id.as_deref(),
@@ -329,7 +347,12 @@ impl Mesh {
             // send_interrupt addresses a pane by name only. Fence replacement
             // and recheck the launch under the same lock as spawn/reconnect.
             let _guard = self.lifecycle.lock().await;
-            match self.observe_for_inject(key, initial, mode).await.0.state {
+            match self
+                .observe_for_inject(key, initial, mode, DraftPolicy::BlockPaste)
+                .await
+                .0
+                .state
+            {
                 GateState::Running => {
                     if self
                         .mux
@@ -347,17 +370,17 @@ impl Mesh {
         }
         let mut barrier_index = 0usize;
         let mut observe = || {
-            let grace = if barrier_index == 0 {
-                ADMISSION_BUSY_GRACE
+            let (grace, draft_policy) = if barrier_index == 0 {
+                (ADMISSION_BUSY_GRACE, DraftPolicy::BlockPaste)
             } else {
-                SUBMIT_BUSY_GRACE
+                (SUBMIT_BUSY_GRACE, DraftPolicy::Ignore)
             };
             barrier_index += 1;
             async move {
                 settle_busy(
                     grace,
                     BUSY_RETRY_POLL,
-                    || self.observe_for_inject(key, initial, mode),
+                    || self.observe_for_inject(key, initial, mode, draft_policy),
                     |gate, busy| {
                         self.observer.is_none()
                             && gate.state == GateState::Unknown
@@ -543,6 +566,7 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
 fn classify_detailed(
     rows: &[ProcessInfo],
     screen: &str,
+    draft_policy: DraftPolicy,
 ) -> (
     &'static str,
     GateState,
@@ -568,6 +592,12 @@ fn classify_detailed(
                 && rows.first().and_then(|r| r.tty_raw) == Some(false)
             {
                 state = GateState::Running;
+            } else if state == GateState::Idle && has_uncommitted_input(screen) {
+                state = match draft_policy {
+                    DraftPolicy::DeferToRunning => GateState::Running,
+                    DraftPolicy::BlockPaste => GateState::Unknown,
+                    DraftPolicy::Ignore => GateState::Idle,
+                };
             }
             (
                 "process",
@@ -581,7 +611,7 @@ fn classify_detailed(
 
 #[cfg(test)]
 fn classify(rows: &[ProcessInfo], screen: &str) -> (&'static str, GateState, Option<String>) {
-    let (source, state, run_id, _) = classify_detailed(rows, screen);
+    let (source, state, run_id, _) = classify_detailed(rows, screen, DraftPolicy::BlockPaste);
     (source, state, run_id)
 }
 
@@ -722,7 +752,8 @@ mod tests {
         child.pid = 8;
         child.ppid = 7;
 
-        let (source, state, run_id, busy) = classify_detailed(&[process("agy"), child.clone()], "");
+        let (source, state, run_id, busy) =
+            classify_detailed(&[process("agy"), child.clone()], "", DraftPolicy::BlockPaste);
         assert_eq!(source, "process");
         assert_eq!(state, Unknown);
         assert_eq!(run_id, None);
@@ -735,7 +766,11 @@ mod tests {
         );
 
         let (_, state, _, busy) =
-            classify_detailed(&[process("agy"), child], "Waiting for approval");
+            classify_detailed(
+                &[process("agy"), child],
+                "Waiting for approval",
+                DraftPolicy::BlockPaste,
+            );
         assert_eq!(state, Unknown);
         assert_eq!(
             busy,
@@ -745,13 +780,15 @@ mod tests {
             })
         );
 
-        let (source, state, run_id, busy) = classify_detailed(&[process("bash")], "");
+        let (source, state, run_id, busy) =
+            classify_detailed(&[process("bash")], "", DraftPolicy::BlockPaste);
         assert_eq!(
             (source, state, run_id, busy),
             ("shell", Unknown, None, None)
         );
 
-        let (source, state, run_id, busy) = classify_detailed(&[process("agy")], "");
+        let (source, state, run_id, busy) =
+            classify_detailed(&[process("agy")], "", DraftPolicy::BlockPaste);
         assert_eq!(
             (source, state, run_id, busy),
             ("process", Idle, Some("Agy-7".into()), None)
@@ -957,7 +994,8 @@ mod tests {
         statusline.pid = 8;
         statusline.ppid = 7;
         statusline.holds_tty = Some(false);
-        let (source, state, run_id, busy) = classify_detailed(&[agy.clone(), statusline], "");
+        let (source, state, run_id, busy) =
+            classify_detailed(&[agy.clone(), statusline], "", DraftPolicy::BlockPaste);
         assert_eq!(source, "process");
         assert_eq!(state, Idle);
         assert_eq!(run_id.as_deref(), Some("Agy-7"));
@@ -968,7 +1006,8 @@ mod tests {
             vim.pid = 9;
             vim.ppid = 7;
             vim.holds_tty = holds;
-            let (_, state, run_id, busy) = classify_detailed(&[agy.clone(), vim], "");
+            let (_, state, run_id, busy) =
+                classify_detailed(&[agy.clone(), vim], "", DraftPolicy::BlockPaste);
             assert_eq!(state, Unknown, "holds={holds:?}");
             assert_eq!(run_id, None, "holds={holds:?}");
             assert!(busy.is_some(), "holds={holds:?}");
@@ -1054,6 +1093,39 @@ mod tests {
         assert_eq!(
             format_paste_for_shim("[axon] dispatch=1\nheadline\tmore", false, true),
             "[axon] dispatch=1 headline more"
+        );
+    }
+
+    #[test]
+    fn draft_policy_defers_admission_blocks_paste_and_allows_submit() {
+        let claude = process("claude");
+        let draft_screen = "────────────────────\n❯ half typed draft\n────────────────────\nctx 12%";
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&claude),
+                draft_screen,
+                DraftPolicy::DeferToRunning
+            )
+            .1,
+            Running
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&claude),
+                draft_screen,
+                DraftPolicy::BlockPaste
+            )
+            .1,
+            Unknown
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&claude),
+                draft_screen,
+                DraftPolicy::Ignore
+            )
+            .1,
+            Idle
         );
     }
 }

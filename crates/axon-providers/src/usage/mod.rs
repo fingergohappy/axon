@@ -7,7 +7,7 @@ mod quota;
 use regex::Regex;
 use std::sync::LazyLock;
 
-pub use activity::{ScreenActivity, detect_screen_activity};
+pub use activity::{ScreenActivity, detect_screen_activity, has_uncommitted_input};
 pub use ansi::strip_ansi;
 pub use background::{
     ScreenBackgroundShell, ScreenBackgroundSnapshot, detect_screen_background_tasks,
