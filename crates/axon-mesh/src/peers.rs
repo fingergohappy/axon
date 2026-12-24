@@ -198,6 +198,11 @@ impl Mesh {
             }
             if m.store.cache_peer(&h, cursor.map(|c| (c.seq as u64, c)))? {
                 m.presence.peer_rebooted(node, &h.boot_id);
+                if let Some(status) = m.desktop_presence.peer_rebooted(node, &h.boot_id) {
+                    let _ = m
+                        .store
+                        .append_event("presence.updated", None, json!(status));
+                }
                 m.wake_peer_feed(node);
             }
             let watchdog = WatchdogService::new(m.store.clone());

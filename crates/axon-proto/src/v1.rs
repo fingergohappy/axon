@@ -490,6 +490,10 @@ pub struct BootstrapResponse {
     pub launch_presets: Vec<LaunchPreset>,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// A zero version means the field has never been written. A newer version
 /// with an empty value explicitly clears just that field.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +505,8 @@ pub struct DeviceFieldVersions {
     pub session_id: u64,
     pub bark_url: u64,
     pub relay_token: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mute_when_desktop_active: u64,
 }
 
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,12 +525,22 @@ pub struct DeviceRecord {
     pub bark_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub relay_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_when_desktop_active: Option<bool>,
     pub field_versions: DeviceFieldVersions,
     pub revoked_version: u64,
     #[serde(serialize_with = "serialize_optional_time")]
     pub revoked_at: Option<DateTime<Utc>>,
     #[serde(with = "crate::rfc3339_secs")]
     pub updated_at: DateTime<Utc>,
+}
+
+impl DeviceRecord {
+    /// Defaults to `true` when omitted so existing mobile clients automatically
+    /// benefit from desktop presence muting without reconfiguration.
+    pub fn mutes_when_desktop_active(&self) -> bool {
+        self.mute_when_desktop_active.unwrap_or(true)
+    }
 }
 
 impl std::fmt::Debug for DeviceRecord {

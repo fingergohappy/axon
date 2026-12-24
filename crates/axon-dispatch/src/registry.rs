@@ -64,6 +64,25 @@ fn merge_fields(current: &mut DeviceRecord, next: &DeviceRecord) {
     merge!(session_id);
     merge!(bark_url);
     merge!(relay_token);
+    {
+        let old = &mut current.field_versions.mute_when_desktop_active;
+        let incoming = next.field_versions.mute_when_desktop_active;
+        if current.revoked_version >= *old && current.revoked_version >= incoming {
+            *old = current.revoked_version;
+            current.mute_when_desktop_active = None;
+        } else if (
+            incoming,
+            next.mute_when_desktop_active.is_none(),
+            next.mute_when_desktop_active,
+        ) > (
+            *old,
+            current.mute_when_desktop_active.is_none(),
+            current.mute_when_desktop_active,
+        ) {
+            *old = incoming;
+            current.mute_when_desktop_active = next.mute_when_desktop_active;
+        }
+    }
     current.updated_at = current.updated_at.max(next.updated_at);
 }
 
@@ -261,6 +280,59 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].storage_path, "inbox/last");
         assert_eq!(service.get(&rows[0].id)?, Some(rows[0].clone()));
+        Ok(())
+    }
+
+    #[test]
+    fn device_mute_when_desktop_active_defaults_true_merges_versions_and_resets_on_revoke()
+    -> Result<()> {
+        let store = Store::open(":memory:", "node")?;
+        let svc = DeviceService::new(store);
+        let now = Utc::now();
+        let initial = svc.merge(&DeviceRecord {
+            device_id: "iphone".into(),
+            apns_token: "tok".into(),
+            field_versions: axon_proto::v1::DeviceFieldVersions {
+                apns_token: 1,
+                ..Default::default()
+            },
+            updated_at: now,
+            ..Default::default()
+        })?;
+        assert_eq!(initial.mute_when_desktop_active, None);
+        assert!(initial.mutes_when_desktop_active());
+
+        let opted_out = svc.merge(&DeviceRecord {
+            device_id: "iphone".into(),
+            mute_when_desktop_active: Some(false),
+            field_versions: axon_proto::v1::DeviceFieldVersions {
+                mute_when_desktop_active: 2,
+                ..Default::default()
+            },
+            updated_at: now,
+            ..Default::default()
+        })?;
+        assert_eq!(opted_out.mute_when_desktop_active, Some(false));
+        assert!(!opted_out.mutes_when_desktop_active());
+        assert_eq!(opted_out.apns_token, "tok");
+
+        // Stale version cannot overwrite newer false.
+        let stale = svc.merge(&DeviceRecord {
+            device_id: "iphone".into(),
+            mute_when_desktop_active: Some(true),
+            field_versions: axon_proto::v1::DeviceFieldVersions {
+                mute_when_desktop_active: 1,
+                ..Default::default()
+            },
+            updated_at: now,
+            ..Default::default()
+        })?;
+        assert_eq!(stale.mute_when_desktop_active, Some(false));
+
+        // Revocation clears mute_when_desktop_active back to default None.
+        let revoked = svc.revoke("iphone", 5, now)?;
+        assert_eq!(revoked.mute_when_desktop_active, None);
+        assert!(revoked.mutes_when_desktop_active());
         Ok(())
     }
 }

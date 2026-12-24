@@ -487,3 +487,251 @@ async fn stalled_peer_cannot_delay_healthy_presence_or_withdrawal() -> Result<()
         _ = mesh.sync_presence() => anyhow::bail!("presence stopped"),
     }
 }
+
+#[tokio::test]
+async fn desktop_presence_suppresses_done_delays_waiting_and_syncs_across_peers() -> Result<()> {
+    use axon_proto::v1::{
+        ApprovalStatus, PendingApproval, PendingQuestion, QuestionStatus, SessionStatus,
+    };
+
+    let tmp = TempDir::new()?;
+    let (stop, wait) = watch::channel(false);
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let mock = Router::new().fallback(post(move |uri: Uri, Json(body): Json<Value>| async move {
+        tx.send((uri.path().to_owned(), body)).unwrap();
+        (StatusCode::OK, Json(json!({})))
+    }));
+    let endpoint = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", endpoint.local_addr()?);
+    let owner_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let peer_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let a = owner_tcp.local_addr()?.to_string();
+    let b = peer_tcp.local_addr()?.to_string();
+    let key_path = tmp.path().join("push.p8");
+    std::fs::write(
+        &key_path,
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_pem(),
+    )?;
+    let config = NodeConfig {
+        node_id: "owner".into(),
+        cluster_secret: "test".into(),
+        auth_token: "token".into(),
+        apns_key_path: key_path.to_string_lossy().into(),
+        apns_key_id: "key".into(),
+        apns_team_id: "team".into(),
+        apns_bundle_id: "bundle".into(),
+        apns_endpoint: base.clone(),
+        bark_url: format!("{base}/bark"),
+        ..Default::default()
+    };
+    let (owner, worker) = node(&tmp, config.clone(), "gateway", &b, wait.clone())?;
+    owner.set_waiting_fallback_delay(Duration::from_millis(120));
+    let (gateway, _) = node(
+        &tmp,
+        NodeConfig {
+            node_id: "gateway".into(),
+            ..config
+        },
+        "owner",
+        &a,
+        wait,
+    )?;
+    let mut worker = worker.unwrap();
+    let tree = WorkspaceTreeService::new(owner.store.clone());
+    let pane = tree.create_initial_window("s", Some("test"), "w", "test", "p1", (80, 24))?;
+    let mut record = owner
+        .providers
+        .new_session(&pane, axon_proto::v1::ProviderId::Claude)?;
+    record.session.status = SessionStatus::Waiting;
+    let sessions = SessionService::new(owner.store.clone());
+    sessions.upsert(&record)?;
+    let session_id = record.session.id.clone();
+
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let verify = async {
+        // Register two devices: default (muteWhenDesktopActive omitted -> true) and opt-out (false).
+        client
+            .post(format!("http://{a}/v1/devices/apns"))
+            .bearer_auth("token")
+            .json(&json!({"deviceId":"phone-muted","apnsToken":"tok-muted"}))
+            .send()
+            .await?
+            .error_for_status()?;
+        client
+            .post(format!("http://{a}/v1/devices/apns"))
+            .bearer_auth("token")
+            .json(&json!({"deviceId":"phone-always","apnsToken":"tok-always","muteWhenDesktopActive":false}))
+            .send()
+            .await?
+            .error_for_status()?;
+
+        // 1. Activate desktop presence on gateway; verify it syncs to owner & emits presence.updated once.
+        let cursor_before = owner.store.cursor()?.seq;
+        let res: Value = client
+            .post(format!("http://{b}/v1/presence"))
+            .bearer_auth("token")
+            .json(&json!({
+                "clientId": "nekox-macos-1",
+                "client": "nekox-macos",
+                "hostId": "gateway",
+                "active": true,
+                "idleSec": 2,
+                "ttlSec": 45
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(res["desktopActive"], true);
+        assert_eq!(res["activeClients"], 1);
+
+        timeout(Duration::from_secs(3), async {
+            while !owner.desktop_presence.is_active() {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await?;
+        let owner_status: Value = client
+            .get(format!("http://{a}/v1/presence"))
+            .bearer_auth("token")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(owner_status["desktopActive"], true);
+        assert_eq!(owner_status["activeClients"], 1);
+
+        // Renewing does not emit a second presence.updated event.
+        client
+            .post(format!("http://{b}/v1/presence"))
+            .bearer_auth("token")
+            .json(&json!({"clientId":"nekox-macos-1","active":true,"ttlSec":45}))
+            .send()
+            .await?
+            .error_for_status()?;
+        sleep(Duration::from_millis(40)).await;
+        let presence_events: Vec<_> = owner
+            .store
+            .events_after(cursor_before, 50)?
+            .events
+            .into_iter()
+            .filter(|e| e.event_type == "presence.updated")
+            .collect();
+        assert_eq!(presence_events.len(), 1);
+        assert_eq!(presence_events[0].payload["desktopActive"], true);
+
+        // 2. Done push: suppressed for phone-muted and bark, delivered immediately to phone-always.
+        owner.enqueue(&record, Notice::Done(1, owner.store.cursor()?.seq));
+        let done_job = worker.jobs.try_recv()?;
+        owner.deliver_push(&worker.client, &done_job).await?;
+        let (path, _) = timeout(Duration::from_secs(1), requests.recv())
+            .await?
+            .unwrap();
+        assert_eq!(path, "/3/device/tok-always");
+        sleep(Duration::from_millis(30)).await;
+        assert!(requests.try_recv().is_err());
+
+        // 3. Waiting approval resolved before fallback delay: only phone-always gets it immediately;
+        // phone-muted & bark are cancelled after delay.
+        let approvals = ApprovalService::new(owner.store.clone());
+        let a1 = PendingApproval {
+            perm_id: "a1".into(),
+            session_id: session_id.clone(),
+            command: "echo hi".into(),
+            summary: "bash".into(),
+            screen_tail: String::new(),
+            status: ApprovalStatus::Pending,
+            created_at: Utc::now(),
+            resolved_at: None,
+        };
+        approvals.create(&record.run_id, &a1)?;
+        owner.enqueue(&record, Notice::Approval("a1", owner.store.cursor()?.seq));
+        let a1_job = worker.jobs.try_recv()?;
+        owner.deliver_push(&worker.client, &a1_job).await?;
+        let (path, _) = timeout(Duration::from_secs(1), requests.recv())
+            .await?
+            .unwrap();
+        assert_eq!(path, "/3/device/tok-always");
+        // Resolve a1 on desktop before the 120ms fallback fires.
+        approvals.claim(&session_id, &record.run_id, "a1")?;
+        approvals.resolve(&session_id, &record.run_id, "a1", ApprovalStatus::Approved)?;
+        sleep(Duration::from_millis(180)).await;
+        assert!(
+            requests.try_recv().is_err(),
+            "resolved approval must not trigger fallback push"
+        );
+
+        // 4. Waiting question STILL pending after fallback delay: phone-always gets it immediately,
+        // then phone-muted & bark receive fallback pushes after ~120ms!
+        let questions = QuestionService::new(owner.store.clone());
+        let q1 = PendingQuestion {
+            ask_id: "q1".into(),
+            session_id: session_id.clone(),
+            title: "Choose".into(),
+            questions: vec![],
+            status: QuestionStatus::Pending,
+            answers: None,
+            created_at: Utc::now(),
+            resolved_at: None,
+        };
+        questions.create(&record.run_id, &q1)?;
+        owner.enqueue(&record, Notice::Question("q1", owner.store.cursor()?.seq));
+        let q1_job = worker.jobs.try_recv()?;
+        owner.deliver_push(&worker.client, &q1_job).await?;
+        let (path, _) = timeout(Duration::from_secs(1), requests.recv())
+            .await?
+            .unwrap();
+        assert_eq!(path, "/3/device/tok-always");
+        // Not delivered to muted device yet at 30ms.
+        sleep(Duration::from_millis(30)).await;
+        assert!(requests.try_recv().is_err());
+        // Delivered to both phone-muted and bark once 120ms fallback elapses.
+        let mut fallback_paths = vec![];
+        for _ in 0..2 {
+            let (p, _) = timeout(Duration::from_secs(1), requests.recv())
+                .await?
+                .unwrap();
+            fallback_paths.push(p);
+        }
+        fallback_paths.sort();
+        assert_eq!(fallback_paths, ["/3/device/tok-muted", "/bark"]);
+
+        // 5. Revoke presence on gateway; owner transitions back to inactive and emits presence.updated.
+        let cursor_before_revoke = owner.store.cursor()?.seq;
+        client
+            .post(format!("http://{b}/v1/presence"))
+            .bearer_auth("token")
+            .json(&json!({"clientId":"nekox-macos-1","active":false}))
+            .send()
+            .await?
+            .error_for_status()?;
+        timeout(Duration::from_secs(3), async {
+            while owner.desktop_presence.is_active() {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await?;
+        let revoke_events: Vec<_> = owner
+            .store
+            .events_after(cursor_before_revoke, 50)?
+            .events
+            .into_iter()
+            .filter(|e| e.event_type == "presence.updated")
+            .collect();
+        assert_eq!(revoke_events.len(), 1);
+        assert_eq!(revoke_events[0].payload["desktopActive"], false);
+        stop.send_replace(true);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = timeout(Duration::from_secs(10), verify) => result??,
+        _ = axum::serve(endpoint, mock) => anyhow::bail!("mock stopped"),
+        _ = axum::serve(owner_tcp, owner.routes(false)) => anyhow::bail!("owner stopped"),
+        _ = axum::serve(peer_tcp, gateway.routes(false)) => anyhow::bail!("gateway stopped"),
+        _ = gateway.sync_desktop_presence() => anyhow::bail!("gateway desktop presence stopped"),
+        _ = owner.sync_desktop_presence() => anyhow::bail!("owner desktop presence stopped"),
+    }
+    Ok(())
+}

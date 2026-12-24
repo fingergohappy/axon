@@ -17,6 +17,7 @@ struct Registration {
     session_id: Option<String>,
     bark_url: Option<String>,
     relay_token: Option<String>,
+    mute_when_desktop_active: Option<bool>,
     field_versions: DeviceFieldVersions,
     revoked: bool,
     revoked_version: u64,
@@ -53,6 +54,7 @@ fn update(m: &Mesh, req: Registration) -> Result<DeviceRecord> {
         v.session_id,
         v.bark_url,
         v.relay_token,
+        v.mute_when_desktop_active,
         old.revoked_version,
     ]
     .into_iter()
@@ -92,6 +94,11 @@ fn update(m: &Mesh, req: Registration) -> Result<DeviceRecord> {
     set!(session_id);
     set!(bark_url);
     set!(relay_token);
+    if let Some(value) = req.mute_when_desktop_active {
+        patch.mute_when_desktop_active = Some(value);
+        let version = req.field_versions.mute_when_desktop_active;
+        patch.field_versions.mute_when_desktop_active = if version > 0 { version } else { next };
+    }
     Ok(devices.merge(&patch)?)
 }
 
@@ -99,7 +106,12 @@ pub(super) async fn register(m: &Mesh, body: Value, peer: bool) -> Result<Respon
     ensure!(!peer, "use device sync");
     let req = serde_json::from_value(body)?;
     let device = m.db(move |m| update(m, req)).await?;
-    let response = json!({"ok":true,"deviceId":device.device_id,"updatedAt":device.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)});
+    let response = json!({
+        "ok": true,
+        "deviceId": device.device_id,
+        "muteWhenDesktopActive": device.mutes_when_desktop_active(),
+        "updatedAt": device.updated_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
     replicate(m, device);
     Ok(Json(response).into_response())
 }

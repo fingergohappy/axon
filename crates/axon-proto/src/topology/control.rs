@@ -365,6 +365,34 @@ pub struct DispatchesResponse {
     pub dispatches: Vec<DispatchEdge>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPresenceRequest {
+    pub client_id: String,
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub host_id: String,
+    pub active: bool,
+    #[serde(default)]
+    pub idle_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_sec: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPresenceStatus {
+    pub desktop_active: bool,
+    pub active_clients: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_time"
+    )]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PersistedAgentState {
@@ -555,6 +583,23 @@ mod tests {
                 "createdAt":"2026-01-01T00:00:00Z",
                 "updatedAt":"2026-01-01T00:01:00Z"
             }]
+        }));
+        snapshot::<DesktopPresenceRequest>(json!({
+            "clientId":"nekox-macos-1",
+            "client":"nekox-macos",
+            "hostId":"mini",
+            "active":true,
+            "idleSec":3,
+            "ttlSec":45
+        }));
+        snapshot::<DesktopPresenceStatus>(json!({
+            "desktopActive":true,
+            "activeClients":1,
+            "expiresAt":"2026-12-24T19:01:00Z"
+        }));
+        snapshot::<DesktopPresenceStatus>(json!({
+            "desktopActive":false,
+            "activeClients":0
         }));
     }
 }

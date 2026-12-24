@@ -4,7 +4,10 @@ mod client;
 
 use crate::{Mesh, rest::devices, runtime::provider};
 use anyhow::Result;
-use axon_dispatch::{DeviceService, PushDedupService, SessionRecord, SessionService};
+use axon_dispatch::{
+    ApprovalService, DeviceService, PromptState, PushDedupService, QuestionService, SessionRecord,
+    SessionService,
+};
 use axon_proto::{
     config::NodeConfig,
     v1::{DeviceRecord, SessionStatus},
@@ -12,8 +15,13 @@ use axon_proto::{
 use chrono::Utc;
 use client::{InvalidTokens, LiveActivityUpdate, Notification, PushClient};
 use futures_util::future::join_all;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::sync::mpsc;
+
+pub(crate) const DEFAULT_WAITING_FALLBACK_DELAY: Duration = Duration::from_secs(20);
 
 pub(crate) enum Notice<'a> {
     Approval(&'a str, i64),
@@ -23,9 +31,20 @@ pub(crate) enum Notice<'a> {
     Message(&'a str, i64),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PushKind {
+    Done,
+    Error,
+    Message,
+    Approval(String),
+    Question(String),
+}
+
+#[derive(Clone)]
 struct Job {
     key: String,
     run: String,
+    kind: PushKind,
     notification: Notification,
     live: LiveActivityUpdate,
 }
@@ -82,7 +101,7 @@ impl Mesh {
             provider: provider(s.provider).as_str().into(),
             ..Default::default()
         };
-        let (category, event, key, action, seq) = match notice {
+        let (category, event, key, action, seq, kind) = match notice {
             Notice::Approval(id, seq) => {
                 n.perm_id = id.into();
                 (
@@ -91,6 +110,7 @@ impl Mesh {
                     format!("approval:{id}"),
                     Some("需要授权"),
                     seq,
+                    PushKind::Approval(id.into()),
                 )
             }
             Notice::Question(id, seq) => {
@@ -101,6 +121,7 @@ impl Mesh {
                     format!("question:{id}"),
                     Some("等待选择"),
                     seq,
+                    PushKind::Question(id.into()),
                 )
             }
             Notice::Done(rev, seq) => (
@@ -109,6 +130,7 @@ impl Mesh {
                 format!("done:{rev}"),
                 None,
                 seq,
+                PushKind::Done,
             ),
             Notice::Error(seq) => (
                 "SILIGO_ERROR",
@@ -116,6 +138,7 @@ impl Mesh {
                 format!("error:{seq}"),
                 None,
                 seq,
+                PushKind::Error,
             ),
             Notice::Message(id, seq) => (
                 "SILIGO_TURN_DONE",
@@ -123,6 +146,7 @@ impl Mesh {
                 format!("message:{id}"),
                 None,
                 seq,
+                PushKind::Message,
             ),
         };
         n.seq = seq;
@@ -152,6 +176,7 @@ impl Mesh {
             .try_send(Job {
                 key: format!("{}:{key}", r.run_id),
                 run: r.run_id.clone(),
+                kind,
                 notification: n,
                 live,
             })
@@ -182,10 +207,30 @@ impl Mesh {
         }
     }
 
+    fn waiting_fallback_delay(&self) -> Duration {
+        Duration::from_millis(self.waiting_fallback_delay_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_waiting_fallback_delay(&self, delay: Duration) {
+        self.waiting_fallback_delay_ms
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
     async fn deliver_push(&self, client: &Arc<PushClient>, job: &Job) -> Result<()> {
+        let desktop_active = self.desktop_presence.is_active();
         let bark = async {
-            if client.has_bark() && self.reserve(job, None, |_| Ok(Some(()))).await?.is_some() {
-                client.bark(&job.notification).await;
+            if client.has_bark() {
+                if desktop_active && matches!(job.kind, PushKind::Done | PushKind::Error) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                if desktop_active
+                    && matches!(job.kind, PushKind::Approval(_) | PushKind::Question(_))
+                {
+                    self.schedule_delayed_bark(client.clone(), job.clone());
+                    return Ok(());
+                }
+                self.deliver_bark_now(client, job, false).await?;
             }
             Ok::<_, anyhow::Error>(())
         };
@@ -195,8 +240,12 @@ impl Mesh {
                     .db(|m| Ok(DeviceService::new(m.store.clone()).ids()?))
                     .await?;
                 for batch in ids.chunks(8) {
-                    for result in
-                        join_all(batch.iter().map(|id| self.deliver_device(client, job, id))).await
+                    for result in join_all(
+                        batch
+                            .iter()
+                            .map(|id| self.deliver_device(client, job, id, desktop_active)),
+                    )
+                    .await
                     {
                         if result.is_err() {
                             tracing::warn!("device push failed");
@@ -210,12 +259,69 @@ impl Mesh {
         alerts.and(devices)
     }
 
+    async fn deliver_bark_now(
+        &self,
+        client: &Arc<PushClient>,
+        job: &Job,
+        require_still_waiting: bool,
+    ) -> Result<()> {
+        if self
+            .reserve(job, None, require_still_waiting, |_| Ok(Some(())))
+            .await?
+            .is_some()
+        {
+            client.bark(&job.notification).await;
+        }
+        Ok(())
+    }
+
+    fn schedule_delayed_bark(&self, client: Arc<PushClient>, job: Job) {
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            let delay = mesh.waiting_fallback_delay();
+            let mut desktop_rx = mesh.desktop_presence.subscribe_active();
+            let mut stop = mesh.stop.clone();
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return,
+                _ = desktop_rx.wait_for(|active| !*active) => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+            if mesh.deliver_bark_now(&client, &job, true).await.is_err() {
+                tracing::warn!("delayed bark push failed");
+            }
+        });
+    }
+
+    fn schedule_delayed_device(&self, client: Arc<PushClient>, job: Job, device_id: String) {
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            let delay = mesh.waiting_fallback_delay();
+            let mut desktop_rx = mesh.desktop_presence.subscribe_active();
+            let mut stop = mesh.stop.clone();
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return,
+                _ = desktop_rx.wait_for(|active| !*active) => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+            if mesh
+                .deliver_device_now(&client, &job, &device_id, true)
+                .await
+                .is_err()
+            {
+                tracing::warn!("delayed device push failed");
+            }
+        });
+    }
+
     // Keep the final session and eligibility checks on the serialized DB
     // lane through dedup. Network requests only begin after commit.
     async fn reserve<T: Send + 'static>(
         &self,
         job: &Job,
         target: Option<&str>,
+        require_still_waiting: bool,
         load: impl FnOnce(&Mesh) -> Result<Option<T>> + Send + 'static,
     ) -> Result<Option<T>> {
         if self.presence.active(target) {
@@ -223,6 +329,7 @@ impl Mesh {
         }
         let id = job.notification.session_id.clone();
         let run = job.run.clone();
+        let kind = job.kind.clone();
         let dest = target.unwrap_or("bark").to_owned();
         let key = if target.is_some() {
             job.key.clone()
@@ -232,9 +339,14 @@ impl Mesh {
         let claimed = self
             .db(move |m| {
                 let current = SessionService::new(m.store.clone()).get(&id)?;
-                if !current.is_some_and(|r| {
+                let Some(record) = current.filter(|r| {
                     r.active && r.run_id == run && r.session.attached && !r.session.muted
-                }) {
+                }) else {
+                    return Ok(None);
+                };
+                if require_still_waiting
+                    && !still_waiting_in_db(m, &id, &run, &kind, record.session.status)?
+                {
                     return Ok(None);
                 }
                 let Some(fresh) = load(m)? else {
@@ -257,11 +369,12 @@ impl Mesh {
         client: &Arc<PushClient>,
         job: &Job,
         device_id: &str,
+        require_still_waiting: bool,
     ) -> Result<Option<DeviceRecord>> {
         let client = client.clone();
         let session = job.notification.session_id.clone();
         let id = device_id.to_owned();
-        self.reserve(job, Some(device_id), move |m| {
+        self.reserve(job, Some(device_id), require_still_waiting, move |m| {
             Ok(DeviceService::new(m.store.clone())
                 .get(&id)?
                 .filter(|fresh| client.can_send(fresh, &session)))
@@ -269,8 +382,42 @@ impl Mesh {
         .await
     }
 
-    async fn deliver_device(&self, client: &Arc<PushClient>, job: &Job, id: &str) -> Result<()> {
-        let Some(device) = self.claim(client, job, id).await? else {
+    async fn deliver_device(
+        &self,
+        client: &Arc<PushClient>,
+        job: &Job,
+        id: &str,
+        desktop_active: bool,
+    ) -> Result<()> {
+        if desktop_active && !matches!(job.kind, PushKind::Message) {
+            let lookup_id = id.to_owned();
+            let device = self
+                .db(move |m| Ok(DeviceService::new(m.store.clone()).get(&lookup_id)?))
+                .await?;
+            let Some(device) = device else {
+                return Ok(());
+            };
+            if device.mutes_when_desktop_active() {
+                if matches!(job.kind, PushKind::Done | PushKind::Error) {
+                    return Ok(());
+                }
+                if matches!(job.kind, PushKind::Approval(_) | PushKind::Question(_)) {
+                    self.schedule_delayed_device(client.clone(), job.clone(), id.to_owned());
+                    return Ok(());
+                }
+            }
+        }
+        self.deliver_device_now(client, job, id, false).await
+    }
+
+    async fn deliver_device_now(
+        &self,
+        client: &Arc<PushClient>,
+        job: &Job,
+        id: &str,
+        require_still_waiting: bool,
+    ) -> Result<()> {
+        let Some(device) = self.claim(client, job, id, require_still_waiting).await? else {
             return Ok(());
         };
         let invalid = client
@@ -284,6 +431,29 @@ impl Mesh {
             devices::replicate(self, record);
         }
         Ok(())
+    }
+}
+
+fn still_waiting_in_db(
+    m: &Mesh,
+    session_id: &str,
+    run_id: &str,
+    kind: &PushKind,
+    status: SessionStatus,
+) -> Result<bool> {
+    if status != SessionStatus::Waiting {
+        return Ok(false);
+    }
+    match kind {
+        PushKind::Approval(perm_id) => Ok(matches!(
+            ApprovalService::new(m.store.clone()).get(session_id, run_id, perm_id)?,
+            Some((PromptState::Pending, _))
+        )),
+        PushKind::Question(ask_id) => Ok(matches!(
+            QuestionService::new(m.store.clone()).get(session_id, run_id, ask_id)?,
+            Some((PromptState::Pending, _))
+        )),
+        _ => Ok(true),
     }
 }
 

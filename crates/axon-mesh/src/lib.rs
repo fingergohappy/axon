@@ -15,6 +15,7 @@ mod origins;
 mod panes;
 mod peers;
 mod persist;
+mod presence;
 mod projection;
 mod push;
 #[cfg(feature = "quic")]
@@ -153,6 +154,8 @@ struct Inner {
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
     presence: events::Presence,
+    desktop_presence: presence::DesktopPresence,
+    waiting_fallback_delay_ms: std::sync::atomic::AtomicU64,
     push: Option<push::Queue>,
     bootstraps: Mutex<HashMap<String, axon_proto::v1::BootstrapResponse>>,
     views: Mutex<HashMap<String, Value>>,
@@ -318,6 +321,10 @@ impl Mesh {
             topologies: Mutex::default(),
             attachments: Mutex::default(),
             presence: events::Presence::default(),
+            desktop_presence: presence::DesktopPresence::default(),
+            waiting_fallback_delay_ms: std::sync::atomic::AtomicU64::new(
+                push::DEFAULT_WAITING_FALLBACK_DELAY.as_millis() as u64,
+            ),
             push,
             bootstraps: Mutex::default(),
             views: Mutex::default(),
@@ -359,6 +366,7 @@ impl Mesh {
             .nest("/v1", control::routes().merge(rest::routes()))
             .route("/v1/events", get(events::page))
             .route("/v1/ws", get(events::upgrade))
+            .route("/v1/presence", get(presence::get).post(presence::update))
             .route("/v1/voice/config", get(rest::voice_config))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::client));
         let clients = Router::new()
@@ -381,6 +389,10 @@ impl Mesh {
                 // CLI uses the same handlers over the uid-checked socket,
                 // without distributing the client bearer to child processes.
                 .nest("/internal/cli", control::routes())
+                .route(
+                    "/internal/cli/presence",
+                    get(presence::get).post(presence::update),
+                )
                 .route("/internal/adapter", get(adapter::upgrade))
                 .layer(Extension(Private))
         } else {
@@ -391,6 +403,7 @@ impl Mesh {
             .route("/peer/v1/terminal/{id}", get(term::resolve))
             .route("/peer/v1/devices/sync", post(rest::devices::sync))
             .route("/peer/v1/presence", post(events::presence))
+            .route("/peer/v1/desktop-presence", post(presence::peer_sync))
             .route("/peer/v1/health", get(peers::health))
             .route("/peer/v1/snapshot", get(peers::snapshot))
             .route("/peer/v1/events", get(peers::events))
@@ -625,6 +638,7 @@ pub async fn serve(
             _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
             _ = mesh.pushes(worker) => anyhow::bail!("push worker stopped"),
             _ = mesh.sync_presence() => anyhow::bail!("presence sync stopped"),
+            _ = mesh.sync_desktop_presence() => anyhow::bail!("desktop presence sync stopped"),
             _ = mesh.outbox() => anyhow::bail!("outbox stopped"),
         }
     }
