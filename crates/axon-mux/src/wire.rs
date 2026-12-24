@@ -4,7 +4,7 @@ use crate::{InterruptKind, Lease, MuxError, Result};
 use axon_proto::{
     address::{InstanceId, validate_id},
     term_frame::{HEADER_LEN, TermFrame},
-    v2::{SHIM_PROTOCOL_VERSION, ShimHandshake},
+    v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -126,9 +126,15 @@ pub fn check_peer(s: &UnixStream) -> Result<()> {
 }
 
 pub fn compatible(h: &ShimHandshake) -> bool {
-    (h.min_protocol_version..=h.max_protocol_version).contains(&SHIM_PROTOCOL_VERSION)
+    h.validate().is_ok()
+        && h.min_protocol_version <= SHIM_PROTOCOL_MAX_VERSION
+        && h.max_protocol_version >= SHIM_PROTOCOL_VERSION
         && !h.boot_id.is_empty()
         && h.boot_id == crate::boot_id()
+}
+
+pub fn negotiated_protocol(h: &ShimHandshake) -> u16 {
+    h.max_protocol_version.min(SHIM_PROTOCOL_MAX_VERSION)
 }
 
 pub async fn send<T: Serialize>(s: &mut UnixStream, value: &T) -> Result<()> {

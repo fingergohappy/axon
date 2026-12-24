@@ -56,9 +56,12 @@ pub enum PaneLifecycleState {
     Exited,
 }
 
-/// The local implementation supports this version. The peer advertises an
-/// inclusive range, which may be well-formed even if there is no overlap.
+/// Baseline shim protocol version (single-line paste).
 pub const SHIM_PROTOCOL_VERSION: u16 = 1;
+/// Highest shim protocol version supported by this build.
+pub const SHIM_PROTOCOL_MAX_VERSION: u16 = 2;
+/// Protocol version introducing multiline (`\n`/`\t`) bracketed paste support.
+pub const SHIM_PROTOCOL_MULTILINE_PASTE: u16 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShimHandshake {

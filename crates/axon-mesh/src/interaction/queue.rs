@@ -36,11 +36,15 @@ pub(crate) async fn deliver(
 }
 
 pub(crate) fn checked_paste(paste: &str) -> Result<String> {
-    // The shim strips all controls. Preserve the boundary between lines
-    // (in particular separate attachment paths) in its single-line paste.
-    let paste = paste.replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ");
+    // Normalize CRLF and Unicode line separators to LF while preserving `\n`
+    // and `\t` for v2+ shims. Legacy v1 shims flatten them to spaces at inject time.
+    let paste = paste
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
     ensure!(
-        !paste.contains(char::is_control),
+        !paste
+            .chars()
+            .any(|c| c != '\n' && c != '\t' && c.is_control()),
         "invalid control in prompt"
     );
     // The shim rejects serialized control frames above 4 MiB. Avoid a
@@ -171,7 +175,7 @@ async fn apply(
         _ => DispatchDeliveryMode::Auto,
     };
     let outcome = m
-        .inject(&claim.item().target, observed, &prompt.text, dispatch)
+        .inject_prompt(&claim.item().target, observed, &prompt.text, dispatch)
         .await;
     let item = claim
         .item()
@@ -320,4 +324,19 @@ pub(super) async fn control(
         .await?;
     m.notify.notify_one();
     Ok(json!({"session":session}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_paste;
+
+    #[test]
+    fn checked_paste_preserves_newlines_and_tabs_and_rejects_other_controls() {
+        assert_eq!(
+            checked_paste("line1\r\n\tline2\nline3\u{2028}line4").unwrap(),
+            "line1\n\tline2\nline3\nline4"
+        );
+        assert!(checked_paste("bad\x1b[201~text").is_err());
+        assert!(checked_paste("bad\x03text").is_err());
+    }
 }

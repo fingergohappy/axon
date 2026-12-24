@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use axon_proto::{
     address::{InstanceId, validate_id, validate_node_name},
     term_frame::Subscribe,
-    v2::{GateObservation, GateState, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake},
+    v2::{
+        GateObservation, GateState, SHIM_PROTOCOL_MULTILINE_PASTE, ShimExitRecord, ShimHandshake,
+    },
 };
 use serde::de::DeserializeOwned;
 use std::{
@@ -132,6 +134,16 @@ impl NativePtyBackend {
             .ok_or_else(|| MuxError::Rejected("no controller for pane".into()))
     }
 
+    /// True if the live shim for `pane` negotiated protocol >= 2 (preserves
+    /// `\n` and `\t` inside bracketed paste). Legacy v1 shims return `false`.
+    pub fn supports_multiline_paste(&self, pane: &str) -> bool {
+        self.controls
+            .lock()
+            .unwrap()
+            .get(pane)
+            .is_some_and(|(ep, _)| ep.hello.max_protocol_version >= SHIM_PROTOCOL_MULTILINE_PASTE)
+    }
+
     async fn probe_or_attach(
         &self,
         pane: &str,
@@ -170,8 +182,9 @@ impl NativePtyBackend {
             .control_gen
             .checked_add(1)
             .ok_or_else(|| MuxError::Rejected("generation exhausted".into()))?;
-        h.min_protocol_version = SHIM_PROTOCOL_VERSION;
-        h.max_protocol_version = SHIM_PROTOCOL_VERSION;
+        let proto = negotiated_protocol(&h);
+        h.min_protocol_version = proto;
+        h.max_protocol_version = proto;
         send(&mut s, &Request::Control(h.clone())).await?;
         let token = receive(&mut s).await?;
         let ep = Endpoint {

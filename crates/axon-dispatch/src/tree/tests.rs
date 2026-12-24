@@ -166,8 +166,8 @@ fn startup_keeps_unverified_instances_and_quarantines_contradictions() -> Result
     let mut reused = hello.clone();
     reused.child_start_time += 1;
     let mut incompatible = hello.clone();
-    incompatible.max_protocol_version += 1;
-    incompatible.min_protocol_version += 1;
+    incompatible.max_protocol_version = axon_proto::v2::SHIM_PROTOCOL_MAX_VERSION + 1;
+    incompatible.min_protocol_version = axon_proto::v2::SHIM_PROTOCOL_MAX_VERSION + 1;
     let mut wrong = hello.clone();
     wrong.pane_id = "other".into();
     let mut orphan = hello.clone();

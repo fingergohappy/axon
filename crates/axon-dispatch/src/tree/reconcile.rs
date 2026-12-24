@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use axon_proto::v2::{
-    DispatchRequest, PaneLifecycleState::*, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake,
+    DispatchRequest, PaneLifecycleState::*, SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION,
+    ShimExitRecord, ShimHandshake,
 };
 use rusqlite::{Transaction, params};
 use serde_json::json;
@@ -154,7 +155,8 @@ impl WorkspaceTreeService {
 
 fn accept_handshake(tx: &Transaction<'_>, h: &ShimHandshake) -> Result<Option<PaneInstance>> {
     if h.validate().is_err()
-        || !(h.min_protocol_version..=h.max_protocol_version).contains(&SHIM_PROTOCOL_VERSION)
+        || h.min_protocol_version > SHIM_PROTOCOL_MAX_VERSION
+        || h.max_protocol_version < SHIM_PROTOCOL_VERSION
         || h.boot_id.is_empty()
         || h.child_pid <= 1
         || h.child_start_time == 0

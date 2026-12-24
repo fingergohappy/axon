@@ -517,7 +517,7 @@ async fn two_write_barriers_and_queued_lease_revocation() {
         .await
         .unwrap();
     assert!(matches!(out, UnknownPartialWrite { .. }));
-    let paste = b"\x1b[200~ab\x1b[201~";
+    let paste = b"\x1b[200~a\nb\x1b[201~";
     t.input(paste).await;
     let writer = a.writer();
     let old = a.lease().unwrap();
@@ -726,8 +726,8 @@ async fn incompatible_or_unknown_socket_is_isolated_and_duplicate_spawn_fails() 
         socket.read_exact(&mut bytes).await.unwrap();
         let mut hello: ShimHandshake = serde_json::from_slice(&bytes).unwrap();
         if incompatible {
-            hello.min_protocol_version = 2;
-            hello.max_protocol_version = 2;
+            hello.min_protocol_version = axon_proto::v2::SHIM_PROTOCOL_MAX_VERSION + 1;
+            hello.max_protocol_version = axon_proto::v2::SHIM_PROTOCOL_MAX_VERSION + 1;
             hello.control_gen += 1;
         }
         let packet = serde_json::to_vec(&serde_json::json!({"Control":hello})).unwrap();
@@ -1053,4 +1053,21 @@ async fn blocked_output_does_not_hold_exit_record_hostage() {
     assert_eq!(report.exits[0].instance_id, h.instance_id);
     assert_eq!(report.exits[0].final_offset, cut + 40 * 65536 + 5);
     drop(slow);
+}
+
+#[tokio::test]
+async fn multiline_prompt_preserves_newlines_and_tabs_and_blocks_paste_breakout() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    let h = t.start(&b, TEE).await;
+    assert!(b.supports_multiline_paste("p"));
+    let mut gate = gates(&h, vec![GateState::Idle, GateState::Idle]);
+    let payload = "```rust\r\nfn main() {\n\tprintln!(\"hi\");\x1b[201~evil\r\n}\n```";
+    let outcome = b
+        .inject_dispatch("p", &h.instance_id, payload, SHORT, &mut gate)
+        .await
+        .unwrap();
+    assert_eq!(outcome, DispatchWriteOutcome::Delivered);
+    let expected = b"\x1b[200~```rust\nfn main() {\n\tprintln!(\"hi\");evil\n}\n```\x1b[201~\r";
+    t.input(expected).await;
 }

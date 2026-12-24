@@ -95,6 +95,18 @@ pub trait Observer: Send + Sync {
     async fn observe(&self, key: &PaneKey, instance: &InstanceId) -> GateObservation;
 }
 
+pub(crate) fn format_paste_for_shim(
+    text: &str,
+    allow_multiline: bool,
+    shim_supports_multiline: bool,
+) -> String {
+    if allow_multiline && shim_supports_multiline {
+        text.replace("\r\n", "\n")
+    } else {
+        text.replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ")
+    }
+}
+
 impl Mesh {
     pub(crate) async fn gate(&self, key: &PaneKey, instance: &InstanceId) -> GateObservation {
         self.sample_gate(key, instance).await.0
@@ -281,6 +293,35 @@ impl Mesh {
         pointer: &str,
         mode: DispatchDeliveryMode,
     ) -> WriteOutcome {
+        self.inject_with_multiline(key, initial, pointer, mode, false)
+            .await
+    }
+
+    pub(crate) async fn inject_prompt(
+        &self,
+        key: &PaneKey,
+        initial: &GateObservation,
+        prompt: &str,
+        mode: DispatchDeliveryMode,
+    ) -> WriteOutcome {
+        self.inject_with_multiline(key, initial, prompt, mode, true)
+            .await
+    }
+
+    async fn inject_with_multiline(
+        &self,
+        key: &PaneKey,
+        initial: &GateObservation,
+        pointer: &str,
+        mode: DispatchDeliveryMode,
+        allow_multiline: bool,
+    ) -> WriteOutcome {
+        let prepared = format_paste_for_shim(
+            pointer,
+            allow_multiline,
+            self.mux.supports_multiline_paste(key.pane_id()),
+        );
+        let pointer = prepared.as_str();
         use DispatchDeliveryMode::{CutIn, Interrupt};
         let instance = &initial.instance_id;
         let mut interrupted = false;
@@ -994,5 +1035,25 @@ mod tests {
             );
         }
         assert_eq!(classify(&[claude], "Working (Esc to stop)").1, Running);
+    }
+
+    #[test]
+    fn multiline_paste_respects_prompt_flag_and_shim_protocol_version() {
+        let block = "fn main() {\r\n\tprintln!(\"hi\");\n}";
+        // New shim + user prompt preserves \n and \t (normalizing \r\n -> \n).
+        assert_eq!(
+            format_paste_for_shim(block, true, true),
+            "fn main() {\n\tprintln!(\"hi\");\n}"
+        );
+        // Legacy v1 shim flattens \n/\t to spaces so lines never glue together.
+        assert_eq!(
+            format_paste_for_shim(block, true, false),
+            "fn main() {   println!(\"hi\"); }"
+        );
+        // Auto-generated dispatch/reply pointers stay single-line even on v2 shims.
+        assert_eq!(
+            format_paste_for_shim("[axon] dispatch=1\nheadline\tmore", false, true),
+            "[axon] dispatch=1 headline more"
+        );
     }
 }

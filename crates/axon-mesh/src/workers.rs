@@ -266,7 +266,9 @@ impl Mesh {
             .await?
         {
             let pointer = pointer(&claim.item().delivery);
+            let is_prompt = matches!(claim.item().delivery, Delivery::Prompt(_));
             let outcome = match &pointer {
+                Ok((text, mode)) if is_prompt => self.inject_prompt(key, &gate, text, *mode).await,
                 Ok((text, mode)) => self.inject(key, &gate, text, *mode).await,
                 Err(_) => WriteOutcome::ZeroWritten,
             };

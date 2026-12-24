@@ -15,10 +15,15 @@ use tokio::{
 use uuid::Uuid;
 
 fn sanitize(pointer: &str) -> String {
-    pointer
-        .replace("\x1b[201~", "")
+    let mut cleaned = pointer.replace("\r\n", "\n");
+    while cleaned.contains("\x1b[201~") {
+        cleaned = cleaned.replace("\x1b[201~", "");
+    }
+    cleaned
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .filter(|&c| {
+            c == '\n' || c == '\t' || (!c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        })
         .collect()
 }
 
@@ -285,6 +290,14 @@ mod tests {
 
     #[test]
     fn pointer_never_breaks_out_of_paste() {
-        assert_eq!(super::sanitize("a\n\r\x1b[201~\x03b\u{9b}\u{2028}"), "ab");
+        assert_eq!(
+            super::sanitize("a\r\n\t\r\x1b[201~\x03b\u{9b}\u{2028}c"),
+            "a\n\tbc"
+        );
+        // Nested paste-end markers cannot break out of bracketed paste.
+        let nested = super::sanitize("line1\n\x1b\x1b[201~line2\tindented");
+        assert!(!nested.contains('\x1b'));
+        assert!(!nested.contains("\x1b[201~"));
+        assert_eq!(nested, "line1\nline2\tindented");
     }
 }

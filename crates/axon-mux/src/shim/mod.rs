@@ -7,7 +7,7 @@ mod write;
 use crate::{InterruptKind, Lease, MuxError, Result, ShimConfig, proc, reap, wire::*};
 use axon_proto::{
     address::{PaneBackend, PaneKey},
-    v2::{SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake},
+    v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake},
 };
 use chrono::Utc;
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty};
@@ -146,7 +146,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
     };
     let hello = ShimHandshake {
         min_protocol_version: SHIM_PROTOCOL_VERSION,
-        max_protocol_version: SHIM_PROTOCOL_VERSION,
+        max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
         boot_id: proc::boot_id(),
         pane_id: req.pane_id.clone(),
         instance_id: req.instance_id.clone(),
