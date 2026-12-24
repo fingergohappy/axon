@@ -1,5 +1,6 @@
 /target
 /docs/tmux-channel/
+/docs/axon-channel
 *.swp
 .DS_Store
 .env

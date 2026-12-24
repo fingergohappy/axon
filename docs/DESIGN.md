@@ -60,7 +60,7 @@
 │  任意在线节点作为 Owner 路由聚合网关（v2 向量游标；v1 切入口重 bootstrap）│
 ├──────────────────────────────────────────────────────────────────────┤
 │ Dispatch & Channel Plane (/v1/dispatch, /v1/channels/*)              │
-│  保留 docs/tmux-channel/ 协议；发起节点托管文档；目标节点状态感知投递   │
+│  保留 docs/axon-channel/ 协议；发起节点托管文档；目标节点状态感知投递   │
 ├──────────────────────────────────────────────────────────────────────┤
 │ Peer Mesh Plane (/peer/v1/*)                                         │
 │  Tailscale HTTP/WS + HMAC 互认 · 心跳 & boot_id · 定向转发 · 聚合快照  │
@@ -83,10 +83,10 @@
 - **命名与引用规范**：延续 `SanitizeNodeName` 规范（小写 `[a-z0-9_-]`，连续 `-` 折叠、截断至 24 字符后再去尾 `-`，空则回退 `"node"`）；**禁用保留节点名 `local` 与 `native`**，启动时校验本机 `node_id` 与 `peers.toml` 无别名冲突。
 
 #### 平面 B：Dispatch & Channel 总线平面（`/v1/dispatch`、`/v1/channels/*`）
-保留 `docs/tmux-channel/` 已经证明极好用的**文档契约**（文档即消息、append-only、`## Task` / `## Report` / `## Follow-up` 标题校验、`DONE:` / `BLOCKED:` / `QUESTION:` 单行状态头），只将**传输与投递层**彻底下沉：
+保留 `docs/axon-channel/` 已经证明极好用的**文档契约**（文档即消息、append-only、`## Task` / `## Report` / `## Follow-up` 标题校验、`DONE:` / `BLOCKED:` / `QUESTION:` 单行状态头），只将**传输与投递层**彻底下沉：
 
 1. **发起节点托管权威文档与离线 Outbox**：
-   - `POST /v1/channels` 仅允许在本机授权工作区根目录下创建/登记 `docs/tmux-channel/*.md`（逐段打开校验，拒绝路径穿越、符号链接与非普通文件），返回结构化 **`ChannelId`（`ownerNodeId` + 不可复用 `channelUuid`）**。
+   - `POST /v1/channels` 仅允许在本机授权工作区根目录下创建/登记 `docs/axon-channel/*.md`（逐段打开校验，拒绝路径穿越、符号链接与非普通文件），返回结构化 **`ChannelId`（`ownerNodeId` + 不可复用 `channelUuid`）**。
    - Peer 路由统一采用显式双段路径：`GET /peer/v1/channels/{owner}/{id}` 读取全文，`POST /peer/v1/channels/{owner}/{id}/append` 追加 `## Report` / `## Follow-up`（**绝不向远端传递或解释本机绝对 `docPath`**）。Owner 按 `(channelId, dispatchId, round, sectionId)` 幂等去重，以 SQLite 追加日志为事实源原子物化 Markdown 文件。
    - **发起节点离线兜底**：若目标方跑完调用 `axon reply` 时发起节点离线，目标机将 Report 正文与通知意图持久化到本地 SQLite `reply_outbox` 并立即返回 `pending_owner`，后台重试投递直至发起机落盘确认 ACK，彻底杜绝丢报告。
 2. **目标节点幂等投递、统一写队列与防误触门禁**：

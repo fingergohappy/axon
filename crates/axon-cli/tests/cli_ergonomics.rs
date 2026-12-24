@@ -1381,7 +1381,7 @@ fn server_auto_identifies_caller_pane_without_env() {
     let peers = format!("[[peers]]\nid = \"a\"\nurl = \"https://{addr_a}\"\n");
     let mut a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
 
-    let chan_dir = a.dir.join("docs/tmux-channel");
+    let chan_dir = a.dir.join("docs/axon-channel");
     fs::create_dir_all(&chan_dir).unwrap();
     let doc_path = chan_dir.join("auto-id.md");
     fs::write(

@@ -89,7 +89,7 @@ impl Node {
         // The real gate checks the executable name. Keep the harmless echo
         // agent private to this fixture, with no production exception for cat.
         copy_cat(&dir.join("codex"));
-        fs::create_dir_all(dir.join("docs/tmux-channel")).unwrap();
+        fs::create_dir_all(dir.join("docs/axon-channel")).unwrap();
         fs::write(dir.join("peers.toml"), peers).unwrap();
         fs::write(
             dir.join("config.toml"),
@@ -576,7 +576,7 @@ struct Task {
 
 impl Task {
     fn dispatch(a: &Node, b: &Node, from: &PaneKey, to: &PaneKey, title: &str) -> Self {
-        let path = a.dir.join(format!("docs/tmux-channel/{title}.md"));
+        let path = a.dir.join(format!("docs/axon-channel/{title}.md"));
         fs::write(&path, format!("## Task\n\nMarker for {title}\n")).unwrap();
         Self::send(a, b, Some(from), to, title, path)
     }
@@ -707,7 +707,7 @@ fn check_reply_rounds(
 }
 
 fn check_external_reply(a: &Node, b: &Node, target: &PaneKey) {
-    let path = a.dir.join("docs/tmux-channel/external.md");
+    let path = a.dir.join("docs/axon-channel/external.md");
     fs::write(&path, "## Task\n\nExternal sender").unwrap();
     let task = Task::send(a, b, None, target, "external", path);
     let output = b.cli(
@@ -985,7 +985,7 @@ fn three_node_mesh() {
         "SELECT 1 FROM pane_instances WHERE lifecycle_state=?",
         "creating"
     ));
-    let doc = a.dir.join("docs/tmux-channel/cli.md");
+    let doc = a.dir.join("docs/axon-channel/cli.md");
     let id = a.cli(
         None,
         &[
@@ -1064,7 +1064,7 @@ fn three_node_mesh() {
 
     let sender = a.agent();
     let target = b.agent();
-    for path in ["docs/tmux-channel/cli.md", doc.to_str().unwrap()] {
+    for path in ["docs/axon-channel/cli.md", doc.to_str().unwrap()] {
         let reply = a.cli(
             None,
             &["reply", &sender.to_string(), path, "DONE: local retry"],
@@ -1117,7 +1117,7 @@ fn three_node_mesh() {
         .unwrap();
     assert_eq!(read["unreadDone"], false);
     a.cli(None, &["kill", &split]);
-    let path = a.dir.join("docs/tmux-channel/missing.md");
+    let path = a.dir.join("docs/axon-channel/missing.md");
     fs::write(&path, "## Task\n\nMissing pane").unwrap();
     let missing = a.cli(None, &["dispatch", "b:missing", path.to_str().unwrap()]);
     assert_eq!(

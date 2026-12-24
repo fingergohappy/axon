@@ -135,7 +135,7 @@ Phase 3（可选性能加速）:
 
 ### M3 — `axon-dispatch`（SQLite WAL 逻辑树、事件日志、通道/Outbox 与 Watchdog 状态机）
 
-- **目标**：实现本地 SQLite WAL 持久化（逻辑 `Session → Window(SplitTree, revision) → pane_instances`、每 Owner 单调事件日志 `(owner, log_epoch, seq)`）、`docs/tmux-channel/` 文档托管与追加日志、幂等派单与离线 `reply_outbox`、Watchdog 持久去重状态机，以及 `doneRev`/`readThrough` 跨端已读模型。
+- **目标**：实现本地 SQLite WAL 持久化（逻辑 `Session → Window(SplitTree, revision) → pane_instances`、每 Owner 单调事件日志 `(owner, log_epoch, seq)`）、`docs/axon-channel/` 文档托管与追加日志、幂等派单与离线 `reply_outbox`、Watchdog 持久去重状态机，以及 `doneRev`/`readThrough` 跨端已读模型。
 - **允许修改范围**：`crates/axon-dispatch/**`
 - **依赖前置**：M1.1（可与 M2 并行）
 - **参考路径（只读）**：

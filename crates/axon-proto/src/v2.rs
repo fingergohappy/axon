@@ -448,7 +448,7 @@ mod tests {
         assert!(from_value::<DispatchRequest>(minimal).is_err());
 
         round_trip::<DispatchRequest>(json!({
-            "dispatchId":"d2", "round":2, "target":"edge:local:tab", "docPath":"docs/tmux-channel/task.md",
+            "dispatchId":"d2", "round":2, "target":"edge:local:tab", "docPath":"docs/axon-channel/task.md",
             "headline":"check", "deliveryMode":"cut_in", "stallTimeoutSec":20,
             "maxTimeoutSec":60, "idleGraceSec":3, "senderNodeId":"origin",
             "senderPaneKey":"origin:p2"
@@ -480,7 +480,7 @@ mod tests {
             );
         }
         let mut request = from_value::<DispatchRequest>(base).unwrap();
-        request.doc_path = Some("docs/tmux-channel/test.md".into());
+        request.doc_path = Some("docs/axon-channel/test.md".into());
         assert_eq!(request.validate(), Err(DispatchError::InvalidDocument));
         assert_eq!(
             request.validate_for_peer(),
@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn channel_owner_must_match_and_timestamps_use_utc_seconds() {
         let mut wire = json!({
-            "channelId":"origin/task", "ownerNodeId":"edge", "docPath":"docs/tmux-channel/task.md",
+            "channelId":"origin/task", "ownerNodeId":"edge", "docPath":"docs/axon-channel/task.md",
             "createdAt":"2026-01-01T00:00:00.123456789Z","updatedAt":"2026-01-01T00:00:01.9Z"
         });
         let mut meta: ChannelMeta = from_value(wire.clone()).unwrap();
@@ -658,7 +658,7 @@ mod tests {
     #[test]
     fn channel_and_append_snapshots() {
         round_trip::<ChannelMeta>(json!({
-            "channelId":"origin/task", "ownerNodeId":"origin", "docPath":"docs/tmux-channel/task.md",
+            "channelId":"origin/task", "ownerNodeId":"origin", "docPath":"docs/axon-channel/task.md",
             "createdAt":"2026-01-01T00:00:00Z", "updatedAt":"2026-01-01T00:00:01Z"
         }));
         round_trip::<ChannelAppendRequest>(json!({

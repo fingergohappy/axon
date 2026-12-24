@@ -81,7 +81,7 @@ fn reject_self_unsafe_missing_and_nonlocal_routes() -> Result<()> {
     req.target = "third:p".parse()?;
     assert!(matches!(svc.submit(&req, None), Err(Error::Forbidden)));
     req.channel_id = None;
-    req.doc_path = Some("docs/tmux-channel/test.md".into());
+    req.doc_path = Some("docs/axon-channel/test.md".into());
     assert!(matches!(svc.submit(&req, None), Err(Error::Dispatch(_))));
     Ok(())
 }
@@ -354,7 +354,7 @@ fn path_stays_on_owner_and_lost_reply_ack_does_not_duplicate_report() -> Result<
     use crate::{ChannelService, OutboxService};
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
-    let path = root.join("docs/tmux-channel/test.md");
+    let path = root.join("docs/axon-channel/test.md");
     let owner = Store::open(":memory:", "sender")?;
     let channels = ChannelService::new(owner.clone(), &[root.display().to_string()])?;
     let meta = channels.create(&path, "## Task\n\nreview")?;
@@ -394,7 +394,7 @@ fn path_stays_on_owner_and_lost_reply_ack_does_not_duplicate_report() -> Result<
     assert!(outbox.due(5, 10)?.is_empty());
     assert!(
         !serde_json::to_string(&owner.events_since("sender", committed.log_epoch, 0, 100)?)?
-            .contains("docs/tmux-channel")
+            .contains("docs/axon-channel")
     );
     Ok(())
 }

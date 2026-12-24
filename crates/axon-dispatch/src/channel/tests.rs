@@ -5,7 +5,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 
-const DOC: &str = "docs/tmux-channel/exchange.md";
+const DOC: &str = "docs/axon-channel/exchange.md";
 const TASK: &str = "# Test\n\n## Task — sender → target\n\nbrief";
 
 fn report() -> ChannelAppendRequest {
@@ -35,14 +35,14 @@ fn fail_closed_and_confined_to_authorized_documents() {
     let path = root.join(DOC);
     assert!(matches!(denied.create(&path, TASK), Err(Error::Forbidden)));
     for invalid in [
-        "../docs/tmux-channel/escape.md",
-        "docs/tmux-channel/../tmux-channel/escape.md",
-        "docs/tmux-channel/a/b.md",
-        "docs/tmux-channel/.md",
-        "docs/tmux-channel/a.txt",
-        "docs/tmux-channel/a.md/",
-        "docs/tmux-channel/a.md/.",
-        "docs/tmux-channel/a.md\0",
+        "../docs/axon-channel/escape.md",
+        "docs/axon-channel/../axon-channel/escape.md",
+        "docs/axon-channel/a/b.md",
+        "docs/axon-channel/.md",
+        "docs/axon-channel/a.txt",
+        "docs/axon-channel/a.md/",
+        "docs/axon-channel/a.md/.",
+        "docs/axon-channel/a.md\0",
     ] {
         assert!(svc.create(invalid, TASK).is_err(), "{invalid:?}");
     }
@@ -68,7 +68,7 @@ fn intermediate_and_leaf_links_special_files_and_workspace_replacement() {
     assert!(svc.create(DOC, TASK).is_err());
     fs::remove_file(&docs).unwrap();
     fs::create_dir(&docs).unwrap();
-    let dir = docs.join("tmux-channel");
+    let dir = docs.join("axon-channel");
     symlink(&external, &dir).unwrap();
     assert!(svc.create(DOC, TASK).is_err());
     fs::remove_file(&dir).unwrap();
@@ -222,7 +222,7 @@ fn pending_projection_recovers_before_and_after_rename() {
     req.section_id = "s3".into();
     svc.record(&id, &req).unwrap();
     fs::write(root.join(DOC), "external").unwrap();
-    let other = "docs/tmux-channel/second.md";
+    let other = "docs/axon-channel/second.md";
     let other_id = svc.create(other, TASK).unwrap().channel_id;
     svc.record(&other_id, &req).unwrap();
     assert!(svc.recover_pending().is_err());
@@ -317,7 +317,7 @@ fn registration_recovers_same_file_by_stamp_without_case_folding() {
     let (_temp, root, svc) = fixture();
     let id = svc.create(DOC, TASK).unwrap().channel_id;
     svc.append(&id, &report()).unwrap();
-    let alias = root.join("docs/tmux-channel/Exchange.md");
+    let alias = root.join("docs/axon-channel/Exchange.md");
     if alias.exists() {
         // Actual case-insensitive filesystem.
         assert_eq!(svc.register(&alias).unwrap().channel_id, id);
@@ -373,4 +373,33 @@ fn confined_allows_existing_nested_worktrees_and_unrestricted_allows_any_path() 
     let sym = any_dir.path().join("sym.md");
     symlink(&any_doc, &sym).unwrap();
     assert!(open.register(&sym).is_err());
+}
+
+#[test]
+fn unrestricted_deduplicates_symlinked_worktree_channel_dir() {
+    let tmp = tempdir().unwrap();
+    let main_chan = tmp.path().join("main/docs/axon-channel");
+    let wt_docs = tmp.path().join("wt/docs");
+    fs::create_dir_all(&main_chan).unwrap();
+    fs::create_dir_all(&wt_docs).unwrap();
+    let wt_chan = wt_docs.join("axon-channel");
+    symlink(&main_chan, &wt_chan).unwrap();
+
+    let svc = ChannelService::new_unrestricted(Store::open(":memory:", "origin").unwrap()).unwrap();
+
+    // Case 1: created via real path, then registered/created via symlinked worktree path.
+    let real_a = main_chan.join("real-first.md");
+    let link_a = wt_chan.join("real-first.md");
+    let id_a = svc.create(&real_a, TASK).unwrap().channel_id;
+    assert_eq!(svc.register(&link_a).unwrap().channel_id, id_a);
+    assert_eq!(svc.create(&link_a, TASK).unwrap().channel_id, id_a);
+
+    // Case 2: created via symlinked worktree path, then registered/created via real path.
+    let link_b = wt_chan.join("link-first.md");
+    let real_b = main_chan.join("link-first.md");
+    let id_b = svc.create(&link_b, TASK).unwrap().channel_id;
+    assert_eq!(svc.register(&real_b).unwrap().channel_id, id_b);
+    assert_eq!(svc.create(&real_b, TASK).unwrap().channel_id, id_b);
+    svc.append(&id_b, &report()).unwrap();
+    assert!(svc.read(&id_b).unwrap().contains("DONE: ok"));
 }

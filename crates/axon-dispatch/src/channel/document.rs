@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::check_size;
 use crate::{Error, Result};
 
-const DIR: &str = "docs/tmux-channel";
+const DIR: &str = "docs/axon-channel";
 const CHANGED: Error = Error::Conflict("channel document changed externally");
 
 pub(super) struct Workspace {
@@ -123,21 +123,16 @@ impl<'a> Document<'a> {
         }
         let relative = Path::new(DIR).join(name);
         let (root, sub_rel) = if path.is_absolute() {
-            let Some(channel_parent) = path.parent() else {
-                return Err(Error::Forbidden);
-            };
-            if channel_parent.file_name().and_then(|n| n.to_str()) != Some("tmux-channel") {
-                return Err(Error::Forbidden);
+            let mut repo_dir = path.parent().ok_or(Error::Forbidden)?;
+            for expected in Path::new(DIR).components().rev() {
+                let Component::Normal(segment) = expected else {
+                    return Err(Error::Forbidden);
+                };
+                if repo_dir.file_name() != Some(segment) {
+                    return Err(Error::Forbidden);
+                }
+                repo_dir = repo_dir.parent().ok_or(Error::Forbidden)?;
             }
-            let Some(docs_parent) = channel_parent.parent() else {
-                return Err(Error::Forbidden);
-            };
-            if docs_parent.file_name().and_then(|n| n.to_str()) != Some("docs") {
-                return Err(Error::Forbidden);
-            }
-            let Some(repo_dir) = docs_parent.parent() else {
-                return Err(Error::Forbidden);
-            };
             let root = roots
                 .iter()
                 .filter(|r| repo_dir.starts_with(&r.root))
