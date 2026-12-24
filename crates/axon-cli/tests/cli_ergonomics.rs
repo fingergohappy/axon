@@ -1664,3 +1664,59 @@ fn wrap_detaches_while_waiting_for_reconnect() {
     a.cli(&["kill", &key]);
     a.stop();
 }
+
+#[test]
+fn wrap_survives_failed_initial_probe_after_daemon_restart_and_recovers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut a = single_daemon(root);
+    let record = r#"stty raw -echo
+printf 'WRAP_READY\n'
+while IFS= read -r line; do
+    if [ "$line" = "exit" ]; then
+        printf 'BYE\n'
+        exit 0
+    fi
+    echo "seen-$line"
+done"#;
+    let mut wrapped = Attached::start(
+        a.cmd()
+            .current_dir(&a.dir)
+            .args(["wrap", "/bin/sh", "-c", record]),
+    );
+    expect_pty(&mut wrapped.master, "WRAP_READY");
+    wrapped.master.write_all(b"before\n").unwrap();
+    expect_pty(&mut wrapped.master, "seen-before");
+
+    let topo: TopologyResponse = serde_json::from_str(&a.cli(&["tree", "--json"])).unwrap();
+    assert_eq!(topo.panes.len(), 1, "{topo:?}");
+    let pane_id = topo.panes[0].pane_id.clone();
+
+    // Stop daemon and temporarily hide the shim socket so startup reconciliation
+    // leaves the pane `live` in DB without a controller (unverified).
+    a.stop();
+    wrapped.expect_stderr("reconnecting");
+    let sock = a.dir.join("shims").join(format!("{pane_id}.sock"));
+    let hidden = a.dir.join("shims").join(format!("{pane_id}.sock.hidden"));
+    fs::rename(&sock, &hidden).unwrap();
+
+    // Restart daemon: first reconnect probe sees Live-in-DB with no controller
+    // and must return `reconnecting` (NOT `pane_not_found`), keeping wrap alive.
+    a.restart();
+    sleep(Duration::from_millis(600));
+    assert!(
+        wrapped.child.try_wait().unwrap().is_none(),
+        "wrap must stay alive when pane is live in DB without controller"
+    );
+
+    // Restore the shim socket so runtime reconciliation attaches the controller.
+    fs::rename(&hidden, &sock).unwrap();
+    wrapped.expect_stderr("Reconnected to");
+
+    wrapped.master.write_all(b"after-recover\n").unwrap();
+    expect_pty(&mut wrapped.master, "seen-after-recover");
+
+    wrapped.master.write_all(b"exit\n").unwrap();
+    wrapped.wait();
+    a.stop();
+}
