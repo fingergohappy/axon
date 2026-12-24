@@ -45,7 +45,8 @@ fn merge_baseline(
 ) -> TopologyResponse {
     if !complete(&view)
         && let Some(old) = previous
-        && !generation_changed(&old, &view)
+        && !epoch_changed(&old, &view)
+        && !boot_changed(&old, &view)
     {
         for pane in old.panes {
             if !view.panes.iter().any(|p| p.key == pane.key) {
@@ -75,14 +76,17 @@ impl PeerFeed {
     }
 }
 
-fn generation_changed(old: &TopologyResponse, new: &TopologyResponse) -> bool {
-    let (a, b) = (&old.hosts[0], &new.hosts[0]);
-    a.log_epoch != b.log_epoch || a.boot_id != b.boot_id
+fn epoch_changed(old: &TopologyResponse, new: &TopologyResponse) -> bool {
+    old.hosts[0].log_epoch != new.hosts[0].log_epoch
+}
+
+fn boot_changed(old: &TopologyResponse, new: &TopologyResponse) -> bool {
+    old.hosts[0].boot_id != new.hosts[0].boot_id
 }
 
 fn delta(previous: Option<&TopologyResponse>, view: &TopologyResponse) -> TopologyDeltaEvent {
     let old = previous.map_or(&[][..], |p| p.panes.as_slice());
-    let reboot = previous.is_some_and(|prev| generation_changed(prev, view));
+    let reboot = previous.is_some_and(|prev| epoch_changed(prev, view) || boot_changed(prev, view));
     let upserted_panes = view
         .panes
         .iter()
@@ -291,9 +295,13 @@ impl Mesh {
         }
         let next = view.cursors[node];
         let old = feed.baseline.as_ref();
+        // Only replace the projection cursor on log_epoch change or explicit resync;
+        // a boot_id change with the same log_epoch keeps pulling missed events
+        // while evicting stale session/bootstrap caches.
         let replace = resync
             || expected.is_some_and(|c| c.log_epoch != next.log_epoch)
-            || old.is_some_and(|prev| generation_changed(prev, &view));
+            || old.is_some_and(|prev| epoch_changed(prev, &view));
+        let rebooted = old.is_some_and(|prev| boot_changed(prev, &view));
         if replace {
             let change = delta(old, &view);
             let owner = node.to_owned();
@@ -303,6 +311,9 @@ impl Mesh {
             })
             .await?;
             self.evict_bootstrap(node);
+        } else if rebooted {
+            self.evict_bootstrap(node);
+            self.views.lock().unwrap().remove(node);
         }
         feed.baseline = Some(merge_baseline(feed.baseline.take(), view));
         Ok(!replace)
@@ -312,21 +323,20 @@ impl Mesh {
         // Heartbeat and REST can independently invalidate or replace a view.
         // Recheck it even when the owner's event log has not advanced, but do
         // not stall event pulling solely because snapshot_complete is false.
-        let stale = self
-            .topologies
-            .lock()
-            .unwrap()
-            .get(node)
-            .is_none_or(|cached| {
-                !online(cached)
-                    || feed
-                        .baseline
-                        .as_ref()
-                        .is_none_or(|old| generation_changed(old, cached))
-                    || feed.last.as_ref().is_some_and(|last| {
-                        last.snapshot_complete != cached.hosts[0].snapshot_complete
-                    })
-            });
+        let stale =
+            self.topologies
+                .lock()
+                .unwrap()
+                .get(node)
+                .is_none_or(|cached| {
+                    !online(cached)
+                        || feed.baseline.as_ref().is_none_or(|old| {
+                            epoch_changed(old, cached) || boot_changed(old, cached)
+                        })
+                        || feed.last.as_ref().is_some_and(|last| {
+                            last.snapshot_complete != cached.hosts[0].snapshot_complete
+                        })
+                });
         feed.retry
             || stale
             || feed
@@ -493,11 +503,183 @@ mod tests {
         let mut old = view.clone();
         old.hosts[0].online = false;
         old.hosts[0].snapshot_complete = false;
-        assert!(!generation_changed(&old, &view));
+        assert!(!epoch_changed(&old, &view));
+        assert!(!boot_changed(&old, &view));
         view.hosts[0].boot_id = "second".into();
+        assert!(!epoch_changed(&old, &view));
+        assert!(boot_changed(&old, &view));
         assert_eq!(delta(Some(&old), &view).reason, "host_rebooted");
         view.hosts[0].boot_id = "first".into();
         view.hosts[0].log_epoch = 2;
+        assert!(epoch_changed(&old, &view));
+        assert!(!boot_changed(&old, &view));
         assert_eq!(delta(Some(&old), &view).reason, "host_rebooted");
+    }
+
+    #[tokio::test]
+    async fn boot_id_change_with_same_epoch_pulls_intermediate_events_and_evicts_bootstrap()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let owner_addr = owner_listener.local_addr()?;
+
+        let make_mesh = |id: &str, peers_toml: &str| -> Result<Mesh> {
+            let sub = dir.path().join(id);
+            std::fs::create_dir_all(&sub)?;
+            let mut cfg: crate::NodeConfig = format!(
+                "node_id = \"{id}\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
+                sub.display(),
+                sub.display(),
+                sub.display()
+            )
+            .parse()?;
+            cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
+            cfg.db_path = crate::expand(&cfg.db_path)?;
+            let peers: crate::PeersConfig = peers_toml.parse()?;
+            let peer_map = peers.peers.into_iter().map(|p| (p.id.clone(), p)).collect();
+            let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
+            let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+            let mux = axon_mux::NativePtyBackend::new(
+                &cfg.node_id,
+                sub.join("shims"),
+                &cfg.unix_socket,
+                "/bin/true",
+            )?;
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            Ok(Mesh::new(cfg, peer_map, store, channels, mux, rx, None)?.0)
+        };
+
+        let owner = make_mesh(
+            "owner",
+            "[[peers]]\nid = \"gw\"\nurl = \"http://127.0.0.1:1\"\n",
+        )?;
+        let gw = make_mesh(
+            "gw",
+            &format!("[[peers]]\nid = \"owner\"\nurl = \"http://{owner_addr}\"\n"),
+        )?;
+
+        let owner_router = owner.routes(false);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(owner_listener, owner_router).await;
+        });
+
+        let epoch = owner.store.cursor()?.log_epoch;
+        let initial_seq = owner.store.cursor()?.seq;
+        // Seed gw baseline with a PREVIOUS boot_id ("old-boot") and same log_epoch,
+        // plus a cached bootstrap entry that must be evicted on boot_id change.
+        let mut old_view = TopologyResponse::default();
+        old_view.hosts.push(HostSummary {
+            id: "owner".into(),
+            label: "owner".into(),
+            os: String::new(),
+            online: true,
+            snapshot_complete: true,
+            snapshot_rev: initial_seq as u64,
+            log_epoch: epoch,
+            latest_seq: initial_seq,
+            rtt_ms: 0,
+            error: String::new(),
+            boot_id: "old-boot".into(),
+            updated_at: chrono::Utc::now(),
+        });
+        old_view.cursors.insert(
+            "owner".into(),
+            HostCursor {
+                log_epoch: epoch,
+                seq: initial_seq,
+            },
+        );
+        gw.bootstraps.lock().unwrap().insert(
+            "owner".into(),
+            crate::rest::bootstrap::CachedBootstrap {
+                response: axon_proto::v1::BootstrapResponse::default(),
+                log_epoch: epoch,
+                seq: initial_seq,
+                boot_id: "old-boot".into(),
+            },
+        );
+        let expected = HostCursor {
+            log_epoch: epoch,
+            seq: initial_seq,
+        };
+        gw.store.project_peer("owner", None, expected, &[])?;
+
+        // Owner appends intermediate events while gw had old-boot (same log_epoch!).
+        owner.store.append_event(
+            "dispatch.status",
+            None,
+            serde_json::json!({
+                "dispatchId": "d-reboot-1",
+                "status": "delivered",
+                "senderNodeId": "gw",
+                "targetPaneKey": "owner:p1"
+            }),
+        )?;
+        owner.store.append_event(
+            "timeline.append",
+            Some("owner:sess-1"),
+            serde_json::json!({
+                "sessionId": "owner:sess-1",
+                "item": {"id": "it-1", "type": "assistant", "text": "survived reboot"}
+            }),
+        )?;
+
+        let mut feed = PeerFeed {
+            last: Some(old_view.hosts[0].clone()),
+            baseline: Some(old_view),
+            retry: true,
+        };
+
+        // Refresh sees new boot_id (owner's live boot_id != "old-boot") with SAME log_epoch:
+        // must NOT replace/jump cursor (returns Ok(true)), and MUST evict stale bootstrap cache!
+        let incremental_ok = gw
+            .refresh("owner", &mut feed, Some(expected), false)
+            .await?;
+        assert!(
+            incremental_ok,
+            "boot_id change with same log_epoch must keep incremental pulling"
+        );
+        assert!(
+            !gw.bootstraps.lock().unwrap().contains_key("owner"),
+            "stale bootstrap cache must be evicted on boot_id change"
+        );
+        assert_eq!(
+            gw.store.projected_cursor("owner")?,
+            Some(expected),
+            "cursor must NOT jump past intermediate events on boot_id change"
+        );
+
+        // Pulling from expected.seq now imports both intermediate events!
+        let page = gw.pull("owner", epoch, expected.seq).await?;
+        assert_eq!(page.events.len(), 2);
+        gw.apply_page("owner", &mut feed, Some(expected), page, Duration::ZERO)
+            .await?;
+        let gw_events = gw.store.events_after(0, 100)?.events;
+        assert!(
+            gw_events
+                .iter()
+                .any(|e| e.event_type == "dispatch.status"
+                    && e.payload["dispatchId"] == "d-reboot-1")
+        );
+        assert!(
+            gw_events
+                .iter()
+                .any(|e| e.event_type == "timeline.append"
+                    && e.payload["sessionId"] == "owner:sess-1")
+        );
+
+        // By contrast, a log_epoch change STILL performs full snapshot replacement (returns Ok(false)).
+        let rebuilt = owner.store.rebuild_log()?;
+        assert_ne!(rebuilt.log_epoch, epoch);
+        let after_cursor = gw.store.projected_cursor("owner")?;
+        let incremental_after_epoch = gw.refresh("owner", &mut feed, after_cursor, false).await?;
+        assert!(
+            !incremental_after_epoch,
+            "log_epoch change must trigger snapshot replacement"
+        );
+        assert_eq!(gw.store.projected_cursor("owner")?, Some(rebuilt));
+
+        server.abort();
+        Ok(())
     }
 }

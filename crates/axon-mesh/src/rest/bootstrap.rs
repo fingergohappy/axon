@@ -12,10 +12,10 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachedBootstrap {
-    response: BootstrapResponse,
-    log_epoch: u64,
-    boot_id: String,
-    seq: i64,
+    pub(crate) response: BootstrapResponse,
+    pub(crate) log_epoch: u64,
+    pub(crate) boot_id: String,
+    pub(crate) seq: i64,
 }
 
 fn pane_info(node: &str, p: &PaneSummary) -> PaneInfo {
