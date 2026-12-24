@@ -189,7 +189,7 @@ pub fn scan(
             ReadOutcome::SkippedSubagent => continue,
             ReadOutcome::Session(session) => {
                 scanned += 1;
-                sessions.push((session, file.path));
+                sessions.push((*session, file.path));
             }
             ReadOutcome::None => {
                 scanned += 1;
@@ -200,7 +200,7 @@ pub fn scan(
 }
 
 enum ReadOutcome {
-    Session(HistorySession),
+    Session(Box<HistorySession>),
     SkippedSubagent,
     None,
 }
@@ -462,7 +462,7 @@ impl Candidate {
     ) -> ReadOutcome {
         let mut skipped_subagent = false;
         match self.read_inner(host, tail, matcher, deadline, &mut skipped_subagent) {
-            Some(s) => ReadOutcome::Session(s),
+            Some(s) => ReadOutcome::Session(Box::new(s)),
             None if skipped_subagent => ReadOutcome::SkippedSubagent,
             None => ReadOutcome::None,
         }
