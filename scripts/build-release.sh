@@ -19,7 +19,7 @@ fi
 # Let Cargo strip with the target toolchain, even for non-host formats.
 export CARGO_PROFILE_RELEASE_STRIP=symbols
 out=${CARGO_TARGET_DIR:-target}
-build=(--locked --release -p axon-cli)
+build=(--locked --release --features quic -p axon-cli)
 host=$(rustc -vV | awk '/^host:/{print $2}')
 for target in "$@"; do
     case "$target" in
