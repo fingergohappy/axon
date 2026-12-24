@@ -82,7 +82,14 @@ pub(crate) fn public_event(m: &Mesh, e: &mut EventEnvelope) {
             }
         }
         "host.status" => normalize_host_id(&mut e.payload),
-        "pane.meta" if e.payload["displayName"].is_null() => e.payload["displayName"] = json!(""),
+        "pane.meta" => {
+            if e.payload["displayName"].is_null() {
+                e.payload["displayName"] = json!("");
+            }
+            if e.payload["persisted"].is_null() {
+                e.payload["persisted"] = json!(false);
+            }
+        }
         _ => {}
     }
 }

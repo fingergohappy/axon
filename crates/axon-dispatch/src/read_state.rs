@@ -21,10 +21,12 @@ pub struct PaneMeta {
     pub done_rev: u64,
     pub read_through: u64,
     pub pinned: bool,
+    pub persisted: bool,
     pub custom_name: Option<String>,
     pub meta_version: u64,
     pub pin_version: u64,
     pub name_version: u64,
+    pub persist_version: u64,
 }
 
 impl PaneMeta {
@@ -43,6 +45,7 @@ pub struct MetaPatch {
     pub pinned: Option<Change<bool>>,
     /// Omit for unchanged. An explicit change with value None clears the name.
     pub custom_name: Option<Change<Option<String>>>,
+    pub persisted: Option<Change<bool>>,
 }
 
 pub fn validate_display_name(name: &str) -> Result<()> {
@@ -113,7 +116,7 @@ impl MetaPatch {
         if let Some(name) = self.custom_name.as_ref().and_then(|c| c.value.as_deref()) {
             validate_display_name(name)?;
         }
-        if self.pinned.is_none() && self.custom_name.is_none() {
+        if self.pinned.is_none() && self.custom_name.is_none() && self.persisted.is_none() {
             return Ok(());
         }
         if let Some(change) = self.pinned {
@@ -129,6 +132,13 @@ impl MetaPatch {
             }
             meta.custom_name = change.value;
             meta.name_version += 1;
+        }
+        if let Some(change) = self.persisted {
+            if change.expected_version != meta.persist_version {
+                return Err(Error::Conflict("persist version"));
+            }
+            meta.persisted = change.value;
+            meta.persist_version += 1;
         }
         meta.meta_version += 1;
         Ok(())
@@ -161,6 +171,7 @@ impl PaneEdits {
                         expected_version: meta.name_version,
                         value: (!session.title.is_empty()).then(|| session.title.clone()),
                     }),
+                    persisted: None,
                 }
                 .apply_with_window(tx, meta, None)
             })?;
@@ -222,6 +233,7 @@ impl ReadStateService {
                     value: Some(name),
                 }),
                 pinned: None,
+                persisted: None,
             }
             .apply(meta)
         })
@@ -264,6 +276,21 @@ impl ReadStateService {
     }
 }
 
+pub(crate) fn load_in_tx(tx: &Transaction<'_>, key: &PaneKey) -> Result<PaneMeta> {
+    load(tx, key)
+}
+
+pub(crate) fn patch_in_tx(
+    tx: &Transaction<'_>,
+    key: &PaneKey,
+    patch: MetaPatch,
+) -> Result<PaneMeta> {
+    update(tx, key, "pane.meta", None, |tx, meta| {
+        patch.apply_with_window(tx, meta, None)
+    })
+    .map(|(meta, _)| meta)
+}
+
 pub(crate) fn mark_done(tx: &Transaction<'_>, key: &PaneKey) -> Result<PaneMeta> {
     update(tx, key, "pane.done", None, |_, meta| {
         meta.done_rev += 1;
@@ -288,26 +315,30 @@ fn update(
         return Ok((m, String::new()));
     }
     tx.execute(
-                "INSERT INTO pane_meta(pane_key,done_rev,read_through,pinned,custom_name,
-                meta_version,pin_version,name_version,updated_at) VALUES(?,?,?,?,?,?,?,?,unixepoch())
+                "INSERT INTO pane_meta(pane_key,done_rev,read_through,pinned,persisted,custom_name,
+                meta_version,pin_version,name_version,persist_version,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,unixepoch())
                 ON CONFLICT(pane_key) DO UPDATE SET done_rev=excluded.done_rev,read_through=excluded.read_through,
-                pinned=excluded.pinned,custom_name=excluded.custom_name,meta_version=excluded.meta_version,
-                pin_version=excluded.pin_version,name_version=excluded.name_version,updated_at=excluded.updated_at",
+                pinned=excluded.pinned,persisted=excluded.persisted,custom_name=excluded.custom_name,meta_version=excluded.meta_version,
+                pin_version=excluded.pin_version,name_version=excluded.name_version,persist_version=excluded.persist_version,updated_at=excluded.updated_at",
                 params![
                     key.to_string(),
                     m.done_rev,
                     m.read_through,
                     m.pinned,
+                    m.persisted,
                     m.custom_name,
                     m.meta_version,
                     m.pin_version,
-                    m.name_version
+                    m.name_version,
+                    m.persist_version
                 ],
             )?;
     let mut payload = json!({
         "paneKey":key,"doneRev":m.done_rev,"readThrough":m.read_through,
-        "unreadDone":m.unread_done(),"pinned":m.pinned,"displayName":m.custom_name.as_deref().unwrap_or_default(),
-        "metaVersion":m.meta_version,"pinVersion":m.pin_version,"nameVersion":m.name_version
+        "unreadDone":m.unread_done(),"pinned":m.pinned,"persisted":m.persisted,
+        "displayName":m.custom_name.as_deref().unwrap_or_default(),
+        "metaVersion":m.meta_version,"pinVersion":m.pin_version,"nameVersion":m.name_version,
+        "persistVersion":m.persist_version
     });
     if kind == "pane.read" {
         payload["readAt"] =
@@ -327,7 +358,17 @@ fn update(
         let (window, session) = names.unwrap_or_default();
         payload["session"] = json!(session);
         payload["windowName"] = json!(window);
-        window_name = window;
+        window_name = window.clone();
+        if m.persisted {
+            crate::persist::sync_meta_in_tx(
+                tx,
+                key,
+                m.custom_name.as_deref().unwrap_or_default(),
+                m.pinned,
+                &window,
+                &session,
+            )?;
+        }
     }
     emit(tx, kind, payload)?;
     let pin = (old.pin_version != m.pin_version).then_some(m.pinned);
@@ -339,7 +380,7 @@ fn update(
     Ok((m, window_name))
 }
 
-const SELECT: &str = "SELECT pane_key,done_rev,read_through,pinned,custom_name,meta_version,pin_version,name_version FROM pane_meta";
+const SELECT: &str = "SELECT pane_key,done_rev,read_through,pinned,persisted,custom_name,meta_version,pin_version,name_version,persist_version FROM pane_meta";
 
 fn decode(r: &rusqlite::Row<'_>) -> Result<PaneMeta> {
     Ok(PaneMeta {
@@ -347,10 +388,12 @@ fn decode(r: &rusqlite::Row<'_>) -> Result<PaneMeta> {
         done_rev: r.get(1)?,
         read_through: r.get(2)?,
         pinned: r.get(3)?,
-        custom_name: r.get(4)?,
-        meta_version: r.get(5)?,
-        pin_version: r.get(6)?,
-        name_version: r.get(7)?,
+        persisted: r.get(4)?,
+        custom_name: r.get(5)?,
+        meta_version: r.get(6)?,
+        pin_version: r.get(7)?,
+        name_version: r.get(8)?,
+        persist_version: r.get(9)?,
     })
 }
 
@@ -364,10 +407,12 @@ fn load(tx: &Transaction<'_>, key: &PaneKey) -> Result<PaneMeta> {
             done_rev: 0,
             read_through: 0,
             pinned: false,
+            persisted: false,
             custom_name: None,
             meta_version: 0,
             pin_version: 0,
             name_version: 0,
+            persist_version: 0,
         }),
     }
 }
@@ -549,14 +594,14 @@ mod tests {
             &key,
             MetaPatch {
                 pinned: pin(0, true),
-                custom_name: None,
+                ..Default::default()
             },
         )?;
         let both = svc.patch(
             &key,
             MetaPatch {
-                pinned: None,
                 custom_name: name(0, Some("label".into())),
+                ..Default::default()
             },
         )?;
         assert!(both.pinned);
@@ -566,7 +611,8 @@ mod tests {
                 &key,
                 MetaPatch {
                     pinned: pin(1, false),
-                    custom_name: name(0, None)
+                    custom_name: name(0, None),
+                    ..Default::default()
                 }
             ),
             Err(Error::Conflict(_))
@@ -577,6 +623,7 @@ mod tests {
             MetaPatch {
                 pinned: pin(1, false),
                 custom_name: name(1, None),
+                ..Default::default()
             },
         )?;
         assert!(!cleared.pinned);
@@ -605,6 +652,7 @@ mod tests {
                     expected_version: 0,
                     value: true,
                 }),
+                persisted: None,
             };
             assert!(matches!(svc.patch(&key, patch), Err(Error::Invalid(_))));
         }

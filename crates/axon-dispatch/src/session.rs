@@ -374,6 +374,16 @@ impl SessionService {
         }
         self.0.write(|tx| {
             self.save(tx, record, false)?;
+            if record.active {
+                crate::persist::sync_session_info_in_tx(
+                    tx,
+                    &record.pane_key,
+                    &record.instance_id,
+                    record.session.provider,
+                    &record.native_session_id,
+                    &record.session.cwd,
+                )?;
+            }
             let mut seq = cursor(tx)?.seq; // session.upsert (or removal)
             if done {
                 crate::read_state::mark_done(tx, &state.pane_key)?;

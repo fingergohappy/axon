@@ -46,6 +46,8 @@ pub struct PatchPaneRequest {
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persisted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,8 +322,59 @@ pub struct PaneMetaEvent {
     pub pane_key: PaneKey,
     pub display_name: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub persisted: bool,
     pub window_name: String,
     pub session: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedAgentState {
+    Live,
+    PendingRestore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedAgentRecord {
+    pub pane_key: PaneKey,
+    #[serde(deserialize_with = "deserialize_node_name")]
+    pub host_id: String,
+    pub session_name: String,
+    pub window_id: String,
+    pub window_name: String,
+    pub window_index: u32,
+    pub display_name: String,
+    pub pinned: bool,
+    pub provider: ProviderId,
+    pub native_session_id: String,
+    pub cwd: String,
+    pub resume_command: String,
+    pub state: PersistedAgentState,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedAgentsResponse {
+    pub agents: Vec<PersistedAgentRecord>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreAgentsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreAgentsResponse {
+    pub restored: Vec<PaneKey>,
+    pub skipped: usize,
+    pub failed: usize,
 }
 
 #[cfg(test)]
@@ -344,9 +397,10 @@ mod tests {
         snapshot::<CreateWindowRequest>(json!({}));
         snapshot::<RenameSessionRequest>(json!({"name":"logs"}));
         snapshot::<PatchPaneRequest>(
-            json!({"displayName":"one","windowName":"two","pinned":false}),
+            json!({"displayName":"one","windowName":"two","pinned":false,"persisted":true}),
         );
         snapshot::<PatchPaneRequest>(json!({"pinned":true}));
+        snapshot::<PatchPaneRequest>(json!({"persisted":true}));
         snapshot::<SplitPaneRequest>(json!({"axis":"horizontal","command":"pwd","cwd":"/tmp"}));
         snapshot::<SplitPaneRequest>(json!({"axis":"vertical"}));
         snapshot::<InterruptRequest>(json!({"kind":"esc"}));
@@ -441,7 +495,7 @@ mod tests {
             json!({"paneKey":"a:p","unreadDone":false,"readAt":"2026-01-01T00:00:00Z"}),
         );
         snapshot::<PaneMetaEvent>(
-            json!({"paneKey":"a:p","displayName":"code","pinned":true,"windowName":"first","session":"tools"}),
+            json!({"paneKey":"a:p","displayName":"code","pinned":true,"persisted":false,"windowName":"first","session":"tools"}),
         );
     }
 }

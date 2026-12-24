@@ -14,6 +14,7 @@ mod naming_tests;
 mod origins;
 mod panes;
 mod peers;
+mod persist;
 mod projection;
 mod push;
 #[cfg(feature = "quic")]
@@ -411,6 +412,7 @@ impl Mesh {
 
     async fn startup(&self) -> Result<()> {
         let report = self.mux.reconcile_shims().await?;
+        let live_handshakes = report.live.clone();
         // M3 performs recover_applying atomically inside reconcile_startup.
         let actions = self
             .db(move |m| {
@@ -418,7 +420,7 @@ impl Mesh {
                     .reconcile_startup(&report.live, &report.exits)?)
             })
             .await?;
-        for exit in actions.ack_exits {
+        for exit in &actions.ack_exits {
             self.mux
                 .ack_exit_record(&exit.pane_id, &exit.instance_id)
                 .await?;
@@ -442,6 +444,53 @@ impl Mesh {
             unverified = actions.unverified.len(),
             "startup reconciliation"
         );
+        let current_boot = axon_mux::boot_id();
+        let ack_exits = actions.ack_exits;
+        let unverified_panes = actions.unverified;
+        match self
+            .db(move |m| {
+                Ok(
+                    axon_dispatch::PersistService::new(m.store.clone()).reconcile_startup(
+                        &current_boot,
+                        &live_handshakes,
+                        &ack_exits,
+                        &unverified_panes,
+                    )?,
+                )
+            })
+            .await
+        {
+            Ok(persist_report) => {
+                if persist_report.pending_restore > 0
+                    || persist_report.dropped_empty_session > 0
+                    || persist_report.dropped_same_boot_exit > 0
+                {
+                    tracing::info!(
+                        kept_live = persist_report.kept_live,
+                        pending_restore = persist_report.pending_restore,
+                        dropped_empty_session = persist_report.dropped_empty_session,
+                        dropped_same_boot_exit = persist_report.dropped_same_boot_exit,
+                        "persisted agent startup reconciliation"
+                    );
+                }
+                if persist_report.pending_restore > 0 {
+                    match self.restore_persisted_agents().await {
+                        Ok(res) => tracing::info!(
+                            restored = res.restored.len(),
+                            skipped = res.skipped,
+                            failed = res.failed,
+                            "auto-restored persisted agents"
+                        ),
+                        Err(error) => {
+                            tracing::warn!(%error, "auto-restore of persisted agents failed");
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "persisted agent startup reconciliation failed");
+            }
+        }
         self.db(|m| Ok(m.channels.recover_pending()?)).await?;
         Ok(())
     }

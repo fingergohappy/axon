@@ -222,6 +222,29 @@ enum Command {
         /// New window name.
         new_name: String,
     },
+    /// Enable or disable opt-in Agent persistence for a pane across reboots.
+    Persist {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+        /// Disable persistence for this pane.
+        #[arg(long)]
+        off: bool,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List or restore persisted Agents across hosts.
+    Restore {
+        /// Restrict restore to a single host node ID.
+        #[arg(long)]
+        host: Option<String>,
+        /// List persisted Agents instead of triggering restore.
+        #[arg(long)]
+        list: bool,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
     Dispatch {
         /// Target pane (exact key, unique prefix, or [host:]session/window).
         target: String,
@@ -568,6 +591,89 @@ async fn run(cli: Cli) -> Result<()> {
                 )
                 .await?;
             println!("{}", field(&data, "windowName"));
+        }
+        Persist { target, off, json } => {
+            let key = resolve_target(&api, &node, &target).await?;
+            let data = api
+                .control_request(
+                    Method::PATCH,
+                    &format!("/panes/{key}"),
+                    json!({"persisted": !off}),
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let state = if data["persisted"].as_bool().unwrap_or(false) {
+                    "persisted"
+                } else {
+                    "not persisted"
+                };
+                println!("{key}\t{state}");
+            }
+        }
+        Restore { host, list, json } => {
+            if list {
+                let data = api
+                    .control_request(Method::GET, "/persisted", Value::Null)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else {
+                    let agents = data["agents"].as_array().cloned().unwrap_or_default();
+                    if agents.is_empty() {
+                        println!("No persisted agents.");
+                    } else {
+                        println!(
+                            "{:<10} {:<16} {:<20} {:<16} {:<8} {:<24} CWD",
+                            "HOST", "STATE", "SESSION/WINDOW", "NAME", "AGENT", "SESSION_ID"
+                        );
+                        for a in agents {
+                            let host_id = field(&a, "hostId");
+                            let st = field(&a, "state");
+                            let sw =
+                                format!("{}/{}", field(&a, "sessionName"), field(&a, "windowName"));
+                            let name = {
+                                let d = field(&a, "displayName");
+                                if d.is_empty() { "-" } else { d }
+                            };
+                            let prov = field(&a, "provider");
+                            let sid = {
+                                let s = field(&a, "nativeSessionId");
+                                if s.is_empty() { "(pending)" } else { s }
+                            };
+                            let cwd = field(&a, "cwd");
+                            println!(
+                                "{:<10} {:<16} {:<20} {:<16} {:<8} {:<24} {}",
+                                host_id, st, sw, name, prov, sid, cwd
+                            );
+                        }
+                    }
+                }
+            } else {
+                let payload = match host {
+                    Some(h) => json!({"host": h}),
+                    None => json!({}),
+                };
+                let data = api
+                    .control_request(Method::POST, "/restore", payload)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else {
+                    let restored = data["restored"].as_array().map_or(0, Vec::len);
+                    let skipped = data["skipped"].as_u64().unwrap_or(0);
+                    let failed = data["failed"].as_u64().unwrap_or(0);
+                    println!("restored={restored} skipped={skipped} failed={failed}");
+                    if let Some(keys) = data["restored"].as_array() {
+                        for k in keys {
+                            if let Some(s) = k.as_str() {
+                                println!("  {s}");
+                            }
+                        }
+                    }
+                }
+            }
         }
         Dispatch {
             target,

@@ -303,6 +303,8 @@ impl Mesh {
                         continue;
                     }
                     if tree.record_exit(exit).is_ok() {
+                        let _ = axon_dispatch::PersistService::new(m.store.clone())
+                            .delete_for_instance(exit.instance_id.as_str());
                         exits.push(exit.clone());
                     }
                 }

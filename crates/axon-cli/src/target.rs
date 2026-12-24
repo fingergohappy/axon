@@ -637,6 +637,7 @@ mod tests {
             quota_text: String::new(),
             quota_pct: 0,
             pinned: false,
+            persisted: false,
             attached: false,
         }
     }

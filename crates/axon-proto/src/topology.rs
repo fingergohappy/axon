@@ -171,6 +171,8 @@ pub struct PaneSummary {
     pub quota_text: String,
     pub quota_pct: i32,
     pub pinned: bool,
+    #[serde(default)]
+    pub persisted: bool,
     pub attached: bool,
 }
 
@@ -377,7 +379,7 @@ mod tests {
                 "provider": "opencode", "state": "done", "unreadDone": true, "doneRev":8, "readThrough":7,
                 "hookMsg": "", "displayName": "", "dirName": "work",
                 "summary": "", "ctxPct": 10, "modelId": "model", "modelLabel": "Model",
-                "quotaText": "", "quotaPct": 50, "pinned": false, "attached": true
+                "quotaText": "", "quotaPct": 50, "pinned": false, "persisted": false, "attached": true
             }]
         })
     }

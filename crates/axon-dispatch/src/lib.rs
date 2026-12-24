@@ -4,6 +4,7 @@
 pub mod channel;
 pub mod dispatch;
 pub mod outbox;
+pub mod persist;
 mod projection;
 mod prompts;
 mod push_dedup;
@@ -17,6 +18,7 @@ pub mod watchdog;
 pub use channel::ChannelService;
 pub use dispatch::DispatchService;
 pub use outbox::OutboxService;
+pub use persist::{PersistService, PersistedAgentRow, ReconcilePersistReport};
 pub use prompts::{ApprovalService, PromptState, QuestionService};
 pub use push_dedup::PushDedupService;
 pub use read_state::ReadStateService;

@@ -10,7 +10,8 @@ use crate::{
 };
 use anyhow::Result;
 use axon_dispatch::{
-    Error, ReadStateService, WorkspaceTreeService,
+    Error, PersistService, PersistedAgentRow, ReadStateService, SessionService,
+    WorkspaceTreeService,
     read_state::{Change, MetaPatch, validate_display_name},
 };
 use axon_mux::Mux;
@@ -24,7 +25,7 @@ use axon_proto::{
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
 };
 use http::Method;
 use serde::Deserialize;
@@ -35,6 +36,9 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/topology", get(topology))
         .route("/search", get(search::handle))
         .route("/history/sessions", get(history::handle))
+        .route("/persisted", get(crate::persist::list))
+        .route("/persisted/{key}", delete(crate::persist::remove))
+        .route("/restore", post(crate::persist::restore))
         .route("/machines/{host}/sessions", post(create_session))
         .route(
             "/machines/{host}/sessions/{id}/windows",
@@ -173,9 +177,53 @@ async fn patch_pane(
         .transpose()?
         .map(str::to_owned);
     let _guard = m.lifecycle.lock().await;
+    // If enabling persistence on a freshly opened Agent that hasn't emitted
+    // a session record yet, inspect the live foreground process outside the DB lock.
+    let mut detected_agent: Option<(axon_proto::v1::ProviderId, String)> = None;
+    if req.persisted == Some(true)
+        && let Ok(processes) = m.mux.inspect_pane_processes(key.pane_id()).await
+        && let crate::workers::gate::Foreground::Agent(agent)
+        | crate::workers::gate::Foreground::Busy(agent) =
+            crate::workers::gate::foreground(&processes)
+    {
+        let pid = agent.pid;
+        let cwd = tokio::task::spawn_blocking(move || crate::runtime::process_cwd(pid))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        detected_agent = Some((agent.provider_id, cwd));
+    }
     let result = m
         .db(move |m| {
+            let pane = m.lookup(&key)?;
             let window = m.window(&key)?;
+            let snapshot = WorkspaceTreeService::new(m.store.clone()).snapshot()?;
+            let session_name = snapshot
+                .sessions
+                .iter()
+                .find(|s| s.session_id == window.summary.session_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let active_session = SessionService::new(m.store.clone())
+                .by_instance(pane.instance_id.as_str())?
+                .filter(|r| r.active);
+            let persist_target = if req.persisted == Some(true) {
+                if let Some(record) = active_session {
+                    Some((
+                        record.session.provider,
+                        record.native_session_id,
+                        record.session.cwd,
+                    ))
+                } else if let Some((provider, cwd)) = detected_agent {
+                    Some((provider, String::new(), cwd))
+                } else {
+                    return Err(Error::Conflict("only agent panes can be persisted").into());
+                }
+            } else {
+                None
+            };
+
             let metadata = ReadStateService::new(m.store.clone());
             let current = metadata.get(&key)?;
             let patch = MetaPatch {
@@ -187,16 +235,45 @@ async fn patch_pane(
                     expected_version: current.name_version,
                     value,
                 }),
+                persisted: req.persisted.map(|value| Change {
+                    expected_version: current.persist_version,
+                    value,
+                }),
             };
             let rename = window_name
                 .as_deref()
                 .map(|name| (window.summary.window_id.as_str(), window.revision, name));
             let (updated, window_name) = metadata.patch_and_describe(&key, patch, rename)?;
+            let persist = PersistService::new(m.store.clone());
+            if let Some((provider, native_session_id, cwd)) = persist_target {
+                let latest_window = m.window(&key)?;
+                persist.upsert(&PersistedAgentRow {
+                    pane_key: key.clone(),
+                    instance_id: pane.instance_id.as_str().to_owned(),
+                    boot_id: pane.boot_id.unwrap_or_else(axon_mux::boot_id),
+                    session_id: latest_window.summary.session_id.clone(),
+                    session_name,
+                    window_id: latest_window.summary.window_id.clone(),
+                    window_name: latest_window.summary.window_name.clone(),
+                    window_index: latest_window.summary.window_index,
+                    split_tree_json: serde_json::to_string(&latest_window.summary.split_tree)?,
+                    display_name: updated.custom_name.clone().unwrap_or_default(),
+                    pinned: updated.pinned,
+                    provider,
+                    native_session_id,
+                    cwd,
+                    pending_restore: false,
+                    updated_at: 0,
+                })?;
+            } else if req.persisted == Some(false) {
+                persist.clear_for_pane(&key)?;
+            }
             Ok(json!({
                 "paneKey":key,
                 "windowName":window_name,
                 "displayName":updated.custom_name.unwrap_or_default(),
-                "pinned":updated.pinned
+                "pinned":updated.pinned,
+                "persisted":updated.persisted
             }))
         })
         .await?;

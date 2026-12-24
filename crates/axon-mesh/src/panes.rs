@@ -427,6 +427,7 @@ pub(crate) async fn close_checked(
                     tree.close_pane(&w.summary.window_id, w.revision, key.pane_id())?
                 }
             };
+            let _ = axon_dispatch::PersistService::new(m.store.clone()).clear_for_pane(&key);
             Ok(pane)
         })
         .await?;

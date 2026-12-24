@@ -191,6 +191,30 @@ impl<T: Clone + Eq> SplitNode<T> {
             Self::Split { first, .. } => first.first_id(),
         }
     }
+
+    /// Keep only leaves matching `keep`, collapsing single-child splits.
+    pub fn prune(&self, keep: &impl Fn(&T) -> bool) -> Option<Self> {
+        match self {
+            Self::Leaf { pane_id } => keep(pane_id).then(|| Self::Leaf {
+                pane_id: pane_id.clone(),
+            }),
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.prune(keep), second.prune(keep)) {
+                (Some(a), Some(b)) => Some(Self::Split {
+                    axis: *axis,
+                    ratio: *ratio,
+                    first: Box::new(a),
+                    second: Box::new(b),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            },
+        }
+    }
 }
 
 /// A nonempty window. The last pane is closed by closing the window.
@@ -319,6 +343,21 @@ impl<T: Clone + Eq> SplitTree<T> {
         };
         self.focused_pane_id = pane_id.clone();
         true
+    }
+
+    /// Keep only leaves matching `keep`, collapsing single-child splits and
+    /// preserving focus when the focused leaf survives.
+    pub fn prune(&self, keep: &impl Fn(&T) -> bool) -> Option<Self> {
+        let root = self.root.prune(keep)?;
+        let focused_pane_id = if root.find(&self.focused_pane_id).is_some() {
+            self.focused_pane_id.clone()
+        } else {
+            root.first_id().clone()
+        };
+        Some(Self {
+            root,
+            focused_pane_id,
+        })
     }
 }
 
@@ -631,5 +670,31 @@ mod tests {
             tree.compute_rects(4, 4),
             Err(LayoutError::MissingFocusedPane)
         );
+    }
+
+    #[test]
+    fn prune_collapses_unkept_leaves_and_preserves_surviving_split_order() {
+        let single = SplitTree::new("a".to_owned());
+        assert_eq!(single.prune(&|id| id == "a"), Some(single.clone()));
+        assert_eq!(single.prune(&|_| false), None);
+
+        let mut two = SplitTree::new("a".to_owned());
+        assert!(two.split("a", "b".into(), SplitAxis::Horizontal, 0.5));
+        let collapsed = two.prune(&|id| id == "a").unwrap();
+        assert_eq!(collapsed, SplitTree::new("a".to_owned()));
+
+        let mut three = SplitTree::new("a".to_owned());
+        assert!(three.split("a", "b".into(), SplitAxis::Horizontal, 0.5));
+        assert!(three.split("b", "c".into(), SplitAxis::Vertical, 0.5));
+        let pruned = three.prune(&|id| id == "a" || id == "c").unwrap();
+        assert_eq!(pruned.pane_ids(), vec!["a".to_owned(), "c".to_owned()]);
+        assert_eq!(pruned.focused_pane_id, "c");
+        assert!(matches!(
+            pruned.root,
+            SplitNode::Split {
+                axis: SplitAxis::Horizontal,
+                ..
+            }
+        ));
     }
 }

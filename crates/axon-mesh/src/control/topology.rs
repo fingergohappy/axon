@@ -76,6 +76,7 @@ fn pane_summary(
         quota_text: String::new(),
         quota_pct: 0,
         pinned: meta.is_some_and(|m| m.pinned),
+        persisted: meta.is_some_and(|m| m.persisted),
         attached: false,
     }
 }
@@ -427,10 +428,12 @@ mod tests {
             done_rev: 7,
             read_through: 4,
             pinned: true,
+            persisted: false,
             custom_name: Some("Review".into()),
             meta_version: 2,
             pin_version: 1,
             name_version: 1,
+            persist_version: 0,
         };
         let native = PaneMeta {
             pane_key: "host:b".parse().unwrap(),

@@ -163,6 +163,7 @@ impl WorkspaceTreeService {
             {
                 return Err(Error::NotFound);
             }
+            crate::persist::sync_session_name_in_tx(tx, session_id, name)?;
             emit(
                 tx,
                 "session.renamed",
@@ -467,6 +468,7 @@ fn emit_layout(tx: &Transaction<'_>, window: &WindowRecord) -> Result<()> {
 fn save_window(tx: &Transaction<'_>, mut window: WindowRecord) -> Result<WindowRecord> {
     window.refresh_layout()?;
     let w = &window.summary;
+    let split_tree_json = serde_json::to_string(&w.split_tree)?;
     if tx.execute(
         "UPDATE windows SET window_name=?1,window_width=?2,window_height=?3,
          split_tree_json=?4,revision=revision+1
@@ -475,7 +477,7 @@ fn save_window(tx: &Transaction<'_>, mut window: WindowRecord) -> Result<WindowR
             w.window_name,
             w.window_width,
             w.window_height,
-            serde_json::to_string(&w.split_tree)?,
+            &split_tree_json,
             w.window_id,
             window.revision
         ],
@@ -492,6 +494,13 @@ fn save_window(tx: &Transaction<'_>, mut window: WindowRecord) -> Result<WindowR
             serde_json::to_string(&w.split_tree.pane_ids())?,
             w.window_id
         ],
+    )?;
+    crate::persist::sync_window_in_tx(
+        tx,
+        &w.window_id,
+        &w.window_name,
+        w.window_index,
+        &split_tree_json,
     )?;
     emit_layout(tx, &window)?;
     Ok(window)

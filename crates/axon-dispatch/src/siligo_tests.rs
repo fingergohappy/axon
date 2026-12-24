@@ -314,7 +314,7 @@ fn read_and_pin_mirror_active_session_without_dismissing_a_prompt() -> Result<()
                 expected_version: 0,
                 value: true,
             }),
-            custom_name: None,
+            ..Default::default()
         },
     )?;
     assert!(current().pinned);
@@ -615,11 +615,11 @@ fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
     reads.patch(
         &key,
         MetaPatch {
-            pinned: None,
             custom_name: Some(Change {
                 expected_version: 0,
                 value: Some("Auth".into()),
             }),
+            ..Default::default()
         },
     )?;
     let updated = sessions.get("node:s")?.unwrap().session;
@@ -640,11 +640,11 @@ fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
     reads.patch(
         &key,
         MetaPatch {
-            pinned: None,
             custom_name: Some(Change {
                 expected_version: 1,
                 value: None,
             }),
+            ..Default::default()
         },
     )?;
     let cleared = sessions.get("node:s")?.unwrap().session;
