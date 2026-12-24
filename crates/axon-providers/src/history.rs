@@ -275,6 +275,16 @@ fn messages(provider: ProviderId, rec: &Value) -> Vec<HistoryMessage> {
                     )
                 }
                 "assistant" => ("assistant", content(&msg["content"])),
+                "attachment"
+                    if rec["attachment"]["type"] == "queued_command"
+                        && rec["attachment"]["commandMode"] == "prompt" =>
+                {
+                    (
+                        "user",
+                        claude::clean_user(string(&rec["attachment"]["prompt"]))
+                            .unwrap_or_default(),
+                    )
+                }
                 _ => return vec![],
             }
         }

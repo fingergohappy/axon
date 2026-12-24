@@ -324,3 +324,53 @@ async fn multi_edit_and_write_share_the_final_turn_summary() {
     assert_eq!(summary.files[0].hunks.len(), 2);
     assert_eq!(summary.files[1].status, "added");
 }
+
+#[tokio::test]
+async fn queued_command_attachments_parse_user_prompts_and_task_notifications() {
+    let (tmp, env) = isolated();
+    let rows = [
+        json!({
+            "type": "attachment",
+            "timestamp": "2026-12-24T07:57:44.447Z",
+            "isSidechain": false,
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "prompt": "<pasted_content id=\"feed\">\nplease run tests\n</pasted_content>"
+            }
+        }),
+        json!({
+            "type": "attachment",
+            "timestamp": "2026-12-24T07:58:00.000Z",
+            "isSidechain": false,
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "task-notification",
+                "prompt": "<task-notification><task-id>a1</task-id><status>completed</status><summary>build ok</summary></task-notification>"
+            }
+        }),
+        json!({
+            "type": "attachment",
+            "timestamp": "2026-12-24T07:59:00.000Z",
+            "isSidechain": true,
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "prompt": "ignored sidechain"
+            }
+        }),
+    ];
+    let raw: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    let file = write(tmp.path(), "queued.jsonl", &raw);
+    let r = TranscriptRef {
+        transcript_path: file.display().to_string(),
+        ..Default::default()
+    };
+    let (history, _) = ClaudeProvider.fetch_history(&r, 10, &env).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].role, "user");
+    assert_eq!(history[0].text, "please run tests");
+    assert_eq!(history[1].role, "background");
+    assert!(history[1].text.contains("build ok"), "{}", history[1].text);
+    assert_eq!(history[1].background_events.len(), 1);
+}

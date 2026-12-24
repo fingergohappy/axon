@@ -193,18 +193,39 @@ pub(super) fn parse(lines: &[String]) -> Vec<ChatEntry> {
         let Ok(rec) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if !rec["message"].is_object()
-            || [
-                "isCompactSummary",
-                "isVisibleInTranscriptOnly",
-                "isSidechain",
-            ]
-            .iter()
-            .any(|&key| rec[key] == true)
+        if [
+            "isCompactSummary",
+            "isVisibleInTranscriptOnly",
+            "isSidechain",
+        ]
+        .iter()
+        .any(|&key| rec[key] == true)
         {
             continue;
         }
         let ts = field(&rec, "timestamp");
+        if field(&rec, "type") == "attachment" {
+            let att = &rec["attachment"];
+            if field(att, "type") == "queued_command" {
+                let prompt = field(att, "prompt");
+                match field(att, "commandMode") {
+                    "prompt" => {
+                        previous.clear();
+                        if let Some(text) = clean_user(prompt) {
+                            out.push(entry("user", text, ts));
+                        }
+                    }
+                    "task-notification" if !prompt.is_empty() => {
+                        out.push(tools::notification(prompt, ts));
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if !rec["message"].is_object() {
+            continue;
+        }
         match field(&rec, "type") {
             "user" => {
                 previous.clear();
