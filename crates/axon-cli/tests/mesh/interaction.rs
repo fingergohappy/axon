@@ -32,13 +32,40 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
             &[
                 "new",
                 "--cmd",
-                "stty raw -echo; exec ./codex > interaction-input",
+                "tty > interaction-tty; stty raw -echo; exec ./codex > interaction-input",
             ],
         )
         .parse()
         .unwrap();
     let input = owner.dir.join("interaction-input");
-    eventually("fixture started", || input.is_file());
+    let tty_file = owner.dir.join("interaction-tty");
+    eventually("fixture started", || {
+        input.is_file()
+            && fs::read_to_string(&tty_file)
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+    });
+    let tty_path = fs::read_to_string(&tty_file).unwrap().trim().to_owned();
+    let show_screen = |text: &str, needle: &str| {
+        let mut f = fs::OpenOptions::new().write(true).open(&tty_path).unwrap();
+        use std::io::Write;
+        write!(f, "\x1b[2J\x1b[H{}", text.replace('\n', "\r\n")).unwrap();
+        f.flush().unwrap();
+        if !needle.is_empty() {
+            eventually("screen rendered", || {
+                owner
+                    .cli(None, &["peek", &key.to_string()])
+                    .contains(needle)
+            });
+        } else {
+            eventually("screen cleared", || {
+                owner
+                    .cli(None, &["peek", &key.to_string()])
+                    .trim()
+                    .is_empty()
+            });
+        }
+    };
     let uds = Client::builder()
         .unix_socket(owner.dir.join("axon.sock"))
         .no_proxy()
@@ -159,6 +186,10 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
             .join("")
             + "short\r"
     );
+    show_screen(
+        "Do you want to proceed?\nBash(test)\n1. Yes\n2. No\n",
+        "Bash(test)",
+    );
     hook(json!({"hook_event_name":"PermissionRequest","permId":"perm-a","tool_name":"test"}));
     let missing = post("approve", json!({"permId":"unknown","decision":"deny"}));
     assert_eq!(missing.1["error"]["code"], "approval_not_found");
@@ -184,6 +215,10 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     assert_eq!(results[0].1["approval"]["status"], "approved");
     assert_eq!(results[1].0, StatusCode::CONFLICT);
     assert_eq!(results[1].1["error"]["code"], "conflict");
+    show_screen(
+        "Waiting for user input\nPick\n1. one\n2. two\nEnter to confirm\n",
+        "Pick",
+    );
     hook(
         json!({"hook_event_name":"PreToolUse","tool_name":"request_user_input","askId":"ask-a","tool_input":{"questions":[{"question":"Pick","options":["one","two"]}]}}),
     );
@@ -194,12 +229,36 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         )
     };
     assert_eq!(answer("absent").0, StatusCode::BAD_REQUEST);
+    let tty_for_dismiss = tty_path.clone();
+    let input_for_dismiss = input.clone();
+    let dismiss_on_enter = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + WAIT;
+        while std::time::Instant::now() < deadline {
+            if fs::read(&input_for_dismiss)
+                .map(|b| b.ends_with(b"short\r\r\x1b[B\r"))
+                .unwrap_or(false)
+            {
+                if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&tty_for_dismiss) {
+                    use std::io::Write;
+                    let _ = write!(f, "\x1b[2J\x1b[H");
+                    let _ = f.flush();
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    });
     assert_eq!(ok(answer("opt-2"))["question"]["status"], "submitted");
+    dismiss_on_enter.join().unwrap();
     assert_eq!(answer("opt-2").0, StatusCode::CONFLICT);
     eventually("one approval and second choice", || {
         fs::read(&input).unwrap().ends_with(b"short\r\r\x1b[B\r")
     });
     let question = |id: &str| {
+        show_screen(
+            "Waiting for user input\nPick\n1. one\n2. two\nEnter to confirm\n",
+            "Pick",
+        );
         hook(
             json!({"hook_event_name":"PreToolUse","tool_name":"request_user_input","askId":id,"tool_input":{"questions":[{"question":"Pick","options":["one","two"]}]}}),
         )
@@ -209,6 +268,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         owner,
         &key,
         Boundary::AfterEsc(&|| {
+            show_screen("", "");
             hook(json!({"hook_event_name":"Stop"}));
             assert!(owner.exists(
                 "SELECT 1 FROM sessions WHERE id=? AND status='idle'",
@@ -237,6 +297,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         ok(post("answer", json!({"askId":"ask-cancel","cancel":true})))["question"]["status"],
         "cancelled"
     );
+    show_screen("", "");
     eventually("cancel dismissed", || {
         fs::read(&input).unwrap().ends_with(b"\r\x1b")
     });
@@ -245,7 +306,11 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         fs::read(&input).unwrap().ends_with(b"still-owner")
     });
     terminal.send(Payload::Pause);
-    assert!(matches!(terminal.read(), Payload::StreamState(_)));
+    let mut paused = terminal.read();
+    while matches!(paused, Payload::Output(_)) {
+        paused = terminal.read();
+    }
+    assert!(matches!(paused, Payload::StreamState(_)));
     terminal.send(Payload::Resume);
     assert!(matches!(terminal.read(), Payload::StreamState(_)));
     assert!(matches!(
@@ -296,10 +361,15 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         &key.to_string()
     ));
     let deny = || post("approve", json!({"permId":"perm-fail","decision":"deny"}));
+    show_screen(
+        "Do you want to proceed?\nBash(test)\n1. Yes\n2. No\n",
+        "Bash(test)",
+    );
     let failed = at_shim(owner, &key, Boundary::RejectControl, deny);
     assert_eq!(failed.0, StatusCode::BAD_GATEWAY, "{failed:?}");
     assert!(owner.exists("SELECT 1 FROM approvals WHERE permission_id=? AND status='resolved' AND data_json ->> 'status'='resolved_terminal'", "perm-fail"));
     assert_eq!(deny().0, StatusCode::CONFLICT);
+    show_screen("", "");
     check_bootstrap();
 
     question("ask-fail");
@@ -313,6 +383,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     assert_eq!(failed.0, StatusCode::BAD_GATEWAY, "{failed:?}");
     assert!(owner.exists("SELECT 1 FROM questions WHERE ask_id=? AND status='resolved' AND data_json ->> 'status'='cancelled'", "ask-fail"));
     assert_eq!(reply().0, StatusCode::CONFLICT);
+    show_screen("", "");
     check_bootstrap();
     eventually("partial answer not retried", || {
         fs::read(&input).unwrap().ends_with(b"still-owner\x1b[B")
@@ -589,6 +660,138 @@ fn model_and_effort(owner: &Node, gateway: &Node, uds: &Client) {
     assert_eq!(result["catalog"]["currentEffort"], "low");
     eventually("each submitted command exactly once", || {
         fs::read(&input).unwrap() == b"\x1b[200~/model opus\x1b[201~\r\x1b[200~/model sonnet\x1b[201~\r\x1b[200~/effort low\x1b[201~\r"
+    });
+    owner.cli(None, &["kill", &key.to_string()]);
+    approval_screen_verification(owner, gateway, uds);
+}
+
+fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
+    copy_cat(&owner.dir.join("claude"));
+    let key: PaneKey = owner
+        .cli(
+            None,
+            &[
+                "new",
+                "--cmd",
+                "tty > approval-tty; stty raw -echo; exec ./claude > approval-input",
+            ],
+        )
+        .parse()
+        .unwrap();
+    let input = owner.dir.join("approval-input");
+    let tty_file = owner.dir.join("approval-tty");
+    eventually("approval fixture started", || {
+        input.is_file()
+            && fs::read_to_string(&tty_file)
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+    });
+    let tty_path = fs::read_to_string(&tty_file).unwrap().trim().to_owned();
+    let show_screen = |text: &str, needle: &str| {
+        let mut f = fs::OpenOptions::new().write(true).open(&tty_path).unwrap();
+        use std::io::Write;
+        write!(f, "\x1b[2J\x1b[H{}", text.replace('\n', "\r\n")).unwrap();
+        f.flush().unwrap();
+        eventually("approval screen rendered", || {
+            owner
+                .cli(None, &["peek", &key.to_string()])
+                .contains(needle)
+        });
+    };
+    let hook = |payload: Value| {
+        let result: Value = uds
+            .post("http://localhost/internal/hook")
+            .json(&json!({
+                "provider": "claude",
+                "paneId": key.pane_id(),
+                "instanceId": owner.pane(&key).0,
+                "payload": payload
+            }))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(result["accepted"], true);
+    };
+    hook(json!({"hook_event_name": "SessionStart", "cwd": owner.dir}));
+    let boot = ok(request(owner, Method::GET, "bootstrap", Value::Null));
+    let id = boot["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["paneId"] == key.pane_id() && s["machineId"] == owner.id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Two consecutive approvals A (`cargo test -p foo`) and B (`cargo test -p bar`):
+    // ingesting B expires A automatically, AND even if A is still pending on screen B,
+    // approving A must return 409 Conflict with 0 bytes written.
+    show_screen(
+        "Do you want to proceed?\nBash(cargo test -p bar)\n1. Yes\n2. No\n",
+        "cargo test -p bar",
+    );
+    hook(json!({
+        "hook_event_name": "Notification",
+        "notification_type": "permission_prompt",
+        "permId": "perm-seq-a",
+        "message": "Bash: cargo test -p foo",
+        "tool_input": {"command": "cargo test -p foo"}
+    }));
+    // Stale approval A while screen shows B -> 409 Conflict, 0 bytes written.
+    let stale = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": "perm-seq-a", "decision": "allow"}),
+    );
+    assert_eq!(stale.0, StatusCode::CONFLICT, "{stale:?}");
+    assert!(fs::read(&input).unwrap().is_empty());
+
+    // Ingesting approval B expires A.
+    hook(json!({
+        "hook_event_name": "Notification",
+        "notification_type": "permission_prompt",
+        "permId": "perm-seq-b",
+        "message": "Bash: cargo test -p bar",
+        "tool_input": {"command": "cargo test -p bar"}
+    }));
+    assert!(owner.exists(
+        "SELECT 1 FROM approvals WHERE permission_id=? AND status='expired'",
+        "perm-seq-a"
+    ));
+
+    // Post-Esc idle prompt with draft -> approving B must return 409 Conflict, 0 bytes written.
+    show_screen(
+        "Interrupted by user\n────────────────────\n❯ draft text\n────────────────────\n",
+        "draft text",
+    );
+    let post_esc = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": "perm-seq-b", "decision": "allow"}),
+    );
+    assert_eq!(post_esc.0, StatusCode::CONFLICT, "{post_esc:?}");
+    assert!(fs::read(&input).unwrap().is_empty());
+
+    // Restoring matching screen B -> approving B succeeds and writes exactly `\r`.
+    show_screen(
+        "Do you want to proceed?\nBash(cargo test -p bar)\n1. Yes\n2. No\n",
+        "cargo test -p bar",
+    );
+    let matched = ok(request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": "perm-seq-b", "decision": "allow"}),
+    ));
+    assert_eq!(matched["approval"]["status"], "approved");
+    eventually("matching approval wrote CR", || {
+        fs::read(&input).unwrap() == b"\r"
     });
     owner.cli(None, &["kill", &key.to_string()]);
 }

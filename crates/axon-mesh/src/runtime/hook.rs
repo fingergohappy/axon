@@ -125,21 +125,21 @@ impl Mesh {
                 ),
             "stale hook"
         );
-        if let Some(caller_pane) = caller_pane.as_ref()
-            && caller_pane.instance_id != pane.instance_id
-        {
-            return Ok(false);
-        }
-        if let Some(caller) = caller.as_ref()
-            && let Some(processes) = caller.pane_processes.as_deref()
-            && !hook_caller_matches_foreground(caller.pid, &caller.ancestors, processes)
-        {
-            tracing::debug!(
-                pane = %pane_id,
-                caller_pid = caller.pid,
-                "ignoring hook from non-foreground or nested agent process"
-            );
-            return Ok(false);
+        if let Some(caller_pane) = caller_pane.as_ref() {
+            if caller_pane.instance_id != pane.instance_id {
+                return Ok(false);
+            }
+            if let Some(caller) = caller.as_ref()
+                && let Some(processes) = caller.pane_processes.as_deref()
+                && !hook_caller_matches_foreground(caller.pid, &caller.ancestors, processes)
+            {
+                tracing::debug!(
+                    pane = %pane_id,
+                    caller_pid = caller.pid,
+                    "ignoring hook from non-foreground or nested agent process"
+                );
+                return Ok(false);
+            }
         }
         for (name, expected) in [
             ("paneId", pane_id.as_str()),
@@ -393,17 +393,35 @@ fn hook_caller_accepts_foreground_child_and_rejects_nested_or_sibling_agents() {
     let procs = vec![
         proc(100, 1, 100, "Ss", "bash", "-bash"),
         proc(200, 100, 200, "Sl+", "claude", "claude"),
-        proc(201, 200, 200, "S+", "sh", "sh -c axon hook --provider claude"),
+        proc(
+            201,
+            200,
+            200,
+            "S+",
+            "sh",
+            "sh -c axon hook --provider claude",
+        ),
         proc(202, 201, 200, "R+", "axon", "axon hook --provider claude"),
         proc(210, 200, 200, "S+", "bash", "bash -c claude -p hi"),
         proc(211, 210, 200, "Sl+", "claude", "claude -p hi"),
-        proc(212, 211, 200, "S+", "sh", "sh -c axon hook --provider claude"),
+        proc(
+            212,
+            211,
+            200,
+            "S+",
+            "sh",
+            "sh -c axon hook --provider claude",
+        ),
         proc(213, 212, 200, "R+", "axon", "axon hook --provider claude"),
         proc(300, 100, 300, "Sl", "claude", "claude -p bg"),
         proc(301, 300, 300, "R", "axon", "axon hook --provider claude"),
     ];
     // Direct hook invoked by foreground Claude -> accepted.
-    assert!(hook_caller_matches_foreground(202, &[202, 201, 200, 100, 1], &procs));
+    assert!(hook_caller_matches_foreground(
+        202,
+        &[202, 201, 200, 100, 1],
+        &procs
+    ));
     // Nested `claude -p` spawned under foreground Claude's Bash -> rejected.
     assert!(!hook_caller_matches_foreground(
         213,
@@ -411,10 +429,18 @@ fn hook_caller_accepts_foreground_child_and_rejects_nested_or_sibling_agents() {
         &procs
     ));
     // Sibling background `claude -p` under the same shell -> rejected.
-    assert!(!hook_caller_matches_foreground(301, &[301, 300, 100, 1], &procs));
+    assert!(!hook_caller_matches_foreground(
+        301,
+        &[301, 300, 100, 1],
+        &procs
+    ));
     // Pane with only a bare shell foreground -> rejected.
     let shell_only = vec![proc(100, 1, 100, "Ss+", "bash", "-bash")];
-    assert!(!hook_caller_matches_foreground(202, &[202, 100, 1], &shell_only));
+    assert!(!hook_caller_matches_foreground(
+        202,
+        &[202, 100, 1],
+        &shell_only
+    ));
 }
 
 #[test]

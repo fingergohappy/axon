@@ -49,6 +49,11 @@ fn distinctive_tokens(text: &str) -> Vec<String> {
         if token.chars().count() < 3 {
             continue;
         }
+        // Ignore short single-dash CLI flags (e.g. `-rf`, `-la`) so shared flags
+        // cannot satisfy an approval check for a different command.
+        if token.starts_with('-') && !token.starts_with("--") && token.len() <= 4 {
+            continue;
+        }
         let lower = token.to_ascii_lowercase();
         if GENERIC.contains(&lower.as_str()) {
             continue;
@@ -60,8 +65,22 @@ fn distinctive_tokens(text: &str) -> Vec<String> {
     out
 }
 
+fn normalize_ws(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
 fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
     let screen_lower = clean.to_ascii_lowercase();
+    let cmd_norm = normalize_ws(&approval.command);
+    if cmd_norm.chars().count() >= 4
+        && !distinctive_tokens(&approval.command).is_empty()
+        && normalize_ws(clean).contains(&cmd_norm)
+    {
+        return true;
+    }
     let mut tokens = distinctive_tokens(&approval.command);
     if tokens.is_empty() {
         tokens = distinctive_tokens(&approval.summary);
@@ -69,7 +88,8 @@ fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
     if tokens.is_empty() {
         return false;
     }
-    tokens.iter().any(|t| screen_lower.contains(t))
+    tokens.truncate(6);
+    tokens.iter().all(|t| screen_lower.contains(t))
 }
 
 fn question_matches_screen(clean: &str, question: &PendingQuestion) -> bool {
@@ -600,6 +620,25 @@ mod tests {
         assert!(approval_matches_screen(screen_b, &approval_b));
         assert!(!approval_matches_screen(screen_b, &generic));
 
+        // Shared command prefix (`cargo test -p foo` vs `cargo test -p bar`) must NOT match.
+        let shared_a = PendingApproval {
+            perm_id: "sa".into(),
+            session_id: "node:s".into(),
+            command: "cargo test -p foo".into(),
+            summary: "Bash".into(),
+            ..Default::default()
+        };
+        let shared_b = PendingApproval {
+            perm_id: "sb".into(),
+            session_id: "node:s".into(),
+            command: "cargo test -p bar".into(),
+            summary: "Bash".into(),
+            ..Default::default()
+        };
+        let screen_shared_b = "Do you want to proceed?\nBash(cargo test -p bar)\n1. Yes\n2. No\n";
+        assert!(!approval_matches_screen(screen_shared_b, &shared_a));
+        assert!(approval_matches_screen(screen_shared_b, &shared_b));
+
         let esc_draft = "Interrupted by user\n────────────────────\n❯ my unfinished draft\n────────────────────\n";
         assert_ne!(
             detect_screen_activity(esc_draft, "claude"),
@@ -608,9 +647,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consecutive_approvals_reject_stale_card_and_post_esc_draft_with_zero_bytes_written() {
+    async fn unverified_pane_approve_leaves_pending_card_unclaimed() {
         use axon_dispatch::{Store, WorkspaceTreeService};
-        use axon_mux::{NativePtyBackend, SpawnRequest};
+        use axon_mux::NativePtyBackend;
         use axon_proto::config::NodeConfig;
 
         let dir = tempfile::tempdir().unwrap();
@@ -644,62 +683,11 @@ mod tests {
         let tree = WorkspaceTreeService::new(store.clone());
         tree.create_session("s1", "main").unwrap();
         let created = tree.create_window("s1", "w1", "W1", "p1").unwrap();
-        let instance = created.instance_id.clone();
 
-        // Spawn a real PTY process whose screen shows approval B (cargo test)
-        // and records any stdin bytes written to a file.
-        let out_file = dir.path().join("written.bin");
-        let trigger_esc = dir.path().join("switch_esc");
-        let trigger_b = dir.path().join("switch_b");
-        let py = format!(
-            r#"import os, select, sys, termios, time, tty
-fd = sys.stdin.fileno()
-old = termios.tcgetattr(fd)
-tty.setraw(fd)
-def show_b():
-    sys.stdout.write("\x1b[2J\x1b[HDo you want to proceed?\r\nBash(cargo test --workspace)\r\n1. Yes\r\n2. No\r\n")
-    sys.stdout.flush()
-def show_esc():
-    sys.stdout.write("\x1b[2J\x1b[HInterrupted by user\r\n────────────────────\r\n❯ draft text\r\n────────────────────\r\n")
-    sys.stdout.flush()
-show_b()
-mode = "b"
-end = time.time() + 10
-while time.time() < end:
-    if mode == "b" and os.path.exists({esc:?}):
-        show_esc()
-        mode = "esc"
-    elif mode == "esc" and os.path.exists({b:?}):
-        show_b()
-        mode = "b2"
-    r, _, _ = select.select([fd], [], [], 0.05)
-    if r:
-        data = os.read(fd, 64)
-        if data:
-            with open({out:?}, "ab") as f:
-                f.write(data)
-            break
-termios.tcsetattr(fd, termios.TCSADRAIN, old)
-"#,
-            esc = trigger_esc.display().to_string(),
-            b = trigger_b.display().to_string(),
-            out = out_file.display().to_string(),
-        );
-        // Use a mock-free screen verification test if shim binary isn't axon CLI;
-        // verify check_prompt_screen directly and also test the full approve() conflict
-        // path via DB state + Observer=None when shim is unavailable.
-        let _ = (py, SpawnRequest::new("p1", vec!["true".into()]), instance);
         let approval_a = PendingApproval {
             perm_id: "perm-a".into(),
             session_id: "node:s1".into(),
             command: "rm -rf /tmp/stale_target".into(),
-            summary: "Bash".into(),
-            ..Default::default()
-        };
-        let approval_b = PendingApproval {
-            perm_id: "perm-b".into(),
-            session_id: "node:s1".into(),
-            command: "cargo test --workspace".into(),
             summary: "Bash".into(),
             ..Default::default()
         };
@@ -725,15 +713,7 @@ termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
         let approvals = ApprovalService::new(store.clone());
         approvals.create("run-1", &approval_a).unwrap();
-        approvals.create("run-1", &approval_b).unwrap();
 
-        // Direct check of screen verification for A vs B vs post-Esc draft.
-        let screen_b = "Do you want to proceed?\nBash(cargo test --workspace)\n1. Yes\n2. No\n";
-        assert!(!approval_matches_screen(screen_b, &approval_a));
-        assert!(approval_matches_screen(screen_b, &approval_b));
-
-        // Calling approve() without a matching live waiting terminal must return conflict
-        // and leave perm-a unclaimed (still Pending, never Applying/Resolved).
         let err = approve(
             &mesh,
             record,
@@ -753,6 +733,5 @@ termios.tcsetattr(fd, termios.TCSADRAIN, old)
                 .0,
             PromptState::Pending
         );
-        assert!(!out_file.exists());
     }
 }
