@@ -1,67 +1,136 @@
 ---
 name: axon-dispatch
 description: |
-  Dispatch tasks to another Axon Agent pane (local or cross-machine on `ffl`/`mini`/`mbp`), spin up an agent pane and dispatch immediately without sleeping, and reply cleanly when receiving `[axon] dispatch=...`. Use for "用 axon 派给", "跨机派单", "让 mini/ffl 上的 agy/claude/codex 去做", "发消息给另一个 axon 窗口", "收到 [axon] dispatch=... 后回报".
+  Hand a task to an agent in another Axon pane, on this host or another node, and report back when a message starting `[axon] dispatch=...` gave you one (use unasked when that task is done, blocked or needs a decision). Use for "派给 XX 窗口", "叫 codex 那边处理", "跨机派单", "让 mini 上的 claude 去做", "发消息给另一个 axon 窗口", "回报进展", "通知派单方". A target like `%7` is a tmux pane, not Axon.
+argument-hint: "[<target pane>] [<task>]"
 ---
 
 # axon-dispatch
 
-Hand off a task to another Axon Agent pane via a channel document, wait passively for the automatic reply, or reply cleanly when you receive a dispatched task.
+Leave the other agent a document, tell its pane where it is, then get on with something else. When you are the one who got the task, report into that same document with one command.
 
-## 1. Dispatching a task
+- **The document is the message.** Only a pointer travels to the pane. Pasted task text can't be re-read after that agent compacts, and can't be checked against the result.
+- **Deliver, then stop.** Never `sleep` or poll. The reply is pushed into your prompt as one line starting `DONE:`, `BLOCKED:` or `QUESTION:`.
+- **The pane isn't yours.** Don't kill it afterwards. Only windows you launched yourself are yours to close.
 
-### The document is the message
+# Part 1: dispatching
 
-Write the task brief to `docs/tmux-channel/<YYYYMMDD-HHMM>-<slug>.md` inside a configured `allowed_workspaces` directory on the **dispatching** host (never stage or commit `docs/tmux-channel/`):
+## Target pane
+
+Take it from the arguments or from what the user said: an exact key (`ffl:p-4af34355b49b4d75`), a unique prefix, or `[host:]session/window`. `axon tree` lists what is live. If the user's words fit more than one pane, or none, ask in plain prose: a wrong guess drops the task into someone else's session.
+
+`%7`, or a bare number, is a tmux pane. Axon can't reach it; use the `tmux-dispatch` skill.
+
+## The document
+
+`<root>/docs/axon-channel/<YYYYMMDD-HHMM>-<slug>.md` (or any absolute `.md` path on **this** machine, whatever host the target is on). One document per exchange. Never stage or commit it.
+
+By default (`allowed_workspaces = []`), Axon accepts channel documents in any directory or git worktree accessible to the daemon user — no manual `allowed_workspaces` registration is needed. (If a node explicitly configures `allowed_workspaces`, nested subdirectories/worktrees under those roots are also accepted.)
 
 ```markdown
-# <Short task title>
+# 修复 verifyToken 的过期判断
 
-- from: <sender-host>:<sender-pane-key>
-- target: <target-host>:<target-pane-key>
+- target: mini:p-7bd03fea2317416c
+- repo: mini:/Users/me/proj
 
-## Task — <sender> → <target>
+## Task — 修复过期判断 — 2026-04-26 19:30
 
-1. <Clear, self-contained instructions with absolute paths and host prefixes>
-2. <Verification command / definition of done>
-3. <Explicit boundaries: what NOT to touch>
+修复 /Users/me/proj/src/auth.ts 中 verifyToken 的过期判断。
+当前写的是 `if (payload.exp < Date.now() / 1000)`，但本服务签发的 exp 是毫秒时间戳，
+结果所有 token 一律被判为已过期。改成毫秒比较，并补一个单测覆盖「刚签发的 token 仍有效」。
+验收：cd /Users/me/proj && npm test -- auth 全绿。
+不要改动 refreshToken 的逻辑，那部分另有 issue 在跟。
 ```
 
-### Zero-sleep start-and-dispatch
+- **`## ` is reserved** for `## Task`, `## Follow-up` and `## Report`. Any other level-two heading is refused (`unexpected channel heading`), so structure the body with `###`.
+- **After the first dispatch the file belongs to Axon.** Editing it by hand makes every later read, append and reply fail with `409 external document edit`. Add to it only with `axon channel append`.
+- If the task already lives in a document (a spec, a review report), don't dispatch that file. Write a channel document that links to it, so the report doesn't end up in it.
 
-If you need a fresh Agent pane first, create it and dispatch **immediately** (no `sleep`, no polling):
+## The brief
+
+The other agent starts from nothing: not this conversation, not your cwd, not the conclusion you just reached. A confused agent doesn't stop, it guesses. So:
+
+- **Absolute paths only**, and `<host>:/abs/path` when more than one machine is involved. Files made over there stay there: ask for their absolute paths and `scp` what you need.
+- **Expand every pointer.** "刚才那个函数", "上面那个报错" become the real path, the real symbol, the actual error text.
+- **Say what done looks like**: the command that must pass, the behaviour that must change.
+- **Fence off** what it must not touch.
+- **Keep your uncertainty visible.** If you don't know whether the fix belongs in A or B, say so.
+
+## Send
 
 ```bash
-KEY=$(axon new --host <host> --session <session> --window <win> --cwd <abs-dir> \
-  --cmd "agy --dangerously-skip-permissions --settings '{\"trustedWorkspaces\":[\"<abs-dir>\"]}'")
-axon dispatch "$KEY" /abs/path/to/docs/tmux-channel/<name>.md "<one-line headline>"
+axon dispatch <target> "$ROOT/docs/axon-channel/<name>.md" "<one-line headline>"
 ```
 
-Axon's startup-readiness gate automatically queues while the agent boots (`status: "queued", targetGate: "running"`) and delivers once the agent reaches its idle input prompt.
+Need a fresh agent first? Create the pane and dispatch at once, no `sleep`: Axon holds the message until the agent's prompt is ready.
 
-### Deliver, then stop
+```bash
+KEY=$(axon new --host <host> --session <session> --window <name> --cwd <abs-dir> --cmd "<agent command>")
+axon dispatch "$KEY" "$ROOT/docs/axon-channel/<name>.md" "<headline>"
+```
 
-- If `axon dispatch` returns `status: "delivered"` or `status: "queued"`: tell the user the target pane, dispatch ID, and document path, then **stop** — do not `sleep` or poll. When the worker finishes, Axon pushes its `DONE:`/`BLOCKED:`/`QUESTION:` reply directly into your prompt box.
-- If `axon dispatch` returns `blocked_waiting`, `pane_not_found`, or `unknown`: inspect with `axon peek <target>` and `axon peers` before retrying (use `--dispatch-id <uuid>` to preserve idempotency on transport retries).
+Read the receipt before you report success:
 
-## 2. Replying when you receive `[axon] dispatch=...`
+| `status` | Meaning |
+|---|---|
+| `delivered` | it is in the agent's prompt |
+| `queued` | the agent is busy or still starting; Axon delivers when it is idle |
+| `blocked_waiting` | nothing was sent: a menu is open, or Axon sees no agent it knows in that pane. `axon peek <target>` once |
+| `pane_not_found`, `peer_offline` | check `axon tree` / `axon peers` |
+| `unknown` | it may or may not have landed. `axon peek` first; dispatch again only if it didn't |
 
-Incoming dispatches arrive in your prompt box with the exact read and reply commands already stamped:
+If the command itself died on a network error, repeat it with the `--dispatch-id` from the error, so the task can't arrive twice.
+
+Then tell the user the pane, the document path and one line on what you handed off, and stop.
+
+**Not in an Axon pane yourself** (`$AXON_PANE_KEY` is empty)? Dispatching works and the report still lands in the document, but nothing can be pushed to you. Wait with one background command that ends when the last section is a report, instead of checking by hand:
+
+```bash
+CH=$(axon channel create "$ROOT/docs/axon-channel/<name>.md")    # prints the document's channel id, every time
+until axon channel read "$CH" | grep '^## ' | tail -1 | grep -q '^## Report'; do sleep 20; done
+```
+
+## When the reply arrives
+
+It is a status line plus the `axon channel read` command for the document. Read the `## Report` before you relay anything: the status is a claim, and the commands, the output and what was skipped are in the file.
+
+- `DONE:` closes the exchange. Send nothing back: an acknowledgement only starts another turn over there.
+- `BLOCKED:` / `QUESTION:` means it is waiting for you. Append a follow-up and dispatch the same document again:
+
+  ```bash
+  CH=$(axon channel create "$ROOT/docs/axon-channel/<name>.md")
+  axon channel append "$CH" "<the answer or the next step>"       # writes the ## Follow-up heading itself
+  axon dispatch <target> "$ROOT/docs/axon-channel/<name>.md" "<headline>"
+  ```
+
+- `BLOCKED: [watchdog] ...` comes from Axon, not from the agent: the pane went idle without replying, sat in a prompt, stopped producing output or died. `axon peek` it once. An agent that ended its turn to wait for something of its own is fine; leave it. For a task you know will wait like that, dispatch with a larger `--idle-grace <seconds>` (default 30).
+
+# Part 2: you received `[axon] dispatch=...`
 
 ```text
-[axon] dispatch=<uuid> from=<host> | axon channel read <owner>/<channel-id> | axon reply <target> <owner>/<channel-id> "DONE: ..." --dispatch-id <uuid> | <headline>
+[axon] dispatch=<uuid> from=<sender> | axon channel read <channel> | axon reply <sender> <channel> "DONE: ..." --dispatch-id <uuid> | <headline>
 ```
 
-Follow these rules:
-1. Run `axon channel read <owner>/<channel-id>` first to read the full task brief.
-2. Execute the task (respecting all boundaries in the brief).
-3. Run the exact `axon reply` command stamped in the incoming message:
-   - Status line **must** start with `DONE:`, `BLOCKED:`, or `QUESTION:`.
-   - Keep the status line to one concise sentence; put verification evidence, file paths, or details in `--body "..."`.
-4. **Never reply back to a `DONE:` notification** — `DONE:` closes the exchange (replying again causes an infinite ping-pong loop).
+The commands are complete; copy them verbatim, including `-` as the target. The dispatcher isn't watching you: finishing quietly looks the same as never having started.
 
-## Safety rules
+1. Run the `axon channel read` command. That document is the task; the message is only the pointer. On a later round, the latest `## Follow-up` is what's being asked.
+2. Do the work, inside the boundaries it sets.
+3. Report with the stamped `axon reply`, adding the evidence as `--body`:
 
-- Never `axon kill` panes you did not spawn yourself.
-- Always check `axon panes` / `axon tree` before dispatching to an existing pane; use `axon peek <target>` if unsure whether it is idle or running another program.
-- Never commit `docs/tmux-channel/` or print secrets/tokens.
+   ```bash
+   axon reply <sender> <channel> "DONE: 修好了 verifyToken 的毫秒/秒比较问题" --dispatch-id <uuid> --body "$(cat <<'REPORT'
+   改动：/Users/me/proj/src/auth.ts:42 改为 `payload.exp < Date.now()`；
+   新增 /Users/me/proj/test/auth.test.ts 里的 "freshly signed token is valid" 用例。
+   验证：cd /Users/me/proj && npm test -- auth → 14 passed, 0 failed。
+   未处理：refreshToken 里有同样的秒/毫秒混用（auth.ts:71），按你的要求没动。
+   REPORT
+   )"
+   ```
+
+- **Status**: opens with `DONE:`, `BLOCKED:` or `QUESTION:`, one line, cut at 160 characters. It is all the dispatcher sees at first.
+- **Body**: absolute paths of every file you touched; the command you ran and what it actually printed, not "tests pass"; what you did not do and why (skipped scope, guesses, workarounds). Anything you leave out becomes the dispatcher's bug. For `BLOCKED` / `QUESTION`: the specific decision you need and what you already tried. No `## ` headings in it, and never passwords, login codes, 2FA codes or tokens.
+- Never write into the document yourself; `axon reply` does it.
+
+**One reply per task.** Send once, then stop. Never answer a `DONE:` you receive, and treat the answer to your `QUESTION` as instructions, not as something to confirm: every message into a pane starts a new turn there. Reply again only with new substance.
+
+No stamp means nobody is waiting for a report: answer your user normally.

@@ -47,6 +47,8 @@ Common agent launch examples:
 - `claude`: `--cmd "claude --dangerously-skip-permissions"`
 - `codex`: `--cmd "codex"`
 
+A new pane gets the **daemon's** environment, not yours. Pass what the program needs inside `--cmd`, e.g. `--cmd "env CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR claude ..."` for a Claude that must run under the same account as you.
+
 Split an existing pane (`horizontal` = left/right, `vertical` = top/bottom):
 
 ```bash
