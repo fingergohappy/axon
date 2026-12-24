@@ -135,7 +135,12 @@ impl Mesh {
         settle_busy(
             ADMISSION_BUSY_GRACE,
             BUSY_RETRY_POLL,
-            || self.sample_gate(key, instance, DraftPolicy::DeferToRunning),
+            || async {
+                let (gate, busy, _) = self
+                    .sample_gate(key, instance, DraftPolicy::DeferToRunning)
+                    .await;
+                (gate, busy)
+            },
             |gate, busy| {
                 self.observer.is_none()
                     && gate.state == GateState::Unknown
@@ -150,7 +155,7 @@ impl Mesh {
         key: &PaneKey,
         instance: &InstanceId,
         draft_policy: DraftPolicy,
-    ) -> (GateObservation, Option<TransientBusy>) {
+    ) -> (GateObservation, Option<TransientBusy>, ScreenMeta) {
         let unknown = || GateObservation {
             instance_id: instance.clone(),
             run_id: None,
@@ -159,7 +164,7 @@ impl Mesh {
             observed_at: Utc::now(),
         };
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
-            return (unknown(), None);
+            return (unknown(), None, ScreenMeta::default());
         }
         let sample = async {
             let physical = self.mux.observe_gate(key.pane_id()).await.ok()?;
@@ -207,7 +212,7 @@ impl Mesh {
                     instance = %instance,
                     "gate observation sample unavailable; returning unknown"
                 );
-                return (unknown(), None);
+                return (unknown(), None, ScreenMeta::default());
             }
             Err(_) => {
                 tracing::warn!(
@@ -215,14 +220,14 @@ impl Mesh {
                     instance = %instance,
                     "gate observation timed out after 3s; returning unknown"
                 );
-                return (unknown(), None);
+                return (unknown(), None, ScreenMeta::default());
             }
         };
         // A close may have committed while process inspection was in progress.
         let id = instance.clone();
         let pane_key = key.clone();
         if gate.instance_id != *instance {
-            return (unknown(), None);
+            return (unknown(), None, ScreenMeta::default());
         }
         let observed = self.observer.is_some();
         let (mut gate, busy) = match self
@@ -286,11 +291,11 @@ impl Mesh {
                     %error,
                     "gate db verification failed; returning unknown"
                 );
-                return (unknown(), None);
+                return (unknown(), None, ScreenMeta::default());
             }
         };
         gate.state = effective_gate(&gate, Utc::now().timestamp());
-        (gate, busy)
+        (gate, busy, screen_meta)
     }
 
     async fn observe_for_inject(
@@ -301,7 +306,7 @@ impl Mesh {
         draft_policy: DraftPolicy,
     ) -> (GateObservation, Option<TransientBusy>) {
         use DispatchDeliveryMode::{CutIn, Interrupt};
-        let (mut gate, busy) = self
+        let (mut gate, busy, screen_meta) = self
             .sample_gate(key, &initial.instance_id, draft_policy)
             .await;
         let matches_run = same_run(
@@ -309,7 +314,11 @@ impl Mesh {
             gate.run_id.as_deref(),
             self.observer.is_none(),
         );
-        if !matches_run || (gate.state == GateState::Running && !matches!(mode, CutIn | Interrupt))
+        if !matches_run
+            || (gate.state == GateState::Running && !matches!(mode, CutIn | Interrupt))
+            || (mode == CutIn
+                && self.observer.is_none()
+                && !cut_in_allowed(gate.state, screen_meta))
         {
             gate.state = GateState::Unknown;
         } else if gate.run_id != initial.run_id {
@@ -582,6 +591,7 @@ struct ScreenMeta {
     activity: ScreenActivity,
     has_prompt: bool,
     has_draft: bool,
+    non_empty: bool,
 }
 
 impl ScreenMeta {
@@ -591,6 +601,7 @@ impl ScreenMeta {
             activity: raw,
             has_prompt: has_input_prompt(screen),
             has_draft: raw != ScreenActivity::Waiting && has_uncommitted_input(screen),
+            non_empty: !axon_providers::usage::strip_ansi(screen).trim().is_empty(),
         }
     }
 
@@ -602,6 +613,10 @@ impl ScreenMeta {
             || self.has_draft
             || (self.activity == ScreenActivity::Idle && self.has_prompt && db_age_secs >= 2)
     }
+}
+
+fn cut_in_allowed(state: GateState, meta: ScreenMeta) -> bool {
+    !(state == GateState::Running && meta.non_empty && !meta.has_prompt)
 }
 
 fn classify_detailed(
@@ -1159,6 +1174,14 @@ mod tests {
         let waiting =
             ScreenMeta::from_screen("Do you want to proceed?\nBash(cargo test)\n1. Yes\n2. No\n");
         assert!(!waiting.dismisses_stale_waiting(30));
+
+        // #10: CutIn must refuse a non-empty Running screen when no input box is recognized.
+        let modal_no_prompt = ScreenMeta::from_screen("⠋ Unknown modal dialog without prompt");
+        assert!(!cut_in_allowed(Running, modal_no_prompt));
+        let running_with_prompt = ScreenMeta::from_screen(
+            "⠋ Thinking...\n────────────────────\n❯ \n────────────────────\n",
+        );
+        assert!(cut_in_allowed(Running, running_with_prompt));
     }
 
     #[test]

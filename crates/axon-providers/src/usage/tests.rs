@@ -166,6 +166,15 @@ fn classify_screen_activity() {
         ("Awaiting your input", Waiting),
         ("› 1. Yes, proceed (y)\n  2. No (esc)", Waiting),
         ("Would you like to make the following edits?", Waiting),
+        (
+            "Do you want to make this edit to src/main.rs?\n❯ 1. Yes\n  2. Yes, allow all edits\n  3. No\n\nEsc to cancel",
+            Waiting,
+        ),
+        (
+            "Do you want to create src/new.rs?\n❯ 1. Yes\n  2. No\nEsc to cancel",
+            Waiting,
+        ),
+        ("Unrecognized custom modal\nEsc to cancel", Waiting),
         ("Enter to confirm · Esc to cancel", Waiting),
         ("Allow execution? [y/N]", Waiting),
         (

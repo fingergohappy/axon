@@ -24,12 +24,20 @@ static WAITING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?ix)^(?:[●•⚠›❯>]\s*)?(?:",
         r"(?:waiting\s+for|awaiting)\s+(?:(?:user|your)\s+)?(?:input|approval|confirmation|permission)\b|",
-        r"(?:do|would)\s+you\s+(?:want|like)\s+to\s+(?:proceed|allow|run|approve|continue|make\s+(?:this\s+edit|the\s+following\s+edits))\b|",
+        r"(?:do|would)\s+you\s+(?:want|like)\s+to\s+(?:proceed|allow|run|approve|continue|create|write|edit|overwrite|delete|remove|read|fetch|use|execute|make\s+(?:this\s+edit|the\s+following\s+edits))\b|",
         r"allow\s+this\s+action\b|",
         r"1\.\s+(?:yes,\s+proceed|allow\s+once)\b|",
         r"(?:permission|approval)\s+(?:required|needed|requested)\b)|",
         r"\benter\s+to\s+(?:confirm|select|approve|continue)\b|",
         r"(?:\[y/n\]|\(y/n\))\s*[:?]?$"
+    ))
+    .unwrap()
+});
+
+static MODAL_WITHOUT_PROMPT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?ix)\besc\s+to\s+cancel\b|",
+        r"^(?:[●•⚠›❯>]\s*)?1\.\s+yes\b"
     ))
     .unwrap()
 });
@@ -84,6 +92,9 @@ pub fn detect_screen_activity(screen: &str, _provider: &str) -> ScreenActivity {
     // A spinner, however, can still be active above the prompt.
     let waiting_area = &recent[prompt_idx.unwrap_or(0)..];
     if waiting_area.iter().any(|line| WAITING.is_match(line)) {
+        return ScreenActivity::Waiting;
+    }
+    if prompt_idx.is_none() && recent.iter().any(|line| MODAL_WITHOUT_PROMPT.is_match(line)) {
         return ScreenActivity::Waiting;
     }
     if recent.iter().any(|line| WORKING.is_match(line)) {
