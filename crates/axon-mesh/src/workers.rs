@@ -169,6 +169,7 @@ impl Mesh {
             } else {
                 watchdog.mark_acked(id, kind, Utc::now().timestamp())?;
             }
+            let _ = m.prune_dispatches_in_db();
             Ok(())
         })
         .await?;
@@ -217,11 +218,16 @@ impl Mesh {
                     .inject(key, &gate, &claim.pointer, DispatchDeliveryMode::Safe)
                     .await;
                 let id = alert.alert.dispatch_id.clone();
+                let remote_target = alert.alert.pane_key.node_id() != self.store.owner();
                 self.db(move |m| {
                     let watchdog = WatchdogService::new(m.store.clone());
                     watchdog.finish_inbox(&id, kind, claim.attempt, outcome)?;
                     if outcome == WriteOutcome::Delivered {
                         watchdog.mark_acked(&id, kind, Utc::now().timestamp())?;
+                        let _ = m.prune_dispatches_in_db();
+                        if remote_target {
+                            m.heartbeat_wake.notify_one();
+                        }
                     }
                     Ok(())
                 })
@@ -308,6 +314,9 @@ impl Mesh {
                         exits.push(exit.clone());
                     }
                 }
+                if !exits.is_empty() {
+                    let _ = m.prune_dispatches_in_db();
+                }
                 Ok((live, exits))
             })
             .await?;
@@ -390,6 +399,9 @@ impl Mesh {
                         Ok(_) => {}
                         Err(error) => warn!(%error, "cannot persist watchdog observation"),
                     }
+                }
+                if state == TargetState::Exited {
+                    let _ = m.prune_dispatches_in_db();
                 }
                 Ok(())
             })

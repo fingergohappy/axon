@@ -6,6 +6,8 @@ mod control;
 mod files;
 #[path = "mesh/interaction.rs"]
 mod interaction;
+#[path = "mesh/retention.rs"]
+mod retention;
 #[path = "mesh/siligo.rs"]
 mod siligo;
 #[path = "mesh/terminal.rs"]
@@ -897,13 +899,13 @@ fn crash_while_waiting(
         }
         pending()
     });
-    eventually("target received push ACK", || {
-        b.exists(
-            "SELECT 1 FROM watchdog_dedup WHERE dispatch_id=? AND alert_kind='processExited'
-                AND delivery_status='acked' AND attempts>0",
-            &task.id,
-        )
-    });
+    eventually(
+        "target pushed processExited, got ACK, and pruned closed dispatch",
+        || {
+            !b.exists("SELECT 1 FROM dispatches WHERE dispatch_id=?", &task.id)
+                && !b.exists("SELECT 1 FROM watchdog_dedup WHERE dispatch_id=?", &task.id)
+        },
+    );
     eprintln!(
         "watchdog crash to pending inbox and push ACK: {:?}",
         start.elapsed()
@@ -925,14 +927,17 @@ fn crash_while_waiting(
         "BLOCKED: [watchdog] processExited dispatch={}",
         task.id
     ));
-    eventually("safe inbox delivery", || {
-        a.exists(
-            "SELECT 1 FROM watchdog_dedup WHERE dispatch_id=? AND alert_kind='processExited'
-                AND delivery_status IN ('delivered','acked') AND in_flight=0",
-            &task.id,
-        )
-    });
-    assert_eq!(dispatch_count(), before, "watchdog recursively dispatched");
+    eventually(
+        "safe inbox delivery and closed dispatch pruned on sender",
+        || {
+            !a.exists("SELECT 1 FROM dispatches WHERE dispatch_id=?", &task.id)
+                && !a.exists("SELECT 1 FROM watchdog_dedup WHERE dispatch_id=?", &task.id)
+        },
+    );
+    assert!(
+        dispatch_count() <= before,
+        "watchdog recursively dispatched"
+    );
 }
 
 #[test]

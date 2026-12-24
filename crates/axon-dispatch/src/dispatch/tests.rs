@@ -463,8 +463,8 @@ fn list_edges_excludes_replies_and_dispatch_status_includes_graph_fields() -> Re
 }
 
 #[test]
-fn exited_pane_retires_queued_to_pane_not_found_and_drops_unknown_queue_keeping_status() -> Result<()>
-{
+fn exited_pane_retires_queued_to_pane_not_found_and_drops_unknown_queue_keeping_status()
+-> Result<()> {
     use crate::WorkspaceTreeService;
     use axon_proto::v2::{SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake};
 
@@ -608,5 +608,266 @@ fn exited_pane_retires_queued_to_pane_not_found_and_drops_unknown_queue_keeping_
     assert!(svc.unknown(&d_dirty_u.target)?.is_empty());
     assert_eq!(svc.receipt("d-dirty-q")?.status, Status::PaneNotFound);
     assert_eq!(svc.receipt("d-dirty-u")?.status, Status::Unknown);
+    Ok(())
+}
+
+#[test]
+fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fallback() -> Result<()>
+{
+    use crate::{
+        OutboxService, PersistService, PersistedAgentRow, WatchdogService, WorkspaceTreeService,
+        watchdog::{ReplyConfirmation, TargetObservation, TargetState},
+    };
+    use axon_proto::{
+        layout::SplitTree,
+        v1::ProviderId,
+        v2::{ChannelAppendRequest, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake},
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let store = Store::open(":memory:", "worker")?;
+    let tree = WorkspaceTreeService::new(store.clone());
+    let svc = DispatchService::new(store.clone());
+    let watchdog = WatchdogService::new(store.clone());
+    let outbox = OutboxService::new(store.clone());
+    let persist = PersistService::new(store.clone());
+    let now = 1_800_000_000_i64;
+    let old = now - DISPATCH_FALLBACK_RETENTION_SECS - 10;
+
+    tree.create_session("s1", "work")?;
+    let mk_live = |win: &str, pane: &str| -> Result<crate::tree::PaneInstance> {
+        let p = tree.create_window("s1", win, win, pane)?;
+        tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_VERSION,
+            boot_id: "b1".into(),
+            pane_id: pane.into(),
+            instance_id: p.instance_id,
+            child_pid: 100,
+            child_start_time: 200,
+            control_gen: 1,
+            output_offset: 0,
+        })
+    };
+
+    // 1. Live pane: never pruned even if watch_closed=1 and updated_at > 7d ago.
+    let p_open = mk_live("w-open", "p-open")?;
+    let g_open = GateObservation {
+        instance_id: p_open.instance_id.clone(),
+        ..gate(GateState::Idle)
+    };
+    let mut d_open = request("d-open");
+    d_open.target = "worker:p-open".parse()?;
+    svc.submit(&d_open, Some(&g_open))?;
+    let c = svc.claim(&d_open.target, &g_open)?.unwrap();
+    svc.finish(&c, WriteOutcome::Delivered, old)?;
+    watchdog.confirm_reply(
+        "d-open",
+        &p_open.instance_id,
+        None,
+        ReplyConfirmation::ReportStored,
+    )?;
+    watchdog.confirm_reply(
+        "d-open",
+        &p_open.instance_id,
+        None,
+        ReplyConfirmation::NotificationDelivered,
+    )?;
+    store.write(|tx| {
+        tx.execute(
+            "UPDATE dispatches SET updated_at=? WHERE dispatch_id='d-open'",
+            [old],
+        )?;
+        Ok(())
+    })?;
+
+    // 2. Exited pane with pending_restore=1: never pruned.
+    let p_restore = mk_live("w-restore", "p-restore")?;
+    let g_restore = GateObservation {
+        instance_id: p_restore.instance_id.clone(),
+        ..gate(GateState::Idle)
+    };
+    let mut d_restore = request("d-restore");
+    d_restore.target = "worker:p-restore".parse()?;
+    svc.submit(&d_restore, Some(&g_restore))?;
+    let c = svc.claim(&d_restore.target, &g_restore)?.unwrap();
+    svc.finish(&c, WriteOutcome::Delivered, now)?;
+    tree.record_exit(&ShimExitRecord {
+        pane_id: "p-restore".into(),
+        instance_id: p_restore.instance_id.clone(),
+        exit_code: Some(0),
+        exit_reason: "reboot".into(),
+        final_offset: 0,
+        exited_at: Utc::now(),
+    })?;
+    persist.upsert(&PersistedAgentRow {
+        pane_key: "worker:p-restore".parse()?,
+        instance_id: p_restore.instance_id.to_string(),
+        boot_id: "b0".into(),
+        session_id: "s1".into(),
+        session_name: "work".into(),
+        window_id: "w-restore".into(),
+        window_name: "w-restore".into(),
+        window_index: 1,
+        split_tree_json: serde_json::to_string(&SplitTree::new("p-restore".to_owned()))?,
+        display_name: String::new(),
+        pinned: false,
+        provider: ProviderId::Claude,
+        native_session_id: "sid-1".into(),
+        cwd: "/tmp".into(),
+        pending_restore: true,
+        updated_at: now,
+    })?;
+
+    // 3. Closed pane with pending reply_outbox & watchdog_dedup & matching reply-* dispatch.
+    let p_closed = mk_live("w-closed", "p-closed")?;
+    let g_closed = GateObservation {
+        instance_id: p_closed.instance_id.clone(),
+        ..gate(GateState::Idle)
+    };
+    let mut d_closed = request("d-closed");
+    d_closed.target = "worker:p-closed".parse()?;
+    d_closed.sender_node_id = "worker".into();
+    d_closed.sender_pane_key = Some("worker:p-open".parse()?);
+    svc.submit(&d_closed, Some(&g_closed))?;
+    watchdog.watch_sender("d-closed", &p_open.instance_id)?;
+    let c = svc.claim(&d_closed.target, &g_closed)?.unwrap();
+    svc.finish(&c, WriteOutcome::Delivered, now)?;
+    let report: ChannelAppendRequest = serde_json::from_value(json!({
+        "dispatchId": "d-closed",
+        "sectionId": "sec-1",
+        "kind": "report",
+        "heading": "## Report",
+        "body": "ok",
+        "statusLine": "DONE: ok"
+    }))?;
+    outbox.enqueue(
+        &"sender/task".parse()?,
+        &report,
+        Some(&"worker:p-open".parse()?),
+        now,
+    )?;
+    // Matching reply-* dispatch delivered to sender pane (p-open).
+    let mut d_reply = request("reply-abc");
+    d_reply.target = "worker:p-open".parse()?;
+    d_reply.sender_node_id = "worker".into();
+    d_reply.sender_pane_key = None;
+    svc.submit(&d_reply, Some(&g_open))?;
+    let cr = svc.claim(&d_reply.target, &g_open)?.unwrap();
+    svc.finish(&cr, WriteOutcome::Delivered, now)?;
+    watchdog.confirm_reply(
+        "reply-abc",
+        &p_open.instance_id,
+        None,
+        ReplyConfirmation::ReportStored,
+    )?;
+    watchdog.confirm_reply(
+        "reply-abc",
+        &p_open.instance_id,
+        None,
+        ReplyConfirmation::NotificationDelivered,
+    )?;
+
+    tree.record_exit(&ShimExitRecord {
+        pane_id: "p-closed".into(),
+        instance_id: p_closed.instance_id.clone(),
+        exit_code: Some(0),
+        exit_reason: "eof".into(),
+        final_offset: 0,
+        exited_at: Utc::now(),
+    })?;
+    // Before observe_target(Exited): watch_closed=0 -> must NOT prune.
+    assert!(svc.prune_closed(&HashMap::new(), now)?.is_empty());
+    // Observe exit -> watch_closed=1 + pending_inbox processExited alert -> still NOT pruned.
+    watchdog.observe_target(
+        "d-closed",
+        &TargetObservation {
+            instance_id: &p_closed.instance_id,
+            round: None,
+            observed_at: now + 1,
+            state: TargetState::Exited,
+            activity: false,
+            tail_lines: &[],
+        },
+    )?;
+    assert!(svc.prune_closed(&HashMap::new(), now + 2)?.is_empty());
+
+    // Ack reply_outbox -> still blocked by pending_inbox watchdog_dedup.
+    let pending_reply = outbox.due(now, 10)?.pop().unwrap();
+    outbox.mark_acked(pending_reply.id, now + 2)?;
+    assert!(svc.prune_closed(&HashMap::new(), now + 3)?.is_empty());
+
+    // Ack watchdog_dedup -> now d-closed AND reply-abc AND watchdog_state/dedup/reply_outbox are pruned!
+    let claim_alert = watchdog
+        .claim_inbox(
+            "d-closed",
+            axon_proto::v2::WatchdogAlertKind::ProcessExited,
+            Some(&g_open),
+            Utc::now().timestamp(),
+        )?
+        .unwrap();
+    watchdog.finish_inbox(
+        "d-closed",
+        axon_proto::v2::WatchdogAlertKind::ProcessExited,
+        claim_alert.attempt,
+        WriteOutcome::Delivered,
+    )?;
+    watchdog.mark_acked(
+        "d-closed",
+        axon_proto::v2::WatchdogAlertKind::ProcessExited,
+        now + 4,
+    )?;
+    let pruned = svc.prune_closed(&HashMap::new(), now + 5)?;
+    assert!(pruned.contains(&"d-closed".to_string()));
+    assert!(pruned.contains(&"reply-abc".to_string()));
+    assert!(matches!(svc.receipt("d-closed"), Err(Error::NotFound)));
+    assert!(matches!(svc.receipt("reply-abc"), Err(Error::NotFound)));
+    assert!(svc.receipt("d-open").is_ok());
+    assert!(svc.receipt("d-restore").is_ok());
+
+    // 4. Non-supervised status (blocked_waiting / pane_not_found / unknown) on closed pane prunes immediately.
+    let mut d_pnf = request("d-pnf");
+    d_pnf.target = "worker:p-closed".parse()?;
+    svc.submit(&d_pnf, None)?;
+    assert_eq!(svc.receipt("d-pnf")?.status, Status::PaneNotFound);
+    let pruned = svc.prune_closed(&HashMap::new(), now + 6)?;
+    assert_eq!(pruned, vec!["d-pnf".to_string()]);
+
+    // 5. Remote target: offline peer waits for 7-day fallback; online peer with closed pane prunes immediately; online peer with live pane never prunes.
+    let mut d_rem_live = request("d-rem-live");
+    d_rem_live.sender_node_id = "worker".into();
+    d_rem_live.sender_pane_key = Some("worker:p-open".parse()?);
+    d_rem_live.target = "peer:p1".parse()?;
+    let mut d_rem_closed = request("d-rem-closed");
+    d_rem_closed.sender_node_id = "worker".into();
+    d_rem_closed.sender_pane_key = Some("worker:p-open".parse()?);
+    d_rem_closed.target = "peer:p2".parse()?;
+    let mut d_rem_offline = request("d-rem-offline");
+    d_rem_offline.sender_node_id = "worker".into();
+    d_rem_offline.sender_pane_key = Some("worker:p-open".parse()?);
+    d_rem_offline.target = "offline:p3".parse()?;
+    for req in [&d_rem_live, &d_rem_closed, &d_rem_offline] {
+        svc.record_remote(
+            req,
+            &DispatchReceipt {
+                dispatch_id: req.dispatch_id.clone(),
+                status: Status::PaneNotFound,
+                target_gate: None,
+                target_instance_id: Some("i-rem".parse()?),
+            },
+            old,
+        )?;
+    }
+    let mut remote_live = HashMap::new();
+    remote_live.insert("peer".to_string(), HashSet::from(["peer:p1".to_string()]));
+    // Before 7d fallback: only d-rem-closed is pruned.
+    let pruned = svc.prune_closed(&remote_live, old + 60)?;
+    assert_eq!(pruned, vec!["d-rem-closed".to_string()]);
+    assert!(svc.receipt("d-rem-live").is_ok());
+    assert!(svc.receipt("d-rem-offline").is_ok());
+    // After 7d fallback: d-rem-offline is pruned, d-rem-live (still live!) is kept!
+    let pruned = svc.prune_closed(&remote_live, now)?;
+    assert_eq!(pruned, vec!["d-rem-offline".to_string()]);
+    assert!(svc.receipt("d-rem-live").is_ok());
     Ok(())
 }

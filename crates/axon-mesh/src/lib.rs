@@ -32,7 +32,9 @@ pub use tls::http_client_builder;
 pub use workers::Observer;
 
 use anyhow::{Context, Result, ensure};
-use axon_dispatch::{ChannelService, DispatchService, EVENT_RETENTION_SECS, Store, WorkspaceTreeService};
+use axon_dispatch::{
+    ChannelService, DispatchService, EVENT_RETENTION_SECS, Store, WorkspaceTreeService,
+};
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 use axon_mux::{Mux, NativePtyBackend};
@@ -165,6 +167,7 @@ struct Inner {
     notify: Notify,
     topology_wake: Notify,
     outbox_wake: Notify,
+    heartbeat_wake: Notify,
     outbox_result: tokio::sync::broadcast::Sender<(ChannelId, String)>,
     lifecycle: tokio::sync::Mutex<()>,
     observer: Option<Arc<dyn Observer>>,
@@ -334,6 +337,7 @@ impl Mesh {
             notify: Notify::new(),
             topology_wake: Notify::new(),
             outbox_wake: Notify::new(),
+            heartbeat_wake: Notify::new(),
             outbox_result: tokio::sync::broadcast::channel(128).0,
             lifecycle: tokio::sync::Mutex::default(),
             observer,
@@ -507,16 +511,59 @@ impl Mesh {
             }
         }
         self.db(|m| Ok(m.channels.recover_pending()?)).await?;
-        let pruned_events = self
+        let (pruned_events, pruned_dispatches) = self
             .db(|m| {
-                let cutoff = chrono::Utc::now().timestamp() - EVENT_RETENTION_SECS;
-                Ok(m.store.prune_events_before(cutoff)?)
+                let now = chrono::Utc::now().timestamp();
+                let pruned_events = m.store.prune_events_before(now - EVENT_RETENTION_SECS)?;
+                let pruned_dispatches = m.prune_dispatches_in_db()?;
+                Ok((pruned_events, pruned_dispatches))
             })
             .await?;
-        if pruned_events > 0 {
-            tracing::info!(pruned_events, "startup event retention cleanup");
+        if pruned_events > 0 || pruned_dispatches > 0 {
+            tracing::info!(
+                pruned_events,
+                pruned_dispatches,
+                "startup retention cleanup"
+            );
         }
         Ok(())
+    }
+
+    pub(crate) fn remote_live_panes(&self) -> HashMap<String, std::collections::HashSet<String>> {
+        let views = self.views.lock().unwrap();
+        let mut live = HashMap::new();
+        for (node, view) in views.iter() {
+            if view["online"] != true || view["snapshotComplete"] != true {
+                continue;
+            }
+            let Some(panes) = view["snapshot"]["workspace"]["paneInstances"].as_array() else {
+                continue;
+            };
+            let mut set = std::collections::HashSet::new();
+            for p in panes {
+                if let Some(key) = p["paneKey"].as_str() {
+                    set.insert(key.to_owned());
+                }
+            }
+            if let Some(pending) = view["snapshot"]["pendingRestorePaneKeys"].as_array() {
+                for key in pending.iter().filter_map(|v| v.as_str()) {
+                    set.insert(key.to_owned());
+                }
+            }
+            live.insert(node.clone(), set);
+        }
+        live
+    }
+
+    pub(crate) fn prune_dispatches_in_db(&self) -> Result<usize> {
+        let remote_live = self.remote_live_panes();
+        let deleted = DispatchService::new(self.store.clone())
+            .prune_closed(&remote_live, chrono::Utc::now().timestamp())?;
+        let origins = self.origins();
+        for id in &deleted {
+            origins.remove(id);
+        }
+        Ok(deleted.len())
     }
 
     async fn maintenance(&self) {
@@ -538,8 +585,14 @@ impl Mesh {
                     let pruned_events = m.store.prune_events_before(now - EVENT_RETENTION_SECS)?;
                     let retired =
                         DispatchService::new(m.store.clone()).retire_exited_instances(now)?;
-                    if pruned_events > 0 || retired > 0 {
-                        tracing::info!(pruned_events, retired, "periodic retention cleanup");
+                    let pruned_dispatches = m.prune_dispatches_in_db()?;
+                    if pruned_events > 0 || retired > 0 || pruned_dispatches > 0 {
+                        tracing::info!(
+                            pruned_events,
+                            retired,
+                            pruned_dispatches,
+                            "periodic retention cleanup"
+                        );
                     }
                     Ok(())
                 })

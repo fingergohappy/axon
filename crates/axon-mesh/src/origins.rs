@@ -45,6 +45,10 @@ impl Origins<'_> {
         self.dir.join(format!("origin-{}.json", sha256_hex(id)))
     }
 
+    pub fn remove(&self, id: &str) {
+        let _ = fs::remove_file(self.path(id));
+    }
+
     fn load(&self, id: &str) -> Result<Option<(DispatchRequest, Origin)>> {
         match fs::read(self.path(id)) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -170,12 +174,18 @@ impl Origins<'_> {
             }
             // Never import an unsolicited task. Isolate stale fingerprints,
             // unknown IDs and launch conflicts to this individual receipt.
-            if let Err(error) = service
-                .receipt(&req.dispatch_id)
-                .map_err(anyhow::Error::from)
-                .and_then(|_| self.record(&req, &receipt, None))
-            {
-                tracing::warn!(node, %error, dispatch = %req.dispatch_id, "receipt reconciliation failed");
+            match service.receipt(&req.dispatch_id) {
+                Ok(_) => {
+                    if let Err(error) = self.record(&req, &receipt, None) {
+                        tracing::warn!(node, %error, dispatch = %req.dispatch_id, "receipt reconciliation failed");
+                    }
+                }
+                Err(axon_dispatch::Error::NotFound) => {
+                    tracing::debug!(node, dispatch = %req.dispatch_id, "ignoring receipt for unknown or pruned dispatch");
+                }
+                Err(error) => {
+                    tracing::warn!(node, %error, dispatch = %req.dispatch_id, "receipt reconciliation lookup failed");
+                }
             }
         }
     }

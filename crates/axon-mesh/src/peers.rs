@@ -122,13 +122,19 @@ pub(super) async fn panes(State(m): State<Mesh>) -> Api<Vec<Value>> {
 impl Mesh {
     fn snapshot(&self) -> Result<Value> {
         let s = self.store.snapshot()?;
+        let pending_restore: Vec<String> = axon_dispatch::PersistService::new(self.store.clone())
+            .pending_restore()?
+            .into_iter()
+            .map(|r| r.pane_key.to_string())
+            .collect();
         let surfaces = self.adapters.lock().unwrap().surfaces();
         Ok(json!({
             "nodeId": self.config.node_id, "online": true,
             "snapshotComplete": true, "surfaces": surfaces,
             "snapshot": {
                 "cursor": s.cursor, "workspace": s.workspace,
-                "paneMeta": s.pane_meta.iter().map(meta).collect::<Vec<_>>()
+                "paneMeta": s.pane_meta.iter().map(meta).collect::<Vec<_>>(),
+                "pendingRestorePaneKeys": pending_restore
             }
         }))
     }
@@ -262,6 +268,9 @@ impl Mesh {
                     }
                 }
             }
+            if let Err(error) = m.prune_dispatches_in_db() {
+                tracing::warn!(%error, "heartbeat dispatch cleanup failed");
+            }
             Ok(())
         })
         .await
@@ -269,7 +278,12 @@ impl Mesh {
     pub(super) async fn heartbeats(&self) {
         let mut ticks = tokio::time::interval(Duration::from_secs(15));
         loop {
-            ticks.tick().await;
+            tokio::select! {
+                _ = ticks.tick() => {}
+                _ = self.heartbeat_wake.notified() => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
             self.nonces
                 .lock()
                 .unwrap()
@@ -669,13 +683,18 @@ mod tests {
         );
 
         let verify = async {
+            let before_hb = gateway.store.cursor()?.seq;
             gateway.heartbeat("owner").await?;
-            assert_eq!(
-                DispatchService::new(gateway.store.clone())
-                    .receipt("cross-q1")?
-                    .status,
-                DispatchStatus::PaneNotFound
-            );
+            let events = gateway.store.events_after(before_hb, 20)?.events;
+            assert!(events.iter().any(|e| {
+                e.event_type == "dispatch.status"
+                    && e.payload["dispatchId"] == "cross-q1"
+                    && e.payload["status"] == "pane_not_found"
+            }));
+            assert!(matches!(
+                DispatchService::new(gateway.store.clone()).receipt("cross-q1"),
+                Err(axon_dispatch::Error::NotFound)
+            ));
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {

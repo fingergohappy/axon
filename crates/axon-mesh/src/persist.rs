@@ -388,7 +388,13 @@ impl Mesh {
             cwd,
             None,
         );
-        let spawned = self.spawn(create, destination).await?;
+        let spawned = self
+            .spawn_with_pane_id(
+                create,
+                destination,
+                Some(old_row.pane_key.pane_id().to_owned()),
+            )
+            .await?;
         let new_key: PaneKey = spawned["paneKey"]
             .as_str()
             .context("missing restored paneKey")?

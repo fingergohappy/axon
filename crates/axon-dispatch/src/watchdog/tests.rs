@@ -693,7 +693,11 @@ fn watchdog_state_event_emits_only_when_external_fields_change() -> Result<()> {
     assert_eq!(tick(&svc, 5, Exited, false)?, [Kind::ProcessExited]);
     assert!(svc.active_dispatches()?.is_empty());
     let exit_events = svc.store.events_after(before_exit, 20)?.events;
-    assert!(exit_events.iter().any(|e| e.event_type == "dispatch.status"));
+    assert!(
+        exit_events
+            .iter()
+            .any(|e| e.event_type == "dispatch.status")
+    );
     assert!(exit_events.iter().any(|e| e.event_type == "watchdog.alert"));
     assert!(
         exit_events.iter().all(|e| e.event_type != "watchdog.state"),

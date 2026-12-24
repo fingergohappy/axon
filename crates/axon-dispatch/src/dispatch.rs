@@ -17,7 +17,12 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use std::collections::{HashMap, HashSet};
+
 use crate::{Error, Result, Store, emit};
+
+/// Fallback retention for dispatches whose remote target stays unreachable.
+pub const DISPATCH_FALLBACK_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 
 mod queue;
 pub use queue::{Claim, Delivery, PromptContext, QueueItem, WriteOutcome};
@@ -281,6 +286,243 @@ impl DispatchService {
 
     pub fn retire_exited_instances(&self, now: i64) -> Result<usize> {
         self.0.write(|tx| queue::retire_exited_instances(tx, now))
+    }
+
+    /// Delete dispatches whose target pane is closed (not live and not awaiting
+    /// reboot restore), with no pending reply_outbox, no pending watchdog_dedup
+    /// alerts, and no delivery_queue reference. Also cleans up associated
+    /// watchdog_state, watchdog_dedup, finished reply_outbox, and reply-* rows.
+    /// Dispatches whose target is not known-live and that have not updated for
+    /// 7 days are pruned as a fallback (still respecting delivery_queue).
+    pub fn prune_closed(
+        &self,
+        remote_live_panes: &HashMap<String, HashSet<String>>,
+        now: i64,
+    ) -> Result<Vec<String>> {
+        let owner = self.0.owner().to_owned();
+        let fallback_cutoff = now.saturating_sub(DISPATCH_FALLBACK_RETENTION_SECS);
+        self.0.write(|tx| {
+            let local_live: HashSet<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT pane_key FROM pane_instances WHERE lifecycle_state <> 'exited'
+                     UNION
+                     SELECT pane_key FROM persisted_agents WHERE pending_restore = 1",
+                )?;
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?
+            };
+
+            struct RowInfo {
+                dispatch_id: String,
+                status: String,
+                target_pane_key: String,
+                watch_closed: i64,
+                updated_at: i64,
+            }
+            let rows: Vec<RowInfo> = {
+                let mut stmt = tx.prepare(
+                    "SELECT dispatch_id, status, target_pane_key, watch_closed, updated_at
+                     FROM dispatches
+                     WHERE dispatch_id NOT LIKE 'reply-%'",
+                )?;
+                stmt.query_map([], |r| {
+                    Ok(RowInfo {
+                        dispatch_id: r.get(0)?,
+                        status: r.get(1)?,
+                        target_pane_key: r.get(2)?,
+                        watch_closed: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            let mut deleted = Vec::new();
+            for row in rows {
+                let queued_ref: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM delivery_queue WHERE dispatch_id=?1)",
+                    [&row.dispatch_id],
+                    |r| r.get(0),
+                )?;
+                if queued_ref {
+                    continue;
+                }
+                let target_node = row
+                    .target_pane_key
+                    .split_once(':')
+                    .map(|(n, _)| n)
+                    .unwrap_or("");
+                enum TargetState {
+                    Live,
+                    ConfirmedClosed,
+                    UnknownRemote,
+                }
+                let target_state = if target_node == owner {
+                    if local_live.contains(&row.target_pane_key) {
+                        TargetState::Live
+                    } else {
+                        TargetState::ConfirmedClosed
+                    }
+                } else if let Some(peer_live) = remote_live_panes.get(target_node) {
+                    if peer_live.contains(&row.target_pane_key) {
+                        TargetState::Live
+                    } else {
+                        TargetState::ConfirmedClosed
+                    }
+                } else {
+                    TargetState::UnknownRemote
+                };
+                if matches!(target_state, TargetState::Live) {
+                    continue;
+                }
+                let has_pending_reply: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM reply_outbox
+                        WHERE json_extract(report_json, '$.dispatchId')=?1
+                          AND status='pending_owner'
+                    )",
+                    [&row.dispatch_id],
+                    |r| r.get(0),
+                )?;
+                let has_pending_alert: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM watchdog_dedup
+                        WHERE dispatch_id=?1
+                          AND delivery_status NOT IN ('acked','failed')
+                    )",
+                    [&row.dispatch_id],
+                    |r| r.get(0),
+                )?;
+                let normal_ok = matches!(target_state, TargetState::ConfirmedClosed)
+                    && !has_pending_reply
+                    && !has_pending_alert
+                    && match row.status.as_str() {
+                        "delivered" => row.watch_closed != 0,
+                        "queued" | "applying" => false,
+                        _ => true,
+                    };
+                let fallback_ok = row.updated_at <= fallback_cutoff;
+                if normal_ok || fallback_ok {
+                    tx.execute(
+                        "DELETE FROM watchdog_state WHERE dispatch_id=?1",
+                        [&row.dispatch_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM watchdog_dedup WHERE dispatch_id=?1",
+                        [&row.dispatch_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM reply_outbox
+                         WHERE json_extract(report_json, '$.dispatchId')=?1
+                           AND (status IN ('acked','failed') OR ?2)",
+                        params![&row.dispatch_id, fallback_ok],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM dispatches WHERE dispatch_id=?1",
+                        [&row.dispatch_id],
+                    )?;
+                    deleted.push(row.dispatch_id);
+                }
+            }
+
+            // Clean up reply-* dispatches whose parent dispatch is no longer present.
+            struct ReplyRow {
+                dispatch_id: String,
+                status: String,
+                target_pane_key: String,
+                sender_node_id: String,
+                channel_id: String,
+                round: Option<u32>,
+                watch_closed: i64,
+                updated_at: i64,
+            }
+            let replies: Vec<ReplyRow> = {
+                let mut stmt = tx.prepare(
+                    "SELECT dispatch_id, status, target_pane_key, sender_node_id,
+                            channel_id, round, watch_closed, updated_at
+                     FROM dispatches
+                     WHERE dispatch_id LIKE 'reply-%'",
+                )?;
+                stmt.query_map([], |r| {
+                    Ok(ReplyRow {
+                        dispatch_id: r.get(0)?,
+                        status: r.get(1)?,
+                        target_pane_key: r.get(2)?,
+                        sender_node_id: r.get(3)?,
+                        channel_id: r.get(4)?,
+                        round: r.get(5)?,
+                        watch_closed: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for r in replies {
+                let queued_ref: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM delivery_queue WHERE dispatch_id=?1)",
+                    [&r.dispatch_id],
+                    |row| row.get(0),
+                )?;
+                if queued_ref {
+                    continue;
+                }
+                let parent_prefix = format!("{}:%", r.sender_node_id);
+                let has_parent: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM dispatches
+                        WHERE dispatch_id NOT LIKE 'reply-%'
+                          AND channel_id=?1
+                          AND round IS ?2
+                          AND target_pane_key LIKE ?3
+                          AND sender_pane_key IS ?4
+                    )",
+                    params![&r.channel_id, r.round, &parent_prefix, &r.target_pane_key],
+                    |row| row.get(0),
+                )?;
+                if has_parent {
+                    continue;
+                }
+                let has_pending_alert: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM watchdog_dedup
+                        WHERE dispatch_id=?1
+                          AND delivery_status NOT IN ('acked','failed')
+                    )",
+                    [&r.dispatch_id],
+                    |row| row.get(0),
+                )?;
+                let fallback_ok = r.updated_at <= fallback_cutoff;
+                let settled = !has_pending_alert
+                    && (r.watch_closed != 0
+                        || !matches!(r.status.as_str(), "queued" | "applying" | "delivered"));
+                if settled || fallback_ok {
+                    tx.execute(
+                        "DELETE FROM watchdog_state WHERE dispatch_id=?1",
+                        [&r.dispatch_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM watchdog_dedup WHERE dispatch_id=?1",
+                        [&r.dispatch_id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM dispatches WHERE dispatch_id=?1",
+                        [&r.dispatch_id],
+                    )?;
+                    deleted.push(r.dispatch_id);
+                }
+            }
+
+            // Clean up standalone finished reply_outbox rows (without dispatchId) after fallback TTL.
+            tx.execute(
+                "DELETE FROM reply_outbox
+                 WHERE json_extract(report_json, '$.dispatchId') IS NULL
+                   AND status IN ('acked','failed')
+                   AND updated_at <= ?1",
+                [fallback_cutoff],
+            )?;
+
+            Ok(deleted)
+        })
     }
 
     /// Settled target-owned receipts for a given remote sender node.

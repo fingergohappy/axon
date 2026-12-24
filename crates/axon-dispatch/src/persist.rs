@@ -261,24 +261,32 @@ impl PersistService {
     ) -> Result<()> {
         self.check(&new_row.pane_key)?;
         self.0.write(|tx| {
-            clear_for_pane_in_tx(tx, old_pane_key)?;
+            if old_pane_key != &new_row.pane_key {
+                clear_for_pane_in_tx(tx, old_pane_key)?;
+            }
             upsert_in_tx(tx, new_row)?;
             let current = crate::read_state::load_in_tx(tx, &new_row.pane_key)?;
+            let desired_name =
+                (!new_row.display_name.trim().is_empty()).then(|| new_row.display_name.clone());
             let patch = MetaPatch {
-                pinned: new_row.pinned.then_some(Change {
+                pinned: (new_row.pinned && !current.pinned).then_some(Change {
                     expected_version: current.pin_version,
                     value: true,
                 }),
-                custom_name: (!new_row.display_name.trim().is_empty()).then(|| Change {
-                    expected_version: current.name_version,
-                    value: Some(new_row.display_name.clone()),
-                }),
-                persisted: Some(Change {
+                custom_name: desired_name
+                    .filter(|name| current.custom_name.as_deref() != Some(name.as_str()))
+                    .map(|name| Change {
+                        expected_version: current.name_version,
+                        value: Some(name),
+                    }),
+                persisted: (!current.persisted).then_some(Change {
                     expected_version: current.persist_version,
                     value: true,
                 }),
             };
-            crate::read_state::patch_in_tx(tx, &new_row.pane_key, patch)?;
+            if patch.pinned.is_some() || patch.custom_name.is_some() || patch.persisted.is_some() {
+                crate::read_state::patch_in_tx(tx, &new_row.pane_key, patch)?;
+            }
             Ok(())
         })
     }

@@ -288,9 +288,9 @@ pub(super) async fn receipts(
     Extension(Sender(peer)): Extension<Sender>,
 ) -> Api<Updates> {
     Ok(Json(
-        m.db(move |m| {
-            Ok(DispatchService::new(m.store.clone()).settled_receipts_for_sender(&peer)?)
-        })
+        m.db(
+            move |m| Ok(DispatchService::new(m.store.clone()).settled_receipts_for_sender(&peer)?),
+        )
         .await?,
     ))
 }
@@ -553,7 +553,8 @@ impl Mesh {
             );
             let (request, proof) = (req.clone(), receipt.clone());
             self.db(move |m| {
-                if request.target.node_id() != m.store.owner() {
+                let remote = request.target.node_id() != m.store.owner();
+                if remote {
                     DispatchService::new(m.store.clone()).receipt(&request.dispatch_id)?;
                     m.origins().record(&request, &proof, None)?;
                 }
@@ -562,6 +563,10 @@ impl Mesh {
                     // For an external sender this authenticated receipt is
                     // the entire notification. There is no PTY to enqueue.
                     m.confirm(&request, &proof, ReplyConfirmation::NotificationDelivered)?;
+                    let _ = m.prune_dispatches_in_db();
+                    if remote {
+                        m.heartbeat_wake.notify_one();
+                    }
                 }
                 Ok(())
             })
@@ -583,7 +588,12 @@ impl Mesh {
                 m.confirm(&n, &r, ReplyConfirmation::ReportStored)?;
                 m.confirm(&n, &r, ReplyConfirmation::NotificationDelivered)?;
                 if let Some((req, receipt)) = task {
+                    let remote = req.target.node_id() != m.store.owner();
                     m.confirm(&req, &receipt, ReplyConfirmation::NotificationDelivered)?;
+                    let _ = m.prune_dispatches_in_db();
+                    if remote {
+                        m.heartbeat_wake.notify_one();
+                    }
                 }
                 Ok(())
             })
@@ -658,9 +668,13 @@ impl Mesh {
         self.db(move |m| {
             let out = OutboxService::new(m.store.clone());
             match result {
-                Ok(()) => out.mark_acked(item.id, now())?,
+                Ok(()) => {
+                    out.mark_acked(item.id, now())?;
+                    let _ = m.prune_dispatches_in_db();
+                }
                 Err(error) if error.is::<PermanentNotice>() => {
-                    out.mark_failed(&item, now(), &error.to_string())?
+                    out.mark_failed(&item, now(), &error.to_string())?;
+                    let _ = m.prune_dispatches_in_db();
                 }
                 Err(error)
                     if error
@@ -677,7 +691,8 @@ impl Mesh {
                             )
                         ) =>
                 {
-                    out.mark_failed(&item, now(), "owner or sender rejected reply")?
+                    out.mark_failed(&item, now(), "owner or sender rejected reply")?;
+                    let _ = m.prune_dispatches_in_db();
                 }
                 Err(error) => {
                     tracing::warn!(

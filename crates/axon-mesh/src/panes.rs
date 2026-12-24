@@ -157,6 +157,15 @@ impl Mesh {
             .context("missing window")
     }
     pub(super) async fn spawn(&self, req: Create, destination: Destination) -> Result<Value> {
+        self.spawn_with_pane_id(req, destination, None).await
+    }
+
+    pub(super) async fn spawn_with_pane_id(
+        &self,
+        req: Create,
+        destination: Destination,
+        preferred_pane_id: Option<String>,
+    ) -> Result<Value> {
         let display_name = req.display_name()?;
         let parent_pane_key = req.parent_pane_key;
         let window_name = req.window.or_else(|| display_name.clone());
@@ -170,19 +179,30 @@ impl Mesh {
             !argv[0].is_empty() && !argv.iter().any(|arg| arg.contains('\0')),
             "invalid argv"
         );
-        let mut launch = SpawnRequest::new(
-            format!("p-{}", &Uuid::new_v4().simple().to_string()[..16]),
-            argv,
-        );
+        let fallback_pane_id = format!("p-{}", &Uuid::new_v4().simple().to_string()[..16]);
         let _guard = self.lifecycle.lock().await;
         let (intent, mut launch, session_id) = self
             .db(move |m| {
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                let pane_id = match preferred_pane_id {
+                    Some(id)
+                        if validate_id(&id).is_ok()
+                            && !tree
+                                .snapshot()?
+                                .pane_instances
+                                .iter()
+                                .any(|p| p.pane_key.pane_id() == id) =>
+                    {
+                        id
+                    }
+                    _ => fallback_pane_id,
+                };
+                let mut launch = SpawnRequest::new(pane_id, argv);
                 if let Some(cwd) = req.cwd {
                     let path = std::path::PathBuf::from(crate::expand(&cwd)?);
                     ensure!(path.is_dir(), "invalid working directory");
                     launch.cwd = Some(path);
                 }
-                let tree = WorkspaceTreeService::new(m.store.clone());
                 let (intent, session_id) = if let Destination::Split(key, axis) = destination {
                     let w = m.window(&key)?;
                     let intent = tree.split_pane(

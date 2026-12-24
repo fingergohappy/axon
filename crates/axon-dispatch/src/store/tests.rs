@@ -453,11 +453,7 @@ fn prune_events_before_deletes_only_continuous_prefix_and_handles_out_of_order_p
     let peer_page = store.events_since("owner", epoch, 2, 10)?;
     assert!(!peer_page.resync_required);
     assert_eq!(
-        peer_page
-            .events
-            .iter()
-            .map(|e| e.seq)
-            .collect::<Vec<_>>(),
+        peer_page.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
         vec![3, 5]
     );
     let gw_page = store.events_after(3, 10)?;
