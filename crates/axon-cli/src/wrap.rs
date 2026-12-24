@@ -365,6 +365,8 @@ impl Wrap {
                     create.cwd.clone(),
                     argv.clone(),
                     create.name.clone(),
+                    create.parent.as_deref(),
+                    create.standalone,
                 )
                 .await
             {
@@ -917,5 +919,49 @@ mod tests {
 
         let no_fallback = wrap(&["--cwd", "/tmp", "echo", "hi"]);
         assert!(!no_fallback.allows_local_fallback(false));
+    }
+
+    #[tokio::test]
+    async fn split_or_create_preserves_parent_pane_key_on_auto_split() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"paneKey":"alpha:p-new","displayName":"demo"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+        let api = ApiClient::new(crate::client::Endpoint::Remote {
+            base_url: format!("http://{addr}"),
+            token: Some("tok".into()),
+            quic_addr: None,
+        })
+        .unwrap();
+        let mut create = wrap(&["--parent", "alpha:p-boss", "--name", "demo"]).create;
+        create.cwd = Some("/tmp".into());
+        let key = Wrap::split_or_create(
+            &api,
+            "alpha",
+            create,
+            None,
+            vec![("alpha:p-sib".parse().unwrap(), SplitAxis::Horizontal)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(key.to_string(), "alpha:p-new");
+        let raw_req = server.await.unwrap();
+        assert!(
+            raw_req.contains("\"parentPaneKey\":\"alpha:p-boss\""),
+            "expected parentPaneKey in split request: {raw_req}"
+        );
     }
 }

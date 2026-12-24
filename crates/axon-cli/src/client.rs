@@ -468,6 +468,7 @@ impl ApiClient {
         self.finish_creation(pane, name, c.window.as_deref()).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn split_pane(
         &self,
         local_node: &str,
@@ -476,6 +477,8 @@ impl ApiClient {
         cwd: Option<String>,
         argv: Option<Vec<String>>,
         name: Option<String>,
+        parent: Option<&str>,
+        standalone: bool,
     ) -> Result<PaneKey> {
         let name = patch_name(name.as_deref())?;
         let cwd = if target.node_id() == local_node && !self.is_remote() {
@@ -483,10 +486,16 @@ impl ApiClient {
         } else {
             cwd
         };
+        let parent_pane_key = self
+            .resolve_parent(local_node, parent, standalone, None)
+            .await?;
         let command = argv.map(|a| shell_join_exec(&a)).transpose()?;
         let mut body = json!({"axis": axis, "cwd": cwd, "command": command});
         if let Some(display_name) = name {
             body["displayName"] = json!(display_name);
+        }
+        if let Some(parent_key) = parent_pane_key {
+            body["parentPaneKey"] = json!(parent_key);
         }
         let pane = self
             .control_request(Method::POST, &format!("/panes/{target}/split"), body)
