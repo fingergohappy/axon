@@ -388,16 +388,27 @@ impl Wrap {
         vec![shell]
     }
 
-    pub(crate) fn exec_fallback(&self, err: &anyhow::Error) -> anyhow::Error {
+    pub(crate) fn allows_local_fallback(&self, remote_api: bool) -> bool {
+        self.fallback && !remote_api && self.create.host.is_none()
+    }
+
+    fn build_fallback_command(&self) -> std::process::Command {
         let argv = self.fallback_argv();
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        if let Some(cwd) = &self.create.cwd {
+            let expanded = axon_mesh::expand(cwd).unwrap_or_else(|_| cwd.clone());
+            cmd.current_dir(expanded);
+        }
+        cmd
+    }
+
+    pub(crate) fn exec_fallback(&self, err: &anyhow::Error) -> anyhow::Error {
         let _ = writeln!(
             io::stderr(),
             "axon wrap fallback ({err}); starting shell directly"
         );
-        std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .exec()
-            .into()
+        self.build_fallback_command().exec().into()
     }
 
     pub(crate) async fn run_with_client(self, api: &ApiClient) -> Result<()> {
@@ -410,37 +421,38 @@ impl Wrap {
             .ok()
             .filter(|id| valid_pane_id(id) && env::var_os("TMUX").is_some_and(|s| !s.is_empty()));
         let pane = pane.as_deref();
-        let fallback = self.fallback;
-        let fallback_argv = fallback.then(|| self.fallback_argv());
+        let can_fallback = self.allows_local_fallback(api.is_remote());
         // Don't cancel an in-flight create on hangup: we need its key to close it.
         let mut signals = attach::Signals::listen()?;
-        let startup = async move {
+        // Phase 1: check daemon reachability BEFORE issuing any create/split request.
+        // Only this pre-create phase may fall back to local exec (and never when
+        // targeting another host or remote URL).
+        let preflight = async {
             let (node_res, probe) = tokio::join!(api.node_id(), Tmux::probe(pane));
             let node = node_res?;
-            let key = self.launch_with_probe(api, &node, pane, probe).await?;
-            Ok::<_, anyhow::Error>((node, key))
+            Ok::<_, anyhow::Error>((node, probe))
         };
-        let launched = if fallback {
-            match timeout(Duration::from_secs(2), startup).await {
-                Ok(res) => res,
-                Err(_) => Err(anyhow::anyhow!("timed out waiting for local axon daemon")),
+        let (node, probe) = if can_fallback {
+            match timeout(Duration::from_secs(2), preflight).await {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => return Err(self.exec_fallback(&err)),
+                Err(_) => {
+                    return Err(self.exec_fallback(&anyhow::anyhow!(
+                        "timed out waiting for local axon daemon"
+                    )));
+                }
             }
         } else {
-            startup.await
+            preflight.await?
         };
-        let (node, key, patch_error) = match launched {
-            Ok((node, key)) => (node, key, None),
+        // Phase 2: once create/split is sent, never fall back to local exec
+        // because the daemon may still finish spawning the pane asynchronously.
+        let (node, key, patch_error) = match self.launch_with_probe(api, &node, pane, probe).await {
+            Ok(key) => (node, key, None),
             Err(err) => {
                 if let Some(NamePatchFailed(key)) = err.downcast_ref() {
                     let node = key.node_id().to_owned();
                     (node, key.clone(), Some(err))
-                } else if let Some(argv) = fallback_argv {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "axon wrap fallback ({err}); starting shell directly"
-                    );
-                    let exec_err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
-                    return Err(exec_err.into());
                 } else {
                     return Err(err);
                 }
@@ -888,5 +900,22 @@ mod tests {
             assert_eq!(options.cmd, ["sh", "-c", "echo ok"]);
             assert_eq!(attach::parse_detach_key(&options.detach_key).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn fallback_disallowed_for_remote_host_and_honors_cwd() {
+        let local = wrap(&["--fallback", "--cwd", "/tmp", "echo", "hi"]);
+        assert!(local.allows_local_fallback(false));
+        assert!(!local.allows_local_fallback(true));
+        let cmd = local.build_fallback_command();
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp")));
+        assert_eq!(cmd.get_program(), OsStr::new("echo"));
+
+        let remote_host = wrap(&["--fallback", "--host", "mini", "echo", "hi"]);
+        assert!(!remote_host.allows_local_fallback(false));
+        assert!(!remote_host.allows_local_fallback(true));
+
+        let no_fallback = wrap(&["--cwd", "/tmp", "echo", "hi"]);
+        assert!(!no_fallback.allows_local_fallback(false));
     }
 }

@@ -466,7 +466,7 @@ async fn run(cli: Cli) -> Result<()> {
         Ok(api) => api,
         Err(err) => {
             if let Wrap(options) = &cli.command
-                && options.fallback
+                && options.allows_local_fallback(cli.url.is_some())
             {
                 return Err(options.exec_fallback(&err));
             }
