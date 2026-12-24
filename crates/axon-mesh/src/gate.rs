@@ -102,6 +102,7 @@ pub(crate) fn format_paste_for_shim(
 ) -> String {
     if allow_multiline && shim_supports_multiline {
         text.replace("\r\n", "\n")
+            .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
     } else {
         text.replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ")
     }

@@ -1071,3 +1071,72 @@ async fn multiline_prompt_preserves_newlines_and_tabs_and_blocks_paste_breakout(
     let expected = b"\x1b[200~```rust\nfn main() {\n\tprintln!(\"hi\");evil\n}\n```\x1b[201~\r";
     t.input(expected).await;
 }
+
+#[tokio::test]
+async fn legacy_v1_shim_negotiates_v1_and_disables_multiline_paste() {
+    use std::os::unix::process::CommandExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let t = Sandbox::new();
+    let b = t.backend();
+    let h = t.start(&b, TEE).await;
+
+    // Spawn a real direct child with its own process group so `probe_or_attach`
+    // verifies `ppid == peer_cred.pid()` and `pgid == child_pid`.
+    let mut dummy = std::process::Command::new("/bin/sleep");
+    dummy.arg("30");
+    // SAFETY: pre_exec calls async-signal-safe setpgid(0, 0) in child before exec.
+    unsafe {
+        dummy.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut dummy_child = dummy.spawn().unwrap();
+    let dummy_pid = dummy_child.id();
+    let dummy_start = read_start_time(dummy_pid).unwrap();
+
+    let path = t.path().join("s/v1.sock");
+    let fake = tokio::net::UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut legacy = h.clone();
+    legacy.pane_id = "v1".into();
+    legacy.instance_id = "inst-v1".parse().unwrap();
+    legacy.child_pid = dummy_pid;
+    legacy.child_start_time = dummy_start;
+    legacy.min_protocol_version = axon_proto::v2::SHIM_PROTOCOL_VERSION;
+    legacy.max_protocol_version = axon_proto::v2::SHIM_PROTOCOL_VERSION;
+    legacy.control_gen = 0;
+
+    let serve = tokio::spawn(async move {
+        let (mut socket, _) = fake.accept().await.unwrap();
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        socket.write_u32(bytes.len() as u32).await.unwrap();
+        socket.write_all(&bytes).await.unwrap();
+        let len = socket.read_u32().await.unwrap() as usize;
+        let mut req_bytes = vec![0u8; len];
+        socket.read_exact(&mut req_bytes).await.unwrap();
+        let req: serde_json::Value = serde_json::from_slice(&req_bytes).unwrap();
+        assert_eq!(req["Control"]["maxProtocolVersion"], 1);
+        let token = serde_json::to_vec(&uuid::Uuid::new_v4()).unwrap();
+        socket.write_u32(token.len() as u32).await.unwrap();
+        socket.write_all(&token).await.unwrap();
+        let _ = socket.read_u8().await;
+    });
+
+    let report = b.reconcile_shims().await.unwrap();
+    assert!(
+        report.live.iter().any(|x| x.pane_id == "v1"),
+        "expected v1 shim in report.live: {report:?}"
+    );
+    assert!(b.supports_multiline_paste("p"));
+    assert!(!b.supports_multiline_paste("v1"));
+
+    b.kill_pane_tree("p", &h.instance_id, SHORT).await.unwrap();
+    serve.abort();
+    let _ = dummy_child.kill();
+    let _ = dummy_child.wait();
+    let _ = fs::remove_file(path);
+}
