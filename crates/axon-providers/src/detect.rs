@@ -26,6 +26,40 @@ static PI_BATCH: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?:^|[/\s])pi(?:\.[cm]?js)?(?:-(?:linux|darwin|macos|aarch64|x86_64|arm64|coding-agent)\S*)?\s+(?:install|remove|uninstall|update|list|auth|mcp)(?:\s|$)"
     ))
 });
+static CLAUDE_BATCH: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)(?:^|\s)(?:-p|--print|--bg|--background|--help|-h|--version|-v)\b",
+        r"|(?:^|[/\s])claude(?:\.[cm]?js)?\s+(?:attach|logs|stop|rm|agents|mcp|config|doctor|update|upgrade|install|uninstall|migrate-installer|setup-token|auth|login|logout|plugin|plugins|api-key)(?:\s|$)"
+    ))
+});
+static CODEX_BATCH: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)(?:^|\s)(?:--help|-h|--version|-v)\b",
+        r"|(?:^|[/\s])codex(?:-(?:linux|darwin|aarch64|x86_64|arm64|macos|cli)\S*|\.[cm]?js)?\s+(?:exec|e|review|login|logout|auth|mcp|mcp-server|plugin|app-server|remote-control|completion|update|doctor|sandbox|debug|queue|archive|delete|migrate-rollouts|migrate-nfs-db|unarchive|exec-server|features|apply|a|cloud|execpolicy|help)(?:\s|$)"
+    ))
+});
+static AGY_BATCH: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)(?:^|\s)(?:-p|--print|--prompt|--hub|--help|-h|--version|-v)\b",
+        r"|(?:^|[/\s])(?:agy|antigravity)(?:\.[cm]?js)?\s+(?:acp|agent|agents|changelog|conversations|exec|run|help|install|login|logout|auth|mcp|config|doctor|update|upgrade|version)(?:\s|$)"
+    ))
+});
+static OPENCODE_BATCH: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)(?:^|\s)(?:--help|-h|--version|-v)\b",
+        r"|(?:^|[/\s])opencode(?:\.[cm]?js)?\s+(?:run|serve|web|acp|auth|agent|models|stats|export|import|github|mcp|upgrade|uninstall|debug)(?:\s|$)"
+    ))
+});
+
+fn is_batch_invocation(provider: ProviderId, args: &str) -> bool {
+    match provider {
+        ProviderId::Pi => PI_BATCH.is_match(args),
+        ProviderId::Claude => CLAUDE_BATCH.is_match(args),
+        ProviderId::Codex => CODEX_BATCH.is_match(args),
+        ProviderId::Agy => AGY_BATCH.is_match(args),
+        ProviderId::OpenCode => OPENCODE_BATCH.is_match(args),
+    }
+}
 
 const PI_ARGS: &str = concat!(
     r"(?i)@(?:earendil-works|mariozechner)/pi-coding-agent\b",
@@ -159,7 +193,7 @@ fn score(ctx: &DetectContext, signatures: &[DetectSignature]) -> Option<DetectRe
             } else {
                 continue;
             };
-            if sig.provider_id == ProviderId::Pi && PI_BATCH.is_match(&p.args) {
+            if is_batch_invocation(sig.provider_id, &p.args) {
                 continue;
             }
             let points = base
@@ -331,5 +365,54 @@ mod tests {
         assert_eq!(registry.detect_best(&ctx), None);
         ctx.fg_command = "claude".into();
         assert_eq!(registry.detect_best(&ctx).unwrap().provider_id, Claude);
+    }
+
+    #[test]
+    fn excludes_batch_and_admin_invocations_for_all_providers() {
+        for (comm, args) in [
+            ("claude", "claude -p 'hello'"),
+            ("claude", "claude --print 'hello'"),
+            ("claude", "claude --bg"),
+            ("claude", "claude mcp list"),
+            ("claude", "claude doctor"),
+            ("2.1.358", "/bin/claude -p 'summarize'"),
+            ("codex", "codex exec 'fix tests'"),
+            ("codex", "codex e 'fix tests'"),
+            ("codex", "codex review --uncommitted"),
+            ("codex", "codex mcp list"),
+            ("codex", "codex login"),
+            ("codex", "codex --version"),
+            ("agy", "agy -p 'hello'"),
+            ("agy", "agy --print 'hello'"),
+            ("agy", "agy --hub"),
+            ("agy", "agy acp"),
+            ("agy", "agy login"),
+            ("opencode", "opencode run 'fix bug'"),
+            ("opencode", "opencode serve"),
+            ("opencode", "opencode auth"),
+        ] {
+            assert!(
+                detect_best_signature(&context(vec![proc(1, comm, args)])).is_none(),
+                "expected batch/admin command to be excluded: {args}"
+            );
+        }
+        // Interactive invocations across all providers remain detected.
+        for (comm, args, expected) in [
+            ("claude", "claude --resume abc", Claude),
+            ("codex", "codex", Codex),
+            ("codex", "codex resume --last", Codex),
+            ("codex", "codex fork --last", Codex),
+            ("agy", "agy -r conv-1", Agy),
+            ("agy", "agy -i 'hello'", Agy),
+            ("opencode", "opencode", OpenCode),
+            ("pi", "pi", Pi),
+        ] {
+            let hit = detect_best_signature(&context(vec![proc(1, comm, args)]));
+            assert_eq!(
+                hit.map(|h| h.provider_id),
+                Some(expected),
+                "expected interactive command to be detected: {args}"
+            );
+        }
     }
 }
