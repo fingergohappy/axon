@@ -482,3 +482,36 @@ fn extension_only_waits_for_shutdown_and_serializes_before_spawning() {
     assert!(source.find("JSON.stringify(").unwrap() < source.find("execFile(").unwrap());
     assert!(source.contains("catch {"));
 }
+
+#[tokio::test]
+async fn retryable_error_message_is_not_marked_final() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = environment(tmp.path());
+    let file = tmp.path().join("retry-err.jsonl");
+    let raw = format!(
+        "{}\n",
+        json!({
+            "type": "message",
+            "timestamp": "2026-12-24T10:00:00Z",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "429 rate limited, retrying",
+                "content": []
+            }
+        })
+    );
+    put(&file, &raw);
+    let t = TranscriptRef {
+        transcript_path: file.display().to_string(),
+        ..Default::default()
+    };
+    let (entries, _) = PiProvider::default()
+        .fetch_history(&t, 20, &env)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].is_error);
+    assert_eq!(entries[0].is_final, Some(false));
+    assert!(entries[0].text.contains("429 rate limited"));
+}

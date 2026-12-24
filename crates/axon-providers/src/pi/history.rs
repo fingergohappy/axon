@@ -265,8 +265,10 @@ fn assistant(msg: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
         } else {
             error
         };
+        // Pi may automatically retry after an error; do not mark the turn final
+        // here (completion relies on `agent_settled` hook or screen activity).
         out.push(ChatEntry {
-            is_final: Some(true),
+            is_final: Some(false),
             is_error: true,
             ..entry("assistant", format!("⚠️ {detail}"), ts)
         })
