@@ -346,7 +346,14 @@ impl Mesh {
         if let Some(old) = views.get(node) {
             let previous = &old.hosts[0];
             let current = &view.hosts[0];
-            if (previous.log_epoch, previous.latest_seq) > (current.log_epoch, current.latest_seq) {
+            let same_boot = previous.boot_id.is_empty()
+                || current.boot_id.is_empty()
+                || previous.boot_id == current.boot_id;
+            if previous.log_epoch > current.log_epoch
+                || (previous.log_epoch == current.log_epoch
+                    && same_boot
+                    && previous.latest_seq > current.latest_seq)
+            {
                 return old.clone();
             }
             // An in-progress create/close is not evidence of absence. Keep
@@ -479,5 +486,54 @@ mod tests {
         assert!(!other.pinned && !other.unread_done);
         assert!(other.display_name.is_empty());
         assert_eq!((other.done_rev, other.read_through), (0, 0));
+    }
+
+    #[test]
+    fn cache_topology_accepts_regressed_seq_across_boot_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = axon_proto::config::NodeConfig {
+            node_id: "owner".into(),
+            db_path: dir.path().join("axon.db").display().to_string(),
+            unix_socket: dir.path().join("axon.sock").display().to_string(),
+            ..Default::default()
+        };
+        let store = axon_dispatch::Store::open(&cfg.db_path, "owner").unwrap();
+        let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone()).unwrap();
+        let mux = axon_mux::NativePtyBackend::new(
+            "owner",
+            dir.path().join("shims"),
+            dir.path().join("axon.sock"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (mesh, _worker) =
+            Mesh::new(cfg, Default::default(), store, channels, mux, stop_rx, None).unwrap();
+
+        let make = |boot_id: &str, seq: i64| TopologyResponse {
+            latest_seq: seq,
+            hosts: vec![axon_proto::topology::HostSummary {
+                id: "peer".into(),
+                label: "peer".into(),
+                os: "linux".into(),
+                online: true,
+                snapshot_complete: true,
+                rtt_ms: 1,
+                boot_id: boot_id.into(),
+                log_epoch: 7,
+                latest_seq: seq,
+                snapshot_rev: 0,
+                updated_at: Utc::now(),
+                error: String::new(),
+            }],
+            ..Default::default()
+        };
+        let seeded = mesh.cache_topology("peer", make("boot-1", 50), false);
+        assert_eq!(seeded.hosts[0].latest_seq, 50);
+        let same_boot = mesh.cache_topology("peer", make("boot-1", 45), false);
+        assert_eq!(same_boot.hosts[0].latest_seq, 50);
+        let rebooted = mesh.cache_topology("peer", make("boot-2", 42), false);
+        assert_eq!(rebooted.hosts[0].boot_id, "boot-2");
+        assert_eq!(rebooted.hosts[0].latest_seq, 42);
     }
 }

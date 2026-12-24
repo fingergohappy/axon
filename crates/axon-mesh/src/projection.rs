@@ -279,6 +279,9 @@ impl Mesh {
                 .cloned()
                 .filter(|v| v.hosts[0].log_epoch != 0);
         }
+        if resync {
+            self.topologies.lock().unwrap().remove(node);
+        }
         let view = self.fetch_topology(node, false).await?;
         let h = &view.hosts[0];
         if feed.last.as_ref().is_none_or(|old| {
