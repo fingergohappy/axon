@@ -53,6 +53,7 @@ CREATE TABLE channel_sections (
 pub struct ChannelService {
     store: Store,
     roots: Arc<[Workspace]>,
+    unrestricted: bool,
 }
 
 impl ChannelService {
@@ -65,7 +66,25 @@ impl ChannelService {
         Ok(Self {
             store,
             roots: roots.into(),
+            unrestricted: false,
         })
+    }
+
+    /// Allow channel documents in any directory accessible to the daemon user.
+    pub fn new_unrestricted(store: Store) -> Result<Self> {
+        Ok(Self {
+            store,
+            roots: Arc::from([]),
+            unrestricted: true,
+        })
+    }
+
+    fn open_doc(&self, path: &Path, create: bool) -> Result<Document<'_>> {
+        if self.unrestricted {
+            Document::open_unrestricted(path, create)
+        } else {
+            Document::open(&self.roots, path, create)
+        }
     }
 
     /// Local submissions only. Replace a workspace path with a stable opaque
@@ -101,7 +120,7 @@ impl ChannelService {
     fn host(&self, path: &Path, initial: Option<&str>) -> Result<ChannelMeta> {
         let owner = self.store.owner();
         let id = self.store.write(|tx| {
-            let file = Document::open(&self.roots, path, initial.is_some())?;
+            let file = self.open_doc(path, initial.is_some())?;
             let path = file.path();
             let mut existing: Option<String> = tx
                 .query_row(
@@ -285,7 +304,7 @@ impl ChannelService {
             )
             .optional()?
             .ok_or(Error::NotFound)?;
-        let file = Document::open(&self.roots, Path::new(&doc_path), false)?;
+        let file = self.open_doc(Path::new(&doc_path), false)?;
         let disk = file.load()?;
         let mut stmt = tx.prepare(
             "SELECT markdown FROM channel_sections WHERE owner_node_id=? AND channel_id=? ORDER BY ordinal"

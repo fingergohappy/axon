@@ -17,7 +17,8 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread::sleep,
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle, sleep},
     time::{Duration, Instant},
 };
 
@@ -189,7 +190,7 @@ fn open_pty() -> (fs::File, fs::File) {
     }
 }
 
-fn expect_pty(master: &mut fs::File, needle: &str) -> String {
+fn expect_pty<F: AsRawFd + Read>(master: &mut F, needle: &str) -> String {
     let mut output = Vec::new();
     eventually(needle, || {
         let mut p = libc::pollfd {
@@ -214,26 +215,56 @@ fn expect_pty(master: &mut fs::File, needle: &str) -> String {
 struct Attached {
     child: Child,
     master: fs::File,
-    err: fs::File,
+    err_buf: Arc<Mutex<Vec<u8>>>,
+    err_reader: Option<JoinHandle<()>>,
 }
 
 impl Attached {
     fn start(cmd: &mut Command) -> Self {
         let (master, slave) = open_pty();
-        let (err, err_slave) = open_pty();
+        let (mut err_master, err_slave) = open_pty();
         let child = cmd
             .stdin(slave.try_clone().unwrap())
             .stdout(slave)
             .stderr(err_slave)
             .spawn()
             .unwrap();
-        Self { child, master, err }
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&err_buf);
+        // Drain stderr continuously while the child runs: macOS BSD PTYs can
+        // discard unread buffered bytes once the last slave descriptor closes.
+        let err_reader = Some(thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match err_master.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sink.lock().unwrap().extend_from_slice(&buf[..n]),
+                }
+            }
+        }));
+        Self {
+            child,
+            master,
+            err_buf,
+            err_reader,
+        }
     }
+
+    fn expect_stderr(&self, needle: &str) -> String {
+        eventually(needle, || {
+            let guard = self.err_buf.lock().unwrap();
+            String::from_utf8_lossy(&guard).contains(needle)
+        });
+        let guard = self.err_buf.lock().unwrap();
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+
     fn remaining_stderr(&mut self) -> String {
-        let mut tail = Vec::new();
-        // The PTY master returns EIO after its slave closes on Linux.
-        let _ = self.err.read_to_end(&mut tail);
-        String::from_utf8_lossy(&tail).into_owned()
+        if let Some(reader) = self.err_reader.take() {
+            let _ = reader.join();
+        }
+        let guard = self.err_buf.lock().unwrap();
+        String::from_utf8_lossy(&guard).into_owned()
     }
 
     fn wait(&mut self) {
@@ -262,6 +293,9 @@ impl Drop for Attached {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.err_reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -375,7 +409,7 @@ done"#;
     let mut second = Attached::start(a.cmd().args(["attach", &key]));
     expect_pty(&mut second.master, "WRAP_READY");
     let mut viewer = Attached::start(a.cmd().args(["attach", "--read-only", &key]));
-    expect_pty(&mut viewer.err, "(read-only, detach: Ctrl+])");
+    viewer.expect_stderr("(read-only, detach: Ctrl+])");
     expect_pty(&mut viewer.master, "WRAP_READY");
     let size = libc::winsize {
         ws_col: 109,
@@ -403,7 +437,7 @@ done"#;
     );
     viewer.detach();
     wrapped.detach();
-    let hint = expect_pty(&mut wrapped.err, "Detached from");
+    let hint = wrapped.expect_stderr("Detached from");
     assert!(
         hint.contains(&format!("Detached from {key} (reattach: axon attach ")),
         "{hint}"
@@ -563,7 +597,7 @@ fn wrap_aligns_nested_splits_and_only_closes_its_own_pane() {
 
     // A regular attach must neither kill the pane nor touch any tmux option.
     let mut attached = Attached::start(tmux_cmd(&a, "%0", "2").args(["attach", &k1.to_string()]));
-    expect_pty(&mut attached.err, "Attached to");
+    attached.expect_stderr("Attached to");
     attached.signal(libc::SIGHUP);
     check(&tree, &[&k0, &k1]);
     assert_eq!(
@@ -601,7 +635,7 @@ fn wrap_handles_hangup_before_attach_and_keeps_non_close_interrupts_alive() {
     ] {
         let mut client =
             Attached::start(tmux_cmd(&a, "%0", "1").args([command, "/bin/sleep", "45"]));
-        expect_pty(&mut client.err, "Attached to");
+        client.expect_stderr("Attached to");
         assert_eq!(a.dir.join("%0").exists(), command == "wrap");
         client.signal(signal);
         assert!(!a.dir.join("%0").exists());
@@ -611,7 +645,7 @@ fn wrap_handles_hangup_before_attach_and_keeps_non_close_interrupts_alive() {
     }
 
     let mut natural = Attached::start(tmux_cmd(&a, "%0", "1").args(["wrap", "/bin/sh"]));
-    expect_pty(&mut natural.err, "Attached to");
+    natural.expect_stderr("Attached to");
     assert!(a.dir.join("%0").exists());
     natural.master.write_all(b"exit\n").unwrap();
     natural.wait();
@@ -1334,7 +1368,8 @@ fn session_history_across_two_nodes() {
 #[test]
 fn server_auto_identifies_caller_pane_without_env() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = tmp.path().canonicalize().unwrap();
+    let root = root.as_path();
 
     let cert = generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let cert_path = root.join("cert.pem");

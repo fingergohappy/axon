@@ -340,3 +340,37 @@ fn registration_recovers_same_file_by_stamp_without_case_folding() {
         Err(Error::Conflict(_))
     ));
 }
+
+#[test]
+fn confined_allows_existing_nested_worktrees_and_unrestricted_allows_any_path() {
+    let (_temp, root, svc) = fixture();
+    let worktree = root.join("nested/worktree");
+    fs::create_dir_all(&worktree).unwrap();
+    let nested_doc = worktree.join(DOC);
+    let nested_id = svc.create(&nested_doc, TASK).unwrap().channel_id;
+    svc.append(&nested_id, &report()).unwrap();
+    assert!(svc.read(&nested_id).unwrap().contains("DONE: ok"));
+
+    // Symlinked intermediate directory is still rejected under confined roots.
+    let link = root.join("link-wt");
+    symlink(&worktree, &link).unwrap();
+    assert!(svc.create(link.join(DOC), TASK).is_err());
+
+    // Unrestricted mode allows arbitrary directories and filenames.
+    let any_dir = tempdir().unwrap();
+    let any_doc = any_dir.path().join("deep/custom/brief.md");
+    let open =
+        ChannelService::new_unrestricted(Store::open(":memory:", "origin").unwrap()).unwrap();
+    let id = open.create(&any_doc, TASK).unwrap().channel_id;
+    open.append(&id, &report()).unwrap();
+    assert!(open.read(&id).unwrap().contains("DONE: ok"));
+    assert_eq!(open.register(&any_doc).unwrap().channel_id, id);
+    // Traversal and leaf symlinks are still rejected.
+    assert!(
+        open.create(any_dir.path().join("../escape.md"), TASK)
+            .is_err()
+    );
+    let sym = any_dir.path().join("sym.md");
+    symlink(&any_doc, &sym).unwrap();
+    assert!(open.register(&sym).is_err());
+}

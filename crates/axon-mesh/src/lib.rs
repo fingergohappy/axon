@@ -567,20 +567,24 @@ pub async fn serve(
                 env::current_exe()?,
             )?;
             let store = Store::open(&config.db_path, &config.node_id)?;
-            // ChannelService pins physical directories and rejects symlinks in
-            // document paths. Resolve only the trusted configuration roots.
-            let roots = config
-                .allowed_workspaces
-                .iter()
-                .map(|p| {
-                    Ok(Path::new(p)
-                        .canonicalize()?
-                        .to_str()
-                        .context("invalid workspace")?
-                        .to_owned())
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let channels = ChannelService::new(store.clone(), &roots)?;
+            let channels = if config.allowed_workspaces.is_empty() {
+                ChannelService::new_unrestricted(store.clone())?
+            } else {
+                // ChannelService pins physical directories and rejects symlinks in
+                // document paths. Resolve only the trusted configuration roots.
+                let roots = config
+                    .allowed_workspaces
+                    .iter()
+                    .map(|p| {
+                        Ok(Path::new(p)
+                            .canonicalize()?
+                            .to_str()
+                            .context("invalid workspace")?
+                            .to_owned())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                ChannelService::new(store.clone(), &roots)?
+            };
             Ok((config, store, channels, mux, uds, _guard, acceptor))
         })
         .await??;

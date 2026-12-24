@@ -25,8 +25,18 @@ pub(super) struct Workspace {
     dir: File,
 }
 
+enum Scope<'a> {
+    Confined {
+        root: &'a Workspace,
+        sub_rel: PathBuf,
+    },
+    Unrestricted {
+        parent_path: PathBuf,
+    },
+}
+
 pub(super) struct Document<'a> {
-    root: &'a Workspace,
+    scope: Scope<'a>,
     dir: File,
     name: String,
 }
@@ -79,11 +89,16 @@ impl Workspace {
         Ok(Self { root, dir })
     }
 
-    fn channel_dir(&self, create: bool) -> Result<File> {
+    fn channel_dir_in(&self, sub_rel: &Path, create: bool) -> Result<File> {
         if !same_dir(&open_root(&self.root)?, &self.dir)? {
             return Err(Error::Forbidden);
         }
-        walk(self.dir.try_clone()?, Path::new(DIR), create)
+        let base = if sub_rel.as_os_str().is_empty() {
+            self.dir.try_clone()?
+        } else {
+            walk(self.dir.try_clone()?, sub_rel, false)?
+        };
+        walk(base, Path::new(DIR), create)
     }
 }
 
@@ -92,7 +107,11 @@ impl<'a> Document<'a> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return Err(Error::Forbidden);
         };
-        if name.strip_suffix(".md").is_none_or(|s| s.trim().is_empty())
+        if path.to_str().is_none()
+            || path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            || name.strip_suffix(".md").is_none_or(|s| s.trim().is_empty())
             || name.contains('\\')
             || name.chars().any(char::is_control)
             || !path
@@ -103,33 +122,113 @@ impl<'a> Document<'a> {
             return Err(Error::Forbidden);
         }
         let relative = Path::new(DIR).join(name);
-        let root = if path.is_absolute() {
-            roots.iter().find(|r| path == r.root.join(&relative))
+        let (root, sub_rel) = if path.is_absolute() {
+            let Some(channel_parent) = path.parent() else {
+                return Err(Error::Forbidden);
+            };
+            if channel_parent.file_name().and_then(|n| n.to_str()) != Some("tmux-channel") {
+                return Err(Error::Forbidden);
+            }
+            let Some(docs_parent) = channel_parent.parent() else {
+                return Err(Error::Forbidden);
+            };
+            if docs_parent.file_name().and_then(|n| n.to_str()) != Some("docs") {
+                return Err(Error::Forbidden);
+            }
+            let Some(repo_dir) = docs_parent.parent() else {
+                return Err(Error::Forbidden);
+            };
+            let root = roots
+                .iter()
+                .filter(|r| repo_dir.starts_with(&r.root))
+                .max_by_key(|r| r.root.components().count())
+                .ok_or(Error::Forbidden)?;
+            let sub_rel = repo_dir
+                .strip_prefix(&root.root)
+                .map_err(|_| Error::Forbidden)?
+                .to_path_buf();
+            (root, sub_rel)
         } else {
-            roots
+            let root = roots
                 .first()
                 .filter(|_| roots.len() == 1 && path == relative)
-        }
-        .ok_or(Error::Forbidden)?;
+                .ok_or(Error::Forbidden)?;
+            (root, PathBuf::new())
+        };
+        let dir = root.channel_dir_in(&sub_rel, create)?;
         Ok(Self {
-            root,
-            dir: root.channel_dir(create)?,
+            scope: Scope::Confined { root, sub_rel },
+            dir,
+            name: name.to_owned(),
+        })
+    }
+
+    pub(super) fn open_unrestricted(path: &Path, create: bool) -> Result<Document<'static>> {
+        if !path.is_absolute()
+            || path.to_str().is_none()
+            || path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return Err(Error::Forbidden);
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Err(Error::Forbidden);
+        };
+        if name.trim().is_empty()
+            || name.contains('\\')
+            || name.chars().any(char::is_control)
+            || !path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_bytes())
+        {
+            return Err(Error::Forbidden);
+        }
+        let Some(parent) = path.parent() else {
+            return Err(Error::Forbidden);
+        };
+        if !parent.exists() {
+            if create {
+                std::fs::create_dir_all(parent)?;
+            } else {
+                return Err(Error::NotFound);
+            }
+        }
+        let parent_path = parent.canonicalize()?;
+        let dir = File::open(&parent_path)?;
+        Ok(Document {
+            scope: Scope::Unrestricted { parent_path },
+            dir,
             name: name.to_owned(),
         })
     }
 
     pub(super) fn path(&self) -> String {
-        // Configured roots and the leaf have already been checked for UTF-8.
-        self.root
-            .root
-            .join(DIR)
-            .join(&self.name)
-            .to_string_lossy()
-            .into_owned()
+        match &self.scope {
+            Scope::Confined { root, sub_rel } => {
+                let base = if sub_rel.as_os_str().is_empty() {
+                    root.root.clone()
+                } else {
+                    root.root.join(sub_rel)
+                };
+                base.join(DIR)
+                    .join(&self.name)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            Scope::Unrestricted { parent_path } => {
+                parent_path.join(&self.name).to_string_lossy().into_owned()
+            }
+        }
     }
 
     fn revalidate(&self) -> Result<()> {
-        if !same_dir(&self.dir, &self.root.channel_dir(false)?)? {
+        let current = match &self.scope {
+            Scope::Confined { root, sub_rel } => root.channel_dir_in(sub_rel, false)?,
+            Scope::Unrestricted { parent_path } => File::open(parent_path)?,
+        };
+        if !same_dir(&self.dir, &current)? {
             return Err(CHANGED);
         }
         Ok(())
