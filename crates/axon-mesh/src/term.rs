@@ -4,7 +4,7 @@ pub(crate) mod legacy;
 pub(crate) mod link;
 use crate::{Mesh, Private};
 use anyhow::{Result, bail, ensure};
-use axon_mux::{Mux, MuxError};
+use axon_mux::Mux;
 use axon_proto::address::{InstanceId, PaneBackend, PaneKey};
 use axon_proto::term_frame::{
     FrameHeader, HEADER_LEN, MAX_PAYLOAD_LEN, Payload, StreamError, StreamState, StreamStatus,
@@ -493,16 +493,19 @@ impl Stream {
 
     async fn local(&mut self, mesh: Mesh, sub: Subscribe) -> Result<()> {
         // A physical socket alone is not proof of workspace membership.
-        let Ok(pane) = mesh.live_pane(&sub.pane_key).await else {
-            return error(&self.out, self.id, "pane_not_found").await;
-        };
-        let mut stream = match mesh.mux.subscribe_stream(self.id, sub).await {
-            Ok(stream) => stream,
-            Err(MuxError::Rejected(_)) => {
+        // Only return `pane_not_found` when the database confirms the pane is
+        // absent, exited, or closing; DB errors or a temporarily missing shim
+        // controller must yield `reconnecting` so reconnecting clients retry.
+        let pane = match mesh.pane_state(&sub.pane_key).await? {
+            Some(pane) if pane.lifecycle_state == axon_proto::v2::PaneLifecycleState::Live => pane,
+            Some(pane) if pane.lifecycle_state == axon_proto::v2::PaneLifecycleState::Creating => {
+                bail!("pane still starting");
+            }
+            Some(_) | None => {
                 return error(&self.out, self.id, "pane_not_found").await;
             }
-            Err(err) => return Err(err.into()),
         };
+        let mut stream = mesh.mux.subscribe_stream(self.id, sub).await?;
         ensure!(
             stream.ack.instance_id.as_ref() == Some(&pane.instance_id),
             "unverified launch"
@@ -627,5 +630,83 @@ mod tests {
         assert!(peer_generation(&sub, &mut launch, &state).is_err());
         state.state = StreamStatus::Reconnecting;
         assert_eq!(peer_generation(&sub, &mut launch, &state).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn local_stream_returns_reconnecting_for_live_pane_without_controller_and_not_found_for_missing_or_exited()
+    -> Result<()> {
+        let (_dir, mesh) = crate::tests::search_fixture()?;
+        let tree = axon_dispatch::WorkspaceTreeService::new(mesh.store.clone());
+        let live = tree.create_initial_window("s1", Some("S1"), "w1", "W1", "p-live", (80, 24))?;
+        tree.mark_live(&axon_proto::v2::ShimHandshake {
+            min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+            max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+            boot_id: axon_mux::boot_id(),
+            pane_id: "p-live".into(),
+            instance_id: live.instance_id.clone(),
+            child_pid: 999_991,
+            child_start_time: 1,
+            output_offset: 0,
+            control_gen: 1,
+        })?;
+
+        let run_sub = |key: PaneKey| {
+            let mesh = mesh.clone();
+            async move {
+                let (out, mut rx) = mpsc::channel(4);
+                let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+                let stream = Stream {
+                    id: 1,
+                    grant: Grant::default(),
+                    out,
+                    rx: cmd_rx,
+                };
+                stream
+                    .run(
+                        mesh,
+                        Subscribe {
+                            pane_key: key,
+                            cols: 80,
+                            rows: 24,
+                            is_owner: true,
+                        },
+                    )
+                    .await;
+                rx.recv().await.expect("expected response frame").0.payload
+            }
+        };
+
+        // 1. Live in DB, but shim controller temporarily absent ("no controller for pane") -> Reconnecting!
+        let live_payload = run_sub(live.pane_key.clone()).await;
+        assert!(
+            matches!(
+                live_payload,
+                Payload::StreamState(ref s) if s.state == StreamStatus::Reconnecting
+            ),
+            "expected Reconnecting for live pane without controller, got {live_payload:?}"
+        );
+
+        // 2. Absent pane -> pane_not_found!
+        let missing_payload = run_sub("a:p-missing".parse()?).await;
+        assert!(
+            matches!(missing_payload, Payload::Error(ref e) if e.code == "pane_not_found"),
+            "expected pane_not_found for missing pane, got {missing_payload:?}"
+        );
+
+        // 3. Exited pane -> pane_not_found!
+        tree.record_exit(&axon_proto::v2::ShimExitRecord {
+            pane_id: "p-live".into(),
+            instance_id: live.instance_id,
+            exit_code: Some(0),
+            exit_reason: "exited".into(),
+            final_offset: 0,
+            exited_at: chrono::Utc::now(),
+        })?;
+        let exited_payload = run_sub(live.pane_key).await;
+        assert!(
+            matches!(exited_payload, Payload::Error(ref e) if e.code == "pane_not_found"),
+            "expected pane_not_found for exited pane, got {exited_payload:?}"
+        );
+        Ok(())
     }
 }

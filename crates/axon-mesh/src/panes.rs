@@ -120,6 +120,17 @@ impl Mesh {
         let key = key.clone();
         self.db(move |m| m.lookup(&key)).await
     }
+    pub(crate) async fn pane_state(&self, key: &PaneKey) -> Result<Option<PaneInstance>> {
+        let key = key.clone();
+        self.db(move |m| {
+            Ok(WorkspaceTreeService::new(m.store.clone())
+                .snapshot()?
+                .pane_instances
+                .into_iter()
+                .find(|p| p.pane_key == key && p.lifecycle_state != Life::Exited))
+        })
+        .await
+    }
     pub(super) fn lookup(&self, key: &PaneKey) -> Result<PaneInstance> {
         WorkspaceTreeService::new(self.store.clone())
             .snapshot()?
