@@ -79,26 +79,46 @@ fn strip_color_reply(osc: &[u8]) -> Option<&[u8]> {
         .or_else(|| tail.strip_prefix(b"\x1b\\"))
 }
 
+async fn write_fd_counted(
+    fd: &tokio::io::unix::AsyncFd<std::fs::File>,
+    mut bytes: &[u8],
+    limit: Duration,
+    valid: impl Fn() -> bool,
+) -> std::result::Result<(), (crate::MuxError, usize)> {
+    let mut written = 0usize;
+    let res = timeout(limit, async {
+        while !bytes.is_empty() {
+            let mut ready = fd.writable().await?;
+            if !valid() {
+                return reject("write authority revoked");
+            }
+            match ready.try_io(|f| f.get_ref().write(bytes)) {
+                Ok(Ok(0)) => return reject("short PTY write"),
+                Ok(Ok(n)) => {
+                    written += n;
+                    bytes = &bytes[n..];
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => continue,
+            }
+        }
+        Ok(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err((err, written)),
+        Err(elapsed) => Err((elapsed.into(), written)),
+    }
+}
+
 impl Pane {
     /// The predicate is checked again after *every* suspension, including
     /// partial writes. A takeover cannot interleave with the syscall.
-    async fn write(&self, mut bytes: &[u8], valid: impl Fn() -> bool) -> Result<()> {
-        timeout(TIMEOUT, async {
-            while !bytes.is_empty() {
-                let mut ready = self.fd.writable().await?;
-                if !valid() {
-                    return reject("write authority revoked");
-                }
-                match ready.try_io(|fd| fd.get_ref().write(bytes)) {
-                    Ok(Ok(0)) => return reject("short PTY write"),
-                    Ok(Ok(n)) => bytes = &bytes[n..],
-                    Ok(Err(e)) => return Err(e.into()),
-                    Err(_) => continue,
-                }
-            }
-            Ok(())
-        })
-        .await?
+    async fn write(&self, bytes: &[u8], valid: impl Fn() -> bool) -> Result<()> {
+        write_fd_counted(&self.fd, bytes, TIMEOUT, valid)
+            .await
+            .map_err(|(err, _)| err)
     }
 
     pub(super) async fn interactive(
@@ -212,7 +232,19 @@ impl Pane {
                 reason: "paste denied by gate, instance or invalid pointer/delay".into(),
                 gate: first,
             }
-        } else if let Err(err) = self.write(paste.as_bytes(), valid).await {
+        } else if let Err((err, written)) =
+            write_fd_counted(&self.fd, paste.as_bytes(), TIMEOUT, valid).await
+        {
+            if written > 0 && written < paste.len() {
+                // Best-effort close of bracketed paste mode without submitting `\r`.
+                let _ = write_fd_counted(
+                    &self.fd,
+                    b"\x1b[201~",
+                    Duration::from_millis(500),
+                    valid,
+                )
+                .await;
+            }
             Outcome::UnknownPartialWrite {
                 reason: err.to_string(),
                 gate: first,
@@ -299,5 +331,56 @@ mod tests {
         assert!(!nested.contains('\x1b'));
         assert!(!nested.contains("\x1b[201~"));
         assert_eq!(nested, "line1\nline2\tindented");
+    }
+
+    #[tokio::test]
+    async fn partial_paste_timeout_tracks_written_bytes_and_allows_best_effort_close_without_cr() {
+        use std::io::Read;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::time::Duration;
+
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let _ = reader.as_raw_fd();
+        let async_writer = unsafe { tokio::io::unix::AsyncFd::register(writer) }.unwrap();
+
+        // Larger than Linux's 64 KiB pipe buffer so write blocks mid-paste and times out.
+        let paste = format!("\x1b[200~{}\x1b[201~", "x".repeat(256 * 1024));
+        let (err, written) = super::write_fd_counted(
+            &async_writer,
+            paste.as_bytes(),
+            Duration::from_millis(40),
+            || true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out") || err.to_string().contains("deadline"), "{err}");
+        assert!(written > 0 && written < paste.len(), "written={written}");
+
+        // Drain the pipe and send the best-effort paste-end marker (no CR).
+        let mut received = vec![0u8; written];
+        reader.read_exact(&mut received).unwrap();
+        assert!(received.starts_with(b"\x1b[200~"));
+
+        super::write_fd_counted(
+            &async_writer,
+            b"\x1b[201~",
+            Duration::from_millis(200),
+            || true,
+        )
+        .await
+        .unwrap();
+        let mut end_marker = [0u8; 6];
+        reader.read_exact(&mut end_marker).unwrap();
+        assert_eq!(&end_marker, b"\x1b[201~");
+        assert!(!end_marker.contains(&b'\r'));
     }
 }
