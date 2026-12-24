@@ -465,7 +465,7 @@ done"#;
     shell.wait();
     assert!(!shell.remaining_stderr().contains("Detached from"));
 
-    let mut short = Attached::start(a.cmd().args(["wrap", "/bin/true"]));
+    let mut short = Attached::start(a.cmd().args(["wrap", "/usr/bin/true"]));
     short.wait();
     assert!(!short.remaining_stderr().contains("Detached from"));
 }
@@ -1012,7 +1012,7 @@ fn cli_six_ergonomics_end_to_end() {
         "token leaked in stderr: {rej_err}"
     );
 
-    let mut short = Attached::start(a.cmd().args(["wrap", "--host", "b", "/bin/true"]));
+    let mut short = Attached::start(a.cmd().args(["wrap", "--host", "b", "/usr/bin/true"]));
     short.wait();
     assert!(!short.remaining_stderr().contains("Detached from"));
 
