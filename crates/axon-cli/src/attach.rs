@@ -163,7 +163,10 @@ impl Signals {
         let mut detaching = false;
         let result = tokio::select! {
             biased;
-            _ = self.terminate.recv() => Ok(AttachEnd::HostClosed),
+            // SIGTERM (e.g. host shutdown / reboot) must detach without closing
+            // the pane or wiping persisted_agents; SIGHUP / PTY hangup means
+            // the hosting terminal/tmux pane was actually closed.
+            _ = self.terminate.recv() => Ok(AttachEnd::Detached),
             _ = self.hangup.recv() => Ok(AttachEnd::HostClosed),
             _ = self.interrupt.recv() => Ok(AttachEnd::Detached),
             _ = self.quit.recv() => Ok(AttachEnd::Detached),

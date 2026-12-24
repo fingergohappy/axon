@@ -634,7 +634,7 @@ fn wrap_aligns_nested_splits_and_only_closes_its_own_pane() {
     assert!(tree.split(k1.pane_id(), k2.pane_id().into(), SplitAxis::Vertical, 0.5));
     check(&tree, &[&k0, &k1, &k2]);
 
-    bottom.signal(libc::SIGTERM);
+    bottom.signal(libc::SIGHUP);
     assert!(!a.dir.join("%2").exists());
     assert!(!bottom.remaining_stderr().contains("Could not close"));
     assert!(tree.remove(k2.pane_id()));
@@ -684,6 +684,7 @@ fn wrap_handles_hangup_before_attach_and_keeps_non_close_interrupts_alive() {
     for (command, signal) in [
         ("wrap", libc::SIGINT),
         ("wrap", libc::SIGQUIT),
+        ("wrap", libc::SIGTERM),
         ("run", libc::SIGTERM),
     ] {
         let mut client =
