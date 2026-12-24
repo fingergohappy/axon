@@ -253,23 +253,27 @@ fn parse_procargs2(raw: &[u8]) -> Option<String> {
     if argc <= 0 {
         return None;
     }
+    let argc = argc as usize;
     let body = &raw[4..];
+    if argc > body.len() {
+        return None;
+    }
     // Layout: exec_path\0 + NUL padding + argv[0]\0 + ... + argv[argc-1]\0 + env...
     let mut pos = body.iter().position(|&b| b == 0)?;
+    if pos == 0 {
+        return None;
+    }
     while pos < body.len() && body[pos] == 0 {
         pos += 1;
     }
-    let mut parts = Vec::new();
-    for _ in 0..(argc as usize).min(1024) {
+    let mut parts = Vec::with_capacity(argc.min(1024));
+    for _ in 0..argc {
         if pos >= body.len() {
-            break;
+            return None;
         }
-        let end = body[pos..]
-            .iter()
-            .position(|&b| b == 0)
-            .map_or(body.len(), |off| pos + off);
-        parts.push(String::from_utf8_lossy(&body[pos..end]).into_owned());
-        pos = end.saturating_add(1);
+        let off = body[pos..].iter().position(|&b| b == 0)?;
+        parts.push(String::from_utf8_lossy(&body[pos..pos + off]).into_owned());
+        pos += off + 1;
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -311,25 +315,60 @@ fn macos_tty_name(e_tdev: u32) -> String {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_argmax() -> usize {
+    static ARGMAX: OnceLock<usize> = OnceLock::new();
+    *ARGMAX.get_or_init(|| {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut argmax: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>();
+        // SAFETY: mib has 2 elements and argmax is writable for len bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                (&mut argmax as *mut libc::c_int).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && argmax > 0 {
+            (argmax as usize).clamp(4096, 4 * 1024 * 1024)
+        } else {
+            262_144
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn macos_proc_args(pid: u32) -> Option<String> {
+    let cap = macos_argmax();
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
-    let mut buf = vec![0u8; 4096];
-    let mut len = buf.len();
-    // SAFETY: mib has 3 elements and buf is writable for len bytes.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || len < 4 {
-        return None;
+    thread_local! {
+        static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    parse_procargs2(&buf[..len])
+    BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() != cap {
+            buf.resize(cap, 0);
+        }
+        let mut len = buf.len();
+        // SAFETY: mib has 3 elements and buf is writable for len bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len < 4 || len > buf.len() {
+            return None;
+        }
+        parse_procargs2(&buf[..len])
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1105,6 +1144,89 @@ mod tests {
         );
         assert_eq!(parse_procargs2(&[]), None);
         assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
+
+        // Truncated before all argc arguments are present.
+        let mut truncated_count = Vec::new();
+        truncated_count.extend_from_slice(&3i32.to_ne_bytes());
+        truncated_count.extend_from_slice(b"/usr/local/bin/node\0node\0only_one\0");
+        assert_eq!(parse_procargs2(&truncated_count), None);
+
+        // Last argument missing trailing NUL (buffer cut mid-string).
+        let mut unterminated = Vec::new();
+        unterminated.extend_from_slice(&2i32.to_ne_bytes());
+        unterminated.extend_from_slice(b"/usr/local/bin/node\0node\0--cut");
+        assert_eq!(parse_procargs2(&unterminated), None);
+
+        // Empty exec_path (leading NULs / zeroed buffer).
+        let mut empty_exec = Vec::new();
+        empty_exec.extend_from_slice(&1i32.to_ne_bytes());
+        empty_exec.extend_from_slice(b"\0\0node\0");
+        assert_eq!(parse_procargs2(&empty_exec), None);
+
+        // Impossibly large argc exceeding remaining body bytes.
+        let mut huge_argc = Vec::new();
+        huge_argc.extend_from_slice(&999i32.to_ne_bytes());
+        huge_argc.extend_from_slice(b"/bin/a\0a\0");
+        assert_eq!(parse_procargs2(&huge_argc), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn macos_proc_args_helper_sleep() {
+        if std::env::var_os("AXON_PROCARGS2_HELPER").is_some() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_proc_args_handles_large_env_on_non_system_binary() {
+        use std::process::Stdio;
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "proc::tests::macos_proc_args_helper_sleep",
+            "--nocapture",
+        ])
+        .env("AXON_PROCARGS2_HELPER", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let val = "V".repeat(80);
+        for i in 0..128 {
+            cmd.env(format!("FAKEVAR_{i:03}"), &val);
+        }
+        let mut child = cmd.spawn().expect("spawn helper");
+        let pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last = None;
+        while Instant::now() < deadline {
+            last = macos_proc_args(pid);
+            if last
+                .as_deref()
+                .is_some_and(|s| s.contains("macos_proc_args_helper_sleep"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let args = last.expect("macos_proc_args returned None for large-env process");
+        assert!(
+            args.contains("macos_proc_args_helper_sleep") && args.contains("--exact"),
+            "unexpected args: {args:?}"
+        );
+        assert!(
+            !args.contains("FAKEVAR_"),
+            "leaked environment variable into args: {args:?}"
+        );
     }
 
     #[test]
