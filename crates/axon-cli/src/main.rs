@@ -1059,4 +1059,17 @@ mod tests {
             Cli::try_parse_from(["axon", "queue", "resolve", "mini:p-1", "--discard"]).is_err()
         );
     }
+
+    #[test]
+    fn join_cli_accepts_pin_flag() {
+        let cli = Cli::try_parse_from(["axon", "join", "--name", "demo", "--pin"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Agent(agent::Action::Join {
+                pin: true,
+                name: Some(ref n),
+                ..
+            }) if n == "demo"
+        ));
+    }
 }

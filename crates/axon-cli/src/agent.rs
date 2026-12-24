@@ -25,6 +25,8 @@ pub(super) enum Action {
         name: Option<String>,
         #[arg(long)]
         task: Option<String>,
+        #[arg(long)]
+        pin: bool,
     },
     /// Leave the workbench and keep the pane running.
     Leave {
@@ -124,7 +126,15 @@ impl Action {
             body
         };
         let response = match self {
-            Self::Join { name, task, .. } => api.agent_session(control("join", name, task)).await?,
+            Self::Join {
+                name, task, pin, ..
+            } => {
+                let mut body = control("join", name, task);
+                if pin {
+                    body["pinned"] = json!(true);
+                }
+                api.agent_session(body).await?
+            }
             Self::Rename { rename, task, .. } => {
                 api.agent_session(control("rename", Some(rename.target), task))
                     .await?
