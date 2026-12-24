@@ -136,7 +136,7 @@ impl Mesh {
 
         let samples = tokio::task::spawn_blocking(move || {
             let boot = boot_id();
-            let snapshot = ProcessSnapshot::capture().ok();
+            let snapshot = ProcessSnapshot::capture_cached(Duration::from_millis(350)).ok();
             panes
                 .into_iter()
                 .map(|pane| {

@@ -237,7 +237,10 @@ impl Mesh {
         let id = &intent.instance_id;
         let pane = intent.pane_key.pane_id();
         let hello = match self.mux.spawn_pane(launch).await {
-            Ok(h) => h,
+            Ok(h) => {
+                axon_mux::ProcessSnapshot::invalidate_cache();
+                h
+            }
             Err(e) => {
                 // Failure after exec can leave a live shim. Never fabricate
                 // an exit for a matching launch or a startup timeout.
@@ -344,11 +347,9 @@ pub(super) async fn split(
     }
     Ok(Json(
         tokio::spawn(async move {
-            m.spawn(
-                Create::window(None, req.command, req.cwd, req.parent_pane_key),
-                Destination::Split(key, req.axis),
-            )
-            .await
+            let mut create = Create::window(None, req.command, req.cwd, req.parent_pane_key);
+            create.name = req.display_name;
+            m.spawn(create, Destination::Split(key, req.axis)).await
         })
         .await??,
     ))

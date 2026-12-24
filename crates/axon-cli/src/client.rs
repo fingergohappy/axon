@@ -346,6 +346,13 @@ impl ApiClient {
         Ok(serde_json::from_value(value)?)
     }
 
+    pub(crate) async fn local_topology(&self) -> Result<TopologyResponse> {
+        let value = self
+            .control_request(Method::GET, "/topology?local=1", Value::Null)
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
     pub(crate) async fn agent_session(&self, body: Value) -> Result<Value> {
         let path = if self.is_remote() {
             "/v1/agent/session"
@@ -477,14 +484,16 @@ impl ApiClient {
             cwd
         };
         let command = argv.map(|a| shell_join_exec(&a)).transpose()?;
+        let mut body = json!({"axis": axis, "cwd": cwd, "command": command});
+        if let Some(display_name) = name {
+            body["displayName"] = json!(display_name);
+        }
         let pane = self
-            .control_request(
-                Method::POST,
-                &format!("/panes/{target}/split"),
-                json!({"axis": axis, "cwd": cwd, "command": command}),
-            )
+            .control_request(Method::POST, &format!("/panes/{target}/split"), body)
             .await?;
-        self.finish_creation(pane, name, None).await
+        let remaining_name = name
+            .filter(|expected| pane.get("displayName").and_then(Value::as_str) != Some(*expected));
+        self.finish_creation(pane, remaining_name, None).await
     }
 
     async fn finish_creation(

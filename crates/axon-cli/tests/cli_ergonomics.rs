@@ -1021,6 +1021,25 @@ fn cli_six_ergonomics_end_to_end() {
     a.cli(&["kill", "b:demo-v2/two"]);
     a.cli(&["kill", &key_wss]);
 
+    // Verify `?local=1` returns only the local host without peer fan-out.
+    let local_only: TopologyResponse = reqwest::blocking::Client::builder()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(&fs::read(&cert_path).unwrap()).unwrap(),
+        )
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("https://{}/v1/topology?local=1", a.addr))
+        .bearer_auth(TOKEN)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(local_only.hosts.len(), 1);
+    assert_eq!(local_only.hosts[0].id, "a");
+
     b.stop();
     a.stop();
 }

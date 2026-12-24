@@ -65,8 +65,22 @@ pub(super) fn routes() -> Router<Mesh> {
 
 type Peer = Option<Extension<Sender>>;
 
-async fn topology(State(m): State<Mesh>, peer: Peer) -> Api<TopologyResponse> {
-    Ok(Json(if peer.is_some() {
+#[derive(Deserialize, Default)]
+struct TopologyQuery {
+    #[serde(default)]
+    local: Option<String>,
+}
+
+async fn topology(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Query(query): Query<TopologyQuery>,
+) -> Api<TopologyResponse> {
+    let local_only = query
+        .local
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    Ok(Json(if peer.is_some() || local_only {
         m.local_topology().await?
     } else {
         m.aggregate_topology().await?

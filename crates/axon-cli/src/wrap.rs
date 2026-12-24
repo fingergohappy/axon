@@ -204,7 +204,12 @@ fn find_split_target(
         .map(|(_, key, axis)| (key.clone(), axis))
 }
 
-async fn split_target(api: &ApiClient, pane: &str, host: &str) -> Option<(PaneKey, SplitAxis)> {
+async fn split_target(
+    api: &ApiClient,
+    pane: &str,
+    host: &str,
+    local: bool,
+) -> Option<(PaneKey, SplitAxis)> {
     let output = tmux(&[
         "list-panes",
         "-t",
@@ -218,7 +223,11 @@ async fn split_target(api: &ApiClient, pane: &str, host: &str) -> Option<(PaneKe
     if !panes.iter().any(|p| p.id != pane && p.key.is_some()) {
         return None;
     }
-    let topo = api.topology().await.ok()?;
+    let topo = if local {
+        api.local_topology().await.ok()?
+    } else {
+        api.topology().await.ok()?
+    };
     // An unrelated pane may be starting or closing. Only proving absence
     // in already_exited requires a complete snapshot.
     topo.hosts.iter().find(|h| h.id == host && h.online)?;
@@ -323,7 +332,7 @@ impl Wrap {
             None
         };
         let split = match candidate {
-            Some(id) => split_target(api, id, &host).await,
+            Some(id) => split_target(api, id, &host, local).await,
             None => None,
         };
         Self::split_or_create(api, node, self.create, argv, split).await
@@ -378,12 +387,13 @@ impl Wrap {
                 (key.clone(), Some(err))
             }
         };
+        let local = !api.is_remote() && key.node_id() == node;
         // stderr may be the same hung-up PTY. A failed diagnostic must not
         // prevent the DELETE or clearing the tmux option.
         let end = signals
             .run(async |detaching| {
                 if let Some(err) = patch_error {
-                    if already_exited(api, &key).await {
+                    if already_exited(api, &key, local).await {
                         let _ = writeln!(io::stderr(), "Created {key} (exited)");
                         return Ok(AttachEnd::Exited);
                     }
@@ -404,7 +414,7 @@ impl Wrap {
                 {
                     Err(err)
                         if err.is::<attach::PaneUnavailable>()
-                            && already_exited(api, &key).await =>
+                            && already_exited(api, &key, local).await =>
                     {
                         Ok(AttachEnd::Exited)
                     }
@@ -445,9 +455,17 @@ async fn close_pane(api: &ApiClient, key: &PaneKey) -> Result<()> {
 
 // The shim can close before Subscribe or before Exited reaches the client.
 // Only a complete, online snapshot establishes absence.
-async fn already_exited(api: &ApiClient, key: &PaneKey) -> bool {
+async fn already_exited(api: &ApiClient, key: &PaneKey, local: bool) -> bool {
     timeout(Duration::from_secs(2), async {
-        while let Ok(topo) = api.topology().await {
+        loop {
+            let topo = if local {
+                api.local_topology().await
+            } else {
+                api.topology().await
+            };
+            let Ok(topo) = topo else {
+                break;
+            };
             if topo
                 .hosts
                 .iter()

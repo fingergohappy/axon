@@ -2,11 +2,13 @@
 //! when sending a signal. Its PID can already refer to a different process.
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "linux", test))]
+use std::process::Command;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     io,
-    process::Command,
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 /// Cached per process. An empty value means the boot could not be identified.
@@ -232,19 +234,253 @@ pub struct ProcessSnapshot {
     children: BTreeMap<u32, Vec<u32>>,
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn devname_r(
+        dev: libc::dev_t,
+        kind: libc::mode_t,
+        buf: *mut libc::c_char,
+        len: libc::c_int,
+    ) -> *mut libc::c_char;
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs2(raw: &[u8]) -> Option<String> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(raw[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let body = &raw[4..];
+    // Layout: exec_path\0 + NUL padding + argv[0]\0 + ... + argv[argc-1]\0 + env...
+    let mut pos = body.iter().position(|&b| b == 0)?;
+    while pos < body.len() && body[pos] == 0 {
+        pos += 1;
+    }
+    let mut parts = Vec::new();
+    for _ in 0..(argc as usize).min(1024) {
+        if pos >= body.len() {
+            break;
+        }
+        let end = body[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(body.len(), |off| pos + off);
+        parts.push(String::from_utf8_lossy(&body[pos..end]).into_owned());
+        pos = end.saturating_add(1);
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+#[cfg(target_os = "macos")]
+fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_tty_name(e_tdev: u32) -> String {
+    if e_tdev == 0 || e_tdev == u32::MAX {
+        return "??".into();
+    }
+    let mut buf = [0 as libc::c_char; 64];
+    // SAFETY: devname_r writes a NUL-terminated string into buf of length 64.
+    let ptr = unsafe {
+        devname_r(
+            e_tdev as libc::dev_t,
+            libc::S_IFCHR,
+            buf.as_mut_ptr(),
+            buf.len() as libc::c_int,
+        )
+    };
+    if ptr.is_null() {
+        return "??".into();
+    }
+    let name = c_char_buf_to_string(&buf);
+    if name.is_empty() || name == "??" {
+        "??".into()
+    } else {
+        name
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proc_args(pid: u32) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut buf = vec![0u8; 4096];
+    let mut len = buf.len();
+    // SAFETY: mib has 3 elements and buf is writable for len bytes.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len < 4 {
+        return None;
+    }
+    parse_procargs2(&buf[..len])
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos() -> io::Result<ProcessSnapshot> {
+    // SAFETY: proc_listallpids with NULL returns the current PID count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut pids = vec![0 as libc::c_int; (count as usize) + 128];
+    let bytes = (pids.len() * size_of::<libc::c_int>()) as libc::c_int;
+    // SAFETY: pids has capacity for `bytes` bytes.
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if filled < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let n = (filled as usize).min(pids.len());
+    let mut snapshot = ProcessSnapshot::default();
+    let bsd_size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    for &raw_pid in &pids[..n] {
+        if raw_pid <= 0 {
+            continue;
+        }
+        let pid = raw_pid as u32;
+        let mut buf = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        // SAFETY: buffer matches PROC_PIDTBSDINFO layout.
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                buf.as_mut_ptr().cast(),
+                bsd_size,
+            )
+        };
+        if rc == bsd_size {
+            let info = unsafe { buf.assume_init() };
+            let tty = macos_tty_name(info.e_tdev);
+            let has_tty = tty != "??";
+            let mut stat = String::with_capacity(2);
+            stat.push(match info.pbi_status {
+                libc::SZOMB => 'Z',
+                libc::SSTOP => 'T',
+                libc::SRUN => 'R',
+                _ => 'S',
+            });
+            if has_tty && info.e_tpgid != 0 && info.e_tpgid == info.pbi_pgid {
+                stat.push('+');
+            }
+            let raw_name = c_char_buf_to_string(&info.pbi_name);
+            let raw_comm = if raw_name.is_empty() {
+                c_char_buf_to_string(&info.pbi_comm)
+            } else {
+                raw_name
+            };
+            let comm = raw_comm.rsplit('/').next().unwrap_or_default().to_owned();
+            // Only query KERN_PROCARGS2 eagerly for TTY-attached processes.
+            // Mapping VM stacks of hundreds of GUI/daemon processes is what
+            // makes `/bin/ps -axww` slow on macOS; non-TTY pane descendants
+            // populate `args` lazily in `pane_processes()`.
+            let args = if has_tty {
+                macos_proc_args(pid).unwrap_or_else(|| comm.clone())
+            } else {
+                String::new()
+            };
+            let ppid = info.pbi_ppid;
+            let row = ProcessInfo {
+                pid: info.pbi_pid,
+                ppid,
+                pgid: info.pbi_pgid,
+                stat,
+                tty,
+                comm,
+                args,
+                holds_tty: None,
+                tty_raw: None,
+            };
+            if snapshot.by_pid.insert(info.pbi_pid, row).is_none() {
+                snapshot
+                    .children
+                    .entry(ppid)
+                    .or_default()
+                    .push(info.pbi_pid);
+            }
+        } else if let Some(id) = platform_identity_sysctl(pid)
+            && id.zombie
+        {
+            let row = ProcessInfo {
+                pid,
+                ppid: id.ppid,
+                pgid: id.pgid,
+                stat: "Z".into(),
+                tty: "??".into(),
+                comm: String::new(),
+                args: String::new(),
+                holds_tty: None,
+                tty_raw: None,
+            };
+            if snapshot.by_pid.insert(pid, row).is_none() {
+                snapshot.children.entry(id.ppid).or_default().push(pid);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
+type CachedSnapshot = (Instant, Arc<ProcessSnapshot>);
+
+static SNAPSHOT_CACHE: OnceLock<Mutex<Option<CachedSnapshot>>> = OnceLock::new();
+
+fn snapshot_cache() -> &'static Mutex<Option<CachedSnapshot>> {
+    SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
 impl ProcessSnapshot {
-    pub fn capture() -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        let args = ["-eww", "-o", "pid=,ppid=,pgid=,stat=,tty=,comm=,args="];
-        #[cfg(target_os = "macos")]
-        let args = ["-axww", "-o", "pid=,ppid=,pgid=,stat=,tty=,ucomm=,args="];
-        Self::capture_args(&args)
+    /// Singleflight + short-TTL cached snapshot for periodic/topology reads.
+    /// Prevents concurrent callers from piling up OS process scans.
+    pub fn capture_cached(max_age: Duration) -> io::Result<Arc<Self>> {
+        let mut guard = snapshot_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((captured_at, cached)) = guard.as_ref()
+            && captured_at.elapsed() <= max_age
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let fresh = Arc::new(Self::capture()?);
+        *guard = Some((Instant::now(), Arc::clone(&fresh)));
+        Ok(fresh)
     }
 
+    /// Clear the cached snapshot so the next caller observes newly spawned panes.
+    pub fn invalidate_cache() {
+        let mut guard = snapshot_cache().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    pub fn capture() -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            capture_macos()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let args = ["-eww", "-o", "pid=,ppid=,pgid=,stat=,tty=,comm=,args="];
+            Self::capture_args(&args)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn capture_tty(tty: &str) -> io::Result<Self> {
         let short = safe_tty_arg(tty)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid tty"))?;
-        #[cfg(target_os = "linux")]
         let args = [
             "-ww",
             "-t",
@@ -252,17 +488,10 @@ impl ProcessSnapshot {
             "-o",
             "pid=,ppid=,pgid=,stat=,tty=,comm=,args=",
         ];
-        #[cfg(target_os = "macos")]
-        let args = [
-            "-ww",
-            "-t",
-            short,
-            "-o",
-            "pid=,ppid=,pgid=,stat=,tty=,ucomm=,args=",
-        ];
         Self::capture_args(&args)
     }
 
+    #[cfg(target_os = "linux")]
     fn capture_args(args: &[&str]) -> io::Result<Self> {
         let output = Command::new("/bin/ps")
             .args(args)
@@ -278,6 +507,7 @@ impl ProcessSnapshot {
         Self::parse(&String::from_utf8_lossy(&output.stdout))
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn parse(raw: &str) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ps output");
         let mut snapshot = Self::default();
@@ -352,6 +582,12 @@ impl ProcessSnapshot {
     /// Return owned rows for one pane without taking another process snapshot.
     pub fn pane_processes(&self, root_pid: u32, tty: &str) -> Vec<ProcessInfo> {
         let mut rows: Vec<ProcessInfo> = self.pane(root_pid, tty).into_iter().cloned().collect();
+        #[cfg(target_os = "macos")]
+        for row in &mut rows {
+            if row.args.is_empty() && !row.stat.starts_with('Z') {
+                row.args = macos_proc_args(row.pid).unwrap_or_else(|| row.comm.clone());
+            }
+        }
         fill_foreground_tty_fds(&mut rows);
         rows
     }
@@ -386,6 +622,7 @@ fn tty_name(tty: &str) -> Option<&str> {
     (!matches!(name, "" | "?" | "??" | "-")).then_some(name)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn safe_tty_arg(tty: &str) -> Option<&str> {
     let short = tty_name(tty)?;
     (!short.starts_with('-')
@@ -396,6 +633,7 @@ fn safe_tty_arg(tty: &str) -> Option<&str> {
 }
 
 pub fn inspect_pane_processes(root_pid: u32, tty: &str) -> io::Result<Vec<ProcessInfo>> {
+    #[cfg(target_os = "linux")]
     if let Some(short) = safe_tty_arg(tty)
         && let Ok(snapshot) = ProcessSnapshot::capture_tty(short)
     {
@@ -842,5 +1080,30 @@ mod tests {
 
         assert_eq!(rows[0].pid, pid);
         assert_eq!(rows[0].comm, "sleep");
+    }
+
+    #[test]
+    fn parse_procargs2_extracts_argv_and_skips_exec_padding_and_env() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3i32.to_ne_bytes());
+        buf.extend_from_slice(b"/usr/local/bin/node\0\0\0");
+        buf.extend_from_slice(b"node\0/opt/codex.js\0--model=o3\0HOME=/tmp\0");
+        assert_eq!(
+            parse_procargs2(&buf).as_deref(),
+            Some("node /opt/codex.js --model=o3")
+        );
+        assert_eq!(parse_procargs2(&[]), None);
+        assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
+    }
+
+    #[test]
+    fn capture_cached_reuses_snapshot_until_invalidated() {
+        ProcessSnapshot::invalidate_cache();
+        let a = ProcessSnapshot::capture_cached(Duration::from_secs(10)).unwrap();
+        let b = ProcessSnapshot::capture_cached(Duration::from_secs(10)).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        ProcessSnapshot::invalidate_cache();
+        let c = ProcessSnapshot::capture_cached(Duration::from_secs(10)).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
     }
 }

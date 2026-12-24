@@ -149,7 +149,7 @@ impl Mesh {
             .map(|w| (&w.summary.window_id, &w.summary))
             .collect();
         let processes = (!workspace.pane_instances.is_empty())
-            .then(ProcessSnapshot::capture)
+            .then(|| ProcessSnapshot::capture_cached(Duration::from_millis(350)))
             .and_then(Result::ok);
         let mut panes = vec![];
         for p in workspace.pane_instances {
