@@ -244,6 +244,34 @@ fn nonblocking(pty: &dyn MasterPty) -> Result<AsyncFd<File>> {
     Ok(unsafe { AsyncFd::register(file) }.map_err(io::Error::from)?)
 }
 
+#[cfg(target_os = "linux")]
+fn reap_adopted_orphans(root_pid: u32) {
+    let self_pid = std::process::id();
+    let children_path = format!("/proc/{self_pid}/task/{self_pid}/children");
+    let pids: Vec<u32> = match fs::read_to_string(&children_path) {
+        Ok(text) => text
+            .split_whitespace()
+            .filter_map(|s| s.parse::<u32>().ok())
+            .filter(|&pid| pid != root_pid)
+            .collect(),
+        Err(_) => fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|&pid| {
+                pid != root_pid
+                    && proc::identity(pid).is_some_and(|info| info.ppid == self_pid && info.zombie)
+            })
+            .collect(),
+    };
+    for pid in pids {
+        let mut status = 0;
+        // SAFETY: only non-root direct children are reaped non-blockingly.
+        let _ = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    }
+}
+
 impl Pane {
     async fn serve(
         self: &Rc<Self>,
@@ -281,6 +309,10 @@ impl Pane {
                     }
                 }
                 _=tick.tick()=>{
+                    #[cfg(target_os = "linux")]
+                    if !self.closing.get() {
+                        reap_adopted_orphans(self.hello.child_pid);
+                    }
                     if let Some((status,partial))=self.check_exit(child)?{
                         self.closing.set(true);
                         // A final read may still be pending when waitpid wins.

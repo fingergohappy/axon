@@ -1140,3 +1140,47 @@ async fn legacy_v1_shim_negotiates_v1_and_disables_multiline_paste() {
     let _ = dummy_child.wait();
     let _ = fs::remove_file(path);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn subreaper_reaps_adopted_orphans_without_stealing_root_exit_status() {
+    use std::time::Instant;
+    let t = Sandbox::new();
+    let b = t.backend();
+    // Double-fork a short-lived orphan that gets reparented to the shim (subreaper),
+    // record its PID, then keep the root shell alive until we kill it.
+    let h = t
+        .start(
+            &b,
+            "(sh -c 'sleep 0.05 & echo $! > orphan.pid' &) ; printf READY; sleep 30",
+        )
+        .await;
+    let orphan_file = t.path().join("orphan.pid");
+    let deadline = Instant::now() + WAIT;
+    let orphan_pid: u32 = loop {
+        if let Ok(s) = fs::read_to_string(&orphan_file)
+            && let Ok(pid) = s.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "orphan.pid not written");
+        sleep(Duration::from_millis(20)).await;
+    };
+
+    // Wait for the orphan to exit AND be reaped by the shim (no `/proc/<orphan_pid>` zombie).
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if !Path::new(&format!("/proc/{orphan_pid}")).exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "adopted orphan {orphan_pid} remained a zombie under shim"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    // Root process exit / kill_pane_tree still reports root_wait_status intact.
+    let report = b.kill_pane_tree("p", &h.instance_id, SHORT).await.unwrap();
+    assert!(report.root_wait_status.is_some());
+}
