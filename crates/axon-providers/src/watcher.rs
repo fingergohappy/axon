@@ -29,9 +29,39 @@ pub struct WatchTarget {
 }
 
 #[derive(Debug)]
+pub struct TranscriptAck {
+    tx: Option<mpsc::UnboundedSender<(String, u64, bool)>>,
+    pane: String,
+    seq: u64,
+}
+
+impl TranscriptAck {
+    pub fn commit(mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send((self.pane.clone(), self.seq, true));
+        }
+    }
+}
+
+impl Drop for TranscriptAck {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send((self.pane.clone(), self.seq, false));
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct TranscriptUpdate {
     pub target: WatchTarget,
     pub entries: Vec<ChatEntry>,
+    ack: Option<TranscriptAck>,
+}
+
+impl TranscriptUpdate {
+    pub fn take_ack(&mut self) -> Option<TranscriptAck> {
+        self.ack.take()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +69,7 @@ pub struct WatchOptions {
     pub cursor_path: Option<PathBuf>,
     pub poll_interval: Duration,
     pub kick_debounce: Duration,
+    pub require_ack: bool,
 }
 
 impl Default for WatchOptions {
@@ -47,6 +78,7 @@ impl Default for WatchOptions {
             cursor_path: None,
             poll_interval: Duration::from_secs(20),
             kick_debounce: Duration::from_millis(250),
+            require_ack: false,
         }
     }
 }
@@ -86,6 +118,7 @@ impl TranscriptWatcher {
         })
         .map_err(|err| tracing::warn!(%err, "using periodic transcript polling"))
         .ok();
+        let (acks_tx, acks_rx) = mpsc::unbounded_channel();
         let mut state = State {
             registry,
             env,
@@ -97,6 +130,9 @@ impl TranscriptWatcher {
             targets: BTreeMap::new(),
             cursors,
             dirty: false,
+            acks_tx,
+            acks_rx,
+            next_seq: 0,
         };
         let (commands, requests) = mpsc::channel(32);
         let worker = tokio::spawn(async move {
@@ -171,11 +207,19 @@ impl CursorFile {
     }
 }
 
+struct InFlight {
+    seq: u64,
+    next_cursor: StreamCursor,
+    prev_turn: crate::TurnDiffAccumulator,
+    prev_awaiting: bool,
+}
+
 struct Subscription {
     target: WatchTarget,
     awaiting_file: bool,
     moved_cursor: Option<StreamCursor>,
     turn: crate::TurnDiffAccumulator,
+    in_flight: Option<InFlight>,
 }
 
 struct State {
@@ -189,6 +233,9 @@ struct State {
     targets: BTreeMap<String, Subscription>,
     cursors: CursorFile,
     dirty: bool,
+    acks_tx: mpsc::UnboundedSender<(String, u64, bool)>,
+    acks_rx: mpsc::UnboundedReceiver<(String, u64, bool)>,
+    next_seq: u64,
 }
 
 impl State {
@@ -201,6 +248,10 @@ impl State {
         let mut pending = false;
         loop {
             tokio::select! {
+                Some((pane, seq, committed)) = self.acks_rx.recv() => {
+                    self.handle_ack(&pane, seq, committed).await;
+                    continue;
+                }
                 request = requests.recv() => {
                     let Some((command,ack)) = request else {return};
                     let result = self.apply(command).await;
@@ -295,14 +346,16 @@ impl State {
                 if (changed || awaiting_file) && !adopted_move {
                     self.dirty |= self.cursors.cursors.remove(&pane).is_some();
                 }
-                let turn = if (!changed && !awaiting_file) || adopted_move || moved_cursor.is_some()
+                let (turn, in_flight) = if (!changed && !awaiting_file)
+                    || adopted_move
+                    || moved_cursor.is_some()
                 {
                     self.targets
                         .remove(&pane)
-                        .map(|s| s.turn)
+                        .map(|s| (s.turn, s.in_flight))
                         .unwrap_or_default()
                 } else {
-                    Default::default()
+                    (Default::default(), None)
                 };
                 self.targets.insert(
                     pane.clone(),
@@ -311,6 +364,7 @@ impl State {
                         awaiting_file,
                         moved_cursor,
                         turn,
+                        in_flight,
                     },
                 );
                 self.sync_watches();
@@ -321,10 +375,44 @@ impl State {
         self.save().await
     }
 
+    async fn handle_ack(&mut self, pane: &str, seq: u64, committed: bool) {
+        let Some(sub) = self.targets.get_mut(pane) else {
+            return;
+        };
+        if !sub.in_flight.as_ref().is_some_and(|f| f.seq == seq) {
+            return;
+        }
+        let in_flight = sub.in_flight.take().unwrap();
+        if committed {
+            let prev = self.cursors.cursors.get(pane);
+            let next = in_flight.next_cursor;
+            sub.awaiting_file = false;
+            if prev != Some(&next) {
+                if prev.is_none_or(|c| c.offset != next.offset)
+                    && fs::metadata(&next.file).is_ok_and(|meta| meta.len() > next.offset)
+                {
+                    self.kick.notify_one();
+                }
+                self.cursors.cursors.insert(pane.to_owned(), next);
+                self.dirty = true;
+            }
+            if let Err(err) = self.save().await {
+                tracing::warn!(%err, "saving transcript cursors after commit failed");
+            }
+        } else {
+            sub.turn = in_flight.prev_turn;
+            sub.awaiting_file = in_flight.prev_awaiting;
+            self.kick.notify_one();
+        }
+    }
+
     async fn poll(&mut self, pane: &str) {
         let Some(sub) = self.targets.get_mut(pane) else {
             return;
         };
+        if sub.in_flight.is_some() {
+            return;
+        }
         let Some(provider) = self.registry.get(sub.target.provider_id) else {
             return;
         };
@@ -390,12 +478,38 @@ impl State {
             let Ok(permit) = self.updates.try_reserve() else {
                 return;
             };
+            if self.options.require_ack {
+                let prev_turn = sub.turn.clone();
+                let prev_awaiting = sub.awaiting_file;
+                for entry in &mut result.entries {
+                    sub.turn.push(entry, &reference.cwd);
+                }
+                self.next_seq += 1;
+                let seq = self.next_seq;
+                sub.in_flight = Some(InFlight {
+                    seq,
+                    next_cursor: next,
+                    prev_turn,
+                    prev_awaiting,
+                });
+                permit.send(TranscriptUpdate {
+                    target: sub.target.clone(),
+                    entries: result.entries,
+                    ack: Some(TranscriptAck {
+                        tx: Some(self.acks_tx.clone()),
+                        pane: pane.to_owned(),
+                        seq,
+                    }),
+                });
+                return;
+            }
             for entry in &mut result.entries {
                 sub.turn.push(entry, &reference.cwd);
             }
             permit.send(TranscriptUpdate {
                 target: sub.target.clone(),
                 entries: result.entries,
+                ack: None,
             });
         }
         sub.awaiting_file = false;
@@ -483,6 +597,7 @@ mod tests {
             cursor_path: Some(home.path().join("state/cursors.json")),
             poll_interval: interval,
             kick_debounce: Duration::from_millis(25),
+            require_ack: false,
         };
         let (sender, receiver) = mpsc::channel(1);
         let watcher =
@@ -898,5 +1013,46 @@ mod tests {
         assert_eq!(copied.entries[0].text, "after-copy");
 
         watcher.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn require_ack_advances_cursor_only_after_commit_and_retries_on_drop() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session.jsonl");
+        let env = EnvMap::from([("HOME".into(), home.path().display().to_string())]);
+        let cursor_path = home.path().join("state/cursors.json");
+        let options = WatchOptions {
+            cursor_path: Some(cursor_path.clone()),
+            poll_interval: SLOW,
+            kick_debounce: Duration::from_millis(25),
+            require_ack: true,
+        };
+        let (sender, mut updates) = mpsc::channel(4);
+        let watcher =
+            TranscriptWatcher::start(Arc::new(crate::default_registry()), env, options, sender)
+                .unwrap();
+
+        watcher.upsert_target(target(&path)).await.unwrap();
+        fs::write(&path, line("must-not-lose")).unwrap();
+
+        // First delivery: drop without committing (simulating failed DB write).
+        let first = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(first.entries[0].text, "must-not-lose");
+        drop(first);
+
+        // Cursor must NOT have advanced; watcher retries the exact same entry.
+        let retried = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(retried.entries[0].text, "must-not-lose");
+        let mut retried = retried;
+        retried.take_ack().unwrap().commit();
+
+        // Allow ack to flush to disk, then verify cursor offset matches file len.
+        time::sleep(Duration::from_millis(60)).await;
+        watcher.stop().await.unwrap();
+        let saved = CursorFile::load(Some(&cursor_path)).unwrap();
+        assert_eq!(
+            saved.cursors["%4"].offset,
+            fs::metadata(&path).unwrap().len()
+        );
     }
 }

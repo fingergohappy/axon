@@ -82,6 +82,7 @@ impl Mesh {
             WatchOptions {
                 cursor_path: Some(cursor_path.into()),
                 poll_interval: Duration::from_secs(2),
+                require_ack: true,
                 ..Default::default()
             },
             tx,
@@ -119,6 +120,9 @@ impl Mesh {
             }
         }
         rx.close();
+        while let Ok(update) = rx.try_recv() {
+            self.commit_batch(update).await;
+        }
         if let Some(bindings) = self.providers.bindings.lock().await.take() {
             bindings.watcher.stop().await?;
         }
@@ -128,9 +132,17 @@ impl Mesh {
         Ok(())
     }
 
-    async fn commit_batch(&self, update: TranscriptUpdate) {
-        if let Err(error) = self.db(move |m| m.ingest_entries(update)).await {
-            warn!(%error, "transcript ingestion failed");
+    async fn commit_batch(&self, mut update: TranscriptUpdate) {
+        let ack = update.take_ack();
+        match self.db(move |m| m.ingest_entries(update)).await {
+            Ok(()) => {
+                if let Some(ack) = ack {
+                    ack.commit();
+                }
+            }
+            Err(error) => {
+                warn!(%error, "transcript ingestion failed");
+            }
         }
     }
 
@@ -198,10 +210,11 @@ impl Mesh {
             &update.target.transcript.pane_id,
         )?;
         let sessions = SessionService::new(self.store.clone());
-        let Some(mut record) = sessions
-            .by_pane(&key.to_string())?
-            .filter(|r| r.active && target(r) == update.target)
-        else {
+        let Some(mut record) = sessions.by_pane(&key.to_string())?.filter(|r| {
+            r.active
+                && r.run_id == update.target.session_id
+                && r.session.provider == update.target.provider_id
+        }) else {
             return Ok(());
         };
         let pane =
@@ -325,8 +338,15 @@ mod tests {
         let mut record = crate::runtime::fixture();
         record.transcript_path = "/tmp/test.jsonl".into();
         let first = target(&record);
+        // Same run + provider with changed cwd/transcript_path must still match ingest filter.
+        let mut moved = record.clone();
+        moved.session.cwd = "/tmp/worktree".into();
+        moved.transcript_path = "/tmp/worktree/test.jsonl".into();
+        assert_eq!(moved.run_id, first.session_id);
+        assert_eq!(moved.session.provider, first.provider_id);
+
         record.run_id = fresh_id();
-        assert_ne!(target(&record), first);
+        assert_ne!(record.run_id, first.session_id);
     }
 
     #[test]
