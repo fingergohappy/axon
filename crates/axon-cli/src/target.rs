@@ -433,6 +433,24 @@ fn format_candidates(raw: &str, matches: &[&PaneSummary]) -> String {
     msg
 }
 
+fn ensure_complete_for_hostless(raw: &str, topo: &TopologyResponse) -> Result<()> {
+    let mut incomplete: Vec<&str> = topo
+        .hosts
+        .iter()
+        .filter(|h| !h.snapshot_complete)
+        .map(|h| h.id.as_str())
+        .collect();
+    if !incomplete.is_empty() {
+        incomplete.sort_unstable();
+        incomplete.dedup();
+        bail!(
+            "cannot resolve hostless target '{raw}' while host snapshot is incomplete ({}); specify a host prefix (e.g. '<host>:{raw}')",
+            incomplete.join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_pane_target(
     raw: &str,
     local_node: &str,
@@ -441,6 +459,7 @@ pub(crate) fn resolve_pane_target(
     let raw = raw.trim();
     ensure!(!raw.is_empty(), "target pane cannot be empty");
 
+    let is_complete_key = raw.parse::<PaneKey>().is_ok();
     let exact = raw
         .parse::<PaneTarget>()
         .ok()
@@ -448,6 +467,9 @@ pub(crate) fn resolve_pane_target(
     if let Some(ref key) = exact
         && topo.panes.iter().any(|p| &p.key == key)
     {
+        if !is_complete_key && !raw.contains(':') {
+            ensure_complete_for_hostless(raw, topo)?;
+        }
         return Ok(key.clone());
     }
 
@@ -459,6 +481,9 @@ pub(crate) fn resolve_pane_target(
             }
             _ => (None, raw),
         };
+        if host_filter.is_none() {
+            ensure_complete_for_hostless(raw, topo)?;
+        }
         let (sess, win) = sw
             .split_once('/')
             .filter(|(s, w)| !s.is_empty() && !w.is_empty())
@@ -506,6 +531,9 @@ pub(crate) fn resolve_pane_target(
         _ => bail!("invalid target '{raw}'"),
     };
     ensure!(!prefix.is_empty(), "invalid target '{raw}'");
+    if host_filter.is_none() {
+        ensure_complete_for_hostless(raw, topo)?;
+    }
 
     let mut matches: Vec<&PaneSummary> = topo
         .panes
@@ -1008,6 +1036,62 @@ mod tests {
         assert_eq!(
             format_topology_tree(&TopologyResponse::default(), None, None),
             "(no hosts)"
+        );
+    }
+
+    #[test]
+    fn hostless_target_rejected_when_any_host_snapshot_is_incomplete() {
+        let topo = TopologyResponse {
+            hosts: vec![
+                sample_host("ffl", true, true),
+                sample_host("mini", true, false),
+            ],
+            panes: vec![sample_pane(
+                "ffl:p-1111aaaa",
+                "demo",
+                "work",
+                AgentProvider::Codex,
+                AgentState::Idle,
+                false,
+                "",
+            )],
+            ..Default::default()
+        };
+
+        for hostless in ["demo/work", "p-1111", "1111", "p-1111aaaa"] {
+            let err = resolve_pane_target(hostless, "ffl", &topo)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("mini") && err.contains("host prefix"),
+                "expected incomplete-host error for '{hostless}', got: {err}"
+            );
+        }
+
+        // Explicit host prefix and complete pane keys remain unaffected.
+        assert_eq!(
+            resolve_pane_target("ffl:demo/work", "ffl", &topo)
+                .unwrap()
+                .to_string(),
+            "ffl:p-1111aaaa"
+        );
+        assert_eq!(
+            resolve_pane_target("ffl:p-1111", "ffl", &topo)
+                .unwrap()
+                .to_string(),
+            "ffl:p-1111aaaa"
+        );
+        assert_eq!(
+            resolve_pane_target("ffl:p-1111aaaa", "ffl", &topo)
+                .unwrap()
+                .to_string(),
+            "ffl:p-1111aaaa"
+        );
+        assert_eq!(
+            resolve_pane_target("mini:p-9999bbbb", "ffl", &topo)
+                .unwrap()
+                .to_string(),
+            "mini:p-9999bbbb"
         );
     }
 }

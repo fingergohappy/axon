@@ -178,7 +178,8 @@ impl Mesh {
                 .ok()?;
             }
             let screen = self.mux.peek_capture(key.pane_id(), 20, true).await.ok()?;
-            let (source, state, run_id, busy) = classify_detailed(&processes, &screen, draft_policy);
+            let (source, state, run_id, busy) =
+                classify_detailed(&processes, &screen, draft_policy);
             Some((
                 GateObservation {
                     state,
@@ -752,8 +753,11 @@ mod tests {
         child.pid = 8;
         child.ppid = 7;
 
-        let (source, state, run_id, busy) =
-            classify_detailed(&[process("agy"), child.clone()], "", DraftPolicy::BlockPaste);
+        let (source, state, run_id, busy) = classify_detailed(
+            &[process("agy"), child.clone()],
+            "",
+            DraftPolicy::BlockPaste,
+        );
         assert_eq!(source, "process");
         assert_eq!(state, Unknown);
         assert_eq!(run_id, None);
@@ -765,12 +769,11 @@ mod tests {
             })
         );
 
-        let (_, state, _, busy) =
-            classify_detailed(
-                &[process("agy"), child],
-                "Waiting for approval",
-                DraftPolicy::BlockPaste,
-            );
+        let (_, state, _, busy) = classify_detailed(
+            &[process("agy"), child],
+            "Waiting for approval",
+            DraftPolicy::BlockPaste,
+        );
         assert_eq!(state, Unknown);
         assert_eq!(
             busy,
@@ -1099,7 +1102,8 @@ mod tests {
     #[test]
     fn draft_policy_defers_admission_blocks_paste_and_allows_submit() {
         let claude = process("claude");
-        let draft_screen = "────────────────────\n❯ half typed draft\n────────────────────\nctx 12%";
+        let draft_screen =
+            "────────────────────\n❯ half typed draft\n────────────────────\nctx 12%";
         assert_eq!(
             classify_detailed(
                 std::slice::from_ref(&claude),

@@ -87,7 +87,21 @@ impl Action {
                 );
                 Some(key)
             }
-            None => match env::var("AXON_PANE_ID").ok().filter(|s| !s.is_empty()) {
+            None => match env::var("AXON_PANE_KEY")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    env::var("AXON_PANE_ID")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|p| {
+                            if p.contains(':') {
+                                p
+                            } else {
+                                format!("{node}:{p}")
+                            }
+                        })
+                }) {
                 Some(p) => {
                     let topo = api.topology().await?;
                     let key = resolve_pane_target(&p, node, &topo)?;
