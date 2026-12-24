@@ -405,6 +405,8 @@ async fn patch_pane(
                     cwd,
                     pending_restore: false,
                     updated_at: 0,
+                    restored_at: 0,
+                    restore_failed: false,
                 })?;
             } else if req.persisted == Some(false) {
                 persist.clear_for_pane(&key)?;

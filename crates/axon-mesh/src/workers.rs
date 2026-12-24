@@ -349,8 +349,17 @@ impl Mesh {
                         continue;
                     }
                     if tree.record_exit(exit).is_ok() {
-                        let _ = axon_dispatch::PersistService::new(m.store.clone())
-                            .delete_for_instance(exit.instance_id.as_str());
+                        if let Ok(axon_dispatch::persist::ExitPersistOutcome::PreservedFailedRestore) =
+                            axon_dispatch::PersistService::new(m.store.clone())
+                                .handle_instance_exit(exit)
+                        {
+                            warn!(
+                                pane_id = %exit.pane_id,
+                                instance_id = %exit.instance_id,
+                                exit_code = ?exit.exit_code,
+                                "restored persisted agent exited quickly with error; preserving persistence record without auto-retry"
+                            );
+                        }
                         exits.push(exit.clone());
                     }
                 }

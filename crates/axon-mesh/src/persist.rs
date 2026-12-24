@@ -99,9 +99,9 @@ pub(crate) async fn restore(
                 .await?,
             ));
         }
-        return Ok(Json(m.restore_persisted_agents().await?));
+        return Ok(Json(m.restore_persisted_agents(true).await?));
     }
-    let mut response = m.restore_persisted_agents().await?;
+    let mut response = m.restore_persisted_agents(true).await?;
     if peer.is_none() {
         let mut nodes: Vec<_> = m.peers.keys().cloned().collect();
         nodes.sort();
@@ -186,7 +186,7 @@ impl Mesh {
             .map(|row| PersistedAgentRecord {
                 resume_command: resume_command(row.provider, &row.native_session_id)
                     .unwrap_or_default(),
-                state: if row.pending_restore {
+                state: if row.pending_restore || row.restore_failed {
                     PersistedAgentState::PendingRestore
                 } else {
                     PersistedAgentState::Live
@@ -207,9 +207,17 @@ impl Mesh {
             .collect())
     }
 
-    pub(crate) async fn restore_persisted_agents(&self) -> Result<RestoreAgentsResponse> {
+    pub(crate) async fn restore_persisted_agents(
+        &self,
+        include_failed: bool,
+    ) -> Result<RestoreAgentsResponse> {
         let pending = self
-            .db(|m| Ok(PersistService::new(m.store.clone()).pending_restore()?))
+            .db(move |m| {
+                Ok(
+                    PersistService::new(m.store.clone())
+                        .pending_restore_filtered(include_failed)?,
+                )
+            })
             .await?;
         if pending.is_empty() {
             return Ok(RestoreAgentsResponse::default());
@@ -421,6 +429,8 @@ impl Mesh {
         new_row.session_id = new_session_id;
         new_row.window_id = new_window_id.clone();
         new_row.pending_restore = false;
+        new_row.restored_at = Utc::now().timestamp();
+        new_row.restore_failed = false;
 
         self.db(move |m| {
             let window = m.window(&new_row.pane_key)?;
@@ -632,6 +642,8 @@ mod tests {
             cwd: "/tmp".into(),
             pending_restore: true,
             updated_at: 0,
+            restored_at: 0,
+            restore_failed: false,
         };
         let pruned_two = build_pruned_root(&[make_row("p1"), make_row("p3")]);
         assert!(matches!(

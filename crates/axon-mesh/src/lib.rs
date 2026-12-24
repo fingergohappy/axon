@@ -514,7 +514,7 @@ impl Mesh {
                     );
                 }
                 if persist_report.pending_restore > 0 {
-                    match self.restore_persisted_agents().await {
+                    match self.restore_persisted_agents(false).await {
                         Ok(res) => tracing::info!(
                             restored = res.restored.len(),
                             skipped = res.skipped,

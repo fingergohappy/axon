@@ -717,6 +717,8 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
         cwd: "/tmp".into(),
         pending_restore: true,
         updated_at: now,
+        restored_at: 0,
+        restore_failed: false,
     })?;
 
     // 3. Closed pane with pending reply_outbox & watchdog_dedup & matching reply-* dispatch.

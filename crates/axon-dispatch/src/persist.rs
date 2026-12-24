@@ -42,6 +42,23 @@ CREATE INDEX persisted_agents_pending
     ON persisted_agents(pending_restore, session_name, window_index);
 ";
 
+pub(crate) const RESTORE_FAILURE_MIGRATION: &str = "
+ALTER TABLE persisted_agents ADD COLUMN restored_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE persisted_agents ADD COLUMN restore_failed INTEGER NOT NULL DEFAULT 0;
+";
+
+/// Window after reboot restore during which a non-zero exit is treated as a
+/// fast restore failure (e.g. missing binary, unmounted dir, logged out) so
+/// `persisted_agents` is preserved without infinite retry.
+pub const FAST_RESTORE_FAIL_WINDOW_SECS: i64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitPersistOutcome {
+    NotPersisted,
+    Cleared,
+    PreservedFailedRestore,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedAgentRow {
     pub pane_key: PaneKey,
@@ -60,6 +77,8 @@ pub struct PersistedAgentRow {
     pub cwd: String,
     pub pending_restore: bool,
     pub updated_at: i64,
+    pub restored_at: i64,
+    pub restore_failed: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -96,7 +115,7 @@ impl PersistService {
                 "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                         window_id, window_name, window_index, split_tree_json,
                         display_name, pinned, provider, native_session_id, cwd,
-                        pending_restore, updated_at
+                        pending_restore, updated_at, restored_at, restore_failed
                  FROM persisted_agents
                  ORDER BY pending_restore ASC, session_name ASC, window_index ASC, pane_key ASC",
             )?;
@@ -105,16 +124,29 @@ impl PersistService {
     }
 
     pub fn pending_restore(&self) -> Result<Vec<PersistedAgentRow>> {
+        self.pending_restore_filtered(false)
+    }
+
+    pub fn pending_restore_filtered(&self, include_failed: bool) -> Result<Vec<PersistedAgentRow>> {
         self.0.read(|tx| {
-            let mut stmt = tx.prepare(
+            let sql = if include_failed {
                 "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                         window_id, window_name, window_index, split_tree_json,
                         display_name, pinned, provider, native_session_id, cwd,
-                        pending_restore, updated_at
+                        pending_restore, updated_at, restored_at, restore_failed
+                 FROM persisted_agents
+                 WHERE pending_restore = 1 OR restore_failed = 1
+                 ORDER BY session_name ASC, window_index ASC, pane_key ASC"
+            } else {
+                "SELECT pane_key, instance_id, boot_id, session_id, session_name,
+                        window_id, window_name, window_index, split_tree_json,
+                        display_name, pinned, provider, native_session_id, cwd,
+                        pending_restore, updated_at, restored_at, restore_failed
                  FROM persisted_agents
                  WHERE pending_restore = 1
-                 ORDER BY session_name ASC, window_index ASC, pane_key ASC",
-            )?;
+                 ORDER BY session_name ASC, window_index ASC, pane_key ASC"
+            };
+            let mut stmt = tx.prepare(sql)?;
             stmt.query([])?.and_then(decode_row).collect()
         })
     }
@@ -143,6 +175,41 @@ impl PersistService {
         })
     }
 
+    /// Handle a runtime shim exit for a persisted agent. If the pane was just
+    /// restored and exited non-zero within `FAST_RESTORE_FAIL_WINDOW_SECS`,
+    /// preserve the record with `restore_failed=1, pending_restore=0` instead
+    /// of deleting it (avoiding data loss while preventing infinite retries).
+    pub fn handle_instance_exit(&self, exit: &ShimExitRecord) -> Result<ExitPersistOutcome> {
+        self.0.write(|tx| {
+            let row: Option<PersistedAgentRow> = tx
+                .query_row(
+                    "SELECT pane_key, instance_id, boot_id, session_id, session_name,
+                            window_id, window_name, window_index, split_tree_json,
+                            display_name, pinned, provider, native_session_id, cwd,
+                            pending_restore, updated_at, restored_at, restore_failed
+                     FROM persisted_agents
+                     WHERE instance_id=?1 AND pending_restore=0",
+                    [exit.instance_id.as_str()],
+                    |r| decode_row(r).map_err(|_| rusqlite::Error::InvalidQuery),
+                )
+                .optional()?;
+            let Some(row) = row else {
+                return Ok(ExitPersistOutcome::NotPersisted);
+            };
+            if is_fast_restore_failure(&row, exit) {
+                tx.execute(
+                    "UPDATE persisted_agents
+                     SET restore_failed=1, pending_restore=0, updated_at=unixepoch()
+                     WHERE pane_key=?1",
+                    [row.pane_key.to_string()],
+                )?;
+                return Ok(ExitPersistOutcome::PreservedFailedRestore);
+            }
+            clear_for_pane_in_tx(tx, &row.pane_key)?;
+            Ok(ExitPersistOutcome::Cleared)
+        })
+    }
+
     /// Delete a persisted agent record by pane key (for `DELETE /v1/persisted/{key}`).
     pub fn delete_by_key(&self, key: &PaneKey) -> Result<bool> {
         self.check(key)?;
@@ -167,14 +234,17 @@ impl PersistService {
         _unverified: &[PaneInstance],
     ) -> Result<ReconcilePersistReport> {
         let live_ids: HashSet<&str> = live.iter().map(|h| h.instance_id.as_str()).collect();
-        let exit_ids: HashSet<&str> = ack_exits.iter().map(|e| e.instance_id.as_str()).collect();
+        let exit_by_id: std::collections::HashMap<&str, &ShimExitRecord> = ack_exits
+            .iter()
+            .map(|e| (e.instance_id.as_str(), e))
+            .collect();
         self.0.write(|tx| {
             let rows: Vec<PersistedAgentRow> = {
                 let mut stmt = tx.prepare(
                     "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                             window_id, window_name, window_index, split_tree_json,
                             display_name, pinned, provider, native_session_id, cwd,
-                            pending_restore, updated_at
+                            pending_restore, updated_at, restored_at, restore_failed
                      FROM persisted_agents
                      WHERE pending_restore = 0",
                 )?;
@@ -184,6 +254,24 @@ impl PersistService {
             };
             let mut report = ReconcilePersistReport::default();
             for row in rows {
+                if row.restore_failed {
+                    // On a new machine reboot, allow a fresh restore attempt;
+                    // on the same boot, keep restore_failed=1 so daemon restarts
+                    // never infinite-retry.
+                    if !current_boot_id.is_empty()
+                        && row.boot_id != current_boot_id
+                        && !row.native_session_id.trim().is_empty()
+                    {
+                        tx.execute(
+                            "UPDATE persisted_agents
+                             SET restore_failed=0, pending_restore=1, updated_at=unixepoch()
+                             WHERE pane_key=?1",
+                            [row.pane_key.to_string()],
+                        )?;
+                        report.pending_restore += 1;
+                    }
+                    continue;
+                }
                 if live_ids.contains(row.instance_id.as_str()) {
                     if row.boot_id.is_empty() && !current_boot_id.is_empty() {
                         tx.execute(
@@ -194,12 +282,23 @@ impl PersistService {
                     report.kept_live += 1;
                     continue;
                 }
-                let same_boot_exit = !current_boot_id.is_empty()
-                    && row.boot_id == current_boot_id
-                    && exit_ids.contains(row.instance_id.as_str());
-                if same_boot_exit {
-                    clear_for_pane_in_tx(tx, &row.pane_key)?;
-                    report.dropped_same_boot_exit += 1;
+                let same_boot_exit = if !current_boot_id.is_empty() && row.boot_id == current_boot_id {
+                    exit_by_id.get(row.instance_id.as_str()).copied()
+                } else {
+                    None
+                };
+                if let Some(exit) = same_boot_exit {
+                    if is_fast_restore_failure(&row, exit) {
+                        tx.execute(
+                            "UPDATE persisted_agents
+                             SET restore_failed=1, pending_restore=0, updated_at=unixepoch()
+                             WHERE pane_key=?1",
+                            [row.pane_key.to_string()],
+                        )?;
+                    } else {
+                        clear_for_pane_in_tx(tx, &row.pane_key)?;
+                        report.dropped_same_boot_exit += 1;
+                    }
                     continue;
                 }
                 if row.native_session_id.trim().is_empty() {
@@ -272,7 +371,12 @@ impl PersistService {
             if old_pane_key != &new_row.pane_key {
                 clear_for_pane_in_tx(tx, old_pane_key)?;
             }
-            upsert_in_tx(tx, new_row)?;
+            let mut restored_row = new_row.clone();
+            if restored_row.restored_at == 0 {
+                restored_row.restored_at = chrono::Utc::now().timestamp();
+            }
+            restored_row.restore_failed = false;
+            upsert_in_tx(tx, &restored_row)?;
             migrate_restored_pane_in_tx(
                 tx,
                 old_pane_key,
@@ -457,8 +561,8 @@ pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Res
             pane_key, instance_id, boot_id, session_id, session_name,
             window_id, window_name, window_index, split_tree_json,
             display_name, pinned, provider, native_session_id, cwd,
-            pending_restore, updated_at
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,unixepoch())
+            pending_restore, updated_at, restored_at, restore_failed
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,unixepoch(),?16,?17)
          ON CONFLICT(pane_key) DO UPDATE SET
             instance_id=excluded.instance_id,
             boot_id=excluded.boot_id,
@@ -480,7 +584,9 @@ pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Res
                 ELSE persisted_agents.cwd
             END,
             pending_restore=excluded.pending_restore,
-            updated_at=excluded.updated_at",
+            updated_at=excluded.updated_at,
+            restored_at=excluded.restored_at,
+            restore_failed=excluded.restore_failed",
         params![
             row.pane_key.to_string(),
             row.instance_id,
@@ -497,9 +603,18 @@ pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Res
             row.native_session_id,
             row.cwd,
             row.pending_restore,
+            row.restored_at,
+            row.restore_failed,
         ],
     )?;
     Ok(())
+}
+
+fn is_fast_restore_failure(row: &PersistedAgentRow, exit: &ShimExitRecord) -> bool {
+    row.restored_at > 0
+        && exit.exit_code != Some(0)
+        && exit.exited_at.timestamp().saturating_sub(row.restored_at)
+            <= FAST_RESTORE_FAIL_WINDOW_SECS
 }
 
 pub(crate) fn clear_for_pane_in_tx(tx: &Transaction<'_>, key: &PaneKey) -> Result<bool> {
@@ -649,6 +764,8 @@ fn decode_row(r: &Row<'_>) -> Result<PersistedAgentRow> {
         cwd: r.get(13)?,
         pending_restore: r.get(14)?,
         updated_at: r.get(15)?,
+        restored_at: r.get(16)?,
+        restore_failed: r.get(17)?,
     })
 }
 
@@ -687,6 +804,8 @@ mod tests {
             cwd: "/tmp".into(),
             pending_restore: false,
             updated_at: 0,
+            restored_at: 0,
+            restore_failed: false,
         }
     }
 
@@ -940,6 +1059,92 @@ mod tests {
             Ok(v["sender_instance"].as_str().unwrap_or("").to_owned())
         })?;
         assert_eq!(sender_inst, new_pane.instance_id.as_str());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_nonzero_exit_after_restore_preserves_record_without_infinite_retry() -> Result<()> {
+        let store = Store::open(":memory:", "ffl")?;
+        let persist = PersistService::new(store.clone());
+        let now = Utc::now();
+
+        // 1. Freshly restored pane exiting with code 127 within 2s -> preserved with restore_failed=1.
+        let mut r_fast_fail = sample_row("ffl:p-fail", "i-fail", "boot-1", "sess-fail");
+        r_fast_fail.restored_at = now.timestamp();
+        persist.upsert(&r_fast_fail)?;
+        let outcome = persist.handle_instance_exit(&ShimExitRecord {
+            pane_id: "p-fail".into(),
+            instance_id: "i-fail".parse()?,
+            exit_code: Some(127),
+            exit_reason: "exited".into(),
+            exited_at: now + chrono::Duration::seconds(2),
+            final_offset: 0,
+        })?;
+        assert_eq!(outcome, ExitPersistOutcome::PreservedFailedRestore);
+        let rows = persist.list()?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].restore_failed);
+        assert!(!rows[0].pending_restore);
+        // Auto-restore (include_failed=false) must NOT pick it up (no infinite retry).
+        assert!(persist.pending_restore()?.is_empty());
+        // Manual restore (include_failed=true) DOES pick it up.
+        assert_eq!(persist.pending_restore_filtered(true)?.len(), 1);
+
+        // Same-boot daemon restart must keep restore_failed=1 without auto-retry.
+        let rep_same = persist.reconcile_startup("boot-1", &[], &[], &[])?;
+        assert_eq!(rep_same.pending_restore, 0);
+        assert!(persist.pending_restore()?.is_empty());
+
+        // Next machine reboot (boot-2) resets restore_failed=0, pending_restore=1.
+        let rep_reboot = persist.reconcile_startup("boot-2", &[], &[], &[])?;
+        assert_eq!(rep_reboot.pending_restore, 1);
+        assert_eq!(persist.pending_restore()?.len(), 1);
+
+        // 2. Freshly restored pane exiting cleanly (exit_code=0) within 2s -> deleted.
+        let mut r_clean = sample_row("ffl:p-clean", "i-clean", "boot-1", "sess-clean");
+        r_clean.restored_at = now.timestamp();
+        persist.upsert(&r_clean)?;
+        assert_eq!(
+            persist.handle_instance_exit(&ShimExitRecord {
+                pane_id: "p-clean".into(),
+                instance_id: "i-clean".parse()?,
+                exit_code: Some(0),
+                exit_reason: "exited".into(),
+                exited_at: now + chrono::Duration::seconds(2),
+                final_offset: 0,
+            })?,
+            ExitPersistOutcome::Cleared
+        );
+
+        // 3. Long-running (>15s) or non-restored pane exiting non-zero (Ctrl-C 130) -> deleted.
+        let mut r_long = sample_row("ffl:p-long", "i-long", "boot-1", "sess-long");
+        r_long.restored_at = now.timestamp() - 60;
+        persist.upsert(&r_long)?;
+        assert_eq!(
+            persist.handle_instance_exit(&ShimExitRecord {
+                pane_id: "p-long".into(),
+                instance_id: "i-long".parse()?,
+                exit_code: Some(130),
+                exit_reason: "exited".into(),
+                exited_at: now,
+                final_offset: 0,
+            })?,
+            ExitPersistOutcome::Cleared
+        );
+
+        let r_normal = sample_row("ffl:p-normal", "i-normal", "boot-1", "sess-normal");
+        persist.upsert(&r_normal)?;
+        assert_eq!(
+            persist.handle_instance_exit(&ShimExitRecord {
+                pane_id: "p-normal".into(),
+                instance_id: "i-normal".parse()?,
+                exit_code: Some(130),
+                exit_reason: "exited".into(),
+                exited_at: now,
+                final_offset: 0,
+            })?,
+            ExitPersistOutcome::Cleared
+        );
         Ok(())
     }
 }

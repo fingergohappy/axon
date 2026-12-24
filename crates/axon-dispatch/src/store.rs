@@ -62,6 +62,7 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::push_dedup::SCHEMA],
     &[crate::persist::PANE_META_MIGRATION, crate::persist::SCHEMA],
     &[read_state::PARENT_PANE_MIGRATION],
+    &[crate::persist::RESTORE_FAILURE_MIGRATION],
 ];
 
 #[derive(Clone)]
