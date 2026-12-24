@@ -99,18 +99,24 @@ impl Mesh {
                 mesh.scan_screens().await;
             });
             tokio::pin!(cancel);
+            let mut scan_done = false;
             loop {
                 tokio::select! {
                     _ = &mut cancel => break,
-                    _ = &mut scan => break,
+                    _ = &mut scan => {
+                        scan_done = true;
+                        break;
+                    }
                     batch = rx.recv() => {
                         let Some(update) = batch else { break };
                         self.commit_batch(update).await;
                     }
                 }
             }
-            scan.abort();
-            let _ = scan.await;
+            if !scan_done {
+                scan.abort();
+                let _ = scan.await;
+            }
         }
         rx.close();
         if let Some(bindings) = self.providers.bindings.lock().await.take() {
@@ -361,43 +367,55 @@ mod tests {
     }
 
     #[test]
-    fn spawned_scan_does_not_self_deadlock_on_fifo_database_semaphore() {
+    fn follow_exits_cleanly_when_scan_finishes_first_and_avoids_db_semaphore_deadlock() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async {
-            let db = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-            let initial = db.clone().acquire_owned().await.unwrap();
-            let (tx, mut rx) = mpsc::channel::<()>(1);
-            let db_scan = db.clone();
-            let mut scan = tokio::spawn(async move {
-                let _p = db_scan.acquire_owned().await.unwrap();
-            });
-            // Let `scan` park at the head of the FIFO semaphore queue.
-            tokio::task::yield_now().await;
-            tx.send(()).await.unwrap();
-            // Release the initial permit shortly after `commit_batch` queues behind `scan`.
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                drop(initial);
-            });
-            let done = tokio::time::timeout(Duration::from_secs(1), async {
-                tokio::select! {
-                    _ = &mut scan => {}
-                    Some(()) = rx.recv() => {
-                        // Awaiting `db` here would deadlock forever if `scan` were pinned
-                        // in the same task instead of spawned independently.
-                        let _p = db.clone().acquire_owned().await.unwrap();
-                    }
-                }
-                let _ = scan.await;
-            })
-            .await;
-            assert!(
-                done.is_ok(),
-                "FIFO semaphore self-deadlock between scan and batch commit"
-            );
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = axon_proto::config::NodeConfig {
+                node_id: "owner".into(),
+                db_path: dir.path().join("axon.db").display().to_string(),
+                unix_socket: dir.path().join("axon.sock").display().to_string(),
+                ..Default::default()
+            };
+            let store = axon_dispatch::Store::open(&cfg.db_path, "owner").unwrap();
+            let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone()).unwrap();
+            let mux = axon_mux::NativePtyBackend::new(
+                "owner",
+                dir.path().join("shims"),
+                dir.path().join("axon.sock"),
+                std::env::current_exe().unwrap(),
+            )
+            .unwrap();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let (mesh, _worker) =
+                Mesh::new(cfg, Default::default(), store, channels, mux, stop_rx, None).unwrap();
+
+            // Hold all DB permits while follow() starts so scan_screens queues on the FIFO
+            // database semaphore, then release and trigger stop_tx (so `scan` exits before
+            // `cancel`, exercising the `_ = &mut scan` arm without double-polling `scan`).
+            let permits = mesh
+                .database
+                .clone()
+                .acquire_owned()
+                .await
+                .unwrap();
+            let (_cancel_tx, cancel_rx) = oneshot::channel::<()>();
+            let follow_mesh = mesh.clone();
+            let handle = tokio::spawn(async move { follow_mesh.follow(cancel_rx).await });
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(permits);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            stop_tx.send_replace(true);
+
+            let res = tokio::time::timeout(Duration::from_secs(3), handle)
+                .await
+                .expect("follow() should exit without deadlocking")
+                .expect("follow() must not panic on completed scan JoinHandle");
+            assert!(res.is_ok(), "{res:?}");
         });
     }
 }
