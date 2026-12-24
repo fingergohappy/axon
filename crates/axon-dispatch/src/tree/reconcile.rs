@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use axon_proto::v2::{PaneLifecycleState::*, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake};
+use axon_proto::v2::{
+    DispatchRequest, PaneLifecycleState::*, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake,
+};
 use rusqlite::{Transaction, params};
 use serde_json::json;
 
@@ -22,6 +24,8 @@ pub struct ReconcileReport {
     pub unmatched_handshakes: Vec<ShimHandshake>,
     pub unmatched_exits: Vec<ShimExitRecord>,
     pub recovered_applying: usize,
+    pub recovered_in_flight: usize,
+    pub recovered_unknown_dispatches: Vec<DispatchRequest>,
 }
 
 impl WorkspaceTreeService {
@@ -73,8 +77,10 @@ impl WorkspaceTreeService {
         }
         self.store.write(|tx| {
             crate::prompts::recover_claims(tx)?;
+            let (recovered_applying, recovered_unknown_dispatches) = recover_applying(tx)?;
             let mut report = ReconcileReport {
-                recovered_applying: recover_applying(tx)?,
+                recovered_applying,
+                recovered_unknown_dispatches,
                 ..Default::default()
             };
             // Removing a leaf can renumber surviving panes. Compute the actions
@@ -140,6 +146,7 @@ impl WorkspaceTreeService {
                 }
                 report.unverified.push(pane);
             }
+            report.recovered_in_flight = crate::watchdog::recover_in_flight(tx)?;
             Ok(report)
         })
     }

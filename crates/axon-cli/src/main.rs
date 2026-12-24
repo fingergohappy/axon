@@ -257,6 +257,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List or resolve quarantined (`unknown` / `in_flight`) deliveries blocking a pane.
+    Queue {
+        #[command(subcommand)]
+        action: QueueAction,
+    },
     Dispatch {
         /// Target pane (exact key, unique prefix, or [host:]session/window).
         target: String,
@@ -290,6 +295,46 @@ enum Command {
     Channel {
         #[command(subcommand)]
         action: Channel,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueAction {
+    /// List quarantined (`unknown` / `in_flight`) items blocking a pane.
+    List {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve quarantined deliveries on a pane as delivered or discarded.
+    #[command(group(clap::ArgGroup::new("resolution").args(["delivered", "discard"]).required(true)))]
+    #[command(group(clap::ArgGroup::new("selector").args(["item_id", "dispatch_id", "all"]).required(true)))]
+    Resolve {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+        /// Mark matching quarantined item(s) as delivered.
+        #[arg(long)]
+        delivered: bool,
+        /// Discard matching quarantined item(s) without claiming delivery.
+        #[arg(long)]
+        discard: bool,
+        /// Resolve a specific delivery_queue item ID.
+        #[arg(long)]
+        item_id: Option<i64>,
+        /// Resolve a specific dispatch ID (or watchdog alert for that dispatch).
+        #[arg(long)]
+        dispatch_id: Option<String>,
+        /// Narrow resolution to a specific watchdog alert kind (e.g. processExited).
+        #[arg(long)]
+        alert_kind: Option<String>,
+        /// Resolve all quarantined items/alerts on this pane.
+        #[arg(long)]
+        all: bool,
+        /// Output raw JSON response.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -709,6 +754,85 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::Queue { action } => match action {
+            QueueAction::List { target, json } => {
+                let key = resolve_target(&api, &node, &target).await?;
+                let data = api
+                    .control_request(
+                        Method::GET,
+                        &format!("/panes/{key}/queue/unknown"),
+                        Value::Null,
+                    )
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else {
+                    let items = data["items"].as_array().cloned().unwrap_or_default();
+                    if items.is_empty() {
+                        println!("No quarantined items on {key}.");
+                    } else {
+                        println!(
+                            "{:<10} {:<8} {:<38} DETAIL",
+                            "KIND", "ITEM_ID", "DISPATCH_ID"
+                        );
+                        for item in items {
+                            let kind = field(&item, "kind");
+                            let item_id = item["itemId"]
+                                .as_i64()
+                                .map_or_else(|| "-".into(), |v| v.to_string());
+                            let dispatch_id = {
+                                let d = field(&item, "dispatchId");
+                                if d.is_empty() { "-" } else { d }
+                            };
+                            let detail = item["headline"]
+                                .as_str()
+                                .or_else(|| item["text"].as_str())
+                                .or_else(|| item["alertKind"].as_str())
+                                .unwrap_or("");
+                            println!("{:<10} {:<8} {:<38} {}", kind, item_id, dispatch_id, detail);
+                        }
+                    }
+                }
+            }
+            QueueAction::Resolve {
+                target,
+                delivered,
+                discard: _,
+                item_id,
+                dispatch_id,
+                alert_kind,
+                all,
+                json,
+            } => {
+                let key = resolve_target(&api, &node, &target).await?;
+                let mut body = json!({
+                    "action": if delivered { "delivered" } else { "discard" },
+                    "all": all,
+                });
+                if let Some(id) = item_id {
+                    body["itemId"] = json!(id);
+                }
+                if let Some(id) = dispatch_id {
+                    body["dispatchId"] = json!(id);
+                }
+                if let Some(kind) = alert_kind {
+                    body["alertKind"] = json!(kind);
+                }
+                let data = api
+                    .control_request(Method::POST, &format!("/panes/{key}/queue/resolve"), body)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else {
+                    println!(
+                        "pane={} resolved={} remaining={}",
+                        key,
+                        data["resolved"].as_u64().unwrap_or(0),
+                        data["remaining"].as_u64().unwrap_or(0)
+                    );
+                }
+            }
+        },
         Dispatch {
             target,
             doc_path,
@@ -872,5 +996,49 @@ mod tests {
             );
             assert!(Cli::try_parse_from(["axon", "rename", "p-123", arg, "--json"]).is_err());
         }
+    }
+
+    #[test]
+    fn queue_cli_validates_resolution_and_selector_groups() {
+        assert!(Cli::try_parse_from(["axon", "queue", "list", "mini:p-1"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "axon",
+                "queue",
+                "resolve",
+                "mini:p-1",
+                "--delivered",
+                "--all"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "axon",
+                "queue",
+                "resolve",
+                "mini:p-1",
+                "--discard",
+                "--dispatch-id",
+                "d-1"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["axon", "queue", "resolve", "mini:p-1", "--all"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "axon",
+                "queue",
+                "resolve",
+                "mini:p-1",
+                "--delivered",
+                "--discard",
+                "--all"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["axon", "queue", "resolve", "mini:p-1", "--discard"]).is_err()
+        );
     }
 }

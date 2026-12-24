@@ -64,12 +64,16 @@ impl Mesh {
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // A pending job can be first in line for the database permit.
         // Keep polling it independently when the next scan queues behind it.
-        // Dropping the JoinSet on shutdown also aborts its PTY writers.
+        // On shutdown, stop accepting new work and let in-flight deliveries
+        // finish (bounded) instead of aborting them into `unknown`.
         let mut jobs = JoinSet::new();
         let mut busy = HashMap::new();
         let mut retry = HashMap::new();
+        let mut stop = self.stop.clone();
         loop {
             tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => break,
                 _ = tick.tick() => {}
                 _ = self.notify.notified() => {}
                 Some(joined) = jobs.join_next() => {
@@ -110,6 +114,14 @@ impl Mesh {
                 }
             }
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(joined) = jobs.join_next().await {
+                if let Err(error) = joined {
+                    warn!(%error, "delivery task stopped during shutdown");
+                }
+            }
+        })
+        .await;
     }
 
     async fn deliver(
@@ -184,14 +196,26 @@ impl Mesh {
             return Ok(false);
         };
         let pane = key.clone();
+        let instance = physical.instance_id.clone();
         // pending_panes also lists quarantined writes. Do not poll the
         // physical process or try to drain them until explicitly resolved.
-        if self
-            .db(move |m| Ok(DispatchService::new(m.store.clone()).unknown(&pane)?))
-            .await?
-            .iter()
-            .any(|claim| claim.item().instance_id == physical.instance_id)
-        {
+        let quarantined = self
+            .db(move |m| {
+                let has_unknown_item = DispatchService::new(m.store.clone())
+                    .unknown(&pane)?
+                    .iter()
+                    .any(|claim| claim.item().instance_id == instance);
+                if has_unknown_item {
+                    return Ok(true);
+                }
+                let has_unknown_alert = WatchdogService::new(m.store.clone())
+                    .quarantined_for_pane(&pane)?
+                    .iter()
+                    .any(|a| a.sender_instance.as_ref() == Some(&instance));
+                Ok(has_unknown_alert)
+            })
+            .await?;
+        if quarantined {
             return Ok(false);
         }
         let gate = self.gate(key, &physical.instance_id).await;
@@ -246,6 +270,14 @@ impl Mesh {
                 Ok((text, mode)) => self.inject(key, &gate, text, *mode).await,
                 Err(_) => WriteOutcome::ZeroWritten,
             };
+            let unknown_dispatch = if outcome == WriteOutcome::UnknownPartialWrite {
+                match &claim.item().delivery {
+                    Delivery::Dispatch(req) => Some((**req).clone()),
+                    Delivery::Prompt(_) => None,
+                }
+            } else {
+                None
+            };
             self.db(move |m| {
                 DispatchService::new(m.store.clone()).finish(
                     &claim,
@@ -255,6 +287,9 @@ impl Mesh {
                 Ok(())
             })
             .await?;
+            if let Some(req) = unknown_dispatch {
+                self.notify_unknown_sender(&req).await;
+            }
             pointer?;
             return Ok(outcome == WriteOutcome::Delivered);
         }
@@ -265,8 +300,13 @@ impl Mesh {
         let mut tick = interval(Duration::from_millis(300));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut previous = HashMap::new();
+        let mut stop = self.stop.clone();
         loop {
-            tick.tick().await;
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return,
+                _ = tick.tick() => {}
+            }
             let watermarks = match self.reconcile_runtime().await {
                 Ok(live) => live,
                 Err(error) => {

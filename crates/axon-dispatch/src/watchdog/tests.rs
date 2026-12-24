@@ -795,3 +795,78 @@ fn watchdog_state_event_emits_only_when_external_fields_change() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn resolve_in_flight_and_startup_recovery_unblock_sender_pane() -> Result<()> {
+    let store = Store::open(":memory:", "origin")?;
+    let tree = crate::WorkspaceTreeService::new(store.clone());
+    tree.create_session("s", "Main")?;
+    let sender_pane = tree.create_window("s", "w", "Sender", "sender")?;
+    let sender_hello = axon_proto::v2::ShimHandshake {
+        min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+        max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+        boot_id: "boot-1".into(),
+        pane_id: "sender".into(),
+        instance_id: sender_pane.instance_id.clone(),
+        child_pid: 200,
+        child_start_time: 10,
+        output_offset: 0,
+        control_gen: 1,
+    };
+    tree.mark_live(&sender_hello)?;
+
+    let sender_gate = gate(sender_pane.instance_id.as_str(), Idle);
+    let now = sender_gate.observed_at.timestamp();
+    let req = request();
+    let dispatch = DispatchService::new(store.clone());
+    dispatch.record_remote(
+        &req,
+        &DispatchReceipt {
+            dispatch_id: req.dispatch_id.clone(),
+            target_instance_id: Some("targetInstance".parse()?),
+            status: DispatchStatus::Queued,
+            target_gate: Some(Running),
+        },
+        START - 1,
+    )?;
+    let svc = WatchdogService::new(store.clone());
+    svc.watch_sender("d1", &sender_pane.instance_id)?;
+    let target = target()?;
+    tick(&target, 1, Exited, false)?;
+    let push = target.begin_push("d1", Kind::ProcessExited)?.unwrap();
+    svc.receive_push("edge", &push)?;
+    assert!(
+        svc.claim_inbox("d1", Kind::ProcessExited, Some(&sender_gate), now)?
+            .is_some()
+    );
+
+    // Startup recovery leaves live-sender in_flight quarantined (never auto-retried).
+    let rep = tree.reconcile_startup_for_boot("boot-1", &[sender_hello], &[])?;
+    assert_eq!(rep.recovered_in_flight, 1);
+    assert_eq!(svc.quarantined_for_pane(&sender_pane.pane_key)?.len(), 1);
+
+    // Enqueue a prompt on sender pane — blocked while alert is in_flight.
+    dispatch.submit_prompt(
+        &sender_pane.pane_key,
+        &crate::dispatch::Prompt {
+            text: "follow up".into(),
+            delivery_mode: axon_proto::v1::PromptDeliveryMode::Queue,
+        },
+        &sender_gate,
+    )?;
+    assert!(
+        dispatch
+            .claim(&sender_pane.pane_key, &sender_gate)?
+            .is_none()
+    );
+
+    // Resolving as discarded clears in_flight and unblocks the sender pane.
+    svc.resolve_in_flight("d1", Kind::ProcessExited, false, now + 1)?;
+    assert!(svc.quarantined_for_pane(&sender_pane.pane_key)?.is_empty());
+    assert!(
+        dispatch
+            .claim(&sender_pane.pane_key, &sender_gate)?
+            .is_some()
+    );
+    Ok(())
+}

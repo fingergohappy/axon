@@ -197,6 +197,36 @@ impl DispatchService {
         self.complete(claim, "unknown", outcome, now)
     }
 
+    /// Discard an uncertain delivery from the queue without claiming it was
+    /// delivered or retrying it. Unblocks subsequent work on the pane while
+    /// preserving the dispatch's `unknown` status and fingerprint.
+    pub fn discard_unknown(&self, claim: &Claim, now: i64) -> Result<()> {
+        self.0.write(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM delivery_queue WHERE id=?1 AND status='unknown' AND claim_token=?2",
+                params![claim.item.id, claim.item.attempt],
+            )?;
+            if deleted == 0 {
+                return Err(Error::Conflict("expired delivery claim"));
+            }
+            if let Delivery::Dispatch(req) = &claim.item.delivery {
+                tx.execute(
+                    "UPDATE dispatches SET updated_at=max(updated_at,?1) WHERE dispatch_id=?2",
+                    params![now, req.dispatch_id],
+                )?;
+                emit_dispatch_status(tx, &req.dispatch_id)?;
+            }
+            if matches!(claim.item.delivery, Delivery::Prompt(_)) {
+                sync_prompts(tx, &claim.item.target, None)?;
+            }
+            emit(
+                tx,
+                "queue.status",
+                json!({"paneKey": claim.item.target, "itemId": claim.item.id, "status": Status::Unknown, "discarded": true}),
+            )
+        })
+    }
+
     /// Includes v1 prompts and v2 dispatches. Never drain these automatically.
     pub fn unknown(&self, target: &PaneKey) -> Result<Vec<Claim>> {
         self.0.read(|tx| {
@@ -445,15 +475,23 @@ fn settle(tx: &Transaction<'_>, item: &QueueItem, status: Status, now: i64) -> R
     )
 }
 
-pub(crate) fn recover_applying(tx: &Transaction<'_>) -> Result<usize> {
-    let ids = tx
-        .prepare("SELECT dispatch_id FROM dispatches WHERE status='applying' ORDER BY dispatch_id")?
-        .query_map([], |r| r.get::<_, String>(0))?
+pub(crate) fn recover_applying(tx: &Transaction<'_>) -> Result<(usize, Vec<DispatchRequest>)> {
+    let rows: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT dispatch_id, request_json FROM dispatches WHERE status='applying' ORDER BY dispatch_id",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in &ids {
+    let mut unknown_dispatches = Vec::new();
+    for (id, raw) in &rows {
         let mut receipt = cached(tx, id, None)?.ok_or(Error::NotFound)?;
         receipt.status = Status::Unknown;
         save_receipt(tx, &receipt, Utc::now().timestamp())?;
+        if !id.starts_with("reply-")
+            && let Ok(req) = serde_json::from_str::<DispatchRequest>(raw)
+        {
+            unknown_dispatches.push(req);
+        }
     }
     let interrupted = tx.prepare(
         "SELECT DISTINCT pane_key FROM delivery_queue WHERE status='applying' AND dispatch_id IS NULL",
@@ -468,7 +506,7 @@ pub(crate) fn recover_applying(tx: &Transaction<'_>) -> Result<usize> {
     if count != 0 {
         emit(tx, "queue.recovered", json!({"unknown":count}))?;
     }
-    Ok(count)
+    Ok((count, unknown_dispatches))
 }
 
 pub(crate) fn retire_prompts(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<()> {
@@ -552,6 +590,7 @@ pub(crate) fn retire_exited_instance(
     if had_prompt && let Ok(key) = pane.parse::<PaneKey>() {
         sync_prompts(tx, &key, None)?;
     }
+    retired += crate::watchdog::retire_exited_sender_alerts(tx, pane, instance)?;
     Ok(retired)
 }
 

@@ -22,6 +22,14 @@ pub struct AlertDelivery {
     pub in_flight: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct QuarantinedAlert {
+    pub alert: WatchdogAlert,
+    pub sender_pane_key: PaneKey,
+    pub sender_instance: Option<InstanceId>,
+    pub attempts: u64,
+}
+
 #[derive(Debug)]
 pub struct InboxClaim {
     pub pane_key: PaneKey,
@@ -265,6 +273,153 @@ impl WatchdogService {
             Ok(())
         })
     }
+
+    /// List quarantined (`in_flight=1`) watchdog alerts blocking a sender pane.
+    pub fn quarantined_for_pane(&self, target: &PaneKey) -> Result<Vec<QuarantinedAlert>> {
+        self.store.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT w.alert_json, d.sender_pane_key,
+                        json_extract(s.state_json, '$.sender_instance'), w.attempts
+                 FROM watchdog_dedup w
+                 JOIN dispatches d USING(dispatch_id)
+                 LEFT JOIN watchdog_state s USING(dispatch_id)
+                 WHERE w.delivery_status='pending_inbox' AND w.in_flight=1
+                   AND d.sender_pane_key=?1
+                 ORDER BY w.rowid",
+            )?;
+            let mut rows = stmt.query([target.to_string()])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(QuarantinedAlert {
+                    alert: serde_json::from_str(&row.get::<_, String>(0)?)?,
+                    sender_pane_key: row.get::<_, String>(1)?.parse()?,
+                    sender_instance: row
+                        .get::<_, Option<String>>(2)?
+                        .map(InstanceId::new)
+                        .transpose()?,
+                    attempts: row.get(3)?,
+                });
+            }
+            Ok(items)
+        })
+    }
+
+    /// Explicitly resolve a quarantined (`in_flight=1`) watchdog alert as
+    /// delivered (`acked`) or discarded (`failed`), clearing `in_flight` so
+    /// the sender pane's delivery queue can drain again.
+    pub fn resolve_in_flight(&self, id: &str, kind: Kind, delivered: bool, now: i64) -> Result<()> {
+        let key = kind_key(kind)?;
+        self.store.write(|tx| {
+            let changed = if delivered {
+                tx.execute(
+                    "UPDATE watchdog_dedup
+                     SET delivery_status='acked', in_flight=0, acked_at=?1
+                     WHERE dispatch_id=?2 AND alert_kind=?3
+                       AND delivery_status='pending_inbox' AND in_flight=1",
+                    params![now, id, key],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE watchdog_dedup
+                     SET delivery_status='failed', in_flight=0
+                     WHERE dispatch_id=?1 AND alert_kind=?2
+                       AND delivery_status='pending_inbox' AND in_flight=1",
+                    params![id, key],
+                )?
+            };
+            if changed == 0 {
+                return Err(Error::NotFound);
+            }
+            if delivered {
+                delivery_event(tx, id, kind, "delivered")?;
+                delivery_event(tx, id, kind, "acked")?;
+            } else {
+                delivery_event(tx, id, kind, "failed")?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Fail pending inbox alerts (including quarantined `in_flight=1` rows) whose
+/// bound sender pane instance has exited.
+pub(crate) fn retire_exited_sender_alerts(
+    tx: &Transaction<'_>,
+    pane: &str,
+    instance: &str,
+) -> Result<usize> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT w.dispatch_id, w.alert_kind
+             FROM watchdog_dedup w
+             JOIN dispatches d USING(dispatch_id)
+             JOIN watchdog_state s USING(dispatch_id)
+             WHERE w.delivery_status='pending_inbox'
+               AND d.sender_pane_key=?1
+               AND json_extract(s.state_json, '$.sender_instance')=?2
+             ORDER BY w.rowid",
+        )?;
+        stmt.query_map([pane, instance], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut retired = 0;
+    for (id, kind_raw) in rows {
+        let changed = tx.execute(
+            "UPDATE watchdog_dedup SET delivery_status='failed', in_flight=0
+             WHERE dispatch_id=?1 AND alert_kind=?2 AND delivery_status='pending_inbox'",
+            params![&id, &kind_raw],
+        )?;
+        if changed > 0 {
+            if let Ok(kind) = serde_json::from_value::<Kind>(serde_json::Value::String(kind_raw)) {
+                delivery_event(tx, &id, kind, "failed")?;
+            }
+            retired += 1;
+        }
+    }
+    Ok(retired)
+}
+
+/// Handle leftover `watchdog_dedup.in_flight=1` rows on daemon startup:
+/// - If the bound sender instance is already `exited`, fail and clear `in_flight`.
+/// - Otherwise keep quarantined (`in_flight=1`, never auto-redeliver) and emit
+///   `watchdog.delivery` `"unknown"` so operators know it requires resolution.
+pub(crate) fn recover_in_flight(tx: &Transaction<'_>) -> Result<usize> {
+    let exited_senders: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT d.sender_pane_key, json_extract(s.state_json, '$.sender_instance')
+             FROM watchdog_dedup w
+             JOIN dispatches d USING(dispatch_id)
+             JOIN watchdog_state s USING(dispatch_id)
+             JOIN pane_instances p
+               ON p.pane_key = d.sender_pane_key
+              AND p.instance_id = json_extract(s.state_json, '$.sender_instance')
+             WHERE w.delivery_status='pending_inbox' AND w.in_flight=1
+               AND p.lifecycle_state='exited'",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (pane, instance) in exited_senders {
+        retire_exited_sender_alerts(tx, &pane, &instance)?;
+    }
+
+    let remaining: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT dispatch_id, alert_kind FROM watchdog_dedup
+             WHERE delivery_status='pending_inbox' AND in_flight=1
+             ORDER BY rowid",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, kind_raw) in &remaining {
+        if let Ok(kind) =
+            serde_json::from_value::<Kind>(serde_json::Value::String(kind_raw.clone()))
+        {
+            delivery_event(tx, id, kind, "unknown")?;
+        }
+    }
+    Ok(remaining.len())
 }
 
 fn delivery_event(tx: &Transaction<'_>, id: &str, kind: Kind, action: &str) -> Result<()> {

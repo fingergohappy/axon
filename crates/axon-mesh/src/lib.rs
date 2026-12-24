@@ -437,8 +437,13 @@ impl Mesh {
         // M3 performs recover_applying atomically inside reconcile_startup.
         let actions = self
             .db(move |m| {
-                Ok(WorkspaceTreeService::new(m.store.clone())
-                    .reconcile_startup_for_boot(&boot_for_tree, &report.live, &report.exits)?)
+                Ok(
+                    WorkspaceTreeService::new(m.store.clone()).reconcile_startup_for_boot(
+                        &boot_for_tree,
+                        &report.live,
+                        &report.exits,
+                    )?,
+                )
             })
             .await?;
         for exit in &actions.ack_exits {
@@ -461,11 +466,13 @@ impl Mesh {
         }
         tracing::info!(
             recovered = actions.recovered_applying,
+            recovered_in_flight = actions.recovered_in_flight,
             reboot_exited = actions.reboot_exited.len(),
             isolated = report.isolated.len(),
             unverified = actions.unverified.len(),
             "startup reconciliation"
         );
+        let recovered_unknown_dispatches = actions.recovered_unknown_dispatches;
         let ack_exits = actions.ack_exits;
         let unverified_panes = actions.unverified;
         match self
@@ -547,6 +554,9 @@ impl Mesh {
                 pruned_dispatches,
                 "startup retention cleanup"
             );
+        }
+        for req in recovered_unknown_dispatches {
+            self.notify_unknown_sender(&req).await;
         }
         Ok(())
     }
@@ -745,17 +755,23 @@ pub async fn serve(
             )
         };
         tokio::pin!(servers);
+        let workers = mesh.workers();
+        tokio::pin!(workers);
         tokio::select! {
             result = &mut servers => { result?; }
             _ = shutdown => {
                 stop.send_replace(true);
-                if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), servers).await {
+                let (srv_res, _) = tokio::join!(
+                    tokio::time::timeout(Duration::from_secs(5), &mut servers),
+                    tokio::time::timeout(Duration::from_secs(6), &mut workers),
+                );
+                if let Ok(result) = srv_res {
                     result?;
                 }
             }
             result = mesh.collect_providers() => { result?; anyhow::bail!("provider worker stopped") },
             _ = mesh.project() => anyhow::bail!("event projection stopped"),
-            _ = mesh.workers() => anyhow::bail!("delivery workers stopped"),
+            _ = &mut workers => anyhow::bail!("delivery workers stopped"),
             _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
             _ = mesh.pushes(worker) => anyhow::bail!("push worker stopped"),
             _ = mesh.sync_presence() => anyhow::bail!("presence sync stopped"),
@@ -886,7 +902,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_dead_shim_and_stuck_creating_pane_transitions_directly_to_exited() -> Result<()> {
+    async fn close_dead_shim_and_stuck_creating_pane_transitions_directly_to_exited() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let store = Store::open(":memory:", "a")?;
         let channels = ChannelService::new_unrestricted(store.clone())?;

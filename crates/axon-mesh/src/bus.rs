@@ -295,14 +295,54 @@ pub(super) async fn receipts(
     ))
 }
 impl Mesh {
+    pub(crate) async fn notify_unknown_sender(&self, req: &DispatchRequest) {
+        if req.dispatch_id.starts_with("reply-") || req.sender_node_id != self.store.owner() {
+            return;
+        }
+        let Some(sender) = &req.sender_pane_key else {
+            return;
+        };
+        if sender == &req.target || sender.node_id() != self.store.owner() {
+            return;
+        }
+        let digest = sha256_hex(format!("unknown:{}", req.dispatch_id));
+        let notice = DispatchRequest {
+            dispatch_id: format!("reply-{}", &digest[..48]),
+            target: sender.clone(),
+            round: req.round,
+            channel_id: req.channel_id.clone(),
+            doc_path: None,
+            headline: format!(
+                "BLOCKED: [dispatch] unknown delivery dispatch={} target={} | verify pane then run: axon queue resolve {} --dispatch-id {} --delivered|--discard",
+                req.dispatch_id, req.target, req.target, req.dispatch_id
+            ),
+            delivery_mode: DispatchDeliveryMode::Queue,
+            stall_timeout_sec: 300,
+            max_timeout_sec: None,
+            idle_grace_sec: 30,
+            sender_node_id: req.target.node_id().to_owned(),
+            sender_pane_key: None,
+        };
+        if let Err(error) = self.submit(&notice).await {
+            tracing::debug!(
+                dispatch = %req.dispatch_id,
+                sender = %sender,
+                %error,
+                "failed to notify sender pane of unknown delivery"
+            );
+        }
+    }
+
     pub(super) async fn refresh_receipts(&self, node: &str) -> Result<()> {
         let updates: Vec<Value> = self.get(node, "/peer/v1/receipts").await?;
         let node = node.to_owned();
-        self.db(move |m| {
-            m.origins().reconcile(&node, updates);
-            Ok(())
-        })
-        .await
+        let newly_unknown = self
+            .db(move |m| Ok(m.origins().reconcile(&node, updates)))
+            .await?;
+        for req in newly_unknown {
+            self.notify_unknown_sender(&req).await;
+        }
+        Ok(())
     }
     async fn append(&self, id: &ChannelId, req: &ChannelAppendRequest) -> Result<()> {
         if id.owner_node_id() == self.store.owner() {

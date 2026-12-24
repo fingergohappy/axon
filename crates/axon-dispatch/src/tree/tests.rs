@@ -331,7 +331,10 @@ fn reconcile_startup_retires_prior_boot_instances_but_keeps_same_boot_unverified
         source: "test".into(),
         observed_at: Utc::now(),
     };
-    assert_eq!(dispatch.submit(&req, Some(&gate))?.status, DispatchStatus::Queued);
+    assert_eq!(
+        dispatch.submit(&req, Some(&gate))?.status,
+        DispatchStatus::Queued
+    );
 
     let report = tree.reconcile_startup_for_boot("boot-cur", &[], &[])?;
     assert_eq!(report.reboot_exited.len(), 2);

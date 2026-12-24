@@ -871,3 +871,39 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
     assert!(svc.receipt("d-rem-live").is_ok());
     Ok(())
 }
+
+#[test]
+fn discard_unknown_unblocks_queue_without_claiming_delivery() -> Result<()> {
+    let store = Store::open(":memory:", "worker")?;
+    let svc = DispatchService::new(store);
+    let gate = gate(GateState::Idle);
+    let first = request("d-unknown");
+    let second = request("d-next");
+    svc.submit(&first, Some(&gate))?;
+    svc.submit(&second, Some(&gate))?;
+
+    let claim = svc.claim(&first.target, &gate)?.unwrap();
+    assert_eq!(
+        svc.finish(&claim, WriteOutcome::UnknownPartialWrite, 10)?,
+        Status::Unknown
+    );
+    // While quarantined, the second item is blocked.
+    assert!(svc.claim(&first.target, &gate)?.is_none());
+    let unknown = svc.unknown(&first.target)?;
+    assert_eq!(unknown.len(), 1);
+
+    // Discarding unblocks the queue while keeping dispatch status as Unknown.
+    svc.discard_unknown(&unknown[0], 11)?;
+    assert!(svc.unknown(&first.target)?.is_empty());
+    assert_eq!(svc.receipt("d-unknown")?.status, Status::Unknown);
+    // Re-submitting the same dispatch ID still returns cached Unknown.
+    assert_eq!(svc.submit(&first, Some(&gate))?.status, Status::Unknown);
+
+    // The queued second dispatch can now be claimed and delivered.
+    let next_claim = svc.claim(&second.target, &gate)?.unwrap();
+    assert_eq!(
+        svc.finish(&next_claim, WriteOutcome::Delivered, 12)?,
+        Status::Delivered
+    );
+    Ok(())
+}

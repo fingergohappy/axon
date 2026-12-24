@@ -281,3 +281,166 @@ fn dispatch_retention_and_reboot_restore_lifecycle() {
     a.stop(false);
     b.stop(false);
 }
+
+#[test]
+fn unknown_delivery_notifies_sender_and_resolves_via_queue_api() {
+    let root = tempfile::tempdir().unwrap();
+    let addr_a = free_addr();
+    let addr_b = free_addr();
+    let peers = format!(
+        "[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n\n[[peers]]\nid = \"b\"\nurl = \"http://{addr_b}\"\n"
+    );
+    let mut a = Node::configure(root.path(), "a", addr_a, &peers);
+    let mut b = Node::configure(root.path(), "b", addr_b, &peers);
+    b.start();
+    a.start();
+    eventually("peer b online on a", || a.host("b")["online"] == true);
+
+    let sender = a.agent();
+    let worker = b.agent();
+    let (worker_inst, _, _, _) = b.pane(&worker);
+    let (mut sender_term, _) = Terminal::open(&a, &sender);
+
+    // Pause b:worker's queue briefly so t1 stays `queued` on both a and b.
+    db_rw(&b)
+        .execute(
+            "INSERT OR IGNORE INTO paused_queues VALUES(?1)",
+            [worker.to_string()],
+        )
+        .unwrap();
+    let doc1 = a.dir.join("docs/axon-channel/unknown-1.md");
+    fs::create_dir_all(doc1.parent().unwrap()).unwrap();
+    fs::write(&doc1, "# Unknown 1\n\n## Task\n\nfirst-interrupted\n").unwrap();
+    let out1 = a.cli(
+        Some(&sender),
+        &[
+            "dispatch",
+            &worker.to_string(),
+            doc1.to_str().unwrap(),
+            "first-interrupted",
+            "--mode",
+            "queue",
+        ],
+    );
+    let r1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(r1["status"], "queued");
+    let t1_id = r1["dispatchId"].as_str().unwrap().to_owned();
+
+    eventually("t1 queued on both a and b", || {
+        a.exists(
+            "SELECT 1 FROM dispatches WHERE dispatch_id=? AND status='queued'",
+            &t1_id,
+        ) && b.exists(
+            "SELECT 1 FROM dispatches WHERE dispatch_id=? AND status='queued'",
+            &t1_id,
+        )
+    });
+
+    // Simulate b crashing mid-apply: stop b, mark t1 as applying, unpause, restart b.
+    b.stop(false);
+    {
+        let db = db_rw(&b);
+        db.execute(
+            "DELETE FROM paused_queues WHERE pane_key=?1",
+            [worker.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE dispatches SET status='applying' WHERE dispatch_id=?1",
+            [&t1_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE delivery_queue SET status='applying', claim_token='tok-crash'
+             WHERE dispatch_id=?1",
+            [&t1_id],
+        )
+        .unwrap();
+    }
+    b.start();
+    eventually("b online on a after restart", || {
+        a.host("b")["online"] == true
+    });
+    let (mut worker_term, _) = Terminal::open(&b, &worker);
+
+    // 1. b recovers t1 to `unknown` and a immediately notifies a:sender!
+    eventually("t1 unknown on b and a", || {
+        b.exists(
+            "SELECT 1 FROM dispatches WHERE dispatch_id=? AND status='unknown'",
+            &t1_id,
+        ) && a.exists(
+            "SELECT 1 FROM dispatches WHERE dispatch_id=? AND status='unknown'",
+            &t1_id,
+        )
+    });
+    sender_term.expect(&format!("unknown delivery dispatch={t1_id}"));
+
+    // 2. A second dispatch t2 to b:worker stays blocked behind t1 (never auto-retried).
+    let doc2 = a.dir.join("docs/axon-channel/unknown-2.md");
+    fs::write(&doc2, "# Unknown 2\n\n## Task\n\nsecond-after-resolve\n").unwrap();
+    let out2 = a.cli(
+        Some(&sender),
+        &[
+            "dispatch",
+            &worker.to_string(),
+            doc2.to_str().unwrap(),
+            "second-after-resolve",
+            "--mode",
+            "queue",
+        ],
+    );
+    let r2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(r2["status"], "queued");
+    let t2_id = r2["dispatchId"].as_str().unwrap().to_owned();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        b.exists(
+            "SELECT 1 FROM dispatches WHERE dispatch_id=? AND status='queued'",
+            &t2_id
+        ),
+        "t2 must remain blocked while t1 is unknown"
+    );
+
+    // 3. Cross-node `axon queue list` from a lists t1.
+    let list_out = a.cli(None, &["queue", "list", &worker.to_string(), "--json"]);
+    let list: Value = serde_json::from_str(&list_out).unwrap();
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "expected 1 unknown item: {list}");
+    assert_eq!(items[0]["dispatchId"], t1_id);
+    assert_eq!(items[0]["instanceId"], worker_inst);
+
+    // 4. Cross-node `axon queue resolve --discard` from a unblocks b:worker and drains t2!
+    let resolve_out = a.cli(
+        None,
+        &[
+            "queue",
+            "resolve",
+            &worker.to_string(),
+            "--discard",
+            "--dispatch-id",
+            &t1_id,
+            "--json",
+        ],
+    );
+    let resolved: Value = serde_json::from_str(&resolve_out).unwrap();
+    assert_eq!(resolved["resolved"], 1);
+    assert_eq!(resolved["remaining"], 0);
+
+    worker_term.expect("second-after-resolve");
+    eventually("t2 delivered after resolving t1", || {
+        b.exists(
+            "SELECT 1 FROM dispatches WHERE dispatch_id=? AND status='delivered'",
+            &t2_id,
+        )
+    });
+    // t1 remains `unknown` (not claimed delivered).
+    assert!(b.exists(
+        "SELECT 1 FROM dispatches WHERE dispatch_id=? AND status='unknown'",
+        &t1_id
+    ));
+
+    drop(sender_term);
+    drop(worker_term);
+    a.stop(false);
+    b.stop(false);
+}

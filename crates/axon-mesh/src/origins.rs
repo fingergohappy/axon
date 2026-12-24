@@ -158,8 +158,9 @@ impl Origins<'_> {
         Ok(saved)
     }
 
-    pub fn reconcile(&self, node: &str, updates: Vec<serde_json::Value>) {
+    pub fn reconcile(&self, node: &str, updates: Vec<serde_json::Value>) -> Vec<DispatchRequest> {
         let service = DispatchService::new(self.store.clone());
+        let mut newly_unknown = Vec::new();
         for update in updates {
             let (req, receipt) =
                 match serde_json::from_value::<(DispatchRequest, DispatchReceipt)>(update) {
@@ -175,11 +176,19 @@ impl Origins<'_> {
             // Never import an unsolicited task. Isolate stale fingerprints,
             // unknown IDs and launch conflicts to this individual receipt.
             match service.receipt(&req.dispatch_id) {
-                Ok(_) => {
-                    if let Err(error) = self.record(&req, &receipt, None) {
+                Ok(previous) => match self.record(&req, &receipt, None) {
+                    Ok(saved) => {
+                        if previous.status == Status::Queued
+                            && saved.status == Status::Unknown
+                            && !req.dispatch_id.starts_with("reply-")
+                        {
+                            newly_unknown.push(req);
+                        }
+                    }
+                    Err(error) => {
                         tracing::warn!(node, %error, dispatch = %req.dispatch_id, "receipt reconciliation failed");
                     }
-                }
+                },
                 Err(axon_dispatch::Error::NotFound) => {
                     tracing::debug!(node, dispatch = %req.dispatch_id, "ignoring receipt for unknown or pruned dispatch");
                 }
@@ -188,6 +197,7 @@ impl Origins<'_> {
                 }
             }
         }
+        newly_unknown
     }
 }
 

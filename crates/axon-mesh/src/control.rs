@@ -61,6 +61,8 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/panes/{key}/interrupt", post(interrupt))
         .route("/panes/{key}/processes", get(processes))
         .route("/panes/{key}/peek", get(peek))
+        .route("/panes/{key}/queue/unknown", get(queue_unknown))
+        .route("/panes/{key}/queue/resolve", post(queue_resolve))
 }
 
 type Peer = Option<Extension<Sender>>;
@@ -549,6 +551,189 @@ async fn peek(
     m.checked_pid(&key).await?;
     let text = m.mux.peek_capture(key.pane_id(), lines, ansi == 1).await?;
     Ok(Json(PeekResponse { text }))
+}
+
+async fn queue_unknown(State(m): State<Mesh>, peer: Peer, Path(key): Path<PaneKey>) -> Api<Value> {
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.get(
+                key.node_id(),
+                &format!("/peer/v1/panes/{key}/queue/unknown"),
+            )
+            .await?,
+        ));
+    }
+    let body = m
+        .db(move |m| {
+            let mut items = Vec::new();
+            for claim in DispatchService::new(m.store.clone()).unknown(&key)? {
+                let item = claim.item();
+                match &item.delivery {
+                    axon_dispatch::dispatch::Delivery::Dispatch(req) => {
+                        items.push(json!({
+                            "kind": "dispatch",
+                            "itemId": item.id,
+                            "dispatchId": req.dispatch_id,
+                            "instanceId": item.instance_id,
+                            "headline": req.headline,
+                        }));
+                    }
+                    axon_dispatch::dispatch::Delivery::Prompt(prompt) => {
+                        items.push(json!({
+                            "kind": "prompt",
+                            "itemId": item.id,
+                            "instanceId": item.instance_id,
+                            "text": prompt.text,
+                        }));
+                    }
+                }
+            }
+            for alert in
+                axon_dispatch::WatchdogService::new(m.store.clone()).quarantined_for_pane(&key)?
+            {
+                items.push(json!({
+                    "kind": "alert",
+                    "dispatchId": alert.alert.dispatch_id,
+                    "alertKind": alert.alert.kind,
+                    "instanceId": alert.sender_instance,
+                    "attempts": alert.attempts,
+                }));
+            }
+            Ok(json!({
+                "paneKey": key,
+                "items": items,
+            }))
+        })
+        .await?;
+    Ok(Json(body))
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QueueResolveRequest {
+    action: String,
+    #[serde(default)]
+    item_id: Option<i64>,
+    #[serde(default)]
+    dispatch_id: Option<String>,
+    #[serde(default)]
+    alert_kind: Option<axon_proto::v2::WatchdogAlertKind>,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn queue_resolve(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path(key): Path<PaneKey>,
+    Json(req): Json<QueueResolveRequest>,
+) -> Api<Value> {
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.post(
+                key.node_id(),
+                &format!("/peer/v1/panes/{key}/queue/resolve"),
+                &req,
+            )
+            .await?,
+        ));
+    }
+    let delivered = match req.action.as_str() {
+        "delivered" => true,
+        "discard" => false,
+        _ => return Err(Error::Invalid("action must be 'delivered' or 'discard'").into()),
+    };
+    if !req.all && req.item_id.is_none() && req.dispatch_id.is_none() {
+        return Err(Error::Invalid("supply itemId, dispatchId, or all=true").into());
+    }
+    if let Some(id) = &req.dispatch_id {
+        validate_id(id)?;
+    }
+    let pane_key = key.clone();
+    let (resolved, remaining, wake_heartbeat) = m
+        .db(move |m| {
+            let now = chrono::Utc::now().timestamp();
+            let dispatch = DispatchService::new(m.store.clone());
+            let watchdog = axon_dispatch::WatchdogService::new(m.store.clone());
+            let mut resolved = 0usize;
+            let mut wake_heartbeat = false;
+
+            for claim in dispatch.unknown(&pane_key)? {
+                let item = claim.item();
+                let matches = req.all
+                    || req.item_id.is_some_and(|id| id == item.id)
+                    || (req.alert_kind.is_none()
+                        && req.dispatch_id.as_deref().is_some_and(|did| {
+                            matches!(
+                                &item.delivery,
+                                axon_dispatch::dispatch::Delivery::Dispatch(d) if d.dispatch_id == did
+                            )
+                        }));
+                if !matches {
+                    continue;
+                }
+                if let axon_dispatch::dispatch::Delivery::Dispatch(d) = &item.delivery
+                    && d.sender_node_id != m.store.owner()
+                {
+                    wake_heartbeat = true;
+                }
+                if delivered {
+                    dispatch.reconcile_unknown(
+                        &claim,
+                        axon_dispatch::dispatch::WriteOutcome::Delivered,
+                        now,
+                    )?;
+                } else {
+                    dispatch.discard_unknown(&claim, now)?;
+                }
+                resolved += 1;
+            }
+
+            if req.item_id.is_none() {
+                for alert in watchdog.quarantined_for_pane(&pane_key)? {
+                    let matches = req.all
+                        || (req
+                            .dispatch_id
+                            .as_deref()
+                            .is_some_and(|did| did == alert.alert.dispatch_id)
+                            && req
+                                .alert_kind
+                                .is_none_or(|k| k == alert.alert.kind));
+                    if !matches {
+                        continue;
+                    }
+                    if alert.alert.pane_key.node_id() != m.store.owner() {
+                        wake_heartbeat = true;
+                    }
+                    watchdog.resolve_in_flight(
+                        &alert.alert.dispatch_id,
+                        alert.alert.kind,
+                        delivered,
+                        now,
+                    )?;
+                    resolved += 1;
+                }
+            }
+
+            let remaining =
+                dispatch.unknown(&pane_key)?.len() + watchdog.quarantined_for_pane(&pane_key)?.len();
+            if resolved > 0 {
+                let _ = m.prune_dispatches_in_db();
+            }
+            Ok((resolved, remaining, wake_heartbeat))
+        })
+        .await?;
+    if resolved > 0 {
+        m.notify.notify_one();
+        if wake_heartbeat {
+            m.heartbeat_wake.notify_one();
+        }
+    }
+    Ok(Json(json!({
+        "paneKey": key,
+        "resolved": resolved,
+        "remaining": remaining,
+    })))
 }
 
 #[cfg(test)]

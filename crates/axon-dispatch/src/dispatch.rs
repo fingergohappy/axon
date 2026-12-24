@@ -550,7 +550,8 @@ impl DispatchService {
         })
     }
 
-    /// Remote dispatches originated by this node that are still queued on `target_node`.
+    /// Remote dispatches originated by this node that are still awaiting
+    /// confirmation on `target_node` (`queued` or `unknown`).
     pub fn queued_remote_for_node(
         &self,
         target_node: &str,
@@ -561,7 +562,7 @@ impl DispatchService {
                 "SELECT request_json, receipt_json FROM dispatches
                  WHERE sender_node_id=?1 AND target_pane_key LIKE ?2
                    AND dispatch_id NOT LIKE 'reply-%'
-                   AND status='queued' AND target_instance_id IS NOT NULL
+                   AND status IN ('queued','unknown') AND target_instance_id IS NOT NULL
                  ORDER BY created_at, dispatch_id",
             )?;
             stmt.query(params![self.0.owner(), prefix])?
@@ -725,12 +726,22 @@ pub(crate) fn save_receipt(
     now: i64,
 ) -> Result<()> {
     let delivered = (receipt.status == Status::Delivered).then_some(now);
+    let close_reply =
+        receipt.dispatch_id.starts_with("reply-") && receipt.status == Status::Delivered;
     tx.execute(
-        "UPDATE dispatches SET status=?,receipt_json=?,target_instance_id=?,delivered_at=?,last_activity_at=?,updated_at=?
+        "UPDATE dispatches SET status=?,receipt_json=?,target_instance_id=?,delivered_at=?,last_activity_at=?,updated_at=?,
+         watch_closed=CASE WHEN ? THEN 1 ELSE watch_closed END
          WHERE dispatch_id=?",
-        params![literal(receipt.status)?, serde_json::to_string(receipt)?,
+        params![
+            literal(receipt.status)?,
+            serde_json::to_string(receipt)?,
             receipt.target_instance_id.as_ref().map(InstanceId::as_str),
-            delivered, delivered, now, receipt.dispatch_id],
+            delivered,
+            delivered,
+            now,
+            close_reply,
+            receipt.dispatch_id
+        ],
     )?;
     emit_dispatch_status(tx, &receipt.dispatch_id)
 }

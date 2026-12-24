@@ -17,7 +17,8 @@ mod redaction;
 use redaction::redact;
 
 mod delivery;
-pub use delivery::{AlertDelivery, InboxClaim};
+pub use delivery::{AlertDelivery, InboxClaim, QuarantinedAlert};
+pub(crate) use delivery::{recover_in_flight, retire_exited_sender_alerts};
 
 #[cfg(test)]
 mod tests;

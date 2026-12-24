@@ -323,10 +323,9 @@ impl Mesh {
                         .baseline
                         .as_ref()
                         .is_none_or(|old| generation_changed(old, cached))
-                    || feed
-                        .last
-                        .as_ref()
-                        .is_some_and(|last| last.snapshot_complete != cached.hosts[0].snapshot_complete)
+                    || feed.last.as_ref().is_some_and(|last| {
+                        last.snapshot_complete != cached.hosts[0].snapshot_complete
+                    })
             });
         feed.retry
             || stale
