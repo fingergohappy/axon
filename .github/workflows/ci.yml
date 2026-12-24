@@ -44,6 +44,8 @@ jobs:
       - name: Test workspace (default features)
         run: |
           unset TMUX TMUX_PANE AXON_PANE_ID AXON_PANE_KEY AXON_INSTANCE_ID AXON_SOCK AXON_URL AXON_TOKEN AXON_QUIC_ADDR
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           TMPHOME=$(mktemp -d)
           trap 'rm -rf "$TMPHOME"' EXIT
           HOME="$TMPHOME" RUST_TEST_THREADS=1 cargo test --workspace
@@ -52,6 +54,8 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: |
           unset TMUX TMUX_PANE AXON_PANE_ID AXON_PANE_KEY AXON_INSTANCE_ID AXON_SOCK AXON_URL AXON_TOKEN AXON_QUIC_ADDR
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           TMPHOME=$(mktemp -d)
           trap 'rm -rf "$TMPHOME"' EXIT
           HOME="$TMPHOME" RUST_TEST_THREADS=1 cargo test --workspace --features quic

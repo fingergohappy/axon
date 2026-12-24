@@ -14,31 +14,29 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
+          - name: macos
+            os: macos-latest
+            targets: "aarch64-apple-darwin x86_64-apple-darwin"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
             build_rpm: false
-            can_run: true
             macosx_deployment_target: "14.0"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            build_rpm: false
-            can_run: false
-            macosx_deployment_target: "14.0"
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            targets: "x86_64-unknown-linux-gnu"
+            rust_targets: "x86_64-unknown-linux-gnu"
             build_rpm: true
-            can_run: true
             macosx_deployment_target: ""
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            targets: "aarch64-unknown-linux-gnu"
+            rust_targets: "aarch64-unknown-linux-gnu"
             build_rpm: true
-            can_run: true
             macosx_deployment_target: ""
 
     steps:
@@ -59,50 +57,45 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.name }}
 
-      - name: Build release binary
+      - name: Build, verify, and package tarballs
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
         run: |
-          cargo build --release --features quic --target "${{ matrix.target }}" -p axon-cli
-
-      - name: Verify binary
-        shell: bash
-        run: |
-          BIN="target/${{ matrix.target }}/release/axon"
-          ls -lh "$BIN"
-          file "$BIN"
-          if [[ "${{ matrix.can_run }}" == "true" ]]; then
-            "$BIN" --version
-          elif [[ "${{ matrix.target }}" == *apple-darwin ]]; then
-            lipo -archs "$BIN" | grep -q x86_64
-          fi
-
-      - name: Package tarball
-        shell: bash
-        run: |
           VERSION="${{ steps.meta.outputs.version }}"
-          TARGET="${{ matrix.target }}"
-          STAGE="dist/axon-${VERSION}-${TARGET}"
-          mkdir -p "$STAGE"
-          install -m 0755 "target/${TARGET}/release/axon" "${STAGE}/axon"
-          cp README.md README.zh-CN.md LICENSE "$STAGE/"
-          tar -C dist -czf "dist/axon-${VERSION}-${TARGET}.tar.gz" "axon-${VERSION}-${TARGET}"
-          rm -rf "$STAGE"
+          mkdir -p dist
+          for TARGET in ${{ matrix.targets }}; do
+            echo "=== Building ${TARGET} ==="
+            cargo build --release --features quic --target "${TARGET}" -p axon-cli
+            BIN="target/${TARGET}/release/axon"
+            ls -lh "$BIN"
+            file "$BIN"
+            if [[ "${TARGET}" == "x86_64-apple-darwin" ]]; then
+              lipo -archs "$BIN" | grep -q x86_64
+            else
+              "$BIN" --version
+            fi
+            STAGE="dist/axon-${VERSION}-${TARGET}"
+            mkdir -p "$STAGE"
+            install -m 0755 "$BIN" "${STAGE}/axon"
+            cp README.md README.zh-CN.md LICENSE "$STAGE/"
+            tar -C dist -czf "dist/axon-${VERSION}-${TARGET}.tar.gz" "axon-${VERSION}-${TARGET}"
+            rm -rf "$STAGE"
+          done
 
       - name: Package and verify Fedora RPM
         if: matrix.build_rpm
         shell: bash
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
-          TARGET="${{ matrix.target }}"
+          TARGET="${{ matrix.targets }}"
           RAW_VER="${VERSION#v}"
           RPM_VERSION="${RAW_VER%%-*}"
           if [[ "$RAW_VER" == *-* ]]; then
@@ -137,7 +130,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
