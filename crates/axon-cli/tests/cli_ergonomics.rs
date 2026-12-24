@@ -1721,3 +1721,19 @@ done"#;
     wrapped.wait();
     a.stop();
 }
+
+#[test]
+fn nested_wrap_with_fallback_execs_local_command_instead_of_erroring() {
+    let out = Command::new(env!("CARGO_BIN_EXE_axon"))
+        .env("AXON_PANE_ID", "p-inherited")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .args(["wrap", "--fallback", "--", "/bin/echo", "nested-fallback-ok"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "nested-fallback-ok"
+    );
+}

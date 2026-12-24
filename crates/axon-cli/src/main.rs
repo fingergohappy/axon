@@ -457,8 +457,13 @@ async fn run(cli: Cli) -> Result<()> {
         .await;
     }
 
-    if let Wrap(options) = &cli.command {
-        options.check_nested(env::var_os("AXON_PANE_ID").as_deref())?;
+    if let Wrap(options) = &cli.command
+        && let Err(err) = options.check_nested(env::var_os("AXON_PANE_ID").as_deref())
+    {
+        if options.allows_local_fallback(cli.url.is_some()) {
+            return Err(options.exec_fallback(&err));
+        }
+        return Err(err);
     }
     let api = match resolve_endpoint(
         cli.url.as_deref(),
