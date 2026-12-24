@@ -223,7 +223,7 @@ impl Mesh {
 
     async fn peer_history(&self, p: &Params, node: &str) -> HistorySessionsResponse {
         let result = self
-            .get_with_timeout(node, &p.peer_path(node), Duration::from_millis(2500))
+            .get_with_timeout(node, &p.peer_path(node), Duration::from_secs(5))
             .await;
         p.peer_result(node, result)
     }

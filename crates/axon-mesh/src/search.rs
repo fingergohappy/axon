@@ -528,11 +528,7 @@ impl Mesh {
 
     async fn peer_search(&self, p: &Params, node: &str) -> SearchResponse {
         let response = self
-            .get_with_timeout::<SearchResponse>(
-                node,
-                &p.peer_path(node),
-                Duration::from_millis(2500),
-            )
+            .get_with_timeout::<SearchResponse>(node, &p.peer_path(node), Duration::from_secs(5))
             .await;
         p.peer_result(node, response)
     }

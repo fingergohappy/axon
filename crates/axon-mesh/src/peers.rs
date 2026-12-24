@@ -131,11 +131,8 @@ impl Mesh {
         }))
     }
     async fn fetch_view(&self, node: &str) -> Result<Value> {
-        let view: Value = timeout(
-            Duration::from_millis(650),
-            self.get(node, "/peer/v1/snapshot"),
-        )
-        .await??;
+        let view: Value =
+            timeout(Duration::from_secs(3), self.get(node, "/peer/v1/snapshot")).await??;
         ensure!(
             view["nodeId"] == node
                 && view["snapshotComplete"] == true
@@ -157,7 +154,7 @@ impl Mesh {
     async fn heartbeat(&self, node: &str) -> Result<()> {
         let start = Instant::now();
         let mut h = match timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             self.get::<PeerHealth>(node, "/peer/v1/health"),
         )
         .await

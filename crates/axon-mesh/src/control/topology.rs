@@ -296,7 +296,7 @@ impl Mesh {
     ) -> Result<TopologyResponse> {
         let start = Instant::now();
         let result = timeout(
-            Duration::from_millis(650),
+            Duration::from_secs(3),
             self.get::<TopologyResponse>(node, "/peer/v1/topology"),
         )
         .await;

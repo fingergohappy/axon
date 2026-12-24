@@ -231,7 +231,7 @@ impl Listener for TlsListener {
                             acceptor.reloader.refresh().await;
                             acceptor.tls.accept(socket).await
                         };
-                        let stream = timeout(Duration::from_secs(5), handshake).await.ok()?.ok()?;
+                        let stream = timeout(Duration::from_secs(8), handshake).await.ok()?.ok()?;
                         Some((stream, addr))
                     });
                 }

@@ -55,7 +55,7 @@ async fn local(m: &Mesh) -> Result<BootstrapResponse> {
 async fn remote(m: &Mesh, node: &str) -> BootstrapResponse {
     let started = Instant::now();
     let response = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         m.get::<BootstrapResponse>(node, "/peer/v1/bootstrap"),
     )
     .await;

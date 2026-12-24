@@ -178,12 +178,12 @@ impl ApiClient {
         let http = match &endpoint {
             Endpoint::Local { socket, .. } => Client::builder()
                 .unix_socket(socket.clone())
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(35))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             Endpoint::Remote { .. } => axon_mesh::http_client_builder()?
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(35))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,

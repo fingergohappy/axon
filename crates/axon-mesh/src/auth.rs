@@ -14,7 +14,7 @@ use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
 pub(super) const MAX_BODY: usize = 12 * 1024 * 1024;
-pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_NONCES: usize = 65_536;
 
 #[derive(Clone)]
@@ -231,27 +231,11 @@ impl Mesh {
         body: Vec<u8>,
         req_timeout: Duration,
     ) -> Result<T> {
-        let (url, headers) = self.signed_request(node, method.clone(), path, &body)?;
-        let mut resp = self
-            .http
-            .request(method, url)
-            .timeout(req_timeout)
-            .headers(headers)
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .await?
-            .error_for_status()?;
-        anyhow::ensure!(resp.status().is_success(), "unexpected redirect");
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            anyhow::ensure!(
-                bytes.len() + chunk.len() <= MAX_BODY,
-                "oversized peer response"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(serde_json::from_slice(&bytes)?)
+        send_json_with_get_retry(&self.http, method.clone(), node, path, req_timeout, || {
+            let (url, headers) = self.signed_request(node, method.clone(), path, &body)?;
+            Ok((url, headers, body.clone()))
+        })
+        .await
     }
     pub(crate) async fn get<T: DeserializeOwned>(&self, node: &str, path: &str) -> Result<T> {
         self.rpc(node, Method::GET, path, vec![]).await
@@ -273,6 +257,89 @@ impl Mesh {
     ) -> Result<T> {
         self.rpc(node, Method::POST, path, serde_json::to_vec(value)?)
             .await
+    }
+    pub(crate) async fn post_with_timeout<T: DeserializeOwned>(
+        &self,
+        node: &str,
+        path: &str,
+        value: &impl Serialize,
+        req_timeout: Duration,
+    ) -> Result<T> {
+        self.rpc_with_timeout(
+            node,
+            Method::POST,
+            path,
+            serde_json::to_vec(value)?,
+            req_timeout,
+        )
+        .await
+    }
+}
+
+async fn send_json_with_get_retry<T, F>(
+    client: &reqwest::Client,
+    method: Method,
+    node: &str,
+    path: &str,
+    req_timeout: Duration,
+    mut build: F,
+) -> Result<T>
+where
+    T: DeserializeOwned,
+    F: FnMut() -> Result<(String, HeaderMap, Vec<u8>)>,
+{
+    const GET_RETRY_DELAY: Duration = Duration::from_millis(150);
+    const MIN_RETRY_BUDGET: Duration = Duration::from_millis(200);
+
+    let deadline = tokio::time::Instant::now() + req_timeout;
+    let mut attempt = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (url, headers, body) = build()?;
+        let res = async {
+            let mut resp = client
+                .request(method.clone(), url)
+                .timeout(remaining)
+                .headers(headers)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await?
+                .error_for_status()?;
+            anyhow::ensure!(resp.status().is_success(), "unexpected redirect");
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                anyhow::ensure!(
+                    bytes.len() + chunk.len() <= MAX_BODY,
+                    "oversized peer response"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<T>(&bytes)?)
+        }
+        .await;
+        match res {
+            Ok(value) => return Ok(value),
+            Err(err)
+                if method == Method::GET
+                    && attempt == 0
+                    && err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                        e.status().is_none() && !e.is_timeout() && !e.is_connect()
+                    })
+                    && deadline.saturating_duration_since(tokio::time::Instant::now())
+                        > MIN_RETRY_BUDGET =>
+            {
+                attempt += 1;
+                tracing::warn!(
+                    node,
+                    path,
+                    error = %err,
+                    "peer GET connection dropped; retrying once"
+                );
+                tokio::time::sleep(GET_RETRY_DELAY).await;
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -343,5 +410,89 @@ mod tests {
             remember_nonce(&mut seen, "a", "1", expiry + 1),
             Err(StatusCode::UNAUTHORIZED)
         );
+    }
+
+    #[tokio::test]
+    async fn per_request_timeout_overrides_shorter_client_default() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let body = client
+            .post(format!("http://{addr}/slow"))
+            .timeout(Duration::from_millis(500))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_keepalive_get_retries_once_with_fresh_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // First connection: drop immediately without writing a response.
+            let (socket1, _) = listener.accept().await.unwrap();
+            drop(socket1);
+
+            // Second connection: read request and return valid JSON.
+            let (mut socket2, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket2.read(&mut buf).await;
+            let _ = socket2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\"ok\"",
+                )
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let mut calls = 0usize;
+        let value: String = send_json_with_get_retry(
+            &client,
+            Method::GET,
+            "peer-a",
+            "/peer/v1/health",
+            Duration::from_secs(2),
+            || {
+                calls += 1;
+                Ok((
+                    format!("http://{addr}/peer/v1/health"),
+                    HeaderMap::new(),
+                    vec![],
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, "ok");
+        assert_eq!(calls, 2);
+        server.await.unwrap();
     }
 }

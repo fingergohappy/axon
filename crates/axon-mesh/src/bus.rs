@@ -23,6 +23,53 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// Dispatch and reply-notice RPCs run gate sampling (up to 3s) plus the
+/// delivery wait loop (up to 1.5s) on the remote peer, so each attempt needs
+/// more budget than a brief jitter while 3 total attempts stay under the 35s
+/// CLI client timeout.
+const DISPATCH_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const DISPATCH_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(300), Duration::from_millis(700)];
+const APPEND_RETRY_DELAYS: [Duration; 1] = [Duration::from_millis(250)];
+
+fn is_retryable_transport_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.status().is_none())
+}
+
+async fn retry_transport<T, F, Fut>(
+    op_name: &'static str,
+    node: &str,
+    id: &str,
+    delays: &[Duration],
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if attempt < delays.len() && is_retryable_transport_error(&err) => {
+                let delay = delays[attempt];
+                attempt += 1;
+                tracing::warn!(
+                    node,
+                    id,
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %err,
+                    "{op_name} transport error; retrying"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Create {
@@ -166,7 +213,21 @@ pub(super) async fn dispatch(
         }
         result
     } else {
-        let (receipt, boot_id) = match m.post::<PeerReceipt>(node, "/peer/v1/dispatch", &req).await
+        let (receipt, boot_id) = match retry_transport(
+            "peer dispatch",
+            node,
+            &req.dispatch_id,
+            &DISPATCH_RETRY_DELAYS,
+            || {
+                m.post_with_timeout::<PeerReceipt>(
+                    node,
+                    "/peer/v1/dispatch",
+                    &req,
+                    DISPATCH_RPC_TIMEOUT,
+                )
+            },
+        )
+        .await
         {
             Ok(r) => (r.receipt, r.boot_id),
             Err(e)
@@ -182,6 +243,13 @@ pub(super) async fn dispatch(
                 let offline = e
                     .downcast_ref::<reqwest::Error>()
                     .is_none_or(|e| e.is_connect());
+                tracing::warn!(
+                    node,
+                    dispatch = %req.dispatch_id,
+                    offline,
+                    error = %e,
+                    "peer dispatch RPC failed"
+                );
                 let r = DispatchReceipt {
                     dispatch_id: req.dispatch_id.clone(),
                     status: if offline {
@@ -256,13 +324,16 @@ impl Mesh {
             })
             .await?;
         } else {
-            let ack: Value = self
-                .post(
-                    id.owner_node_id(),
-                    &format!("/peer/v1/channels/{id}/append"),
-                    req,
-                )
-                .await?;
+            let owner = id.owner_node_id();
+            let path = format!("/peer/v1/channels/{id}/append");
+            let ack: Value = retry_transport(
+                "peer channel append",
+                owner,
+                &req.section_id,
+                &APPEND_RETRY_DELAYS,
+                || self.post(owner, &path, req),
+            )
+            .await?;
             ensure!(ack["ok"] == true, "missing append ACK");
         }
         Ok(())
@@ -578,7 +649,8 @@ impl Mesh {
         let receipt = if node == self.store.owner() {
             self.receive_notice(node, &notice).await?
         } else {
-            self.post(node, "/peer/v1/notify", &notice).await?
+            self.post_with_timeout(node, "/peer/v1/notify", &notice, DISPATCH_RPC_TIMEOUT)
+                .await?
         };
         ensure!(
             &receipt.dispatch_id == expected,
@@ -618,7 +690,15 @@ impl Mesh {
                 {
                     out.mark_failed(&item, now(), "owner or sender rejected reply")?
                 }
-                Err(_) => out.retry(&item, now(), "pending owner or notification ACK")?,
+                Err(error) => {
+                    tracing::warn!(
+                        channel = %item.channel_id,
+                        section = %item.report.section_id,
+                        error = %error,
+                        "outbox reply delivery failed; scheduling retry"
+                    );
+                    out.retry(&item, now(), "pending owner or notification ACK")?
+                }
             }
             Ok(())
         })
@@ -693,4 +773,128 @@ fn notification_receipts_distinguish_waiting_from_rejection() {
                 .is::<PermanentNotice>()
         );
     }
+}
+
+#[test]
+fn dispatch_rpc_timeout_fits_with_retries_under_cli_timeout() {
+    assert!(DISPATCH_RPC_TIMEOUT >= crate::auth::RPC_TIMEOUT);
+    let total_delays: Duration = DISPATCH_RETRY_DELAYS.iter().copied().sum();
+    let worst_case = DISPATCH_RPC_TIMEOUT * (DISPATCH_RETRY_DELAYS.len() as u32 + 1) + total_delays;
+    assert!(worst_case < Duration::from_secs(35));
+}
+
+#[tokio::test]
+async fn retry_transport_retries_only_transport_errors() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    // 1. Transient dropped socket on attempt 1, 200 OK on attempt 2 -> succeeds.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (s1, _) = listener.accept().await.unwrap();
+        drop(s1);
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = s2.read(&mut buf).await;
+        let _ = s2
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await;
+    });
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_ref = attempts.clone();
+    let body = retry_transport(
+        "test dispatch",
+        "peer-a",
+        "d1",
+        &[Duration::from_millis(20), Duration::from_millis(20)],
+        || {
+            let client = client.clone();
+            let attempts = attempts_ref.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let text = client
+                    .post(format!("http://{addr}/peer/v1/dispatch"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                Ok(text)
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(body, "ok");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    server.await.unwrap();
+
+    // 2. HTTP 403 status error must NOT retry.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = s1.read(&mut buf).await;
+        let _ = s1
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    });
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_ref = attempts.clone();
+    let err = retry_transport(
+        "test dispatch",
+        "peer-a",
+        "d2",
+        &[Duration::from_millis(20), Duration::from_millis(20)],
+        || {
+            let client = client.clone();
+            let attempts = attempts_ref.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                client
+                    .post(format!("http://{addr}/peer/v1/dispatch"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.downcast_ref::<reqwest::Error>()
+            .and_then(|e| e.status())
+            .is_some_and(|s| s == http::StatusCode::FORBIDDEN)
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    server.await.unwrap();
+
+    // 3. Non-reqwest local errors must NOT retry.
+    let mut local_attempts = 0usize;
+    let err = retry_transport::<(), _, _>(
+        "test dispatch",
+        "peer-a",
+        "d3",
+        &[Duration::from_millis(20)],
+        || {
+            local_attempts += 1;
+            async { Err(anyhow::anyhow!("local failure")) }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("local failure"));
+    assert_eq!(local_attempts, 1);
 }

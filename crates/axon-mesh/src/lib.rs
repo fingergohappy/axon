@@ -308,7 +308,7 @@ impl Mesh {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(auth::RPC_TIMEOUT)
-                .connect_timeout(auth::RPC_TIMEOUT)
+                .connect_timeout(Duration::from_secs(8))
                 .tcp_keepalive(Some(Duration::from_secs(15)))
                 .build()?,
             nonces: Mutex::default(),
