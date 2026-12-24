@@ -98,6 +98,16 @@ impl Origins<'_> {
         receipt: &DispatchReceipt,
         initial: Option<Origin>,
     ) -> Result<DispatchReceipt> {
+        self.record_with_boot(req, receipt, initial, None)
+    }
+
+    pub fn record_with_boot(
+        &self,
+        req: &DispatchRequest,
+        receipt: &DispatchReceipt,
+        initial: Option<Origin>,
+        peer_boot_id: Option<&str>,
+    ) -> Result<DispatchReceipt> {
         let service = DispatchService::new(self.store.clone());
         let id = &req.dispatch_id;
         let path = self.path(id);
@@ -130,11 +140,16 @@ impl Origins<'_> {
             }
             return Ok(saved);
         }
-        let Some((original, origin)) = self.load(id)? else {
+        let Some((original, mut origin)) = self.load(id)? else {
             return Ok(saved);
         };
         if original != *req {
             return Err(axon_dispatch::Error::Conflict("origin fingerprint changed").into());
+        }
+        if origin.boot_id.is_empty()
+            && let Some(boot) = peer_boot_id.filter(|b| !b.is_empty())
+        {
+            origin.boot_id = boot.to_owned();
         }
         let watchdog = WatchdogService::new(self.store.clone());
         if let Some(instance) = origin.sender {

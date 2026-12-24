@@ -203,9 +203,14 @@ impl DispatchService {
                 }
                 // A transport failure cannot erase an already pinned launch.
                 let advance = match old.status {
-                    Status::PeerOffline | Status::Unknown => {
-                        matches!(receipt.status, Status::Queued | Status::Delivered)
-                    }
+                    Status::PeerOffline | Status::Unknown => matches!(
+                        receipt.status,
+                        Status::Queued
+                            | Status::Delivered
+                            | Status::PaneNotFound
+                            | Status::BlockedWaiting
+                            | Status::RejectedSelf
+                    ),
                     Status::Queued => {
                         receipt.status != Status::Queued && receipt.target_instance_id.is_some()
                     }
@@ -219,6 +224,26 @@ impl DispatchService {
                 insert(tx, req, &raw, &fingerprint, receipt, now)?;
             }
             Ok(receipt.clone())
+        })
+    }
+
+    /// Remove a pre-persisted `unknown` remote dispatch row when every RPC
+    /// attempt failed before connecting (or peer returned a 4xx rejection
+    /// without accepting). Never removes a row that already advanced or
+    /// acquired a target instance ID.
+    pub fn abort_unreached_remote(&self, id: &str) -> Result<bool> {
+        validate_id(id)?;
+        self.0.write(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM dispatches
+                 WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL",
+                [id],
+            )?;
+            if deleted > 0 {
+                tx.execute("DELETE FROM watchdog_state WHERE dispatch_id=?1", [id])?;
+                tx.execute("DELETE FROM watchdog_dedup WHERE dispatch_id=?1", [id])?;
+            }
+            Ok(deleted > 0)
         })
     }
 

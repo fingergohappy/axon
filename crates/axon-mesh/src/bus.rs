@@ -52,6 +52,50 @@ fn is_retryable_transport_error(err: &anyhow::Error) -> bool {
             .is_some_and(|e| e.status().is_none())
 }
 
+fn is_pre_connect_error(err: &anyhow::Error) -> bool {
+    crate::auth::peer_http_status(err).is_none()
+        && err
+            .downcast_ref::<reqwest::Error>()
+            .is_none_or(|e| e.is_connect())
+}
+
+async fn retry_dispatch_transport<T, F, Fut>(
+    node: &str,
+    id: &str,
+    delays: &[Duration],
+    mut op: F,
+) -> std::result::Result<T, (anyhow::Error, bool)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut attempt = 0usize;
+    let mut all_connect = true;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                all_connect &= is_pre_connect_error(&err);
+                if attempt < delays.len() && is_retryable_transport_error(&err) {
+                    let delay = delays[attempt];
+                    attempt += 1;
+                    tracing::warn!(
+                        node,
+                        id,
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "peer dispatch transport error; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                } else {
+                    return Err((err, all_connect));
+                }
+            }
+        }
+    }
+}
+
 async fn retry_transport<T, F, Fut>(
     op_name: &'static str,
     node: &str,
@@ -271,6 +315,24 @@ pub(super) async fn dispatch(
             } else {
                 None
             };
+            // Persist remote dispatches BEFORE the first RPC attempt so a crash
+            // or lost response never leaves an untracked remote execution.
+            if req.target.node_id() != m.store.owner() && old.is_none() {
+                let pending = DispatchReceipt {
+                    dispatch_id: req.dispatch_id.clone(),
+                    status: Status::Unknown,
+                    target_instance_id: None,
+                    target_gate: None,
+                };
+                m.origins().record(
+                    &req,
+                    &pending,
+                    Some(Origin {
+                        sender: sender.clone(),
+                        boot_id: String::new(),
+                    }),
+                )?;
+            }
             Ok((req, sender, old))
         })
         .await?;
@@ -288,64 +350,79 @@ pub(super) async fn dispatch(
         }
         result
     } else {
-        let (receipt, boot_id) = match retry_transport(
-            "peer dispatch",
-            node,
-            &req.dispatch_id,
-            &DISPATCH_RETRY_DELAYS,
-            || {
-                m.post_with_timeout::<PeerReceipt>(
-                    node,
-                    "/peer/v1/dispatch",
-                    &req,
-                    DISPATCH_RPC_TIMEOUT,
-                )
-            },
-        )
+        match retry_dispatch_transport(node, &req.dispatch_id, &DISPATCH_RETRY_DELAYS, || {
+            m.post_with_timeout::<PeerReceipt>(
+                node,
+                "/peer/v1/dispatch",
+                &req,
+                DISPATCH_RPC_TIMEOUT,
+            )
+        })
         .await
         {
-            Ok(r) => (r.receipt, r.boot_id),
-            Err(e) if crate::auth::peer_http_status(&e).is_some() => {
+            Ok(r) => {
+                m.db(move |m| {
+                    m.origins().record_with_boot(
+                        &req,
+                        &r.receipt,
+                        None,
+                        (!r.boot_id.is_empty()).then_some(r.boot_id.as_str()),
+                    )
+                })
+                .await?
+            }
+            Err((e, _)) if crate::auth::peer_http_status(&e).is_some() => {
+                if old.is_none()
+                    && crate::auth::peer_http_status(&e).is_some_and(|s| s.is_client_error())
+                {
+                    let id = req.dispatch_id.clone();
+                    let _ = m
+                        .db(move |m| {
+                            let _ = DispatchService::new(m.store.clone())
+                                .abort_unreached_remote(&id)?;
+                            m.origins().remove(&id);
+                            Ok(())
+                        })
+                        .await;
+                }
                 return Err(e.into());
             }
             Err(_) if old.is_some() => return Ok(Json(old.unwrap())),
-            Err(e) => {
-                // A failed connect proves no acceptance. A lost response
-                // after sending must retain the original launch for recovery.
-                let offline = e
-                    .downcast_ref::<reqwest::Error>()
-                    .is_none_or(|e| e.is_connect());
+            Err((e, all_connect)) => {
+                // Only treat as peer_offline when EVERY attempt failed before connecting.
+                // Any post-connect failure keeps the pre-persisted `unknown` row & origin
+                // journal for reconciliation.
                 tracing::warn!(
                     node,
                     dispatch = %req.dispatch_id,
-                    offline,
+                    offline = all_connect,
                     error = %e,
                     "peer dispatch RPC failed"
                 );
-                let r = DispatchReceipt {
-                    dispatch_id: req.dispatch_id.clone(),
-                    status: if offline {
-                        Status::PeerOffline
-                    } else {
-                        Status::Unknown
-                    },
+                if all_connect {
+                    let id = req.dispatch_id.clone();
+                    m.db(move |m| {
+                        let _ =
+                            DispatchService::new(m.store.clone()).abort_unreached_remote(&id)?;
+                        m.origins().remove(&id);
+                        Ok(())
+                    })
+                    .await?;
+                    return Ok(Json(DispatchReceipt {
+                        dispatch_id: req.dispatch_id,
+                        status: Status::PeerOffline,
+                        target_instance_id: None,
+                        target_gate: None,
+                    }));
+                }
+                DispatchReceipt {
+                    dispatch_id: req.dispatch_id,
+                    status: Status::Unknown,
                     target_instance_id: None,
                     target_gate: None,
-                };
-                if offline {
-                    return Ok(Json(r));
                 }
-                (r, String::new())
             }
-        };
-        m.db(move |m| {
-            m.origins().record(
-                &req,
-                &receipt,
-                old.is_none().then_some(Origin { sender, boot_id }),
-            )
-        })
-        .await?
+        }
     };
     Ok(Json(result))
 }
@@ -1193,4 +1270,136 @@ async fn retry_transport_retries_only_transport_errors() {
     .unwrap_err();
     assert!(err.to_string().contains("local failure"));
     assert_eq!(local_attempts, 1);
+}
+
+#[tokio::test]
+async fn remote_dispatch_persists_before_first_rpc_and_checks_all_attempts_for_offline()
+-> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let peer_addr = listener.local_addr()?;
+
+    let mut cfg: crate::NodeConfig = format!(
+        "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
+        dir.path().display(),
+        dir.path().display(),
+        dir.path().display()
+    )
+    .parse()?;
+    cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
+    cfg.db_path = crate::expand(&cfg.db_path)?;
+    let peers: crate::PeersConfig =
+        format!("[[peers]]\nid = \"remote\"\nurl = \"http://{peer_addr}\"\n").parse()?;
+    let peer_map = peers.peers.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
+    let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+    let mux = axon_mux::NativePtyBackend::new(
+        &cfg.node_id,
+        dir.path().join("shims"),
+        &cfg.unix_socket,
+        "/bin/true",
+    )?;
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (mesh, _worker) = Mesh::new(cfg, peer_map, store, channels, mux, stop_rx, None)?;
+
+    let doc = dir.path().join("task.md");
+    std::fs::write(&doc, "# Task\n\n## Task\n\nhello\n")?;
+    let channel_id = mesh.channels.register(&doc)?.channel_id;
+
+    let make_req = |id: &str| DispatchRequest {
+        dispatch_id: id.into(),
+        target: "remote:p-worker".parse().unwrap(),
+        round: Some(1),
+        channel_id: Some(channel_id.clone()),
+        doc_path: None,
+        headline: "test".into(),
+        delivery_mode: DispatchDeliveryMode::Safe,
+        stall_timeout_sec: 300,
+        max_timeout_sec: None,
+        idle_grace_sec: 30,
+        sender_node_id: "origin".into(),
+        sender_pane_key: None,
+    };
+
+    // Case 1: DB already has status='unknown' while first RPC is still in-flight,
+    // and advances to Delivered once peer responds.
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let mesh_inflight = mesh.clone();
+    let req1 = make_req("d-inflight");
+    let dispatch_task = tokio::spawn(async move {
+        dispatch(State(mesh_inflight), None, Json(req1))
+            .await
+            .map(|Json(r)| r)
+            .map_err(|e| e.0)
+    });
+    let server1 = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        let _ = accepted_tx.send(());
+        let _ = release_rx.await;
+        let body = serde_json::to_string(&json!({
+            "dispatchId": "d-inflight",
+            "status": "delivered",
+            "targetInstanceId": "inst-remote-1",
+            "bootId": "boot-r1"
+        }))
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        listener
+    });
+    accepted_rx.await.unwrap();
+    let in_flight = DispatchService::new(mesh.store.clone()).receipt("d-inflight")?;
+    assert_eq!(in_flight.status, Status::Unknown);
+    let _ = release_tx.send(());
+    let receipt1 = dispatch_task.await??;
+    assert_eq!(receipt1.status, Status::Delivered);
+    let listener = server1.await.unwrap();
+
+    // Case 2: Attempt 1 accepts TCP and closes without response (post-connect failure),
+    // then listener is dropped so Attempts 2-3 fail with connection refused (is_connect).
+    // Must return Unknown (NOT PeerOffline) and retain DB row!
+    let server2 = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        drop(sock);
+        drop(listener);
+    });
+    let receipt2 = dispatch(
+        State(mesh.clone()),
+        None,
+        Json(make_req("d-drop-then-refuse")),
+    )
+    .await
+    .map(|Json(r)| r)
+    .map_err(|e| e.0)?;
+    server2.await.unwrap();
+    assert_eq!(receipt2.status, Status::Unknown);
+    assert_eq!(
+        DispatchService::new(mesh.store.clone())
+            .receipt("d-drop-then-refuse")?
+            .status,
+        Status::Unknown
+    );
+
+    // Case 3: Listener is already closed -> EVERY attempt fails at connect ->
+    // returns PeerOffline and removes the pre-persisted row.
+    let receipt3 = dispatch(State(mesh.clone()), None, Json(make_req("d-all-offline")))
+        .await
+        .map(|Json(r)| r)
+        .map_err(|e| e.0)?;
+    assert_eq!(receipt3.status, Status::PeerOffline);
+    assert!(matches!(
+        DispatchService::new(mesh.store.clone()).receipt("d-all-offline"),
+        Err(Error::NotFound)
+    ));
+    Ok(())
 }
