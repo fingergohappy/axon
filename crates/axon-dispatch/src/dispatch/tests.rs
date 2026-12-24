@@ -986,3 +986,53 @@ fn discard_unknown_unblocks_queue_without_claiming_delivery() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn settled_receipts_narrows_by_ids_and_escapes_underscore_in_node_names() -> Result<()> {
+    let store = Store::open(":memory:", "node_a")?;
+    let svc = DispatchService::new(store.clone());
+    let mut g = gate(GateState::Idle);
+    g.instance_id = "inst-1".parse()?;
+
+    let mut d1 = request("d-old");
+    d1.target = "node_a:p1".parse()?;
+    d1.sender_node_id = "sender".into();
+    let mut d2 = request("d-new");
+    d2.target = "node_a:p1".parse()?;
+    d2.sender_node_id = "sender".into();
+    svc.submit(&d1, Some(&g))?;
+    let c1 = svc.claim(&d1.target, &g)?.unwrap();
+    svc.finish(&c1, WriteOutcome::Delivered, 10)?;
+    svc.submit(&d2, Some(&g))?;
+    let c2 = svc.claim(&d2.target, &g)?.unwrap();
+    svc.finish(&c2, WriteOutcome::Delivered, 20)?;
+
+    // Narrowing by dispatch_ids returns ONLY d-new, not historical d-old.
+    let narrowed = svc.settled_receipts_for_sender("sender", Some(&["d-new".into()]))?;
+    assert_eq!(narrowed.len(), 1);
+    assert_eq!(narrowed[0].0.dispatch_id, "d-new");
+    assert!(svc.settled_receipts_for_sender("sender", Some(&[]))?.is_empty());
+
+    // Underscore in node name must NOT act as SQL LIKE wildcard (`node_a` != `nodeXa`).
+    let sender_store = Store::open(":memory:", "sender")?;
+    let sender_svc = DispatchService::new(sender_store);
+    let mut to_underscore = request("d-under");
+    to_underscore.target = "node_a:p1".parse()?;
+    to_underscore.sender_node_id = "sender".into();
+    let mut to_other = request("d-other");
+    to_other.target = "nodexa:p1".parse()?;
+    to_other.sender_node_id = "sender".into();
+    let unknown_receipt = |id: &str| DispatchReceipt {
+        dispatch_id: id.into(),
+        status: Status::Unknown,
+        target_instance_id: None,
+        target_gate: None,
+    };
+    sender_svc.record_remote(&to_underscore, &unknown_receipt("d-under"), 1)?;
+    sender_svc.record_remote(&to_other, &unknown_receipt("d-other"), 2)?;
+    assert_eq!(
+        sender_svc.unsettled_remote_ids_for_node("node_a")?,
+        vec!["d-under".to_owned()]
+    );
+    Ok(())
+}

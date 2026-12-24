@@ -57,6 +57,15 @@ CREATE INDEX queue_order ON delivery_queue(pane_key,status,position,id);
 CREATE UNIQUE INDEX one_writer ON delivery_queue(pane_key) WHERE status='applying';
 ";
 
+fn like_node_prefix(node: &str) -> String {
+    format!(
+        "{}:%",
+        node.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
 #[derive(Clone)]
 pub struct DispatchService(Store);
 
@@ -526,14 +535,14 @@ impl DispatchService {
                 if queued_ref {
                     continue;
                 }
-                let parent_prefix = format!("{}:%", r.sender_node_id);
+                let parent_prefix = like_node_prefix(&r.sender_node_id);
                 let has_parent: bool = tx.query_row(
                     "SELECT EXISTS(
                         SELECT 1 FROM dispatches
                         WHERE dispatch_id NOT LIKE 'reply-%'
                           AND channel_id=?1
                           AND round IS ?2
-                          AND target_pane_key LIKE ?3
+                          AND target_pane_key LIKE ?3 ESCAPE '\\'
                           AND sender_pane_key IS ?4
                     )",
                     params![&r.channel_id, r.round, &parent_prefix, &r.target_pane_key],
@@ -586,26 +595,84 @@ impl DispatchService {
     }
 
     /// Settled target-owned receipts for a given remote sender node.
+    /// When `dispatch_ids` is `Some`, only receipts matching those IDs are returned;
+    /// when `None` (legacy peer), returns a bounded recent window.
     pub fn settled_receipts_for_sender(
         &self,
         sender_node: &str,
+        dispatch_ids: Option<&[String]>,
     ) -> Result<Vec<(DispatchRequest, DispatchReceipt)>> {
-        let prefix = format!("{}:%", self.0.owner());
+        if let Some(ids) = dispatch_ids
+            && ids.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let prefix = like_node_prefix(self.0.owner());
+        self.0.read(|tx| {
+            if let Some(ids) = dispatch_ids {
+                let placeholders = (0..ids.len())
+                    .map(|i| format!("?{}", i + 3))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT request_json, receipt_json FROM dispatches
+                     WHERE sender_node_id=?1 AND target_pane_key LIKE ?2 ESCAPE '\\'
+                       AND dispatch_id NOT LIKE 'reply-%'
+                       AND status IN ('delivered','pane_not_found','blocked_waiting','unknown')
+                       AND dispatch_id IN ({placeholders})
+                     ORDER BY updated_at DESC, dispatch_id DESC"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(ids.len() + 2);
+                bound.push(sender_node.to_owned().into());
+                bound.push(prefix.into());
+                for id in ids {
+                    bound.push(id.clone().into());
+                }
+                stmt.query(rusqlite::params_from_iter(bound))?
+                    .and_then(|r| -> Result<_> {
+                        Ok((
+                            serde_json::from_str(&r.get::<_, String>(0)?)?,
+                            serde_json::from_str(&r.get::<_, String>(1)?)?,
+                        ))
+                    })
+                    .collect()
+            } else {
+                let mut stmt = tx.prepare(
+                    "SELECT request_json, receipt_json FROM dispatches
+                     WHERE sender_node_id=?1 AND target_pane_key LIKE ?2 ESCAPE '\\'
+                       AND dispatch_id NOT LIKE 'reply-%'
+                       AND status IN ('delivered','pane_not_found','blocked_waiting','unknown')
+                       AND updated_at >= unixepoch() - 300
+                     ORDER BY updated_at DESC, dispatch_id DESC
+                     LIMIT 64",
+                )?;
+                stmt.query(params![sender_node, prefix])?
+                    .and_then(|r| -> Result<_> {
+                        Ok((
+                            serde_json::from_str(&r.get::<_, String>(0)?)?,
+                            serde_json::from_str(&r.get::<_, String>(1)?)?,
+                        ))
+                    })
+                    .collect()
+            }
+        })
+    }
+
+    /// Dispatch IDs originated by this node for `target_node` that are still
+    /// unsettled (`queued` or `unknown`) and therefore need receipt reconciliation.
+    pub fn unsettled_remote_ids_for_node(&self, target_node: &str) -> Result<Vec<String>> {
+        let prefix = like_node_prefix(target_node);
         self.0.read(|tx| {
             let mut stmt = tx.prepare(
-                "SELECT request_json, receipt_json FROM dispatches
-                 WHERE sender_node_id=?1 AND target_pane_key LIKE ?2
+                "SELECT dispatch_id FROM dispatches
+                 WHERE sender_node_id=?1 AND target_pane_key LIKE ?2 ESCAPE '\\'
                    AND dispatch_id NOT LIKE 'reply-%'
-                   AND status IN ('delivered','pane_not_found','blocked_waiting','unknown')
-                 ORDER BY updated_at DESC, dispatch_id DESC",
+                   AND status IN ('queued','unknown')
+                 ORDER BY created_at, dispatch_id",
             )?;
-            stmt.query(params![sender_node, prefix])?
-                .and_then(|r| -> Result<_> {
-                    Ok((
-                        serde_json::from_str(&r.get::<_, String>(0)?)?,
-                        serde_json::from_str(&r.get::<_, String>(1)?)?,
-                    ))
-                })
+            stmt.query(params![self.0.owner(), prefix])?
+                .and_then(|r| Ok(r.get::<_, String>(0)?))
                 .collect()
         })
     }
@@ -616,11 +683,11 @@ impl DispatchService {
         &self,
         target_node: &str,
     ) -> Result<Vec<(DispatchRequest, DispatchReceipt)>> {
-        let prefix = format!("{target_node}:%");
+        let prefix = like_node_prefix(target_node);
         self.0.read(|tx| {
             let mut stmt = tx.prepare(
                 "SELECT request_json, receipt_json FROM dispatches
-                 WHERE sender_node_id=?1 AND target_pane_key LIKE ?2
+                 WHERE sender_node_id=?1 AND target_pane_key LIKE ?2 ESCAPE '\\'
                    AND dispatch_id NOT LIKE 'reply-%'
                    AND status IN ('queued','unknown') AND target_instance_id IS NOT NULL
                  ORDER BY created_at, dispatch_id",

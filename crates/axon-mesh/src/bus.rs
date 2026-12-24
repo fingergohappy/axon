@@ -431,15 +431,31 @@ fn now() -> i64 {
     Utc::now().timestamp()
 }
 
+#[derive(serde::Deserialize, Default)]
+pub(super) struct ReceiptQuery {
+    #[serde(default)]
+    ids: Option<String>,
+}
+
 type Updates = Vec<(DispatchRequest, DispatchReceipt)>;
 pub(super) async fn receipts(
     State(m): State<Mesh>,
     Extension(Sender(peer)): Extension<Sender>,
+    axum::extract::Query(query): axum::extract::Query<ReceiptQuery>,
 ) -> Api<Updates> {
+    let filter: Option<Vec<String>> = query.ids.map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(200)
+            .map(str::to_owned)
+            .collect()
+    });
     Ok(Json(
-        m.db(
-            move |m| Ok(DispatchService::new(m.store.clone()).settled_receipts_for_sender(&peer)?),
-        )
+        m.db(move |m| {
+            Ok(DispatchService::new(m.store.clone())
+                .settled_receipts_for_sender(&peer, filter.as_deref())?)
+        })
         .await?,
     ))
 }
@@ -483,7 +499,24 @@ impl Mesh {
     }
 
     pub(super) async fn refresh_receipts(&self, node: &str) -> Result<()> {
-        let updates: Vec<Value> = self.get(node, "/peer/v1/receipts").await?;
+        let target = node.to_owned();
+        let pending_ids = self
+            .db(move |m| {
+                Ok(DispatchService::new(m.store.clone()).unsettled_remote_ids_for_node(&target)?)
+            })
+            .await?;
+        if pending_ids.is_empty() {
+            return Ok(());
+        }
+        let mut updates: Vec<Value> = Vec::new();
+        for chunk in pending_ids.chunks(100) {
+            let path = format!("/peer/v1/receipts?ids={}", chunk.join(","));
+            let mut batch: Vec<Value> = self.get(node, &path).await?;
+            updates.append(&mut batch);
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
         let node = node.to_owned();
         let newly_unknown = self
             .db(move |m| Ok(m.origins().reconcile(&node, updates)))
