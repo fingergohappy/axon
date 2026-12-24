@@ -94,8 +94,11 @@ impl Mesh {
         // Finish each accepted batch before checking cancellation. The
         // watcher advances its cursor upon enqueue, so drain before exit.
         {
-            let scan = self.scan_screens();
-            tokio::pin!(scan, cancel);
+            let mesh = self.clone();
+            let mut scan = tokio::spawn(async move {
+                mesh.scan_screens().await;
+            });
+            tokio::pin!(cancel);
             loop {
                 tokio::select! {
                     _ = &mut cancel => break,
@@ -106,6 +109,8 @@ impl Mesh {
                     }
                 }
             }
+            scan.abort();
+            let _ = scan.await;
         }
         rx.close();
         if let Some(bindings) = self.providers.bindings.lock().await.take() {
@@ -353,5 +358,46 @@ mod tests {
         assert_eq!(wire["toolDiffs"][0]["path"], "test.rs");
         assert_eq!(wire["questions"][0]["question"], "Proceed?");
         assert_eq!(wire["backgroundEvents"][0]["action"], "start");
+    }
+
+    #[test]
+    fn spawned_scan_does_not_self_deadlock_on_fifo_database_semaphore() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let db = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let initial = db.clone().acquire_owned().await.unwrap();
+            let (tx, mut rx) = mpsc::channel::<()>(1);
+            let db_scan = db.clone();
+            let mut scan = tokio::spawn(async move {
+                let _p = db_scan.acquire_owned().await.unwrap();
+            });
+            // Let `scan` park at the head of the FIFO semaphore queue.
+            tokio::task::yield_now().await;
+            tx.send(()).await.unwrap();
+            // Release the initial permit shortly after `commit_batch` queues behind `scan`.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(initial);
+            });
+            let done = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::select! {
+                    _ = &mut scan => {}
+                    Some(()) = rx.recv() => {
+                        // Awaiting `db` here would deadlock forever if `scan` were pinned
+                        // in the same task instead of spawned independently.
+                        let _p = db.clone().acquire_owned().await.unwrap();
+                    }
+                }
+                let _ = scan.await;
+            })
+            .await;
+            assert!(
+                done.is_ok(),
+                "FIFO semaphore self-deadlock between scan and batch commit"
+            );
+        });
     }
 }
