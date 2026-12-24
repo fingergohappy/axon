@@ -7,6 +7,7 @@ mod compat;
 mod control;
 mod events;
 mod files;
+mod history;
 mod interaction;
 mod origins;
 mod panes;
@@ -584,6 +585,40 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    pub(super) fn search_fixture() -> Result<(tempfile::TempDir, Mesh)> {
+        let dir = tempfile::tempdir()?;
+        let config = NodeConfig {
+            node_id: "a".into(),
+            cluster_secret: "test-secret".into(),
+            ..Default::default()
+        };
+        let store = Store::open(":memory:", "a")?;
+        let channels = ChannelService::new(store.clone(), &[])?;
+        let mux = NativePtyBackend::new(
+            "a",
+            dir.path().join("shims"),
+            dir.path().join("socket"),
+            "unused",
+        )?;
+        let peer = PeerEntry {
+            id: "b".into(),
+            url: "http://127.0.0.1:0".into(),
+            quic_addr: String::new(),
+        };
+        let (mesh, _) = Mesh::new(
+            config,
+            [("b".into(), peer)].into(),
+            store,
+            channels,
+            mux,
+            tokio::sync::watch::channel(false).1,
+            None,
+        )?;
+        Ok((dir, mesh))
+    }
+
     #[cfg(not(feature = "quic"))]
     #[tokio::test]
     async fn rejects_quic_listener_before_opening_sockets_or_tls_files() {

@@ -8,7 +8,7 @@ use std::{
 use super::{agent_dir, config_dir, json_file, string};
 use crate::{EnvMap, NativeSession, TranscriptRef, expand_tilde, get_env, user_home};
 
-fn root(env: &EnvMap) -> Option<PathBuf> {
+pub(crate) fn root(env: &EnvMap) -> Option<PathBuf> {
     let custom = get_env(env, "PI_CODING_AGENT_SESSION_DIR").trim();
     if !custom.is_empty() {
         return config_dir(custom, env);

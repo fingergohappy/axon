@@ -208,11 +208,25 @@ fn entry(role: &str, text: &str, ts: &str) -> ChatEntry {
     }
 }
 
-fn parse(mut records: Vec<Value>, file: &Path) -> Vec<ChatEntry> {
+static SYSTEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^<SYSTEM_MESSAGE>").unwrap());
+
+pub(crate) fn requests(text: &str) -> Vec<&str> {
     static REQUEST: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<USER_REQUEST>(.*?)</USER_REQUEST>").unwrap());
-    static SYSTEM: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^<SYSTEM_MESSAGE>").unwrap());
+    if REQUEST.is_match(text) {
+        REQUEST
+            .captures_iter(text)
+            .map(|cap| cap.get(1).unwrap().as_str().trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if !SYSTEM.is_match(text) && !text.is_empty() {
+        vec![text]
+    } else {
+        vec![]
+    }
+}
+
+fn parse(mut records: Vec<Value>, file: &Path) -> Vec<ChatEntry> {
     restore(&mut records, file);
     let mut out = vec![];
     for r in records {
@@ -222,15 +236,7 @@ fn parse(mut records: Vec<Value>, file: &Path) -> Vec<ChatEntry> {
             ("USER_INPUT", "USER_EXPLICIT") | ("SYSTEM_MESSAGE", _) => {
                 let system = r["type"] == "SYSTEM_MESSAGE" || SYSTEM.is_match(text);
                 if r["type"] == "USER_INPUT" {
-                    if REQUEST.is_match(text) {
-                        for c in REQUEST.captures_iter(text) {
-                            if !c[1].trim().is_empty() {
-                                out.push(entry("user", c[1].trim(), ts));
-                            }
-                        }
-                    } else if !system && !text.is_empty() {
-                        out.push(entry("user", text, ts));
-                    }
+                    out.extend(requests(text).into_iter().map(|s| entry("user", s, ts)));
                 }
                 if system || text.contains("finished with result:") {
                     let events = background::system(text, ts, &EXIT);

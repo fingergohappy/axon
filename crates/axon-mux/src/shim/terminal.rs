@@ -9,7 +9,8 @@ use unicode_width::UnicodeWidthChar;
 use vt100::{Parser, Screen};
 
 const MAX_CONTROL: usize = 512;
-const SCROLLBACK: usize = 128;
+const SCROLLBACK: usize = 2000;
+const CAPTURE_JSON_LIMIT: usize = crate::wire::MAX_CONTROL * 3 / 4;
 
 #[derive(Default)]
 pub(super) struct Parsed {
@@ -258,22 +259,18 @@ impl Terminal {
         }
     }
 
-    pub(super) fn capture(&self, lines: usize, keep_ansi: bool) -> String {
-        if lines == 0 {
-            return String::new();
-        }
-        let mut screen = self.vt.screen().clone();
+    pub(super) fn capture(&mut self, lines: usize, keep_ansi: bool) -> String {
+        let screen = self.vt.screen_mut();
         let (rows, cols) = screen.size();
-        screen.set_scrollback(SCROLLBACK);
+        screen.set_scrollback(0);
+        let mut count = usize::from(rows);
+        let mut page = Vec::new();
         let mut output = Vec::new();
-        loop {
-            let count = if screen.scrollback() == 0 {
-                usize::from(rows)
-            } else {
-                screen.scrollback().min(usize::from(rows))
-            };
+        let mut remaining = CAPTURE_JSON_LIMIT;
+        'pages: while count > 0 && output.len() < lines {
+            // vt100 iterates top to bottom. Consume each page newest first.
             if keep_ansi {
-                output.extend(screen.rows_formatted(0, cols).take(count).map(|row| {
+                page.extend(screen.rows_formatted(0, cols).take(count).map(|row| {
                     let mut line = String::from_utf8_lossy(&row).into_owned();
                     if !line.is_empty() {
                         line.push_str("\x1b[m");
@@ -281,17 +278,40 @@ impl Terminal {
                     line
                 }));
             } else {
-                output.extend(screen.rows(0, cols).take(count));
+                page.extend(screen.rows(0, cols).take(count));
             }
-            if screen.scrollback() == 0 {
-                break;
+            while let Some(line) = page.pop() {
+                if output.is_empty() && line.is_empty() {
+                    continue;
+                }
+                // Two bytes for the JSON quotes or each escaped newline.
+                // ESC becomes \u001b, so count all C0 bytes conservatively.
+                let cost = 2 + line
+                    .bytes()
+                    .map(|b| match b {
+                        0..=0x1f => 6,
+                        b'"' | b'\\' => 2,
+                        _ => 1,
+                    })
+                    .sum::<usize>();
+                if cost > remaining {
+                    break 'pages;
+                }
+                remaining -= cost;
+                output.push(line);
+                if output.len() == lines {
+                    break 'pages;
+                }
             }
-            screen.set_scrollback(screen.scrollback() - count);
+            // The oldest page may overlap the previous one. Only read its
+            // newly exposed prefix, using vt100's clamped offset.
+            let offset = screen.scrollback();
+            screen.set_scrollback(offset + usize::from(rows));
+            count = screen.scrollback() - offset;
         }
-        while output.last().is_some_and(String::is_empty) {
-            output.pop();
-        }
-        output[output.len().saturating_sub(lines)..].join("\n")
+        screen.set_scrollback(0);
+        output.reverse();
+        output.join("\n")
     }
 }
 
@@ -588,6 +608,60 @@ mod tests {
             "first\nsecond\nthird\nfourth"
         );
         assert!(term.capture(1, true).contains("\x1b[31mfourth"));
+    }
+
+    #[test]
+    fn capture_evicts_oldest_rows_and_restores_the_live_view() {
+        let mut term = Terminal::new(12, 24);
+        for i in 0..2050 {
+            term.process(format!("{i}\r\n").as_bytes());
+        }
+        let recent = term.capture(40, true);
+        assert_eq!(term.vt.screen().scrollback(), 0);
+        assert!(
+            recent
+                .lines()
+                .eq((2010..2050).map(|i| format!("{i}\x1b[m")))
+        );
+
+        // The live view has 23 numbered rows and an empty cursor row,
+        // in addition to exactly 2000 rows of retained history.
+        let history = term.capture(usize::MAX, false);
+        assert!(history.lines().eq((27..2050).map(|i| i.to_string())));
+        assert_eq!(term.vt.screen().scrollback(), 0);
+        term.process(b"next");
+        assert_eq!(term.capture(2, false), "2049\nnext");
+    }
+
+    #[test]
+    fn capture_trims_only_trailing_empty_rows_across_pages() {
+        let mut term = Terminal::new(12, 3);
+        term.process(b"first\r\n\r\nthird\r\n\r\n\r\n\r\n");
+        assert_eq!(term.capture(3, false), "first\n\nthird");
+        assert_eq!(term.capture(2, true), "\nthird\x1b[m");
+        assert_eq!(term.vt.screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn capture_bounds_dense_truecolor_history_after_json_escaping() {
+        let mut term = Terminal::new(104, 24);
+        let row = b"\x1b[38;2;100;123;192m\"\x1b[38;2;112;123;192m\\".repeat(48);
+        for i in 0..2000 {
+            term.process(&row);
+            term.process(format!("\x1b[m{i}\r\n").as_bytes());
+        }
+        let captured = term.capture(2000, true);
+        assert_eq!(term.vt.screen().scrollback(), 0);
+        let bytes = serde_json::to_vec(&captured).unwrap().len();
+        assert!(bytes < crate::wire::MAX_CONTROL);
+        assert!(bytes <= CAPTURE_JSON_LIMIT);
+        let count = captured.lines().count();
+        assert!((1000..2000).contains(&count));
+        for (line, i) in captured.lines().zip(2000 - count..2000) {
+            assert!(line.starts_with("\x1b[38;2;100;123;192m\""));
+            assert!(line.ends_with(&format!("{i}\x1b[m")));
+        }
+        assert_eq!(term.capture(2000, false).lines().count(), 2000);
     }
 
     #[test]

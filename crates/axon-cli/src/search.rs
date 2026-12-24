@@ -1,7 +1,7 @@
 //! Cluster search over the control API.
 use crate::client::ApiClient;
 use anyhow::Result;
-use axon_proto::topology::{SearchHit, SearchHitKind, SearchResponse};
+use axon_proto::topology::{SearchHitKind, SearchResponse};
 use clap::Args;
 use reqwest::Method;
 use serde_json::Value;
@@ -83,13 +83,11 @@ impl Grep {
 
 // Terminal output and messages may contain control sequences. Replace them
 // after splitting at the byte offsets supplied by the server.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 
-fn snippet(hit: &SearchHit, color: bool) -> String {
-    let text = &hit.snippet;
-    let (start, end) = (hit.match_start, hit.match_end);
+pub(crate) fn snippet(text: &str, start: usize, end: usize, color: bool) -> String {
     if color
         && start < end
         && let Some(found) = text.get(start..end)
@@ -138,7 +136,7 @@ fn render(
         } else if let Some(time) = hit.timestamp {
             write!(out, " {}", time.format("%Y-%m-%dT%H:%M:%SZ"))?;
         }
-        let matched = snippet(hit, color);
+        let matched = snippet(&hit.snippet, hit.match_start, hit.match_end, color);
         if hit.before.is_empty() && hit.after.is_empty() {
             writeln!(out, "  {matched}")?;
         } else {
@@ -167,7 +165,7 @@ fn render(
 mod tests {
     use super::*;
     use crate::{Cli, Command};
-    use axon_proto::topology::SearchHostStatus;
+    use axon_proto::topology::{SearchHit, SearchHostStatus};
     use clap::Parser;
 
     #[test]
@@ -231,18 +229,11 @@ mod tests {
 
     #[test]
     fn highlights_only_valid_utf8_ranges() {
-        let mut hit = SearchHit {
-            snippet: "前中文后".into(),
-            match_start: 3,
-            match_end: 9,
-            ..Default::default()
-        };
-        assert_eq!(snippet(&hit, true), "前\x1b[1;31m中文\x1b[0m后");
-        assert_eq!(snippet(&hit, false), "前中文后");
+        let text = "前中文后";
+        assert_eq!(snippet(text, 3, 9, true), "前\x1b[1;31m中文\x1b[0m后");
+        assert_eq!(snippet(text, 3, 9, false), text);
         for (start, end) in [(1, 9), (3, 8), (6, 6), (9, 3), (3, usize::MAX)] {
-            hit.match_start = start;
-            hit.match_end = end;
-            assert_eq!(snippet(&hit, true), hit.snippet);
+            assert_eq!(snippet(text, start, end, true), text);
         }
     }
 

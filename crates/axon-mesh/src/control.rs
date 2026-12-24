@@ -4,6 +4,7 @@ mod topology;
 use crate::{
     Api, Mesh,
     auth::Sender,
+    history,
     panes::{self, Create, Destination},
     search,
 };
@@ -33,6 +34,7 @@ pub(super) fn routes() -> Router<Mesh> {
     Router::new()
         .route("/topology", get(topology))
         .route("/search", get(search::handle))
+        .route("/history/sessions", get(history::handle))
         .route("/machines/{host}/sessions", post(create_session))
         .route(
             "/machines/{host}/sessions/{id}/windows",

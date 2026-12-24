@@ -7,6 +7,7 @@ pub mod codex;
 pub mod commands;
 pub mod detect;
 pub mod env;
+pub mod history;
 pub mod hook_fs;
 pub mod opencode;
 pub mod pi;

@@ -2,6 +2,7 @@
 mod background;
 mod history;
 mod models;
+pub(crate) use history::requests;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,10 @@ fn gemini(env: &EnvMap) -> Option<PathBuf> {
     (!home.is_empty()).then(|| Path::new(home).join(".gemini"))
 }
 
+pub(crate) fn brain_dir(env: &EnvMap) -> Option<PathBuf> {
+    Some(gemini(env)?.join("antigravity-cli/brain"))
+}
+
 fn settings(env: &EnvMap) -> Value {
     gemini(env)
         .and_then(|root| fs::read(root.join("antigravity-cli/settings.json")).ok())
@@ -53,10 +58,7 @@ fn transcript_path(reference: &TranscriptRef, env: &EnvMap) -> Option<PathBuf> {
     if Path::new(sid).file_name()?.to_str()? != sid {
         return None;
     }
-    let logs = gemini(env)?
-        .join("antigravity-cli/brain")
-        .join(sid)
-        .join(".system_generated/logs");
+    let logs = brain_dir(env)?.join(sid).join(".system_generated/logs");
     ["transcript.jsonl", "transcript_full.jsonl"]
         .into_iter()
         .map(|name| logs.join(name))

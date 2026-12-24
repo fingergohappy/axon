@@ -15,7 +15,7 @@ pub(super) fn synthetic(text: &str) -> bool {
     SYNTHETIC.is_match(text)
 }
 
-fn clean_user(text: &str) -> Option<String> {
+pub(crate) fn clean_user(text: &str) -> Option<String> {
     static PASTE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)</?pasted_content\b[^>]*>").unwrap());
     static BASH: LazyLock<Regex> =

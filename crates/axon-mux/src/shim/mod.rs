@@ -446,7 +446,7 @@ impl Pane {
                 self.dispatch(&mut s, token, id, text, delay).await
             }
             Action::Capture(lines, ansi) => {
-                let text = self.term.borrow().capture(lines, ansi);
+                let text = self.term.borrow_mut().capture(lines, ansi);
                 send(&mut s, &text).await
             }
             Action::Inspect => {

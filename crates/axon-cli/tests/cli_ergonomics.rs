@@ -3,7 +3,7 @@
 use axon_proto::{
     address::PaneKey,
     layout::{SplitAxis, SplitTree},
-    topology::{SearchHitKind, SearchResponse, TopologyResponse},
+    topology::{HistorySessionsResponse, SearchHitKind, SearchResponse, TopologyResponse},
 };
 use rcgen::generate_simple_self_signed;
 use serde_json::{Value, json};
@@ -1206,6 +1206,101 @@ fn global_search_across_two_nodes() {
             .iter()
             .any(|h| h.host_id == "b" && !h.online && !h.error.is_empty())
     );
+}
+
+#[test]
+fn session_history_across_two_nodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, mut b) = daemon_pair(tmp.path());
+    let claude = a.dir.join(".claude/projects/-work-local");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        claude.join("local-id.jsonl"),
+        concat!(
+            r#"{"type":"user","sessionId":"local-id","cwd":"/work/local","message":{"role":"user","content":"Local task"}}"#, "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"本地 Needle+7&x"}]}}"#, "\n"
+        ),
+    )
+    .unwrap();
+    let codex = b.dir.join(".codex/sessions/2026/01/01");
+    fs::create_dir_all(&codex).unwrap();
+    fs::write(
+        codex.join("rollout-remote-id.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"remote-id","cwd":"/work/remote"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Remote task"}}"#, "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"远端 Needle+7&x"}]}}"#, "\n"
+        ),
+    )
+    .unwrap();
+
+    let history = |flags: &[&str]| -> HistorySessionsResponse {
+        let mut args = vec!["history", "--json"];
+        args.extend_from_slice(flags);
+        serde_json::from_str(&a.cli(&args)).unwrap()
+    };
+    let all = history(&[]);
+    assert_eq!(all.query, "");
+    assert!(!all.truncated);
+    assert_eq!(all.hosts.len(), 2);
+    assert_eq!(all.sessions.len(), 2, "{all:?}");
+    for (host, title, resume) in [
+        ("a", "Local task", "claude --resume local-id"),
+        ("b", "Remote task", "codex resume remote-id"),
+    ] {
+        assert!(all.hosts.iter().any(|h| h.host_id == host && h.online));
+        let session = all.sessions.iter().find(|s| s.host_id == host).unwrap();
+        assert_eq!(session.title, title);
+        assert_eq!(session.resume_command, resume);
+        assert_eq!(session.last_messages.len(), 2);
+        assert!(session.match_snippet.is_empty());
+    }
+
+    // Only assistant messages contain this literal. Verify both URL encodings.
+    let query = "needle+7&x";
+    let found = history(&[query, "--tail", "1"]);
+    assert_eq!(found.query, query);
+    assert_eq!(found.sessions.len(), 2);
+    for session in found.sessions {
+        assert_eq!(session.last_messages.len(), 1);
+        assert_eq!(session.last_messages[0].role, "assistant");
+        assert_eq!(
+            &session.match_snippet[session.match_start..session.match_end],
+            "Needle+7&x"
+        );
+    }
+    assert!(history(&["absent"]).sessions.is_empty());
+    let remote = history(&["--host", " B ", "--tail", "0"]);
+    assert_eq!(remote.hosts.len(), 1);
+    assert_eq!(remote.sessions.len(), 1);
+    assert_eq!(remote.sessions[0].host_id, "b");
+    assert!(remote.sessions[0].last_messages.is_empty());
+    let direct = a.cli(&[
+        "--url",
+        &format!("https://{}", a.addr),
+        "--token",
+        TOKEN,
+        "history",
+        query,
+        "--provider",
+        "CoDeX",
+    ]);
+    assert!(direct.contains("codex resume remote-id"), "{direct}");
+    assert!(direct.contains("> 远端 Needle+7&x"), "{direct}");
+    assert!(!direct.contains("local-id"));
+    let limited = history(&["-n", "1"]);
+    assert_eq!(limited.sessions.len(), 1);
+    assert!(limited.truncated);
+
+    b.stop();
+    let offline = history(&[]);
+    assert_eq!(offline.sessions.len(), 1);
+    assert_eq!(offline.sessions[0].host_id, "a");
+    assert!(offline.hosts.iter().any(|h| h.host_id == "b" && !h.online));
+    let browse = a.cmd().arg("history").output().unwrap();
+    assert!(browse.status.success(), "{browse:?}");
+    assert!(String::from_utf8_lossy(&browse.stdout).contains("claude --resume local-id"));
+    assert!(String::from_utf8_lossy(&browse.stderr).contains("Host b offline."));
 }
 
 #[test]

@@ -561,7 +561,7 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChannelService, NativePtyBackend, NodeConfig, PeerEntry, Store};
+    use crate::tests::search_fixture as fixture;
     use axon_dispatch::{TimelineService, tree::PaneInstance};
     use axon_proto::{
         v1::{PendingApproval, ProviderId, StepItem},
@@ -818,38 +818,6 @@ mod tests {
             assert_eq!(m.item(&item).unwrap().snippet, "target");
         }
         Ok(())
-    }
-
-    fn fixture() -> Result<(tempfile::TempDir, Mesh)> {
-        let dir = tempfile::tempdir()?;
-        let config = NodeConfig {
-            node_id: "a".into(),
-            cluster_secret: "test-secret".into(),
-            ..Default::default()
-        };
-        let store = Store::open(":memory:", "a")?;
-        let channels = ChannelService::new(store.clone(), &[])?;
-        let mux = NativePtyBackend::new(
-            "a",
-            dir.path().join("shims"),
-            dir.path().join("socket"),
-            "unused",
-        )?;
-        let peer = PeerEntry {
-            id: "b".into(),
-            url: "http://127.0.0.1:0".into(),
-            quic_addr: String::new(),
-        };
-        let (mesh, _) = Mesh::new(
-            config,
-            [("b".into(), peer)].into(),
-            store,
-            channels,
-            mux,
-            tokio::sync::watch::channel(false).1,
-            None,
-        )?;
-        Ok((dir, mesh))
     }
 
     #[tokio::test]

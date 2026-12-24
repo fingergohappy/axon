@@ -1,6 +1,7 @@
 mod agent;
 mod attach;
 mod client;
+mod history;
 mod hook;
 mod search;
 mod service;
@@ -103,6 +104,8 @@ enum Command {
     /// Search pane metadata, terminal output and agent conversations across hosts.
     #[command(alias = "search")]
     Grep(search::Grep),
+    /// Browse recent agent sessions or search their history across hosts.
+    History(history::History),
     /// Create a pane on the local or a remote --host node.
     New {
         #[command(flatten)]
@@ -348,6 +351,9 @@ async fn run(cli: Cli) -> Result<()> {
     if let Grep(options) = cli.command {
         return options.run(&api).await;
     }
+    if let History(options) = cli.command {
+        return options.run(&api).await;
+    }
     let node = api.node_id().await?;
     let sender = || -> Result<Option<PaneKey>> {
         env::var("AXON_PANE_ID")
@@ -359,7 +365,14 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Agent(cmd) => cmd.run(&api, &node).await?,
-        Daemon | Shim | Hook { .. } | Setup(_) | Service(_) | Pair { .. } | Grep(_) => {
+        Daemon
+        | Shim
+        | Hook { .. }
+        | Setup(_)
+        | Service(_)
+        | Pair { .. }
+        | Grep(_)
+        | History(_) => {
             unreachable!()
         }
         Peers { json } => {

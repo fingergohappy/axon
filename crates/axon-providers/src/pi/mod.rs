@@ -3,6 +3,7 @@ mod history;
 mod hooks;
 mod models;
 mod sessions;
+pub(crate) use sessions::root as session_root;
 #[cfg(test)]
 mod tests;
 

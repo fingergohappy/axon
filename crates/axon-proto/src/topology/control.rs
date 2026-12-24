@@ -3,6 +3,7 @@ use super::{AgentProvider, AgentState, HostSummary, PaneSummary, checked};
 use crate::{
     address::{PaneKey, deserialize_id, deserialize_node_name},
     layout::{PaneRect, SplitAxis, SplitTree},
+    v1::ProviderId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -170,6 +171,55 @@ pub struct SearchResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HistoryMessage {
+    pub role: String,
+    pub text: String,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_time"
+    )]
+    pub timestamp: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySession {
+    #[serde(deserialize_with = "deserialize_node_name")]
+    pub host_id: String,
+    pub provider: ProviderId,
+    pub native_session_id: String,
+    pub cwd: String,
+    pub title: String,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub updated_at: DateTime<Utc>,
+    pub resume_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_pane_key: Option<PaneKey>,
+    pub last_messages: Vec<HistoryMessage>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub match_snippet: String,
+    /// Half-open UTF-8 byte range in the normalized snippet.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub match_start: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub match_end: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySessionsResponse {
+    pub query: String,
+    pub sessions: Vec<HistorySession>,
+    pub truncated: bool,
+    pub hosts: Vec<SearchHostStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PaneProcess {
     pub pid: u32,
     pub ppid: u32,
@@ -309,6 +359,29 @@ mod tests {
         snapshot::<ProcessesResponse>(json!({"panePid":42,"paneTty":"pts/1","processes":[
             {"pid":42,"ppid":10,"stat":"S","comm":"sh","args":"sh -i"}
         ]}));
+    }
+
+    #[test]
+    fn history_wire() {
+        let mut session = json!({
+            "hostId":"a","provider":"codex","nativeSessionId":"conv-1",
+            "cwd":"/tmp","title":"找中文","updatedAt":"2026-01-01T00:00:00Z",
+            "resumeCommand":"codex resume conv-1","lastMessages":[
+                {"role":"user","text":"找中文","timestamp":"2026-01-01T00:00:00Z"},
+                {"role":"assistant","text":"好"}
+            ]
+        });
+        snapshot::<HistorySession>(session.clone());
+        session["activePaneKey"] = json!("a:p");
+        session["matchSnippet"] = json!("找中文");
+        session["matchStart"] = json!(3);
+        session["matchEnd"] = json!(9);
+        snapshot::<HistorySessionsResponse>(json!({
+            "query":"中文","sessions":[session],"truncated":false,
+            "hosts":[{"hostId":"a","online":true,"truncated":false,"error":""}]
+        }));
+        session["hostId"] = json!("bad/host");
+        assert!(from_value::<HistorySession>(session).is_err());
     }
 
     #[test]
