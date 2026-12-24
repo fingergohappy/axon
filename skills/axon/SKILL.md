@@ -1,7 +1,7 @@
 ---
 name: axon
 description: |
-  Manage Axon workspaces, windows, splits, persistence, search, history resume, and mobile file/image delivery across local and remote nodes (`ffl`, `mini`, `mbp`). Use for "新建 window", "在 mini/ffl 上开个窗口", "启动个 agy/claude/codex", "分屏", "看下有哪些窗口", "看一下某个窗口屏幕", "重命名窗口", "持久化这个 agent", "全局搜索", "搜历史对话", "发图/发文件到手机".
+  Manage Axon workspaces, windows, splits, persistence, search, history resume, and SiliGo mobile workbench / file & image delivery across local and remote nodes (`ffl`, `mini`, `mbp`). Use for "新建 window", "在 mini/ffl 上开个窗口", "启动个 agy/claude/codex", "分屏", "看下有哪些窗口", "看一下某个窗口屏幕", "重命名窗口", "持久化这个 agent", "全局搜索", "搜历史对话", "接入 siligo", "连上手机", "发到手机", "发图/发文件到手机", "把截图发给我", "siligo 改名", "退出 siligo".
 ---
 
 # axon
@@ -93,12 +93,31 @@ axon grep "<query>" [--host <host>] [--scope all|screen|timeline|meta] [-E] [-C 
 axon history [query] [--host <host>] [--provider claude|codex|agy|pi|opencode] [-n 20] [--tail 3]
 ```
 
-## Send messages, images, or files to SiliGo mobile
+## SiliGo mobile workbench & file/image delivery
+
+Connect this pane to SiliGo iOS (`接入 siligo` / `连上手机`):
+- If the user gave a name, pass `--name "<alias>"` directly; if not, ask in one short line before running `axon join`.
+- Do **not** manually call `axon send` for normal text replies — replies sync to iPhone automatically via Axon's native transcript watcher.
 
 ```bash
-axon send --text "已完成部署" /abs/path/to/screenshot.png
+axon join --name "<alias>" [--task "<one-line summary>"] [--pin]
+axon rename "<new-alias>" [--task "<summary>"]
+axon leave   # disconnects from SiliGo without killing the pane
+```
+
+Receive images/files from iPhone:
+- When the user sends an image or file from SiliGo iOS, Axon saves it locally and injects `图片在: /abs/path/...` or `文件在: /abs/path/...` into your pane — inspect it directly with your file-reading tool.
+
+Send images, screenshots, diagrams, or files to iPhone (`发到手机` / `把截图发给我`):
+
+```bash
+axon send "/abs/path/to/screenshot.png" --text "已完成部署"
+axon send "/abs/path/a.png" "/abs/path/b.png" --text "前后对比"
 axon send --pane <target> --text "进度更新" [--silent]
 ```
+
+- Always pass absolute file paths; multiple files can be passed in a single `axon send`.
+- Only call `axon send` when the user explicitly asks to send files/images or push a visual result to their phone.
 
 ## Safety rules
 

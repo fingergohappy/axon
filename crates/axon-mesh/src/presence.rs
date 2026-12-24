@@ -45,7 +45,10 @@ struct StateInner {
 #[derive(Clone)]
 pub(crate) struct DesktopPresence {
     state: Arc<Mutex<StateInner>>,
-    changed: watch::Sender<()>,
+    /// Signaled only when local leases change (drives outbound peer sync).
+    local_changed: watch::Sender<()>,
+    /// Signaled when any local or peer lease changes (drives local expiry timer).
+    expiry_changed: watch::Sender<()>,
     active_tx: watch::Sender<bool>,
 }
 
@@ -53,7 +56,8 @@ impl Default for DesktopPresence {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(StateInner::default())),
-            changed: watch::channel(()).0,
+            local_changed: watch::channel(()).0,
+            expiry_changed: watch::channel(()).0,
             active_tx: watch::channel(false).0,
         }
     }
@@ -200,7 +204,8 @@ impl DesktopPresence {
         let (status, _, transition) = prune_and_summarize(&mut inner, now_mono);
         self.sync_active_watch(status.desktop_active);
         drop(inner);
-        self.changed.send_replace(());
+        self.expiry_changed.send_replace(());
+        self.local_changed.send_replace(());
         Ok((status, transition))
     }
 
@@ -224,7 +229,8 @@ impl DesktopPresence {
         let (status, _, transition) = prune_and_summarize(&mut inner, now_mono);
         self.sync_active_watch(status.desktop_active);
         drop(inner);
-        self.changed.send_replace(());
+        self.expiry_changed.send_replace(());
+        self.local_changed.send_replace(());
         (status, transition)
     }
 
@@ -270,7 +276,8 @@ impl DesktopPresence {
         let (status, _, transition) = prune_and_summarize(&mut inner, now_mono);
         self.sync_active_watch(status.desktop_active);
         drop(inner);
-        self.changed.send_replace(());
+        // Only wake the local expiry timer; never re-trigger outbound peer sync!
+        self.expiry_changed.send_replace(());
         Ok((status, transition))
     }
 
@@ -290,6 +297,8 @@ impl DesktopPresence {
         }
         let (status, _, transition) = prune_and_summarize(&mut inner, now_mono);
         self.sync_active_watch(status.desktop_active);
+        drop(inner);
+        self.expiry_changed.send_replace(());
         transition
     }
 
@@ -388,7 +397,7 @@ impl Mesh {
     }
 
     async fn watch_desktop_presence_expiry(&self) {
-        let mut changed = self.desktop_presence.changed.subscribe();
+        let mut changed = self.desktop_presence.expiry_changed.subscribe();
         let mut stop = self.stop.clone();
         loop {
             let (_, next_expiry, transition) = self.desktop_presence.check_expiry();
@@ -411,7 +420,7 @@ impl Mesh {
     }
 
     async fn sync_desktop_presence_to(&self, node: &str, boot_id: &str) {
-        let mut changed = self.desktop_presence.changed.subscribe();
+        let mut changed = self.desktop_presence.local_changed.subscribe();
         let mut stop = self.stop.clone();
         let mut refresh = tokio::time::interval(PEER_REFRESH_INTERVAL);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -536,5 +545,39 @@ mod tests {
         let ev2 = presence.peer_rebooted("mini", "boot-2");
         assert!(ev2.is_some_and(|s| !s.desktop_active && s.active_clients == 0));
         assert!(!presence.is_active());
+    }
+
+    #[test]
+    fn apply_peer_never_wakes_local_sync() {
+        let presence = DesktopPresence::default();
+        let mut local_rx = presence.local_changed.subscribe();
+        let mut expiry_rx = presence.expiry_changed.subscribe();
+        let _ = local_rx.borrow_and_update();
+        let _ = expiry_rx.borrow_and_update();
+
+        presence
+            .apply_peer(
+                "mini".into(),
+                PeerDesktopSync {
+                    boot_id: "boot-1".into(),
+                    leases: vec![PeerDesktopLease {
+                        client_id: "nekox-1".into(),
+                        remaining_ms: 45_000,
+                    }],
+                },
+            )
+            .unwrap();
+        assert!(!local_rx.has_changed().unwrap());
+        assert!(expiry_rx.has_changed().unwrap());
+        let _ = expiry_rx.borrow_and_update();
+
+        presence.peer_rebooted("mini", "boot-2");
+        assert!(!local_rx.has_changed().unwrap());
+        assert!(expiry_rx.has_changed().unwrap());
+
+        presence
+            .apply_local(req("local-1", true, Some(45)))
+            .unwrap();
+        assert!(local_rx.has_changed().unwrap());
     }
 }
