@@ -17,9 +17,52 @@ use axon_providers::{
     usage::{ScreenActivity, detect_screen_activity},
 };
 use chrono::Utc;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::Mesh;
+
+const PASTE_SUBMIT_DELAY: Duration = Duration::from_millis(150);
+const ADMISSION_BUSY_GRACE: Duration = Duration::from_millis(500);
+const SUBMIT_BUSY_GRACE: Duration = Duration::from_millis(1500);
+const BUSY_RETRY_POLL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TransientBusy {
+    run_id: String,
+    screen_state: GateState,
+}
+
+fn same_run(initial: Option<&str>, current: Option<&str>, allow_initial_session: bool) -> bool {
+    match (initial, current) {
+        (Some(init), Some(curr)) if init == curr => true,
+        (Some(init), Some(curr)) if allow_initial_session && !init.contains(':') => curr
+            .strip_prefix(init)
+            .is_some_and(|rest| rest.starts_with(':')),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+async fn settle_busy<F, Fut>(
+    grace: Duration,
+    poll: Duration,
+    mut sample: F,
+    mut retryable: impl FnMut(&GateObservation, Option<&TransientBusy>) -> bool,
+) -> GateObservation
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (GateObservation, Option<TransientBusy>)>,
+{
+    let deadline = Instant::now() + grace;
+    loop {
+        let (gate, busy) = sample().await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !retryable(&gate, busy.as_ref()) || remaining.is_zero() {
+            return gate;
+        }
+        sleep(poll.min(remaining)).await;
+    }
+}
 
 /// Optional higher-fidelity observation source, also usable in integration tests.
 /// Return a fresh observation of this exact launch on every call.
@@ -30,6 +73,32 @@ pub trait Observer: Send + Sync {
 
 impl Mesh {
     pub(crate) async fn gate(&self, key: &PaneKey, instance: &InstanceId) -> GateObservation {
+        self.sample_gate(key, instance).await.0
+    }
+
+    pub(crate) async fn gate_settled(
+        &self,
+        key: &PaneKey,
+        instance: &InstanceId,
+    ) -> GateObservation {
+        settle_busy(
+            ADMISSION_BUSY_GRACE,
+            BUSY_RETRY_POLL,
+            || self.sample_gate(key, instance),
+            |gate, busy| {
+                self.observer.is_none()
+                    && gate.state == GateState::Unknown
+                    && busy.is_some_and(|b| b.screen_state != GateState::Waiting)
+            },
+        )
+        .await
+    }
+
+    async fn sample_gate(
+        &self,
+        key: &PaneKey,
+        instance: &InstanceId,
+    ) -> (GateObservation, Option<TransientBusy>) {
         let unknown = || GateObservation {
             instance_id: instance.clone(),
             run_id: None,
@@ -38,7 +107,7 @@ impl Mesh {
             observed_at: Utc::now(),
         };
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
-            return unknown();
+            return (unknown(), None);
         }
         let sample = async {
             let physical = self.mux.observe_gate(key.pane_id()).await.ok()?;
@@ -46,30 +115,33 @@ impl Mesh {
                 return None;
             }
             if let Some(observer) = &self.observer {
-                return Some(observer.observe(key, instance).await);
+                return Some((observer.observe(key, instance).await, None));
             }
             let processes = self.mux.inspect_pane_processes(key.pane_id()).await.ok()?;
             let screen = self.mux.peek_capture(key.pane_id(), 20, false).await.ok()?;
-            let (source, state, run_id) = classify(&processes, &screen);
-            Some(GateObservation {
-                state,
-                run_id,
-                source: source.into(),
-                observed_at: Utc::now(),
-                ..physical
-            })
+            let (source, state, run_id, busy) = classify_detailed(&processes, &screen);
+            Some((
+                GateObservation {
+                    state,
+                    run_id,
+                    source: source.into(),
+                    observed_at: Utc::now(),
+                    ..physical
+                },
+                busy,
+            ))
         };
-        let Ok(Some(mut gate)) = timeout(Duration::from_secs(1), sample).await else {
-            return unknown();
+        let Ok(Some((mut gate, mut busy))) = timeout(Duration::from_secs(1), sample).await else {
+            return (unknown(), None);
         };
         // A close may have committed while process inspection was in progress.
         let id = instance.clone();
         let pane_key = key.clone();
         if gate.instance_id != *instance {
-            return unknown();
+            return (unknown(), None);
         }
         let observed = self.observer.is_some();
-        let Ok(mut gate) = self
+        let Ok((mut gate, busy)) = self
             .db(move |m| {
                 let pane = WorkspaceTreeService::new(m.store.clone()).instance(&id)?;
                 anyhow::ensure!(
@@ -78,33 +150,71 @@ impl Mesh {
                 );
                 // Hooks can veto an apparently safe screen, never authorize one.
                 if !observed
-                    && let Some(run) = &mut gate.run_id
                     && let Some(record) =
                         SessionService::new(m.store.clone()).by_instance(id.as_str())?
                     && record.active
                 {
-                    // A different agent can take the foreground on the same
-                    // launch before the next provider scan retires old work.
-                    anyhow::ensure!(
-                        run.starts_with(&format!("{:?}-", record.session.provider)),
-                        "foreground provider changed"
-                    );
-                    run.push(':');
-                    run.push_str(&record.run_id);
-                    gate.state = match (gate.state, record.session.status) {
-                        (_, SessionStatus::Waiting) => GateState::Waiting,
-                        (GateState::Idle, SessionStatus::Running) => GateState::Running,
-                        (state, _) => state,
-                    };
+                    if let Some(run) = &mut gate.run_id {
+                        // A different agent can take the foreground on the same
+                        // launch before the next provider scan retires old work.
+                        anyhow::ensure!(
+                            run.starts_with(&format!("{:?}-", record.session.provider)),
+                            "foreground provider changed"
+                        );
+                        run.push(':');
+                        run.push_str(&record.run_id);
+                        gate.state = match (gate.state, record.session.status) {
+                            (_, SessionStatus::Waiting) => GateState::Waiting,
+                            (GateState::Idle, SessionStatus::Running) => GateState::Running,
+                            (state, _) => state,
+                        };
+                    } else if let Some(b) = &mut busy {
+                        if !b
+                            .run_id
+                            .starts_with(&format!("{:?}-", record.session.provider))
+                        {
+                            busy = None;
+                        } else {
+                            b.run_id.push(':');
+                            b.run_id.push_str(&record.run_id);
+                            b.screen_state = match (b.screen_state, record.session.status) {
+                                (_, SessionStatus::Waiting) => GateState::Waiting,
+                                (GateState::Idle, SessionStatus::Running) => GateState::Running,
+                                (state, _) => state,
+                            };
+                        }
+                    }
                 }
-                Ok(gate)
+                Ok((gate, busy))
             })
             .await
         else {
-            return unknown();
+            return (unknown(), None);
         };
         gate.state = effective_gate(&gate, Utc::now().timestamp());
-        gate
+        (gate, busy)
+    }
+
+    async fn observe_for_inject(
+        &self,
+        key: &PaneKey,
+        initial: &GateObservation,
+        mode: DispatchDeliveryMode,
+    ) -> (GateObservation, Option<TransientBusy>) {
+        use DispatchDeliveryMode::{CutIn, Interrupt};
+        let (mut gate, busy) = self.sample_gate(key, &initial.instance_id).await;
+        let matches_run = same_run(
+            initial.run_id.as_deref(),
+            gate.run_id.as_deref(),
+            self.observer.is_none(),
+        );
+        if !matches_run || (gate.state == GateState::Running && !matches!(mode, CutIn | Interrupt))
+        {
+            gate.state = GateState::Unknown;
+        } else if gate.run_id != initial.run_id {
+            gate.run_id = initial.run_id.clone();
+        }
+        (gate, busy)
     }
 
     pub(crate) async fn inject(
@@ -116,21 +226,12 @@ impl Mesh {
     ) -> WriteOutcome {
         use DispatchDeliveryMode::{CutIn, Interrupt};
         let instance = &initial.instance_id;
-        let mut observe = || async {
-            let mut gate = self.gate(key, instance).await;
-            if gate.run_id != initial.run_id
-                || (gate.state == GateState::Running && !matches!(mode, CutIn | Interrupt))
-            {
-                gate.state = GateState::Unknown;
-            }
-            gate
-        };
         let mut interrupted = false;
         if mode == Interrupt && initial.state == GateState::Running {
             // send_interrupt addresses a pane by name only. Fence replacement
             // and recheck the launch under the same lock as spawn/reconnect.
             let _guard = self.lifecycle.lock().await;
-            match observe().await.state {
+            match self.observe_for_inject(key, initial, mode).await.0.state {
                 GateState::Running => {
                     if self
                         .mux
@@ -146,13 +247,40 @@ impl Mesh {
                 _ => {}
             }
         }
+        let mut barrier_index = 0usize;
+        let mut observe = || {
+            let grace = if barrier_index == 0 {
+                ADMISSION_BUSY_GRACE
+            } else {
+                SUBMIT_BUSY_GRACE
+            };
+            barrier_index += 1;
+            async move {
+                settle_busy(
+                    grace,
+                    BUSY_RETRY_POLL,
+                    || self.observe_for_inject(key, initial, mode),
+                    |gate, busy| {
+                        self.observer.is_none()
+                            && gate.state == GateState::Unknown
+                            && busy.is_some_and(|b| {
+                                same_run(initial.run_id.as_deref(), Some(b.run_id.as_str()), true)
+                                    && b.screen_state != GateState::Waiting
+                                    && (b.screen_state != GateState::Running
+                                        || matches!(mode, CutIn | Interrupt))
+                            })
+                    },
+                )
+                .await
+            }
+        };
         match self
             .mux
             .inject_dispatch(
                 key.pane_id(),
                 instance,
                 pointer,
-                Duration::from_millis(50),
+                PASTE_SUBMIT_DELAY,
                 &mut observe,
             )
             .await
@@ -160,10 +288,55 @@ impl Mesh {
             Ok(DispatchWriteOutcome::Delivered) => WriteOutcome::Delivered,
             // Zero paste bytes after Esc still changed the terminal. Never
             // repeat an interrupt on an automatic retry.
-            Ok(DispatchWriteOutcome::ZeroWritten { .. }) if !interrupted => {
+            Ok(DispatchWriteOutcome::ZeroWritten { reason, gate }) if !interrupted => {
+                tracing::debug!(
+                    pane = %key,
+                    instance = %instance,
+                    %reason,
+                    gate_state = ?gate.state,
+                    gate_source = %gate.source,
+                    gate_run_id = ?gate.run_id,
+                    initial_run_id = ?initial.run_id,
+                    "dispatch write deferred with zero bytes written"
+                );
                 WriteOutcome::ZeroWritten
             }
-            _ => WriteOutcome::UnknownPartialWrite,
+            Ok(DispatchWriteOutcome::ZeroWritten { reason, gate }) => {
+                tracing::warn!(
+                    pane = %key,
+                    instance = %instance,
+                    %reason,
+                    gate_state = ?gate.state,
+                    gate_source = %gate.source,
+                    gate_run_id = ?gate.run_id,
+                    initial_run_id = ?initial.run_id,
+                    "dispatch write zero-written after interrupt; marking unknown"
+                );
+                WriteOutcome::UnknownPartialWrite
+            }
+            Ok(DispatchWriteOutcome::UnknownPartialWrite { reason, gate }) => {
+                tracing::warn!(
+                    pane = %key,
+                    instance = %instance,
+                    %reason,
+                    gate_state = ?gate.state,
+                    gate_source = %gate.source,
+                    gate_run_id = ?gate.run_id,
+                    initial_run_id = ?initial.run_id,
+                    "dispatch write outcome unknown after paste"
+                );
+                WriteOutcome::UnknownPartialWrite
+            }
+            Err(error) => {
+                tracing::warn!(
+                    pane = %key,
+                    instance = %instance,
+                    %error,
+                    initial_run_id = ?initial.run_id,
+                    "dispatch write transport error"
+                );
+                WriteOutcome::UnknownPartialWrite
+            }
         }
     }
 }
@@ -266,16 +439,40 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
     }
 }
 
-fn classify(rows: &[ProcessInfo], screen: &str) -> (&'static str, GateState, Option<String>) {
+fn classify_detailed(
+    rows: &[ProcessInfo],
+    screen: &str,
+) -> (
+    &'static str,
+    GateState,
+    Option<String>,
+    Option<TransientBusy>,
+) {
     match foreground(rows) {
-        Foreground::Unknown | Foreground::Busy(_) => ("process", GateState::Unknown, None),
-        Foreground::Shell => ("shell", GateState::Unknown, None),
+        Foreground::Unknown => ("process", GateState::Unknown, None, None),
+        Foreground::Shell => ("shell", GateState::Unknown, None, None),
+        Foreground::Busy(agent) => (
+            "process",
+            GateState::Unknown,
+            None,
+            Some(TransientBusy {
+                run_id: format!("{:?}-{}", agent.provider_id, agent.pid),
+                screen_state: activity(screen, &agent.label),
+            }),
+        ),
         Foreground::Agent(agent) => (
             "process",
             activity(screen, &agent.label),
             Some(format!("{:?}-{}", agent.provider_id, agent.pid)),
+            None,
         ),
     }
+}
+
+#[cfg(test)]
+fn classify(rows: &[ProcessInfo], screen: &str) -> (&'static str, GateState, Option<String>) {
+    let (source, state, run_id, _) = classify_detailed(rows, screen);
+    (source, state, run_id)
 }
 
 pub(crate) fn activity(screen: &str, provider: &str) -> GateState {
@@ -422,5 +619,249 @@ mod tests {
         let mut batch = process("pi");
         batch.args = "pi --print something".into();
         assert_eq!(classify(&[batch], "").1, Unknown);
+    }
+
+    fn observation(state: GateState, source: &str, run_id: Option<&str>) -> GateObservation {
+        GateObservation {
+            instance_id: InstanceId::new("inst-1").unwrap(),
+            run_id: run_id.map(str::to_owned),
+            state,
+            source: source.into(),
+            observed_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn classify_detailed_reports_transient_busy_without_granting_gate() {
+        let mut child = process("jq");
+        child.pid = 8;
+        child.ppid = 7;
+
+        let (source, state, run_id, busy) = classify_detailed(&[process("agy"), child.clone()], "");
+        assert_eq!(source, "process");
+        assert_eq!(state, Unknown);
+        assert_eq!(run_id, None);
+        assert_eq!(
+            busy,
+            Some(TransientBusy {
+                run_id: "Agy-7".into(),
+                screen_state: Idle,
+            })
+        );
+
+        let (_, state, _, busy) =
+            classify_detailed(&[process("agy"), child], "Waiting for approval");
+        assert_eq!(state, Unknown);
+        assert_eq!(
+            busy,
+            Some(TransientBusy {
+                run_id: "Agy-7".into(),
+                screen_state: Waiting,
+            })
+        );
+
+        let (source, state, run_id, busy) = classify_detailed(&[process("bash")], "");
+        assert_eq!(
+            (source, state, run_id, busy),
+            ("shell", Unknown, None, None)
+        );
+
+        let (source, state, run_id, busy) = classify_detailed(&[process("agy")], "");
+        assert_eq!(
+            (source, state, run_id, busy),
+            ("process", Idle, Some("Agy-7".into()), None)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_busy_recovers_after_transient_statusline_child() {
+        let mut calls = 0usize;
+        let samples = std::collections::VecDeque::from([
+            (
+                observation(Unknown, "process", None),
+                Some(TransientBusy {
+                    run_id: "Agy-7:run1".into(),
+                    screen_state: Idle,
+                }),
+            ),
+            (
+                observation(Unknown, "process", None),
+                Some(TransientBusy {
+                    run_id: "Agy-7:run1".into(),
+                    screen_state: Idle,
+                }),
+            ),
+            (observation(Idle, "process", Some("Agy-7:run1")), None),
+        ]);
+        let mut iter = samples.into_iter();
+        let gate = settle_busy(
+            SUBMIT_BUSY_GRACE,
+            BUSY_RETRY_POLL,
+            || {
+                calls += 1;
+                std::future::ready(iter.next().unwrap())
+            },
+            |gate, busy| {
+                gate.state == Unknown
+                    && busy.is_some_and(|b| b.run_id == "Agy-7:run1" && b.screen_state != Waiting)
+            },
+        )
+        .await;
+        assert_eq!(gate.state, Idle);
+        assert_eq!(gate.run_id.as_deref(), Some("Agy-7:run1"));
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_busy_stops_immediately_on_shell_waiting_or_run_change_and_times_out_on_persistent_tool()
+     {
+        for (label, sample) in [
+            ("shell", (observation(Unknown, "shell", None), None)),
+            (
+                "waiting",
+                (
+                    observation(Unknown, "process", None),
+                    Some(TransientBusy {
+                        run_id: "Agy-7:run1".into(),
+                        screen_state: Waiting,
+                    }),
+                ),
+            ),
+            (
+                "run_mismatch",
+                (
+                    observation(Unknown, "process", None),
+                    Some(TransientBusy {
+                        run_id: "Agy-9:run2".into(),
+                        screen_state: Idle,
+                    }),
+                ),
+            ),
+        ] {
+            let mut calls = 0usize;
+            let gate = settle_busy(
+                SUBMIT_BUSY_GRACE,
+                BUSY_RETRY_POLL,
+                || {
+                    calls += 1;
+                    std::future::ready(sample.clone())
+                },
+                |gate, busy| {
+                    gate.state == Unknown
+                        && busy
+                            .is_some_and(|b| b.run_id == "Agy-7:run1" && b.screen_state != Waiting)
+                },
+            )
+            .await;
+            assert_eq!(gate.state, Unknown, "{label}");
+            assert_eq!(calls, 1, "{label} must not retry");
+        }
+
+        let mut calls = 0usize;
+        let gate = settle_busy(
+            Duration::from_millis(120),
+            BUSY_RETRY_POLL,
+            || {
+                calls += 1;
+                std::future::ready((
+                    observation(Unknown, "process", None),
+                    Some(TransientBusy {
+                        run_id: "Agy-7:run1".into(),
+                        screen_state: Idle,
+                    }),
+                ))
+            },
+            |gate, busy| {
+                gate.state == Unknown
+                    && busy.is_some_and(|b| b.run_id == "Agy-7:run1" && b.screen_state != Waiting)
+            },
+        )
+        .await;
+        assert_eq!(gate.state, Unknown);
+        assert!(calls >= 3, "expected bounded retries, got {calls}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_busy_respects_safe_vs_cut_in_when_busy_screen_is_running() {
+        use DispatchDeliveryMode::{CutIn, Safe};
+        let retry_for = |mode: DispatchDeliveryMode| {
+            move |gate: &GateObservation, busy: Option<&TransientBusy>| {
+                gate.state == Unknown
+                    && busy.is_some_and(|b| {
+                        b.run_id == "Agy-7:run1"
+                            && b.screen_state != Waiting
+                            && (b.screen_state != Running
+                                || matches!(mode, CutIn | DispatchDeliveryMode::Interrupt))
+                    })
+            }
+        };
+
+        let mut safe_calls = 0usize;
+        let safe_gate = settle_busy(
+            SUBMIT_BUSY_GRACE,
+            BUSY_RETRY_POLL,
+            || {
+                safe_calls += 1;
+                std::future::ready((
+                    observation(Unknown, "process", None),
+                    Some(TransientBusy {
+                        run_id: "Agy-7:run1".into(),
+                        screen_state: Running,
+                    }),
+                ))
+            },
+            retry_for(Safe),
+        )
+        .await;
+        assert_eq!(safe_gate.state, Unknown);
+        assert_eq!(safe_calls, 1);
+
+        let mut cut_in_calls = 0usize;
+        let mut iter = [
+            (
+                observation(Unknown, "process", None),
+                Some(TransientBusy {
+                    run_id: "Agy-7:run1".into(),
+                    screen_state: Running,
+                }),
+            ),
+            (observation(Running, "process", Some("Agy-7:run1")), None),
+        ]
+        .into_iter();
+        let cut_in_gate = settle_busy(
+            SUBMIT_BUSY_GRACE,
+            BUSY_RETRY_POLL,
+            || {
+                cut_in_calls += 1;
+                std::future::ready(iter.next().unwrap())
+            },
+            retry_for(CutIn),
+        )
+        .await;
+        assert_eq!(cut_in_gate.state, Running);
+        assert_eq!(cut_in_calls, 2);
+    }
+
+    #[test]
+    fn same_run_allows_initial_session_registration_but_rejects_rotation_drop_and_pid_collision() {
+        assert!(same_run(Some("Codex-206"), Some("Codex-206"), true));
+        assert!(same_run(Some("Codex-206"), Some("Codex-206:run1"), true));
+        assert!(!same_run(Some("Codex-206"), Some("Codex-206:run1"), false));
+        assert!(!same_run(Some("Codex-206"), Some("Codex-2060:run1"), true));
+        assert!(!same_run(Some("Codex-206"), Some("Claude-206:run1"), true));
+        assert!(same_run(
+            Some("Codex-206:run1"),
+            Some("Codex-206:run1"),
+            true
+        ));
+        assert!(!same_run(
+            Some("Codex-206:run1"),
+            Some("Codex-206:run2"),
+            true
+        ));
+        assert!(!same_run(Some("Codex-206:run1"), Some("Codex-206"), true));
+        assert!(same_run(None, None, true));
+        assert!(!same_run(Some("Codex-206"), None, true));
+        assert!(!same_run(None, Some("Codex-206"), true));
     }
 }

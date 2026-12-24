@@ -42,7 +42,9 @@ fn current(m: &Mesh, r: &SessionRecord) -> Result<SessionRecord> {
 }
 
 async fn gate(m: &Mesh, r: &SessionRecord) -> Result<GateObservation> {
-    let gate = m.gate(&r.pane_key.parse()?, &r.instance_id.parse()?).await;
+    let gate = m
+        .gate_settled(&r.pane_key.parse()?, &r.instance_id.parse()?)
+        .await;
     if m.observer.is_none()
         && !gate
             .run_id

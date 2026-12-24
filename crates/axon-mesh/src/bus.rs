@@ -274,7 +274,7 @@ impl Mesh {
             "wrong target or oversized headline"
         );
         let gate = match self.live_pane(&req.target).await {
-            Ok(p) => Some(self.gate(&req.target, &p.instance_id).await),
+            Ok(p) => Some(self.gate_settled(&req.target, &p.instance_id).await),
             Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::NotFound)) => None,
             Err(e) => return Err(e),
         };
