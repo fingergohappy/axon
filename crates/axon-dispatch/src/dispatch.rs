@@ -120,6 +120,26 @@ impl DispatchService {
             .read(|tx| cached(tx, id, None)?.ok_or(Error::NotFound))
     }
 
+    pub fn lookup(&self, id: &str) -> Result<(DispatchRequest, DispatchReceipt)> {
+        validate_id(id)?;
+        self.0.read(|tx| {
+            let pair: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT request_json, receipt_json FROM dispatches WHERE dispatch_id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((req_raw, rec_raw)) = pair else {
+                return Err(Error::NotFound);
+            };
+            Ok((
+                serde_json::from_str(&req_raw)?,
+                serde_json::from_str(&rec_raw)?,
+            ))
+        })
+    }
+
     /// None means the target pane was not found. Missing gate evidence for
     /// an existing pane must be represented by an Unknown observation.
     pub fn submit(

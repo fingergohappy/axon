@@ -413,9 +413,10 @@ impl Mesh {
             .to_owned();
 
         let old_key = old_row.pane_key.clone();
+        let old_instance_id = old_row.instance_id.clone();
         let mut new_row = old_row.clone();
         new_row.pane_key = new_key.clone();
-        new_row.instance_id = new_instance_id;
+        new_row.instance_id = new_instance_id.clone();
         new_row.boot_id = axon_mux::boot_id();
         new_row.session_id = new_session_id;
         new_row.window_id = new_window_id.clone();
@@ -427,9 +428,18 @@ impl Mesh {
             new_row.window_index = window.summary.window_index;
             new_row.split_tree_json = serde_json::to_string(&window.summary.split_tree)?;
             PersistService::new(m.store.clone()).complete_restore(&old_key, &new_row)?;
+            if let Ok(new_inst) = new_instance_id.parse() {
+                m.origins().migrate_sender(
+                    &old_key,
+                    &old_instance_id,
+                    &new_row.pane_key,
+                    &new_inst,
+                );
+            }
             Ok(())
         })
         .await?;
+        self.notify.notify_one();
         Ok(new_key)
     }
 }

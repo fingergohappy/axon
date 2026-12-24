@@ -812,6 +812,8 @@ impl Mesh {
                 "invalid notification"
             );
         }
+        let mut retargeted_sender: Option<PaneKey> = None;
+        let mut confirmed_task: Option<(DispatchRequest, DispatchReceipt)> = None;
         if let Some((req, receipt)) = &notice.task {
             ensure!(
                 req.target.node_id() == node
@@ -832,64 +834,98 @@ impl Mesh {
                 .map(|n| n.headline.clone())
                 .unwrap_or_default();
             let peer_node = node.to_owned();
-            self.db(move |m| {
-                let remote = request.target.node_id() != m.store.owner();
-                if remote {
-                    match DispatchService::new(m.store.clone()).receipt(&request.dispatch_id) {
-                        Ok(_) => {}
-                        Err(Error::NotFound) => {
-                            tracing::warn!(
-                                node = %peer_node,
-                                dispatch = %request.dispatch_id,
-                                channel = ?request.channel_id,
-                                target = %request.target,
-                                sender = ?request.sender_pane_key,
-                                "late reply notification did not match any local dispatch record; refusing unverified injection"
-                            );
-                            let _ = m.store.append_event(
-                                "reply.unmatched",
-                                None,
-                                json!({
-                                    "dispatchId": request.dispatch_id,
-                                    "channelId": request.channel_id,
-                                    "targetNodeId": peer_node,
-                                    "targetPaneKey": request.target,
-                                    "senderPaneKey": request.sender_pane_key,
-                                    "headline": notice_headline,
-                                }),
-                            );
-                            return Err(Error::Conflict(UNMATCHED_LATE_REPLY).into());
+            let (confirm_req, confirm_proof, migrated_sender) = self
+                .db(move |m| {
+                    let remote = request.target.node_id() != m.store.owner();
+                    let (confirm_req, confirm_proof, migrated_sender) = if remote {
+                        match DispatchService::new(m.store.clone()).lookup(&request.dispatch_id) {
+                            Ok((stored_req, stored_receipt)) => {
+                                ensure!(
+                                    stored_req.target.node_id() == peer_node
+                                        && stored_req.channel_id == request.channel_id
+                                        && stored_req.round == request.round,
+                                    "wrong notification target"
+                                );
+                                let migrated_sender = if stored_req.sender_pane_key
+                                    != request.sender_pane_key
+                                {
+                                    stored_req.sender_pane_key.clone()
+                                } else {
+                                    None
+                                };
+                                if stored_receipt.status != Status::Delivered {
+                                    m.origins().record(&stored_req, &proof, None)?;
+                                    let updated = DispatchService::new(m.store.clone())
+                                        .receipt(&request.dispatch_id)?;
+                                    (stored_req, updated, migrated_sender)
+                                } else {
+                                    (stored_req, stored_receipt, migrated_sender)
+                                }
+                            }
+                            Err(Error::NotFound) => {
+                                tracing::warn!(
+                                    node = %peer_node,
+                                    dispatch = %request.dispatch_id,
+                                    channel = ?request.channel_id,
+                                    target = %request.target,
+                                    sender = ?request.sender_pane_key,
+                                    "late reply notification did not match any local dispatch record; refusing unverified injection"
+                                );
+                                let _ = m.store.append_event(
+                                    "reply.unmatched",
+                                    None,
+                                    json!({
+                                        "dispatchId": request.dispatch_id,
+                                        "channelId": request.channel_id,
+                                        "targetNodeId": peer_node,
+                                        "targetPaneKey": request.target,
+                                        "senderPaneKey": request.sender_pane_key,
+                                        "headline": notice_headline,
+                                    }),
+                                );
+                                return Err(Error::Conflict(UNMATCHED_LATE_REPLY).into());
+                            }
+                            Err(err) => return Err(err.into()),
                         }
-                        Err(err) => return Err(err.into()),
+                    } else {
+                        (request, proof, None)
+                    };
+                    m.confirm(&confirm_req, &confirm_proof, ReplyConfirmation::ReportStored)?;
+                    if confirm_req.sender_pane_key.is_none() {
+                        // For an external sender this authenticated receipt is
+                        // the entire notification. There is no PTY to enqueue.
+                        m.confirm(
+                            &confirm_req,
+                            &confirm_proof,
+                            ReplyConfirmation::NotificationDelivered,
+                        )?;
+                        let _ = m.prune_dispatches_in_db();
+                        if remote {
+                            m.heartbeat_wake.notify_one();
+                        }
                     }
-                    m.origins().record(&request, &proof, None)?;
-                }
-                m.confirm(&request, &proof, ReplyConfirmation::ReportStored)?;
-                if request.sender_pane_key.is_none() {
-                    // For an external sender this authenticated receipt is
-                    // the entire notification. There is no PTY to enqueue.
-                    m.confirm(&request, &proof, ReplyConfirmation::NotificationDelivered)?;
-                    let _ = m.prune_dispatches_in_db();
-                    if remote {
-                        m.heartbeat_wake.notify_one();
-                    }
-                }
-                Ok(())
-            })
-            .await?;
+                    Ok((confirm_req, confirm_proof, migrated_sender))
+                })
+                .await?;
+            retargeted_sender = migrated_sender;
+            confirmed_task = Some((confirm_req, confirm_proof));
             if notice.notification.is_none() {
                 return Ok(receipt.clone());
             }
         } else {
             ensure!(node == self.store.owner(), "missing task");
         }
-        let n = notice
+        let mut n = notice
             .notification
             .as_ref()
-            .context("missing notification")?;
-        let r = self.submit(n).await?;
+            .context("missing notification")?
+            .clone();
+        if let Some(target) = retargeted_sender {
+            n.target = target;
+        }
+        let r = self.submit(&n).await?;
         if r.status == Status::Delivered {
-            let (n, r, task) = (n.clone(), r.clone(), notice.task.clone());
+            let (n, r, task) = (n, r.clone(), confirmed_task);
             self.db(move |m| {
                 m.confirm(&n, &r, ReplyConfirmation::ReportStored)?;
                 m.confirm(&n, &r, ReplyConfirmation::NotificationDelivered)?;

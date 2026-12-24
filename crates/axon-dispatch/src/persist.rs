@@ -252,8 +252,9 @@ impl PersistService {
     }
 
     /// Atomically transfer persistence from a restored previous-boot pane key to
-    /// the newly spawned pane key and restore its `pane_meta` (`pinned`, `display_name`,
-    /// `persisted = true`).
+    /// the newly spawned pane key, restore its `pane_meta` (`pinned`, `display_name`,
+    /// `persisted = true`), and migrate any unclosed dispatches, outbox notifications,
+    /// queued deliveries, and watchdog bindings to the restored pane key/instance.
     pub fn complete_restore(
         &self,
         old_pane_key: &PaneKey,
@@ -261,10 +262,24 @@ impl PersistService {
     ) -> Result<()> {
         self.check(&new_row.pane_key)?;
         self.0.write(|tx| {
+            let old_instance_id: Option<String> = tx
+                .query_row(
+                    "SELECT instance_id FROM persisted_agents WHERE pane_key=?1",
+                    [old_pane_key.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
             if old_pane_key != &new_row.pane_key {
                 clear_for_pane_in_tx(tx, old_pane_key)?;
             }
             upsert_in_tx(tx, new_row)?;
+            migrate_restored_pane_in_tx(
+                tx,
+                old_pane_key,
+                old_instance_id.as_deref(),
+                &new_row.pane_key,
+                &new_row.instance_id,
+            )?;
             let current = crate::read_state::load_in_tx(tx, &new_row.pane_key)?;
             let desired_name =
                 (!new_row.display_name.trim().is_empty()).then(|| new_row.display_name.clone());
@@ -290,6 +305,150 @@ impl PersistService {
             Ok(())
         })
     }
+}
+
+fn migrate_restored_pane_in_tx(
+    tx: &Transaction<'_>,
+    old_pane_key: &PaneKey,
+    old_instance_id: Option<&str>,
+    new_pane_key: &PaneKey,
+    new_instance_id: &str,
+) -> Result<()> {
+    let old_key = old_pane_key.to_string();
+    let new_key = new_pane_key.to_string();
+
+    // 1. Migrate target-side open dispatches (keep request_hash unchanged for idempotency).
+    let target_rows: Vec<(String, String, String, Option<String>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT dispatch_id, request_json, receipt_json, target_instance_id
+             FROM dispatches
+             WHERE watch_closed = 0
+               AND (target_pane_key = ?1 OR (?2 IS NOT NULL AND target_instance_id = ?2))",
+        )?;
+        stmt.query_map(params![&old_key, old_instance_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (dispatch_id, req_raw, rec_raw, cur_inst) in target_rows {
+        let mut req_v: serde_json::Value = serde_json::from_str(&req_raw)?;
+        let mut rec_v: serde_json::Value = serde_json::from_str(&rec_raw)?;
+        req_v["target"] = serde_json::json!(&new_key);
+        let next_inst = match (cur_inst.as_deref(), old_instance_id) {
+            (Some(cur), Some(old)) if cur == old => Some(new_instance_id.to_owned()),
+            (Some(cur), None) if old_key != new_key => Some(cur.to_owned()),
+            (None, _) => None,
+            (Some(cur), _) => Some(cur.to_owned()),
+        };
+        if let Some(ref inst) = next_inst {
+            rec_v["targetInstanceId"] = serde_json::json!(inst);
+        }
+        tx.execute(
+            "UPDATE dispatches
+             SET target_pane_key=?1, target_instance_id=?2,
+                 request_json=?3, receipt_json=?4, updated_at=unixepoch()
+             WHERE dispatch_id=?5",
+            params![
+                &new_key,
+                next_inst.as_deref(),
+                serde_json::to_string(&req_v)?,
+                serde_json::to_string(&rec_v)?,
+                &dispatch_id,
+            ],
+        )?;
+        // Update pending watchdog_dedup alert paneKey if target key changed.
+        if old_key != new_key {
+            let alerts: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT alert_kind, alert_json FROM watchdog_dedup
+                     WHERE dispatch_id=?1 AND delivery_status NOT IN ('acked','failed')",
+                )?;
+                stmt.query_map([&dispatch_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (kind, alert_raw) in alerts {
+                if let Ok(mut alert_v) = serde_json::from_str::<serde_json::Value>(&alert_raw)
+                    && alert_v["paneKey"].as_str() == Some(old_key.as_str())
+                {
+                    alert_v["paneKey"] = serde_json::json!(&new_key);
+                    tx.execute(
+                        "UPDATE watchdog_dedup SET alert_json=?1
+                         WHERE dispatch_id=?2 AND alert_kind=?3",
+                        params![serde_json::to_string(&alert_v)?, &dispatch_id, &kind],
+                    )?;
+                }
+            }
+        }
+    }
+
+    // 2. Migrate sender-side open dispatches and watchdog_state.sender_instance.
+    let sender_rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT dispatch_id, request_json FROM dispatches
+             WHERE watch_closed = 0 AND sender_pane_key = ?1",
+        )?;
+        stmt.query_map([&old_key], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (dispatch_id, req_raw) in sender_rows {
+        if old_key != new_key {
+            let mut req_v: serde_json::Value = serde_json::from_str(&req_raw)?;
+            req_v["senderPaneKey"] = serde_json::json!(&new_key);
+            tx.execute(
+                "UPDATE dispatches SET sender_pane_key=?1, request_json=?2, updated_at=unixepoch()
+                 WHERE dispatch_id=?3",
+                params![&new_key, serde_json::to_string(&req_v)?, &dispatch_id],
+            )?;
+        }
+        let state_raw: Option<String> = tx
+            .query_row(
+                "SELECT state_json FROM watchdog_state WHERE dispatch_id=?1",
+                [&dispatch_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = state_raw
+            && let Ok(mut state_v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && old_instance_id.is_none_or(|old| state_v["sender_instance"].as_str() == Some(old))
+            && state_v["sender_instance"].is_string()
+        {
+            state_v["sender_instance"] = serde_json::json!(new_instance_id);
+            tx.execute(
+                "UPDATE watchdog_state SET state_json=?1 WHERE dispatch_id=?2",
+                params![serde_json::to_string(&state_v)?, &dispatch_id],
+            )?;
+        }
+    }
+
+    // 3. Migrate pending reply_outbox notification targets.
+    if old_key != new_key {
+        tx.execute(
+            "UPDATE reply_outbox SET notify_pane_key=?1, updated_at=unixepoch()
+             WHERE notify_pane_key=?2 AND status='pending_owner'",
+            params![&new_key, &old_key],
+        )?;
+    }
+
+    // 4. Migrate queued delivery_queue items and paused_queues.
+    if let Some(old_inst) = old_instance_id {
+        tx.execute(
+            "UPDATE delivery_queue SET pane_key=?1, instance_id=?2
+             WHERE pane_key=?3 AND instance_id=?4 AND status='queued'",
+            params![&new_key, new_instance_id, &old_key, old_inst],
+        )?;
+    }
+    if old_key != new_key {
+        let was_paused: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paused_queues WHERE pane_key=?1)",
+            [&old_key],
+            |r| r.get(0),
+        )?;
+        if was_paused {
+            tx.execute("INSERT OR IGNORE INTO paused_queues VALUES(?1)", [&new_key])?;
+            tx.execute("DELETE FROM paused_queues WHERE pane_key=?1", [&old_key])?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Result<()> {
@@ -619,6 +778,168 @@ mod tests {
         assert!(new_meta.pinned);
         assert_eq!(new_meta.custom_name.as_deref(), Some("my-agent"));
         assert!(!read.get(&r_reboot_sigterm.pane_key)?.persisted);
+        Ok(())
+    }
+
+    #[test]
+    fn complete_restore_migrates_open_dispatches_outbox_queue_and_watchdog_to_new_key() -> Result<()>
+    {
+        use crate::{
+            DispatchService, OutboxService, WatchdogService, dispatch::WriteOutcome,
+            tree::WorkspaceTreeService,
+        };
+        use axon_proto::v2::{
+            ChannelAppendRequest, DispatchReceipt, DispatchRequest, DispatchStatus,
+            GateObservation, GateState, SHIM_PROTOCOL_VERSION,
+        };
+
+        let store = Store::open(":memory:", "ffl")?;
+        let tree = WorkspaceTreeService::new(store.clone());
+        let persist = PersistService::new(store.clone());
+        let dispatch = DispatchService::new(store.clone());
+        let outbox = OutboxService::new(store.clone());
+        let watchdog = WatchdogService::new(store.clone());
+
+        tree.create_session("s1", "work")?;
+        let old_pane = tree.create_window("s1", "w1", "agent", "p-old")?;
+        tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_VERSION,
+            boot_id: "boot-0".into(),
+            pane_id: "p-old".into(),
+            instance_id: old_pane.instance_id.clone(),
+            child_pid: 100,
+            child_start_time: 10,
+            output_offset: 0,
+            control_gen: 1,
+        })?;
+        let old_row = sample_row(
+            old_pane.pane_key.to_string().as_str(),
+            old_pane.instance_id.as_str(),
+            "boot-0",
+            "sess-1",
+        );
+        persist.upsert(&old_row)?;
+
+        let g_old = GateObservation {
+            instance_id: old_pane.instance_id.clone(),
+            run_id: Some("r1".into()),
+            state: GateState::Idle,
+            source: "hook".into(),
+            observed_at: Utc::now(),
+        };
+        // 1. Target-side delivered dispatch + queued dispatch on old_pane.
+        let d_target_delivered: DispatchRequest = serde_json::from_value(serde_json::json!({
+            "dispatchId": "d-target-del",
+            "target": old_pane.pane_key.to_string(),
+            "round": 1,
+            "channelId": "mini/ch1",
+            "headline": "work",
+            "senderNodeId": "mini",
+            "senderPaneKey": "mini:p-lead"
+        }))?;
+        dispatch.submit(&d_target_delivered, Some(&g_old))?;
+        let claim = dispatch.claim(&old_pane.pane_key, &g_old)?.unwrap();
+        dispatch.finish(&claim, WriteOutcome::Delivered, 1000)?;
+
+        let d_target_queued: DispatchRequest = serde_json::from_value(serde_json::json!({
+            "dispatchId": "d-target-q",
+            "target": old_pane.pane_key.to_string(),
+            "round": 1,
+            "channelId": "mini/ch2",
+            "headline": "queued work",
+            "senderNodeId": "mini",
+            "senderPaneKey": "mini:p-lead"
+        }))?;
+        dispatch.submit(&d_target_queued, Some(&g_old))?;
+
+        // 2. Sender-side remote dispatch + watchdog sender binding + reply_outbox pointing to old_pane.
+        let d_sender: DispatchRequest = serde_json::from_value(serde_json::json!({
+            "dispatchId": "d-sender",
+            "target": "mini:p-worker",
+            "round": 1,
+            "channelId": "ffl/ch3",
+            "headline": "remote work",
+            "senderNodeId": "ffl",
+            "senderPaneKey": old_pane.pane_key.to_string()
+        }))?;
+        dispatch.record_remote(
+            &d_sender,
+            &DispatchReceipt {
+                dispatch_id: "d-sender".into(),
+                status: DispatchStatus::Delivered,
+                target_instance_id: Some("i-rem".parse()?),
+                target_gate: Some(GateState::Idle),
+            },
+            1000,
+        )?;
+        watchdog.watch_sender("d-sender", &old_pane.instance_id)?;
+
+        let report: ChannelAppendRequest = serde_json::from_value(serde_json::json!({
+            "dispatchId": "d-sender",
+            "round": 1,
+            "sectionId": "sec-1",
+            "kind": "report",
+            "heading": "## Report",
+            "body": "ok",
+            "statusLine": "DONE: ok"
+        }))?;
+        outbox.enqueue(&"ffl/ch3".parse()?, &report, Some(&old_pane.pane_key), 1000)?;
+
+        // Simulate reboot: reconcile_startup_for_boot retires old_pane as host_rebooted,
+        // but MUST NOT discard queued delivery_queue items for this restorable persisted agent!
+        let rec = tree.reconcile_startup_for_boot("boot-1", &[], &[])?;
+        assert_eq!(rec.reboot_exited.len(), 1);
+        assert_eq!(dispatch.pending(&old_pane.pane_key)?.len(), 1);
+        assert_eq!(
+            dispatch.receipt("d-target-q")?.status,
+            DispatchStatus::Queued
+        );
+
+        // Restore into a DIFFERENT pane key `ffl:p-new` and fresh instance_id.
+        let new_pane = tree.create_window("s1", "w2", "agent", "p-new")?;
+        let mut new_row = sample_row(
+            "ffl:p-new",
+            new_pane.instance_id.as_str(),
+            "boot-1",
+            "sess-1",
+        );
+        new_row.session_id = "s1".into();
+        new_row.window_id = "w2".into();
+        persist.complete_restore(&old_pane.pane_key, &new_row)?;
+
+        // Verify target-side dispatches migrated to new_pane + new instance_id.
+        let (req_del, rec_del) = dispatch.lookup("d-target-del")?;
+        assert_eq!(req_del.target, new_pane.pane_key);
+        assert_eq!(
+            rec_del.target_instance_id.as_ref(),
+            Some(&new_pane.instance_id)
+        );
+
+        let (req_q, rec_q) = dispatch.lookup("d-target-q")?;
+        assert_eq!(req_q.target, new_pane.pane_key);
+        assert_eq!(
+            rec_q.target_instance_id.as_ref(),
+            Some(&new_pane.instance_id)
+        );
+        assert_eq!(dispatch.pending(&new_pane.pane_key)?.len(), 1);
+        assert!(dispatch.pending(&old_pane.pane_key)?.is_empty());
+
+        // Verify sender-side dispatch, watchdog sender_instance, and reply_outbox migrated!
+        let (req_s, _) = dispatch.lookup("d-sender")?;
+        assert_eq!(req_s.sender_pane_key.as_ref(), Some(&new_pane.pane_key));
+        let due = outbox.due(1000, 10)?;
+        assert_eq!(due[0].notify.as_ref(), Some(&new_pane.pane_key));
+        let sender_inst: String = store.read(|tx| {
+            let raw: String = tx.query_row(
+                "SELECT state_json FROM watchdog_state WHERE dispatch_id='d-sender'",
+                [],
+                |r| r.get(0),
+            )?;
+            let v: serde_json::Value = serde_json::from_str(&raw)?;
+            Ok(v["sender_instance"].as_str().unwrap_or("").to_owned())
+        })?;
+        assert_eq!(sender_inst, new_pane.instance_id.as_str());
         Ok(())
     }
 }

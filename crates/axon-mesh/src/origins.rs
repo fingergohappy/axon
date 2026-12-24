@@ -49,6 +49,56 @@ impl Origins<'_> {
         let _ = fs::remove_file(self.path(id));
     }
 
+    pub fn migrate_sender(
+        &self,
+        old_pane: &axon_proto::address::PaneKey,
+        old_instance: &str,
+        new_pane: &axon_proto::address::PaneKey,
+        new_instance: &InstanceId,
+    ) {
+        let Ok(entries) = fs::read_dir(self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("origin-") || !name_str.ends_with(".json") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok((mut req, mut origin)) =
+                serde_json::from_slice::<(DispatchRequest, Origin)>(&bytes)
+            else {
+                continue;
+            };
+            let mut changed = false;
+            if origin
+                .sender
+                .as_ref()
+                .is_some_and(|s| s.as_str() == old_instance)
+            {
+                origin.sender = Some(new_instance.clone());
+                changed = true;
+            }
+            if req.sender_pane_key.as_ref() == Some(old_pane) && old_pane != new_pane {
+                req.sender_pane_key = Some(new_pane.clone());
+                changed = true;
+            }
+            if changed
+                && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(self.dir)
+                && serde_json::to_writer(&mut tmp, &(req, origin)).is_ok()
+                && tmp.as_file().sync_all().is_ok()
+            {
+                let _ = tmp.persist(&path);
+            }
+        }
+    }
+
     fn load(&self, id: &str) -> Result<Option<(DispatchRequest, Origin)>> {
         match fs::read(self.path(id)) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
