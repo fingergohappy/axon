@@ -173,6 +173,8 @@ pub struct PaneSummary {
     pub pinned: bool,
     #[serde(default)]
     pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_key: Option<PaneKey>,
     pub attached: bool,
 }
 
@@ -502,6 +504,11 @@ mod tests {
         local["key"] = json!("node:local:p1");
         local["backend"] = json!("local");
         local.as_object_mut().unwrap().remove("instanceId");
+        assert_eq!(
+            to_value(from_value::<PaneSummary>(local.clone()).unwrap()).unwrap(),
+            local
+        );
+        local["parentPaneKey"] = json!("node:parent");
         assert_eq!(
             to_value(from_value::<PaneSummary>(local.clone()).unwrap()).unwrap(),
             local

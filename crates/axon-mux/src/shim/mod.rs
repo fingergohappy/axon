@@ -132,6 +132,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
         }
     }
     cmd.env("AXON_PANE_ID", &req.pane_id);
+    cmd.env("AXON_PANE_KEY", key.to_string());
     cmd.env("AXON_INSTANCE_ID", req.instance_id.as_str());
     cmd.env("AXON_SOCK", &cfg.axon_sock);
     let mut child = pty.slave.spawn_command(cmd)?;

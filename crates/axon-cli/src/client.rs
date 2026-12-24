@@ -368,6 +368,41 @@ impl ApiClient {
         Self::response(req.send().await.map_err(sanitize_reqwest_error)?).await
     }
 
+    pub(crate) async fn resolve_parent(
+        &self,
+        local_node: &str,
+        parent: Option<&str>,
+        standalone: bool,
+        cached_topo: Option<&TopologyResponse>,
+    ) -> Result<Option<PaneKey>> {
+        if standalone {
+            return Ok(None);
+        }
+        if let Some(raw) = parent {
+            if let Ok(key) = raw.trim().parse::<PaneKey>() {
+                return Ok(Some(key));
+            }
+            let owned;
+            let topo = match cached_topo {
+                Some(t) => t,
+                None => {
+                    owned = self.topology().await?;
+                    &owned
+                }
+            };
+            return Ok(Some(crate::target::resolve_pane_target(
+                raw, local_node, topo,
+            )?));
+        }
+        let env_key = env::var("AXON_PANE_KEY").ok();
+        let env_id = env::var("AXON_PANE_ID").ok();
+        Ok(resolve_parent_from_env(
+            local_node,
+            env_key.as_deref(),
+            env_id.as_deref(),
+        ))
+    }
+
     pub(crate) async fn create(
         &self,
         local_node: &str,
@@ -377,6 +412,9 @@ impl ApiClient {
     ) -> Result<PaneKey> {
         let target_host = target_host(local_node, c.host.as_deref())?;
         if target_host == local_node {
+            let parent_pane_key = self
+                .resolve_parent(local_node, c.parent.as_deref(), c.standalone, None)
+                .await?;
             let dir = if self.is_remote() {
                 c.cwd
             } else {
@@ -388,6 +426,9 @@ impl ApiClient {
             });
             if let Some(name) = c.name {
                 request["name"] = json!(name);
+            }
+            if let Some(parent) = parent_pane_key {
+                request["parentPaneKey"] = json!(parent);
             }
             let pane = self.post("/v1/panes", request).await?;
             return Ok(serde_json::from_value(pane["paneKey"].clone())?);
@@ -402,6 +443,9 @@ impl ApiClient {
             (Some(_), Some(_)) => bail!("cannot specify both command and argv"),
         };
         let topo = self.topology().await?;
+        let parent_pane_key = self
+            .resolve_parent(local_node, c.parent.as_deref(), c.standalone, Some(&topo))
+            .await?;
         let plan = plan_remote_create(
             &topo,
             &target_host,
@@ -409,6 +453,7 @@ impl ApiClient {
             c.window.clone(),
             command,
             c.cwd,
+            parent_pane_key,
         )?;
         let pane = self
             .control_request(Method::POST, &plan.sub_path, plan.body)
@@ -557,6 +602,24 @@ fn trimmed_remote_name<'a>(raw: &'a str, flag: &str) -> Result<&'a str> {
     Ok(name)
 }
 
+pub(crate) fn resolve_parent_from_env(
+    local_node: &str,
+    env_pane_key: Option<&str>,
+    env_pane_id: Option<&str>,
+) -> Option<PaneKey> {
+    if let Some(raw) = env_pane_key.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(key) = raw.parse::<PaneKey>()
+    {
+        return Some(key);
+    }
+    if let Some(raw) = env_pane_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(key) = PaneKey::new(local_node, axon_proto::topology::PaneBackend::Native, raw)
+    {
+        return Some(key);
+    }
+    None
+}
+
 pub(crate) fn plan_remote_create(
     topo: &TopologyResponse,
     target_host: &str,
@@ -564,6 +627,7 @@ pub(crate) fn plan_remote_create(
     window: Option<String>,
     command: Option<String>,
     cwd: Option<String>,
+    parent_pane_key: Option<PaneKey>,
 ) -> Result<RemoteCreatePlan> {
     let desired = trimmed_remote_name(session.unwrap_or("default"), "--session")?;
     let window = window
@@ -614,6 +678,9 @@ pub(crate) fn plan_remote_create(
         if let Some(dir) = cwd {
             body.insert("cwd".into(), json!(dir));
         }
+        if let Some(parent) = parent_pane_key {
+            body.insert("parentPaneKey".into(), json!(parent));
+        }
         Ok(RemoteCreatePlan {
             sub_path: format!(
                 "/machines/{target_host}/sessions/{}/windows",
@@ -632,6 +699,9 @@ pub(crate) fn plan_remote_create(
         }
         if let Some(dir) = cwd {
             body.insert("cwd".into(), json!(dir));
+        }
+        if let Some(parent) = parent_pane_key {
+            body.insert("parentPaneKey".into(), json!(parent));
         }
         Ok(RemoteCreatePlan {
             sub_path: format!("/machines/{target_host}/sessions"),
@@ -838,12 +908,13 @@ pub(crate) mod tests {
             Some(" hi ".into()),
             Some("exec 'agy'".into()),
             Some("~/proj".into()),
+            Some("mini:p-lead".parse().unwrap()),
         )
         .unwrap();
         assert_eq!(reuse.sub_path, "/machines/ffl/sessions/s-1/windows");
         assert_eq!(
             reuse.body,
-            json!({"name":"hi","command":"exec 'agy'","cwd":"~/proj"})
+            json!({"name":"hi","command":"exec 'agy'","cwd":"~/proj","parentPaneKey":"mini:p-lead"})
         );
 
         let fresh = plan_remote_create(
@@ -851,6 +922,7 @@ pub(crate) mod tests {
             "ffl",
             Some(" 新 项目 "),
             Some("　前端.v2　".into()),
+            None,
             None,
             None,
         )
@@ -864,7 +936,7 @@ pub(crate) mod tests {
             name: "demo".into(),
             window_count: 2,
         });
-        let err = plan_remote_create(&topo, "ffl", Some("demo"), None, None, None)
+        let err = plan_remote_create(&topo, "ffl", Some("demo"), None, None, None, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("s-1") && err.contains("s-2"), "{err}");
@@ -880,7 +952,7 @@ pub(crate) mod tests {
             window_count,
         };
         let plan = |topo: &TopologyResponse, name| {
-            plan_remote_create(topo, "ffl", Some(name), None, None, None)
+            plan_remote_create(topo, "ffl", Some(name), None, None, None, None)
         };
         topo.sessions.push(session("old", "demo", 0));
         assert_eq!(
@@ -911,12 +983,30 @@ pub(crate) mod tests {
     fn remote_create_rejects_blank_and_control_characters_before_trimming() {
         let topo = TopologyResponse::default();
         for raw in ["", " 　", "\tdev", "dev\n", "de\0v"] {
-            let err = plan_remote_create(&topo, "ffl", Some(raw), None, None, None).unwrap_err();
-            assert_eq!(err.to_string(), "invalid --session", "{raw:?}");
             let err =
-                plan_remote_create(&topo, "ffl", None, Some(raw.into()), None, None).unwrap_err();
+                plan_remote_create(&topo, "ffl", Some(raw), None, None, None, None).unwrap_err();
+            assert_eq!(err.to_string(), "invalid --session", "{raw:?}");
+            let err = plan_remote_create(&topo, "ffl", None, Some(raw.into()), None, None, None)
+                .unwrap_err();
             assert_eq!(err.to_string(), "invalid --window", "{raw:?}");
         }
+    }
+
+    #[test]
+    fn resolve_parent_from_env_prefers_key_then_id() {
+        assert_eq!(
+            resolve_parent_from_env("ffl", Some("mini:p-1"), Some("p-2")),
+            Some("mini:p-1".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_parent_from_env("ffl", Some(""), Some("p-2")),
+            Some("ffl:p-2".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_parent_from_env("ffl", Some("not valid key"), Some("p-3")),
+            Some("ffl:p-3".parse().unwrap())
+        );
+        assert_eq!(resolve_parent_from_env("ffl", None, None), None);
     }
 
     #[test]

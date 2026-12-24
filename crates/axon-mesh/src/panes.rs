@@ -33,6 +33,7 @@ pub(super) struct Create {
     #[serde(alias = "cmd")]
     command: Option<String>,
     argv: Option<Vec<String>>,
+    parent_pane_key: Option<PaneKey>,
 }
 
 pub(super) enum Destination {
@@ -57,11 +58,13 @@ impl Create {
         window: Option<String>,
         command: Option<String>,
         cwd: Option<String>,
+        parent_pane_key: Option<PaneKey>,
     ) -> Self {
         Self {
             window,
             command,
             cwd,
+            parent_pane_key,
             ..Self::default()
         }
     }
@@ -101,11 +104,15 @@ fn legacy_session(
 }
 
 pub(super) fn meta(p: &PaneMeta) -> Value {
-    json!({
+    let mut value = json!({
         "paneKey": p.pane_key, "doneRev": p.done_rev, "readThrough": p.read_through,
         "unreadDone": p.unread_done(), "pinned": p.pinned, "customName": p.custom_name,
         "metaVersion": p.meta_version, "pinVersion": p.pin_version, "nameVersion": p.name_version
-    })
+    });
+    if let Some(parent) = &p.parent_pane_key {
+        value["parentPaneKey"] = json!(parent);
+    }
+    value
 }
 
 impl Mesh {
@@ -151,6 +158,7 @@ impl Mesh {
     }
     pub(super) async fn spawn(&self, req: Create, destination: Destination) -> Result<Value> {
         let display_name = req.display_name()?;
+        let parent_pane_key = req.parent_pane_key;
         let window_name = req.window.or_else(|| display_name.clone());
         let argv = match (req.argv, req.command) {
             (Some(args), None) if !args.is_empty() => args,
@@ -274,10 +282,16 @@ impl Mesh {
                 ensure!(p.lifecycle_state == Life::Live, "pane already closing");
                 let mut value = json!(p);
                 value["sessionId"] = json!(session_id);
-                if let Some(name) = display_name {
+                if display_name.is_some() || parent_pane_key.is_some() {
                     let metadata = ReadStateService::new(m.store.clone());
-                    let updated = metadata.set_initial_name(&p.pane_key, name)?;
-                    value["displayName"] = json!(updated.custom_name);
+                    let updated =
+                        metadata.set_initial_meta(&p.pane_key, display_name, parent_pane_key)?;
+                    if let Some(name) = updated.custom_name {
+                        value["displayName"] = json!(name);
+                    }
+                    if let Some(parent) = updated.parent_pane_key {
+                        value["parentPaneKey"] = json!(parent);
+                    }
                 }
                 Ok(value)
             })
@@ -331,7 +345,7 @@ pub(super) async fn split(
     Ok(Json(
         tokio::spawn(async move {
             m.spawn(
-                Create::window(None, req.command, req.cwd),
+                Create::window(None, req.command, req.cwd, req.parent_pane_key),
                 Destination::Split(key, req.axis),
             )
             .await

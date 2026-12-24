@@ -150,7 +150,7 @@ async fn create(m: Mesh, create: bool, mut action: Action) -> Result<Value> {
     let window = action.window_name.take().filter(|s| !s.trim().is_empty());
     // Start a persistent shell first. A short command should return to
     // that shell and leave its output available to subsequent /screen.
-    let create_req = Create::window(window, None, Some(cwd));
+    let create_req = Create::window(window, None, Some(cwd), None);
     let pane = m
         .spawn(create_req, Destination::Named { name, create })
         .await?;

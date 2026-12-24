@@ -4,6 +4,7 @@ use crate::{
     address::{PaneKey, deserialize_id, deserialize_node_name},
     layout::{PaneRect, SplitAxis, SplitTree},
     v1::ProviderId,
+    v2::DispatchStatus,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ pub struct CreateSessionRequest {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_key: Option<PaneKey>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +32,8 @@ pub struct CreateWindowRequest {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_key: Option<PaneKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +63,8 @@ pub struct SplitPaneRequest {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_key: Option<PaneKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,8 +331,38 @@ pub struct PaneMetaEvent {
     pub pinned: bool,
     #[serde(default)]
     pub persisted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_key: Option<PaneKey>,
     pub window_name: String,
     pub session: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchEdge {
+    #[serde(deserialize_with = "deserialize_id")]
+    pub dispatch_id: String,
+    #[serde(deserialize_with = "deserialize_node_name")]
+    pub sender_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_pane_key: Option<PaneKey>,
+    pub target_pane_key: PaneKey,
+    pub headline: String,
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    pub status: DispatchStatus,
+    pub watch_closed: bool,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::rfc3339_secs")]
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchesResponse {
+    pub dispatches: Vec<DispatchEdge>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,10 +427,12 @@ mod tests {
     #[test]
     fn rpc_wire() {
         snapshot::<CreateSessionRequest>(
-            json!({"name":"tools","windowName":"first","command":"pwd","cwd":"/tmp"}),
+            json!({"name":"tools","windowName":"first","command":"pwd","cwd":"/tmp","parentPaneKey":"a:parent"}),
         );
         snapshot::<CreateSessionRequest>(json!({"name":"tools"}));
-        snapshot::<CreateWindowRequest>(json!({"name":"next","command":"pwd","cwd":"/tmp"}));
+        snapshot::<CreateWindowRequest>(
+            json!({"name":"next","command":"pwd","cwd":"/tmp","parentPaneKey":"a:parent"}),
+        );
         snapshot::<CreateWindowRequest>(json!({}));
         snapshot::<RenameSessionRequest>(json!({"name":"logs"}));
         snapshot::<PatchPaneRequest>(
@@ -401,7 +440,9 @@ mod tests {
         );
         snapshot::<PatchPaneRequest>(json!({"pinned":true}));
         snapshot::<PatchPaneRequest>(json!({"persisted":true}));
-        snapshot::<SplitPaneRequest>(json!({"axis":"horizontal","command":"pwd","cwd":"/tmp"}));
+        snapshot::<SplitPaneRequest>(
+            json!({"axis":"horizontal","command":"pwd","cwd":"/tmp","parentPaneKey":"a:parent"}),
+        );
         snapshot::<SplitPaneRequest>(json!({"axis":"vertical"}));
         snapshot::<InterruptRequest>(json!({"kind":"esc"}));
         snapshot::<InterruptRequest>(json!({"kind":"ctrl_c"}));
@@ -497,5 +538,23 @@ mod tests {
         snapshot::<PaneMetaEvent>(
             json!({"paneKey":"a:p","displayName":"code","pinned":true,"persisted":false,"windowName":"first","session":"tools"}),
         );
+        snapshot::<PaneMetaEvent>(
+            json!({"paneKey":"a:p","displayName":"code","pinned":true,"persisted":false,"parentPaneKey":"a:parent","windowName":"first","session":"tools"}),
+        );
+        snapshot::<DispatchesResponse>(json!({
+            "dispatches":[{
+                "dispatchId":"d-1",
+                "senderNodeId":"ffl",
+                "senderPaneKey":"ffl:p-lead",
+                "targetPaneKey":"mini:p-worker",
+                "headline":"review",
+                "channelId":"ffl/task-1",
+                "round":1,
+                "status":"delivered",
+                "watchClosed":false,
+                "createdAt":"2026-01-01T00:00:00Z",
+                "updatedAt":"2026-01-01T00:01:00Z"
+            }]
+        }));
     }
 }

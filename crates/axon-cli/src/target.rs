@@ -638,6 +638,7 @@ mod tests {
             quota_pct: 0,
             pinned: false,
             persisted: false,
+            parent_pane_key: None,
             attached: false,
         }
     }

@@ -15,6 +15,9 @@ CREATE TABLE pane_meta (
     name_version INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
 ) STRICT;";
 
+pub(crate) const PARENT_PANE_MIGRATION: &str =
+    "ALTER TABLE pane_meta ADD COLUMN parent_pane_key TEXT;";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneMeta {
     pub pane_key: PaneKey,
@@ -23,6 +26,7 @@ pub struct PaneMeta {
     pub pinned: bool,
     pub persisted: bool,
     pub custom_name: Option<String>,
+    pub parent_pane_key: Option<PaneKey>,
     pub meta_version: u64,
     pub pin_version: u64,
     pub name_version: u64,
@@ -226,16 +230,36 @@ impl ReadStateService {
 
     /// Creation may already have assigned a distinct, explicit window name.
     pub fn set_initial_name(&self, key: &PaneKey, name: String) -> Result<PaneMeta> {
+        self.set_initial_meta(key, Some(name), None)
+    }
+
+    /// Persist creation-time display name and/or parent pane lineage in one transaction.
+    pub fn set_initial_meta(
+        &self,
+        key: &PaneKey,
+        name: Option<String>,
+        parent: Option<PaneKey>,
+    ) -> Result<PaneMeta> {
+        let parent = parent.filter(|p| p != key);
+        if name.is_none() && parent.is_none() {
+            return self.get(key);
+        }
         self.update(key, "pane.meta", None, |_, meta| {
-            MetaPatch {
-                custom_name: Some(Change {
-                    expected_version: meta.name_version,
-                    value: Some(name),
-                }),
-                pinned: None,
-                persisted: None,
+            if let Some(name) = name {
+                MetaPatch {
+                    custom_name: Some(Change {
+                        expected_version: meta.name_version,
+                        value: Some(name),
+                    }),
+                    pinned: None,
+                    persisted: None,
+                }
+                .apply(meta)?;
             }
-            .apply(meta)
+            if let Some(parent) = parent {
+                meta.parent_pane_key = Some(parent);
+            }
+            Ok(())
         })
         .map(|(meta, _)| meta)
     }
@@ -315,11 +339,12 @@ fn update(
         return Ok((m, String::new()));
     }
     tx.execute(
-                "INSERT INTO pane_meta(pane_key,done_rev,read_through,pinned,persisted,custom_name,
-                meta_version,pin_version,name_version,persist_version,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,unixepoch())
+                "INSERT INTO pane_meta(pane_key,done_rev,read_through,pinned,persisted,custom_name,parent_pane_key,
+                meta_version,pin_version,name_version,persist_version,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,unixepoch())
                 ON CONFLICT(pane_key) DO UPDATE SET done_rev=excluded.done_rev,read_through=excluded.read_through,
-                pinned=excluded.pinned,persisted=excluded.persisted,custom_name=excluded.custom_name,meta_version=excluded.meta_version,
-                pin_version=excluded.pin_version,name_version=excluded.name_version,persist_version=excluded.persist_version,updated_at=excluded.updated_at",
+                pinned=excluded.pinned,persisted=excluded.persisted,custom_name=excluded.custom_name,parent_pane_key=excluded.parent_pane_key,
+                meta_version=excluded.meta_version,pin_version=excluded.pin_version,name_version=excluded.name_version,
+                persist_version=excluded.persist_version,updated_at=excluded.updated_at",
                 params![
                     key.to_string(),
                     m.done_rev,
@@ -327,6 +352,7 @@ fn update(
                     m.pinned,
                     m.persisted,
                     m.custom_name,
+                    m.parent_pane_key.as_ref().map(ToString::to_string),
                     m.meta_version,
                     m.pin_version,
                     m.name_version,
@@ -340,6 +366,9 @@ fn update(
         "metaVersion":m.meta_version,"pinVersion":m.pin_version,"nameVersion":m.name_version,
         "persistVersion":m.persist_version
     });
+    if let Some(parent) = &m.parent_pane_key {
+        payload["parentPaneKey"] = json!(parent);
+    }
     if kind == "pane.read" {
         payload["readAt"] =
             json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
@@ -380,9 +409,13 @@ fn update(
     Ok((m, window_name))
 }
 
-const SELECT: &str = "SELECT pane_key,done_rev,read_through,pinned,persisted,custom_name,meta_version,pin_version,name_version,persist_version FROM pane_meta";
+const SELECT: &str = "SELECT pane_key,done_rev,read_through,pinned,persisted,custom_name,parent_pane_key,meta_version,pin_version,name_version,persist_version FROM pane_meta";
 
 fn decode(r: &rusqlite::Row<'_>) -> Result<PaneMeta> {
+    let parent = r
+        .get::<_, Option<String>>(6)?
+        .map(|raw| raw.parse())
+        .transpose()?;
     Ok(PaneMeta {
         pane_key: r.get::<_, String>(0)?.parse()?,
         done_rev: r.get(1)?,
@@ -390,10 +423,11 @@ fn decode(r: &rusqlite::Row<'_>) -> Result<PaneMeta> {
         pinned: r.get(3)?,
         persisted: r.get(4)?,
         custom_name: r.get(5)?,
-        meta_version: r.get(6)?,
-        pin_version: r.get(7)?,
-        name_version: r.get(8)?,
-        persist_version: r.get(9)?,
+        parent_pane_key: parent,
+        meta_version: r.get(7)?,
+        pin_version: r.get(8)?,
+        name_version: r.get(9)?,
+        persist_version: r.get(10)?,
     })
 }
 
@@ -409,6 +443,7 @@ fn load(tx: &Transaction<'_>, key: &PaneKey) -> Result<PaneMeta> {
             pinned: false,
             persisted: false,
             custom_name: None,
+            parent_pane_key: None,
             meta_version: 0,
             pin_version: 0,
             name_version: 0,
@@ -666,6 +701,45 @@ mod tests {
         assert_eq!(events[1].event_type, "pane.read");
         assert_eq!(events[1].payload["unreadDone"], false);
         assert!(events[1].payload["readAt"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn parent_pane_key_persists_in_meta_and_survives_edits() -> Result<()> {
+        let store = Store::open(":memory:", "host")?;
+        let svc = ReadStateService::new(store.clone());
+        let child: PaneKey = "host:child".parse()?;
+        let parent: PaneKey = "peer:lead".parse()?;
+        // Self-parent is ignored.
+        assert_eq!(
+            svc.set_initial_meta(&child, None, Some(child.clone()))?
+                .parent_pane_key,
+            None
+        );
+        let cursor = store.cursor()?;
+        let meta = svc.set_initial_meta(&child, Some("worker".into()), Some(parent.clone()))?;
+        assert_eq!(meta.parent_pane_key.as_ref(), Some(&parent));
+        assert_eq!(meta.custom_name.as_deref(), Some("worker"));
+        let event = store.events_after(cursor.seq, 1)?.events.pop().unwrap();
+        let wire: PaneMetaEvent = serde_json::from_value(event.payload)?;
+        assert_eq!(wire.parent_pane_key.as_ref(), Some(&parent));
+        assert_eq!(wire.display_name, "worker");
+        // Subsequent pin edit preserves parent_pane_key.
+        let pinned = svc.patch(
+            &child,
+            MetaPatch {
+                pinned: Some(Change {
+                    expected_version: 0,
+                    value: true,
+                }),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(pinned.parent_pane_key.as_ref(), Some(&parent));
+        assert_eq!(
+            store.snapshot()?.pane_meta[0].parent_pane_key.as_ref(),
+            Some(&parent)
+        );
         Ok(())
     }
 }

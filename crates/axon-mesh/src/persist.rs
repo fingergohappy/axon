@@ -386,6 +386,7 @@ impl Mesh {
             window_name.map(str::to_owned),
             Some(resume_cmd.to_owned()),
             cwd,
+            None,
         );
         let spawned = self.spawn(create, destination).await?;
         let new_key: PaneKey = spawned["paneKey"]

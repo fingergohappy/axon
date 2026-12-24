@@ -89,7 +89,7 @@ async fn start(m: &Mesh, req: Launch) -> Result<Response> {
     } else {
         let created = m
             .spawn(
-                Create::window(None, Some(command.to_owned()), Some(cwd.clone())),
+                Create::window(None, Some(command.to_owned()), Some(cwd.clone()), None),
                 Destination::Legacy,
             )
             .await?;

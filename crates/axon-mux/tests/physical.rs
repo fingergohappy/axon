@@ -215,6 +215,7 @@ async fn child_environment_isolated() {
         || l.starts_with("SILIGOD_")));
     for var in [
         "AXON_PANE_ID=p".into(),
+        "AXON_PANE_KEY=host:p".into(),
         format!("AXON_INSTANCE_ID={}", h.instance_id),
         format!("AXON_SOCK={}/axon.sock", t.path().display()),
     ] {

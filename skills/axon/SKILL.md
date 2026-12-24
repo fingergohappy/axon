@@ -33,9 +33,14 @@ axon new \
   --session <session> \
   --window <window-name> \
   [--name <display-name>] \
+  [--parent <target> | --standalone] \
   --cwd <absolute-dir> \
   [--cmd "<command>"]
 ```
+
+Parent lineage:
+- When invoked from inside an Axon pane, `axon new`, `axon run`, and `axon split` automatically inherit `parentPaneKey` from `$AXON_PANE_KEY` (so Nekox folds the child under its parent and links them on the Dispatch Graph).
+- Pass `--parent <target>` to specify an explicit parent pane, or `--standalone` (alias `--no-parent`) to create a top-level pane with no parent.
 
 Common agent launch examples:
 - `agy`: `--cmd "agy --dangerously-skip-permissions --settings '{\"trustedWorkspaces\":[\"<abs-dir>\"]}'"`

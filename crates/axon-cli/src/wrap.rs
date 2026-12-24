@@ -302,6 +302,9 @@ impl Wrap {
     }
 
     async fn launch(mut self, api: &ApiClient, node: &str, pane: Option<&str>) -> Result<PaneKey> {
+        if self.create.parent.is_none() {
+            self.create.standalone = true;
+        }
         // Do not forward a local directory name or shell path to another machine.
         let host = target_host(node, self.create.host.as_deref())?;
         let local = !api.is_remote() && host == node;

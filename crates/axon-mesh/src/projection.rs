@@ -88,6 +88,13 @@ fn from_owner(node: &str, e: &EventEnvelope) -> bool {
             .as_str()
             .and_then(|s| s.parse::<PaneKey>().ok())
             .is_some_and(|k| k.node_id() == node),
+        "dispatch.status" => {
+            p["senderNodeId"] == node
+                || p["targetPaneKey"]
+                    .as_str()
+                    .and_then(|s| s.parse::<PaneKey>().ok())
+                    .is_some_and(|k| k.node_id() == node)
+        }
         "topology.delta" => {
             serde_json::from_value::<TopologyDeltaEvent>(p.clone()).is_ok_and(|d| {
                 d.upserted_panes
@@ -373,6 +380,25 @@ mod tests {
         };
         assert!(from_owner("a", &event));
         assert!(!from_owner("b", &event));
+    }
+
+    #[test]
+    fn dispatch_status_projects_for_sender_or_target_node() {
+        let event = EventEnvelope {
+            seq: 2,
+            ts: chrono::Utc::now(),
+            event_type: "dispatch.status".into(),
+            session_id: None,
+            payload: serde_json::json!({
+                "dispatchId": "d1",
+                "status": "delivered",
+                "senderNodeId": "ffl",
+                "targetPaneKey": "mini:p1"
+            }),
+        };
+        assert!(from_owner("ffl", &event));
+        assert!(from_owner("mini", &event));
+        assert!(!from_owner("mbp", &event));
     }
 
     #[test]

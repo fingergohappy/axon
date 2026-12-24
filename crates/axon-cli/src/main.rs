@@ -58,6 +58,12 @@ pub(crate) struct Create {
     /// Pane display name.
     #[arg(long)]
     pub(crate) name: Option<String>,
+    /// Parent pane key or target (defaults to $AXON_PANE_KEY when running inside an Axon pane).
+    #[arg(long)]
+    pub(crate) parent: Option<String>,
+    /// Do not inherit parentPaneKey from the current Axon pane environment.
+    #[arg(long, alias = "no-parent", conflicts_with = "parent")]
+    pub(crate) standalone: bool,
 }
 
 #[derive(Args)]
@@ -165,6 +171,12 @@ enum Command {
         cwd: Option<String>,
         #[arg(long)]
         cmd: Option<String>,
+        /// Parent pane key or target (defaults to $AXON_PANE_KEY when running inside an Axon pane).
+        #[arg(long)]
+        parent: Option<String>,
+        /// Do not inherit parentPaneKey from the current Axon pane environment.
+        #[arg(long, alias = "no-parent", conflicts_with = "parent")]
+        standalone: bool,
     },
     /// Attach interactively to a pane (default detach key: Ctrl+], customize with --detach-key).
     Attach {
@@ -500,14 +512,22 @@ async fn run(cli: Cli) -> Result<()> {
             axis,
             cwd: dir,
             cmd,
+            parent,
+            standalone,
         } => {
             let key = resolve_target(&api, &node, &pane).await?;
+            let parent_key = api
+                .resolve_parent(&node, parent.as_deref(), standalone, None)
+                .await?;
             let cwd = if key.node_id() == node && !api.is_remote() {
                 dir.map(|d| axon_mesh::expand(&d)).transpose()?
             } else {
                 dir
             };
-            let request = json!({"axis":axis, "cwd":cwd, "command":cmd});
+            let mut request = json!({"axis":axis, "cwd":cwd, "command":cmd});
+            if let Some(parent_key) = parent_key {
+                request["parentPaneKey"] = json!(parent_key);
+            }
             let data = api
                 .control_request(Method::POST, &format!("/panes/{key}/split"), request)
                 .await?;

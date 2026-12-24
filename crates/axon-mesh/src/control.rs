@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::Result;
 use axon_dispatch::{
-    Error, PersistService, PersistedAgentRow, ReadStateService, SessionService,
+    DispatchService, Error, PersistService, PersistedAgentRow, ReadStateService, SessionService,
     WorkspaceTreeService,
     read_state::{Change, MetaPatch, validate_display_name},
 };
@@ -18,22 +18,28 @@ use axon_mux::Mux;
 use axon_proto::{
     address::{PaneKey, validate_id},
     topology::{
-        CreateSessionRequest, CreateWindowRequest, InterruptKind, InterruptRequest, PaneProcess,
-        PatchPaneRequest, PeekResponse, ProcessesResponse, RenameSessionRequest, TopologyResponse,
+        CreateSessionRequest, CreateWindowRequest, DispatchEdge, DispatchesResponse, InterruptKind,
+        InterruptRequest, PaneProcess, PatchPaneRequest, PeekResponse, ProcessesResponse,
+        RenameSessionRequest, TopologyResponse,
     },
+    v2::DispatchStatus,
 };
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
     routing::{delete, get, patch, post},
 };
+use futures_util::future::join_all;
 use http::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::{collections::HashMap, time::Duration};
+use tokio::time::timeout;
 
 pub(super) fn routes() -> Router<Mesh> {
     Router::new()
         .route("/topology", get(topology))
+        .route("/dispatches", get(dispatches))
         .route("/search", get(search::handle))
         .route("/history/sessions", get(history::handle))
         .route("/persisted", get(crate::persist::list))
@@ -67,6 +73,125 @@ async fn topology(State(m): State<Mesh>, peer: Peer) -> Api<TopologyResponse> {
     }))
 }
 
+#[derive(Deserialize)]
+struct DispatchesQuery {
+    active: Option<bool>,
+    limit: Option<usize>,
+}
+
+fn dispatch_status_rank(status: DispatchStatus) -> u8 {
+    match status {
+        DispatchStatus::Delivered => 5,
+        DispatchStatus::Queued => 4,
+        DispatchStatus::BlockedWaiting
+        | DispatchStatus::PaneNotFound
+        | DispatchStatus::RejectedSelf
+        | DispatchStatus::PendingOwner => 3,
+        DispatchStatus::Unknown => 2,
+        DispatchStatus::PeerOffline => 1,
+    }
+}
+
+fn merge_dispatch_edge(a: DispatchEdge, b: DispatchEdge) -> DispatchEdge {
+    let rank_a = dispatch_status_rank(a.status);
+    let rank_b = dispatch_status_rank(b.status);
+    let status = if rank_a > rank_b || (rank_a == rank_b && a.updated_at >= b.updated_at) {
+        a.status
+    } else {
+        b.status
+    };
+    DispatchEdge {
+        dispatch_id: a.dispatch_id,
+        sender_node_id: a.sender_node_id,
+        sender_pane_key: a.sender_pane_key.or(b.sender_pane_key),
+        target_pane_key: a.target_pane_key,
+        headline: if !a.headline.is_empty() {
+            a.headline
+        } else {
+            b.headline
+        },
+        channel_id: if !a.channel_id.is_empty() {
+            a.channel_id
+        } else {
+            b.channel_id
+        },
+        round: a.round.or(b.round),
+        status,
+        watch_closed: a.watch_closed || b.watch_closed,
+        created_at: a.created_at.min(b.created_at),
+        updated_at: a.updated_at.max(b.updated_at),
+    }
+}
+
+async fn dispatches(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Query(query): Query<DispatchesQuery>,
+) -> Api<DispatchesResponse> {
+    let active_only = query.active.unwrap_or(false);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    if peer.is_some() {
+        let edges = m
+            .db(move |m| Ok(DispatchService::new(m.store.clone()).list_edges(active_only, limit)?))
+            .await?;
+        return Ok(Json(DispatchesResponse { dispatches: edges }));
+    }
+    // Fetch without active filter from local + peers so a watch_closed=1 on one side
+    // overrides a stale watch_closed=0 on the other side before filtering.
+    let fetch_limit = if active_only { 500 } else { limit };
+    let local = m
+        .db(move |m| Ok(DispatchService::new(m.store.clone()).list_edges(false, fetch_limit)?))
+        .await?;
+    let mut nodes: Vec<_> = m.peers.keys().cloned().collect();
+    nodes.sort();
+    let path = format!("/peer/v1/dispatches?active=false&limit={fetch_limit}");
+    let remote = join_all(nodes.into_iter().map(|node| {
+        let mesh = m.clone();
+        let path = path.clone();
+        async move {
+            timeout(
+                Duration::from_secs(3),
+                mesh.get::<DispatchesResponse>(&node, &path),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|r| r.dispatches)
+            .unwrap_or_default()
+        }
+    }))
+    .await;
+    let mut merged: HashMap<String, DispatchEdge> = HashMap::new();
+    for edge in local.into_iter().chain(remote.into_iter().flatten()) {
+        match merged.remove(&edge.dispatch_id) {
+            Some(existing) => {
+                merged.insert(
+                    edge.dispatch_id.clone(),
+                    merge_dispatch_edge(existing, edge),
+                );
+            }
+            None => {
+                merged.insert(edge.dispatch_id.clone(), edge);
+            }
+        }
+    }
+    let mut edges: Vec<DispatchEdge> = merged
+        .into_values()
+        .filter(|e| {
+            !active_only
+                || (!e.watch_closed
+                    && matches!(e.status, DispatchStatus::Queued | DispatchStatus::Delivered))
+        })
+        .collect();
+    edges.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.dispatch_id.cmp(&a.dispatch_id))
+    });
+    edges.truncate(limit);
+    Ok(Json(DispatchesResponse { dispatches: edges }))
+}
+
 async fn create_session(
     State(m): State<Mesh>,
     peer: Peer,
@@ -79,7 +204,7 @@ async fn create_session(
                 .await?,
         ));
     }
-    let create = Create::window(req.window_name, req.command, req.cwd);
+    let create = Create::window(req.window_name, req.command, req.cwd, req.parent_pane_key);
     Ok(Json(
         tokio::spawn(async move { m.spawn(create, Destination::Session(req.name)).await })
             .await??,
@@ -103,7 +228,7 @@ async fn create_window(
             .await?,
         ));
     }
-    let create = Create::window(req.name, req.command, req.cwd);
+    let create = Create::window(req.name, req.command, req.cwd, req.parent_pane_key);
     Ok(Json(
         tokio::spawn(async move { m.spawn(create, Destination::Window(id)).await }).await??,
     ))
@@ -410,4 +535,50 @@ async fn peek(
     m.checked_pid(&key).await?;
     let text = m.mux.peek_capture(key.pane_id(), lines, ansi == 1).await?;
     Ok(Json(PeekResponse { text }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::DateTime;
+
+    #[test]
+    fn merge_dispatch_edge_deduplicates_sender_and_target_copies() {
+        let t1 = DateTime::from_timestamp(100, 0).unwrap();
+        let t2 = DateTime::from_timestamp(120, 0).unwrap();
+        let sender_copy = DispatchEdge {
+            dispatch_id: "d-1".into(),
+            sender_node_id: "ffl".into(),
+            sender_pane_key: Some("ffl:p-lead".parse().unwrap()),
+            target_pane_key: "mini:p-worker".parse().unwrap(),
+            headline: "review".into(),
+            channel_id: "ffl/task-1".into(),
+            round: Some(1),
+            status: DispatchStatus::Queued,
+            watch_closed: false,
+            created_at: t1,
+            updated_at: t1,
+        };
+        let target_copy = DispatchEdge {
+            dispatch_id: "d-1".into(),
+            sender_node_id: "ffl".into(),
+            sender_pane_key: None,
+            target_pane_key: "mini:p-worker".parse().unwrap(),
+            headline: String::new(),
+            channel_id: "ffl/task-1".into(),
+            round: None,
+            status: DispatchStatus::Delivered,
+            watch_closed: true,
+            created_at: t2,
+            updated_at: t2,
+        };
+        let merged = merge_dispatch_edge(sender_copy, target_copy);
+        assert_eq!(merged.status, DispatchStatus::Delivered);
+        assert!(merged.watch_closed);
+        assert_eq!(merged.created_at, t1);
+        assert_eq!(merged.updated_at, t2);
+        assert_eq!(merged.sender_pane_key, Some("ffl:p-lead".parse().unwrap()));
+        assert_eq!(merged.headline, "review");
+        assert_eq!(merged.round, Some(1));
+    }
 }

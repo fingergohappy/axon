@@ -5,13 +5,14 @@
 use axon_proto::{
     address::{InstanceId, PaneKey, validate_id},
     auth::sha256_hex,
+    topology::DispatchEdge,
     v1::PromptDeliveryMode,
     v2::{
         DispatchDeliveryMode, DispatchReceipt, DispatchRequest, DispatchStatus as Status,
         GateObservation, GateState,
     },
 };
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -274,6 +275,60 @@ impl DispatchService {
     pub fn delivered(&self) -> Result<Vec<(DispatchRequest, InstanceId)>> {
         self.0.read(|tx| list_delivered(tx, false))
     }
+
+    /// List dispatch edges for the graph view, excluding internal reply-* notifications.
+    pub fn list_edges(&self, active_only: bool, limit: usize) -> Result<Vec<DispatchEdge>> {
+        let limit = if limit == 0 { 100 } else { limit.min(500) };
+        self.0.read(|tx| {
+            let sql = if active_only {
+                "SELECT dispatch_id, sender_node_id, sender_pane_key, target_pane_key,
+                        request_json, channel_id, round, receipt_json, watch_closed,
+                        created_at, updated_at
+                 FROM dispatches
+                 WHERE dispatch_id NOT LIKE 'reply-%'
+                   AND watch_closed = 0
+                   AND status IN ('queued', 'delivered')
+                 ORDER BY updated_at DESC, dispatch_id DESC
+                 LIMIT ?"
+            } else {
+                "SELECT dispatch_id, sender_node_id, sender_pane_key, target_pane_key,
+                        request_json, channel_id, round, receipt_json, watch_closed,
+                        created_at, updated_at
+                 FROM dispatches
+                 WHERE dispatch_id NOT LIKE 'reply-%'
+                 ORDER BY updated_at DESC, dispatch_id DESC
+                 LIMIT ?"
+            };
+            let mut stmt = tx.prepare(sql)?;
+            stmt.query([limit as i64])?
+                .and_then(|r| -> Result<DispatchEdge> {
+                    let req: DispatchRequest = serde_json::from_str(&r.get::<_, String>(4)?)?;
+                    let receipt: DispatchReceipt = serde_json::from_str(&r.get::<_, String>(7)?)?;
+                    let sender_pane_key = r
+                        .get::<_, Option<String>>(2)?
+                        .map(|raw| raw.parse())
+                        .transpose()?;
+                    let created_at = DateTime::from_timestamp(r.get(9)?, 0)
+                        .ok_or(Error::Invalid("dispatch created_at"))?;
+                    let updated_at = DateTime::from_timestamp(r.get(10)?, 0)
+                        .ok_or(Error::Invalid("dispatch updated_at"))?;
+                    Ok(DispatchEdge {
+                        dispatch_id: r.get(0)?,
+                        sender_node_id: r.get(1)?,
+                        sender_pane_key,
+                        target_pane_key: r.get::<_, String>(3)?.parse()?,
+                        headline: req.headline,
+                        channel_id: r.get(5)?,
+                        round: r.get(6)?,
+                        status: receipt.status,
+                        watch_closed: r.get::<_, i64>(8)? != 0,
+                        created_at,
+                        updated_at,
+                    })
+                })
+                .collect()
+        })
+    }
 }
 
 pub(crate) fn list_delivered(
@@ -362,7 +417,7 @@ fn insert(
             now
         ],
     )?;
-    emit(tx, "dispatch.status", json!(receipt))
+    emit_dispatch_status(tx, &req.dispatch_id)
 }
 
 pub(crate) fn save_receipt(
@@ -378,7 +433,87 @@ pub(crate) fn save_receipt(
             receipt.target_instance_id.as_ref().map(InstanceId::as_str),
             delivered, delivered, now, receipt.dispatch_id],
     )?;
-    emit(tx, "dispatch.status", json!(receipt))
+    emit_dispatch_status(tx, &receipt.dispatch_id)
+}
+
+pub(crate) fn emit_dispatch_status(tx: &Transaction<'_>, dispatch_id: &str) -> Result<()> {
+    struct StatusRow {
+        receipt_json: String,
+        request_json: String,
+        sender_node_id: String,
+        sender_pane_key: Option<String>,
+        target_pane_key: String,
+        channel_id: String,
+        round: Option<u32>,
+        watch_closed: i64,
+        created_at: i64,
+        updated_at: i64,
+    }
+    let row = tx
+        .query_row(
+            "SELECT receipt_json, request_json, sender_node_id, sender_pane_key, target_pane_key,
+                    channel_id, round, watch_closed, created_at, updated_at
+             FROM dispatches WHERE dispatch_id=?",
+            [dispatch_id],
+            |r| {
+                Ok(StatusRow {
+                    receipt_json: r.get(0)?,
+                    request_json: r.get(1)?,
+                    sender_node_id: r.get(2)?,
+                    sender_pane_key: r.get(3)?,
+                    target_pane_key: r.get(4)?,
+                    channel_id: r.get(5)?,
+                    round: r.get(6)?,
+                    watch_closed: r.get(7)?,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(StatusRow {
+        receipt_json,
+        request_json,
+        sender_node_id,
+        sender_pane_key,
+        target_pane_key,
+        channel_id,
+        round,
+        watch_closed,
+        created_at,
+        updated_at,
+    }) = row
+    else {
+        return Ok(());
+    };
+    let req: DispatchRequest = serde_json::from_str(&request_json)?;
+    let mut payload: serde_json::Value = serde_json::from_str(&receipt_json)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("senderNodeId".into(), json!(sender_node_id));
+        if let Some(sender) = sender_pane_key {
+            obj.insert("senderPaneKey".into(), json!(sender));
+        }
+        obj.insert("targetPaneKey".into(), json!(target_pane_key));
+        obj.insert("headline".into(), json!(req.headline));
+        obj.insert("channelId".into(), json!(channel_id));
+        if let Some(r) = round {
+            obj.insert("round".into(), json!(r));
+        }
+        obj.insert("watchClosed".into(), json!(watch_closed != 0));
+        if let Some(ts) = DateTime::from_timestamp(created_at, 0) {
+            obj.insert(
+                "createdAt".into(),
+                json!(ts.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            );
+        }
+        if let Some(ts) = DateTime::from_timestamp(updated_at, 0) {
+            obj.insert(
+                "updatedAt".into(),
+                json!(ts.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            );
+        }
+    }
+    emit(tx, "dispatch.status", payload)
 }
 
 fn enqueue(

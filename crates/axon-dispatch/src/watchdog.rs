@@ -160,11 +160,12 @@ impl State {
             params![id, serde_json::to_string(self)?],
         )?;
         if changed > 0 {
+            let mut closed_now = false;
             if self.completed() || self.exited {
-                tx.execute(
-                    "UPDATE dispatches SET watch_closed=1 WHERE dispatch_id=?",
+                closed_now = tx.execute(
+                    "UPDATE dispatches SET watch_closed=1, updated_at=max(updated_at, unixepoch()) WHERE dispatch_id=? AND watch_closed=0",
                     [id],
-                )?;
+                )? > 0;
             }
             emit(
                 tx,
@@ -174,6 +175,9 @@ impl State {
                     "reportStored": self.report_stored, "notificationDelivered": self.notification_delivered
                 }),
             )?;
+            if closed_now {
+                dispatch::emit_dispatch_status(tx, id)?;
+            }
         }
         Ok(())
     }

@@ -77,6 +77,7 @@ fn pane_summary(
         quota_pct: 0,
         pinned: meta.is_some_and(|m| m.pinned),
         persisted: meta.is_some_and(|m| m.persisted),
+        parent_pane_key: meta.and_then(|m| m.parent_pane_key.clone()),
         attached: false,
     }
 }
@@ -430,6 +431,7 @@ mod tests {
             pinned: true,
             persisted: false,
             custom_name: Some("Review".into()),
+            parent_pane_key: None,
             meta_version: 2,
             pin_version: 1,
             name_version: 1,

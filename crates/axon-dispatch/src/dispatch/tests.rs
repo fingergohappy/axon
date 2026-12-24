@@ -398,3 +398,66 @@ fn path_stays_on_owner_and_lost_reply_ack_does_not_duplicate_report() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn list_edges_excludes_replies_and_dispatch_status_includes_graph_fields() -> Result<()> {
+    use crate::watchdog::{ReplyConfirmation, WatchdogService};
+    let store = Store::open(":memory:", "worker")?;
+    let svc = DispatchService::new(store.clone());
+    let watchdog = WatchdogService::new(store.clone());
+    let idle = gate(GateState::Idle);
+    let mut main = request("d-main");
+    main.round = Some(2);
+    svc.submit(&main, Some(&idle))?;
+    let claim = svc.claim(&main.target, &idle)?.unwrap();
+    svc.finish(&claim, WriteOutcome::Delivered, 10)?;
+
+    // Internal reply-* dispatches must be excluded from list_edges.
+    let mut reply = request("reply-123");
+    reply.headline = "DONE: ok".into();
+    svc.submit(&reply, Some(&idle))?;
+
+    let active = svc.list_edges(true, 100)?;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].dispatch_id, "d-main");
+    assert_eq!(active[0].sender_node_id, "sender");
+    assert_eq!(active[0].sender_pane_key, main.sender_pane_key);
+    assert_eq!(active[0].target_pane_key, main.target);
+    assert_eq!(active[0].headline, "check");
+    assert_eq!(active[0].round, Some(2));
+    assert_eq!(active[0].status, Status::Delivered);
+    assert!(!active[0].watch_closed);
+
+    // Completing both reply confirmations flips watch_closed=1 and emits dispatch.status.
+    let cursor = store.cursor()?;
+    watchdog.confirm_reply(
+        "d-main",
+        &idle.instance_id,
+        Some(2),
+        ReplyConfirmation::ReportStored,
+    )?;
+    watchdog.confirm_reply(
+        "d-main",
+        &idle.instance_id,
+        Some(2),
+        ReplyConfirmation::NotificationDelivered,
+    )?;
+    assert!(svc.list_edges(true, 100)?.is_empty());
+    let all = svc.list_edges(false, 100)?;
+    assert_eq!(all.len(), 1);
+    assert!(all[0].watch_closed);
+
+    let events = store.events_after(cursor.seq, 10)?.events;
+    let status_ev = events
+        .iter()
+        .find(|e| e.event_type == "dispatch.status")
+        .expect("watch_closed should emit dispatch.status");
+    assert_eq!(status_ev.payload["dispatchId"], "d-main");
+    assert_eq!(status_ev.payload["senderNodeId"], "sender");
+    assert_eq!(status_ev.payload["targetPaneKey"], main.target.to_string());
+    assert_eq!(status_ev.payload["headline"], "check");
+    assert_eq!(status_ev.payload["watchClosed"], true);
+    assert!(status_ev.payload["createdAt"].is_string());
+    assert!(status_ev.payload["updatedAt"].is_string());
+    Ok(())
+}
