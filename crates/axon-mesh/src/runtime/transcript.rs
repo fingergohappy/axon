@@ -416,12 +416,7 @@ mod tests {
             // Hold all DB permits while follow() starts so scan_screens queues on the FIFO
             // database semaphore, then release and trigger stop_tx (so `scan` exits before
             // `cancel`, exercising the `_ = &mut scan` arm without double-polling `scan`).
-            let permits = mesh
-                .database
-                .clone()
-                .acquire_owned()
-                .await
-                .unwrap();
+            let permits = mesh.database.clone().acquire_owned().await.unwrap();
             let (_cancel_tx, cancel_rx) = oneshot::channel::<()>();
             let follow_mesh = mesh.clone();
             let handle = tokio::spawn(async move { follow_mesh.follow(cancel_rx).await });

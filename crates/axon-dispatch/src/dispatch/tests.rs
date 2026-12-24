@@ -1011,7 +1011,10 @@ fn settled_receipts_narrows_by_ids_and_escapes_underscore_in_node_names() -> Res
     let narrowed = svc.settled_receipts_for_sender("sender", Some(&["d-new".into()]))?;
     assert_eq!(narrowed.len(), 1);
     assert_eq!(narrowed[0].0.dispatch_id, "d-new");
-    assert!(svc.settled_receipts_for_sender("sender", Some(&[]))?.is_empty());
+    assert!(
+        svc.settled_receipts_for_sender("sender", Some(&[]))?
+            .is_empty()
+    );
 
     // Underscore in node name must NOT act as SQL LIKE wildcard (`node_a` != `nodeXa`).
     let sender_store = Store::open(":memory:", "sender")?;

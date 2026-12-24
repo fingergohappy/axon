@@ -234,10 +234,8 @@ impl PersistService {
         unverified: &[PaneInstance],
     ) -> Result<ReconcilePersistReport> {
         let live_ids: HashSet<&str> = live.iter().map(|h| h.instance_id.as_str()).collect();
-        let unverified_ids: HashSet<&str> = unverified
-            .iter()
-            .map(|p| p.instance_id.as_str())
-            .collect();
+        let unverified_ids: HashSet<&str> =
+            unverified.iter().map(|p| p.instance_id.as_str()).collect();
         let exit_by_id: std::collections::HashMap<&str, &ShimExitRecord> = ack_exits
             .iter()
             .map(|e| (e.instance_id.as_str(), e))

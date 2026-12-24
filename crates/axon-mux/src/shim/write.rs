@@ -237,13 +237,8 @@ impl Pane {
         {
             if written > 0 && written < paste.len() {
                 // Best-effort close of bracketed paste mode without submitting `\r`.
-                let _ = write_fd_counted(
-                    &self.fd,
-                    b"\x1b[201~",
-                    Duration::from_millis(500),
-                    valid,
-                )
-                .await;
+                let _ = write_fd_counted(&self.fd, b"\x1b[201~", Duration::from_millis(500), valid)
+                    .await;
             }
             Outcome::UnknownPartialWrite {
                 reason: err.to_string(),
@@ -362,7 +357,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("timed out") || err.to_string().contains("deadline"), "{err}");
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("deadline"),
+            "{err}"
+        );
         assert!(written > 0 && written < paste.len(), "written={written}");
 
         // Drain the pipe and send the best-effort paste-end marker (no CR).

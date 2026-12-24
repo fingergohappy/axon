@@ -213,10 +213,10 @@ impl CommandSender {
     /// Coalesce adjacent `Input` frames with the same lease generation (up to
     /// `MAX_PAYLOAD_LEN` per frame) so large pastes split across >64 frames
     /// never abort the stream while the downstream program is busy.
-    fn try_send(&self, cmd: Command) -> std::result::Result<(), Command> {
+    fn try_send(&self, cmd: Command) -> std::result::Result<(), ()> {
         let mut guard = self.inner.lock().unwrap();
         if guard.closed {
-            return Err(cmd);
+            return Err(());
         }
         if let Payload::Input(bytes) = &cmd.payload
             && let Some(back) = guard.items.back_mut()
@@ -229,7 +229,7 @@ impl CommandSender {
             return Ok(());
         }
         if guard.items.len() >= MAX_QUEUED_COMMANDS {
-            return Err(cmd);
+            return Err(());
         }
         guard.items.push_back(cmd);
         drop(guard);
@@ -722,7 +722,10 @@ mod tests {
         let zero = budget.clone().try_acquire_many_owned(0).unwrap();
         assert!(
             tx.try_send(Command {
-                payload: Payload::Resize { cols: 100, rows: 30 },
+                payload: Payload::Resize {
+                    cols: 100,
+                    rows: 30
+                },
                 generation: 1,
                 _budget: zero,
             })
@@ -757,7 +760,10 @@ mod tests {
                         saw_tail = true;
                     }
                 }
-                Payload::Resize { cols: 100, rows: 30 } => {
+                Payload::Resize {
+                    cols: 100,
+                    rows: 30,
+                } => {
                     assert_eq!(received, expected);
                     saw_resize = true;
                 }

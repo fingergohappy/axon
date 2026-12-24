@@ -379,7 +379,7 @@ impl State {
         let Some(sub) = self.targets.get_mut(pane) else {
             return;
         };
-        if !sub.in_flight.as_ref().is_some_and(|f| f.seq == seq) {
+        if sub.in_flight.as_ref().is_none_or(|f| f.seq != seq) {
             return;
         }
         let in_flight = sub.in_flight.take().unwrap();

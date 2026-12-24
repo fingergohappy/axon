@@ -1728,7 +1728,13 @@ fn nested_wrap_with_fallback_execs_local_command_instead_of_erroring() {
         .env("AXON_PANE_ID", "p-inherited")
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
-        .args(["wrap", "--fallback", "--", "/bin/echo", "nested-fallback-ok"])
+        .args([
+            "wrap",
+            "--fallback",
+            "--",
+            "/bin/echo",
+            "nested-fallback-ok",
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
