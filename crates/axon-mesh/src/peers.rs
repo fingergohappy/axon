@@ -198,6 +198,7 @@ impl Mesh {
             }
             if m.store.cache_peer(&h, cursor.map(|c| (c.seq as u64, c)))? {
                 m.presence.peer_rebooted(node, &h.boot_id);
+                m.invalidate_bootstrap_on_reboot(node, &h.boot_id);
                 if let Some(status) = m.desktop_presence.peer_rebooted(node, &h.boot_id) {
                     let _ = m
                         .store

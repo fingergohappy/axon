@@ -157,7 +157,7 @@ struct Inner {
     desktop_presence: presence::DesktopPresence,
     waiting_fallback_delay_ms: std::sync::atomic::AtomicU64,
     push: Option<push::Queue>,
-    bootstraps: Mutex<HashMap<String, axon_proto::v1::BootstrapResponse>>,
+    bootstraps: Mutex<HashMap<String, rest::bootstrap::CachedBootstrap>>,
     views: Mutex<HashMap<String, Value>>,
     adapters: Mutex<adapter::Registry>,
     notify: Notify,

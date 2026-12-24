@@ -367,6 +367,14 @@ impl Mesh {
         }
         views.insert(node.to_owned(), view.clone());
         drop(views);
+        if node != self.store.owner()
+            && view
+                .hosts
+                .first()
+                .is_some_and(|h| h.online && h.snapshot_complete)
+        {
+            self.reconcile_bootstrap_topology(node, &view);
+        }
         if notify_feed && changed {
             self.wake_peer_feed(node);
         }

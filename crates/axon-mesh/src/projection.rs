@@ -278,6 +278,7 @@ impl Mesh {
                     .project_peer_snapshot(&owner, expected, next, change)?)
             })
             .await?;
+            self.evict_bootstrap(node);
         }
         feed.baseline = Some(view);
         Ok(!replace)
@@ -358,8 +359,11 @@ impl Mesh {
         }
         if expected != Some(next) {
             let owner = node.to_owned();
-            self.db(move |m| Ok(m.store.project_peer(&owner, expected, next, &page.events)?))
+            let events = page.events;
+            let to_project = events.clone();
+            self.db(move |m| Ok(m.store.project_peer(&owner, expected, next, &to_project)?))
                 .await?;
+            self.apply_bootstrap_events(node, next, &events);
         }
         Ok(delay)
     }

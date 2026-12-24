@@ -1,7 +1,7 @@
 //! SiliGo v1. A peer request always terminates here, including on owner mismatch.
 //! Authorize the route before reading its body and never forward client credentials.
 mod agent;
-mod bootstrap;
+pub(crate) mod bootstrap;
 pub(crate) mod devices;
 mod sessions;
 

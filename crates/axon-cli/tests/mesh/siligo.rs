@@ -311,6 +311,32 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
         "SELECT 1 FROM events WHERE session_id=? AND type='session.remove'",
         id
     ));
+    // Once the gateway projects session.remove, a subsequent peer outage must
+    // not resurrect the closed session from the cached bootstrap snapshot.
+    eventually("gateway projected session.remove", || {
+        a.exists(
+            "SELECT 1 FROM events WHERE session_id=? AND type='session.remove'",
+            id,
+        )
+    });
+    b.stop(false);
+    let offline = rpc(a, Method::GET, "bootstrap", Value::Null, StatusCode::OK);
+    assert!(
+        offline["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == b.id && m["online"] == false)
+    );
+    assert!(
+        !offline["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == id),
+        "closed session resurrected from stale bootstrap cache: {offline}"
+    );
+    b.start();
 }
 
 fn signed(
