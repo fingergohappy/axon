@@ -160,6 +160,48 @@ fn replacing_run_expires_claims_and_preserves_answers() -> Result<()> {
 }
 
 #[test]
+fn ingesting_new_approval_expires_prior_pending_prompt_in_same_run() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let record = session(&store)?;
+    let sessions = SessionService::new(store.clone());
+    let approvals = ApprovalService::new(store.clone());
+    let state = axon_proto::topology::PaneStateEvent {
+        pane_key: "node:p".parse()?,
+        provider: axon_proto::topology::AgentProvider::Codex,
+        state: axon_proto::topology::AgentState::Waiting,
+        unread_done: false,
+        hook_msg: String::new(),
+        updated_at: chrono::Utc::now(),
+    };
+    let make_item = |id: &str, cmd: &str| TimelineItem {
+        id: format!("item-{id}"),
+        item_type: TimelineItemType::Approval,
+        approval: Some(PendingApproval {
+            perm_id: id.into(),
+            session_id: "node:s".into(),
+            command: cmd.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    sessions.ingest(&record, &state, false, &[make_item("a", "echo a")])?;
+    assert_eq!(
+        approvals.get("node:s", "run", "a")?.unwrap().0,
+        PromptState::Pending
+    );
+    sessions.ingest(&record, &state, false, &[make_item("b", "echo b")])?;
+    assert_eq!(
+        approvals.get("node:s", "run", "a")?.unwrap().0,
+        PromptState::Expired
+    );
+    assert_eq!(
+        approvals.get("node:s", "run", "b")?.unwrap().0,
+        PromptState::Pending
+    );
+    Ok(())
+}
+
+#[test]
 fn session_and_timeline_preserve_order_extensions_and_event_atomicity() -> Result<()> {
     let store = Store::open(":memory:", "node")?;
     let mut record = session(&store)?;

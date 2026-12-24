@@ -62,5 +62,12 @@ fn input_prompt(lines: &[&str]) -> Option<usize> {
     Some(i)
 }
 
+pub fn has_input_prompt(screen: &str) -> bool {
+    let clean = strip_ansi(screen);
+    let lines = tail_lines(&clean, 18);
+    let recent = &lines[lines.len().saturating_sub(12)..];
+    input_prompt(recent).is_some()
+}
+
 #[cfg(test)]
 mod tests;

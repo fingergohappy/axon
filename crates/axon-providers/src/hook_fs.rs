@@ -29,6 +29,7 @@ const CLAUDE: &[&str] = &[
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
+    "PostToolUseFailure",
     "Notification",
     "Stop",
     "StopFailure",
@@ -473,6 +474,12 @@ mod tests {
             } else {
                 "claude"
             };
+            if id == ProviderId::Claude {
+                assert!(
+                    contents["hooks"]["PostToolUseFailure"].is_array(),
+                    "Claude hooks must include PostToolUseFailure"
+                );
+            }
             assert!(!contains(&contents, &command(&old.hook_script_path, name)));
             assert!(contains(&contents, &command(&ctx.hook_script_path, name)));
             assert!(script_in_use(&ctx));

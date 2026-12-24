@@ -388,8 +388,12 @@ impl SessionService {
             if done {
                 crate::read_state::mark_done(tx, &state.pane_key)?;
             }
-            if record.session.status != SessionStatus::Waiting {
-                // A reply may have dismissed the dialog while still sending keys.
+            let introduces_prompt = items
+                .iter()
+                .any(|item| item.approval.is_some() || item.question.is_some());
+            if record.session.status != SessionStatus::Waiting || introduces_prompt {
+                // A reply may have dismissed the dialog while still sending keys,
+                // and a single pane can only display one foreground prompt at a time.
                 prompts::expire_pending(tx, id, run)?;
             }
             for item in items {

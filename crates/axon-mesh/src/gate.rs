@@ -14,7 +14,7 @@ use axon_proto::{
 };
 use axon_providers::{
     DetectContext, DetectResult, detect_best_signature, is_bare_shell,
-    usage::{ScreenActivity, detect_screen_activity, has_uncommitted_input},
+    usage::{ScreenActivity, detect_screen_activity, has_input_prompt, has_uncommitted_input},
 };
 use chrono::Utc;
 use tokio::time::{Instant, sleep, timeout};
@@ -167,7 +167,11 @@ impl Mesh {
                 return None;
             }
             if let Some(observer) = &self.observer {
-                return Some((observer.observe(key, instance).await, None));
+                return Some((
+                    observer.observe(key, instance).await,
+                    None,
+                    ScreenMeta::default(),
+                ));
             }
             let mut processes = self.mux.inspect_pane_processes(key.pane_id()).await.ok()?;
             if needs_tty_fd_fill(&processes) {
@@ -181,6 +185,7 @@ impl Mesh {
             let screen = self.mux.peek_capture(key.pane_id(), 20, true).await.ok()?;
             let (source, state, run_id, busy) =
                 classify_detailed(&processes, &screen, draft_policy);
+            let screen_meta = ScreenMeta::from_screen(&screen);
             Some((
                 GateObservation {
                     state,
@@ -190,10 +195,12 @@ impl Mesh {
                     ..physical
                 },
                 busy,
+                screen_meta,
             ))
         };
-        let (mut gate, mut busy) = match timeout(Duration::from_secs(3), sample).await {
-            Ok(Some(pair)) => pair,
+        let (mut gate, mut busy, screen_meta) = match timeout(Duration::from_secs(3), sample).await
+        {
+            Ok(Some(triple)) => triple,
             Ok(None) => {
                 tracing::warn!(
                     pane = %key,
@@ -231,6 +238,9 @@ impl Mesh {
                         SessionService::new(m.store.clone()).by_instance(id.as_str())?
                     && record.active
                 {
+                    let db_age = Utc::now().timestamp() - record.session.updated_at.timestamp();
+                    let db_waiting_active = record.session.status == SessionStatus::Waiting
+                        && !screen_meta.dismisses_stale_waiting(db_age);
                     if let Some(run) = &mut gate.run_id {
                         // A different agent can take the foreground on the same
                         // launch before the next provider scan retires old work.
@@ -241,7 +251,7 @@ impl Mesh {
                         run.push(':');
                         run.push_str(&record.run_id);
                         gate.state = match (gate.state, record.session.status) {
-                            (_, SessionStatus::Waiting) => GateState::Waiting,
+                            (_, SessionStatus::Waiting) if db_waiting_active => GateState::Waiting,
                             (GateState::Idle, SessionStatus::Running) => GateState::Running,
                             (state, _) => state,
                         };
@@ -255,7 +265,9 @@ impl Mesh {
                             b.run_id.push(':');
                             b.run_id.push_str(&record.run_id);
                             b.screen_state = match (b.screen_state, record.session.status) {
-                                (_, SessionStatus::Waiting) => GateState::Waiting,
+                                (_, SessionStatus::Waiting) if db_waiting_active => {
+                                    GateState::Waiting
+                                }
                                 (GateState::Idle, SessionStatus::Running) => GateState::Running,
                                 (state, _) => state,
                             };
@@ -562,6 +574,33 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
         Busy(agent)
     } else {
         Agent(agent)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ScreenMeta {
+    activity: ScreenActivity,
+    has_prompt: bool,
+    has_draft: bool,
+}
+
+impl ScreenMeta {
+    fn from_screen(screen: &str) -> Self {
+        let raw = detect_screen_activity(screen, "");
+        Self {
+            activity: raw,
+            has_prompt: has_input_prompt(screen),
+            has_draft: raw != ScreenActivity::Waiting && has_uncommitted_input(screen),
+        }
+    }
+
+    fn dismisses_stale_waiting(&self, db_age_secs: i64) -> bool {
+        if self.activity == ScreenActivity::Waiting {
+            return false;
+        }
+        self.activity == ScreenActivity::Interrupted
+            || self.has_draft
+            || (self.activity == ScreenActivity::Idle && self.has_prompt && db_age_secs >= 2)
     }
 }
 
@@ -1098,6 +1137,28 @@ mod tests {
             format_paste_for_shim("[axon] dispatch=1\nheadline\tmore", false, true),
             "[axon] dispatch=1 headline more"
         );
+    }
+
+    #[test]
+    fn screen_meta_dismisses_stale_waiting_on_esc_draft_or_aged_idle_prompt() {
+        let esc = ScreenMeta::from_screen(
+            "Interrupted by user\n────────────────────\n❯ \n────────────────────\n",
+        );
+        assert!(esc.dismisses_stale_waiting(0));
+
+        let draft = ScreenMeta::from_screen(
+            "────────────────────\n❯ unfinished user text\n────────────────────\n",
+        );
+        assert!(draft.dismisses_stale_waiting(0));
+
+        let idle_prompt =
+            ScreenMeta::from_screen("────────────────────\n❯ \n────────────────────\n");
+        assert!(!idle_prompt.dismisses_stale_waiting(1));
+        assert!(idle_prompt.dismisses_stale_waiting(2));
+
+        let waiting =
+            ScreenMeta::from_screen("Do you want to proceed?\nBash(cargo test)\n1. Yes\n2. No\n");
+        assert!(!waiting.dismisses_stale_waiting(30));
     }
 
     #[test]

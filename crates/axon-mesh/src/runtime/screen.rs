@@ -7,7 +7,10 @@ use axon_proto::{
     v1::SessionStatus,
     v2::{GateState, PaneLifecycleState},
 };
-use axon_providers::{ModelStateSnapshot, NativeSession, usage};
+use axon_providers::{
+    ModelStateSnapshot, NativeSession,
+    usage::{self, ScreenActivity},
+};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use tokio::{
@@ -280,11 +283,27 @@ impl Mesh {
                 let locked = previous == SessionStatus::Waiting
                     && sessions.has_pending(&record.session.id, &record.run_id)?;
                 let age = Utc::now().timestamp() - record.session.updated_at.timestamp();
-                let activity = match gate::activity(&usage::strip_ansi(&screen), id) {
-                    GateState::Idle if busy => GateState::Running,
-                    current => current,
+                let clean = usage::strip_ansi(&screen);
+                let raw_activity = usage::detect_screen_activity(&clean, id);
+                let has_prompt = usage::has_input_prompt(&clean);
+                let activity = match raw_activity {
+                    ScreenActivity::Waiting => GateState::Waiting,
+                    ScreenActivity::Working => GateState::Running,
+                    ScreenActivity::Idle | ScreenActivity::Interrupted if busy => {
+                        GateState::Running
+                    }
+                    ScreenActivity::Idle | ScreenActivity::Interrupted => GateState::Idle,
                 };
-                record.session.status = merge_activity(previous, activity, locked, age);
+                let dismissed_on_screen = raw_activity == ScreenActivity::Interrupted
+                    || (raw_activity == ScreenActivity::Idle && !busy && has_prompt);
+                record.session.status = merge_activity(
+                    previous,
+                    activity,
+                    locked,
+                    age,
+                    dismissed_on_screen,
+                    raw_activity == ScreenActivity::Interrupted,
+                );
                 let same_run = before
                     .as_ref()
                     .is_none_or(|old| old.run_id == record.run_id);
@@ -344,11 +363,17 @@ fn merge_activity(
     activity: GateState,
     pending: bool,
     age_secs: i64,
+    dismissed_on_screen: bool,
+    interrupted: bool,
 ) -> SessionStatus {
     // A missing spinner is weak evidence. Give a fresh hook a few frames
-    // and never retire an approval by absence of text alone.
+    // and never retire an approval by absence of text alone. Positive evidence
+    // (Esc interruption or an active idle input prompt after >= 2s) unlocks
+    // stale Waiting so post-Esc drafts are never submitted and dispatches resume.
     match activity {
         GateState::Waiting => SessionStatus::Waiting,
+        _ if interrupted && previous == SessionStatus::Waiting => SessionStatus::Idle,
+        _ if pending && dismissed_on_screen && age_secs >= 2 => SessionStatus::Idle,
         _ if pending => SessionStatus::Waiting,
         GateState::Running => SessionStatus::Running,
         GateState::Idle if age_secs >= 3 => SessionStatus::Idle,
@@ -524,15 +549,36 @@ mod tests {
     #[test]
     fn screen_cannot_dismiss_pending_prompts_or_recent_activity() {
         use SessionStatus::*;
-        assert_eq!(merge_activity(Waiting, GateState::Idle, true, 30), Waiting);
         assert_eq!(
-            merge_activity(Waiting, GateState::Running, true, 30),
+            merge_activity(Waiting, GateState::Idle, true, 30, false, false),
             Waiting
         );
-        assert_eq!(merge_activity(Waiting, GateState::Idle, false, 30), Idle);
-        assert_eq!(merge_activity(Running, GateState::Idle, false, 1), Running);
         assert_eq!(
-            merge_activity(Running, GateState::Waiting, false, 1),
+            merge_activity(Waiting, GateState::Running, true, 30, false, false),
+            Waiting
+        );
+        assert_eq!(
+            merge_activity(Waiting, GateState::Idle, true, 1, true, false),
+            Waiting
+        );
+        assert_eq!(
+            merge_activity(Waiting, GateState::Idle, true, 2, true, false),
+            Idle
+        );
+        assert_eq!(
+            merge_activity(Waiting, GateState::Idle, true, 0, true, true),
+            Idle
+        );
+        assert_eq!(
+            merge_activity(Waiting, GateState::Idle, false, 30, false, false),
+            Idle
+        );
+        assert_eq!(
+            merge_activity(Running, GateState::Idle, false, 1, false, false),
+            Running
+        );
+        assert_eq!(
+            merge_activity(Running, GateState::Waiting, false, 1, false, false),
             Waiting
         );
     }
