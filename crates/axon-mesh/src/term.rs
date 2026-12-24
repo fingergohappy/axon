@@ -25,9 +25,9 @@ use http::{StatusCode, header};
 use hyper_util::rt::TokioIo;
 pub(crate) use legacy::resolve;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -172,9 +172,101 @@ struct Command {
     _budget: OwnedSemaphorePermit,
 }
 
+const MAX_QUEUED_COMMANDS: usize = 256;
+
+struct QueueInner {
+    items: VecDeque<Command>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct CommandSender {
+    inner: Arc<Mutex<QueueInner>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+struct CommandReceiver {
+    inner: Arc<Mutex<QueueInner>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+fn command_queue() -> (CommandSender, CommandReceiver) {
+    let inner = Arc::new(Mutex::new(QueueInner {
+        items: VecDeque::new(),
+        closed: false,
+    }));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    (
+        CommandSender {
+            inner: inner.clone(),
+            notify: notify.clone(),
+        },
+        CommandReceiver { inner, notify },
+    )
+}
+
+impl CommandSender {
+    fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap().closed
+    }
+
+    /// Coalesce adjacent `Input` frames with the same lease generation (up to
+    /// `MAX_PAYLOAD_LEN` per frame) so large pastes split across >64 frames
+    /// never abort the stream while the downstream program is busy.
+    fn try_send(&self, cmd: Command) -> std::result::Result<(), Command> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.closed {
+            return Err(cmd);
+        }
+        if let Payload::Input(bytes) = &cmd.payload
+            && let Some(back) = guard.items.back_mut()
+            && back.generation == cmd.generation
+            && let Payload::Input(prev) = &mut back.payload
+            && prev.len() + bytes.len() <= MAX_PAYLOAD_LEN
+        {
+            prev.extend_from_slice(bytes);
+            back._budget.merge(cmd._budget);
+            return Ok(());
+        }
+        if guard.items.len() >= MAX_QUEUED_COMMANDS {
+            return Err(cmd);
+        }
+        guard.items.push_back(cmd);
+        drop(guard);
+        self.notify.notify_one();
+        Ok(())
+    }
+}
+
+impl CommandReceiver {
+    async fn recv(&mut self) -> Option<Command> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut guard = self.inner.lock().unwrap();
+                if let Some(cmd) = guard.items.pop_front() {
+                    return Some(cmd);
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for CommandReceiver {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.closed = true;
+        guard.items.clear();
+    }
+}
+
 struct Route {
     key: PaneKey,
-    commands: mpsc::Sender<Command>,
+    commands: CommandSender,
     grant: Grant,
     task: AbortHandle,
 }
@@ -267,7 +359,7 @@ async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> 
                         error(&out, id, "unsupported_backend").await?;
                         continue;
                     }
-                    let (commands, rx) = mpsc::channel(64);
+                    let (commands, rx) = command_queue();
                     let grant = Grant::default();
                     let stream = Stream {
                         id,
@@ -458,7 +550,7 @@ struct Stream {
     id: u32,
     grant: Grant,
     out: Output,
-    rx: mpsc::Receiver<Command>,
+    rx: CommandReceiver,
 }
 
 impl Stream {
@@ -603,6 +695,78 @@ impl Stream {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn large_paste_across_many_input_frames_coalesces_without_aborting_stream() {
+        let budget = Arc::new(Semaphore::new(2 * MAX_PAYLOAD_LEN));
+        let (tx, mut rx) = command_queue();
+        let mut expected = Vec::new();
+        // Send 128 x 1 KiB frames (double the old 64-frame queue limit) before draining.
+        for i in 0u8..128 {
+            let chunk = vec![b'a' + (i % 26); 1024];
+            expected.extend_from_slice(&chunk);
+            let permit = budget
+                .clone()
+                .try_acquire_many_owned(chunk.len() as u32)
+                .unwrap();
+            assert!(
+                tx.try_send(Command {
+                    payload: Payload::Input(chunk),
+                    generation: 1,
+                    _budget: permit,
+                })
+                .is_ok(),
+                "frame {i} should coalesce without overflowing queue"
+            );
+        }
+        // Interleave a Resize to ensure ordering is preserved across non-Input frames.
+        let zero = budget.clone().try_acquire_many_owned(0).unwrap();
+        assert!(
+            tx.try_send(Command {
+                payload: Payload::Resize { cols: 100, rows: 30 },
+                generation: 1,
+                _budget: zero,
+            })
+            .is_ok()
+        );
+        let tail = b"tail".to_vec();
+        let tail_permit = budget
+            .clone()
+            .try_acquire_many_owned(tail.len() as u32)
+            .unwrap();
+        assert!(
+            tx.try_send(Command {
+                payload: Payload::Input(tail.clone()),
+                generation: 1,
+                _budget: tail_permit,
+            })
+            .is_ok()
+        );
+
+        let mut received = Vec::new();
+        let mut saw_resize = false;
+        let mut saw_tail = false;
+        while !saw_tail {
+            let cmd = rx.recv().await.unwrap();
+            match cmd.payload {
+                Payload::Input(bytes) => {
+                    assert!(bytes.len() <= MAX_PAYLOAD_LEN);
+                    if !saw_resize {
+                        received.extend_from_slice(&bytes);
+                    } else {
+                        assert_eq!(bytes, tail);
+                        saw_tail = true;
+                    }
+                }
+                Payload::Resize { cols: 100, rows: 30 } => {
+                    assert_eq!(received, expected);
+                    saw_resize = true;
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        assert!(saw_resize && saw_tail);
+    }
+
     #[test]
     fn proxy_rejects_unrequested_zero_and_cross_instance_grants() {
         let mut sub = Subscribe {
@@ -654,7 +818,7 @@ mod tests {
             let mesh = mesh.clone();
             async move {
                 let (out, mut rx) = mpsc::channel(4);
-                let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+                let (_cmd_tx, cmd_rx) = command_queue();
                 let stream = Stream {
                     id: 1,
                     grant: Grant::default(),

@@ -75,7 +75,7 @@ struct Subscription {
     active: Arc<AtomicBool>,
     task: AbortHandle,
     grant: Grant,
-    commands: mpsc::Sender<Command>,
+    commands: CommandSender,
 }
 
 pub(crate) struct Subscriptions {
@@ -116,7 +116,7 @@ impl Subscriptions {
                 if self.routes.contains_key(id) || self.routes.len() >= MAX_STREAMS {
                     return Ok(());
                 }
-                let (commands, rx) = mpsc::channel(64);
+                let (commands, rx) = command_queue();
                 let grant = Grant::default();
                 let active = Arc::new(AtomicBool::new(true));
                 let link = Link {
@@ -246,7 +246,7 @@ impl Link {
         Ok(())
     }
 
-    async fn run(self, mesh: Mesh, grant: Grant, rx: mpsc::Receiver<Command>, size: (u16, u16)) {
+    async fn run(self, mesh: Mesh, grant: Grant, rx: CommandReceiver, size: (u16, u16)) {
         let reason = self
             .bridge(mesh, grant, rx, size)
             .await
@@ -258,7 +258,7 @@ impl Link {
         &self,
         mesh: Mesh,
         grant: Grant,
-        rx: mpsc::Receiver<Command>,
+        rx: CommandReceiver,
         (mut cols, mut rows): (u16, u16),
     ) -> Result<&'static str> {
         let (pane_key, launch) = target(&mesh, &self.id).await?;
@@ -325,7 +325,7 @@ mod tests {
 
     fn route(subs: &mut Subscriptions) -> Arc<AtomicBool> {
         let active = Arc::new(AtomicBool::new(true));
-        let (commands, _rx) = mpsc::channel(1);
+        let (commands, _rx) = command_queue();
         subs.routes.insert(
             "s".into(),
             Subscription {
