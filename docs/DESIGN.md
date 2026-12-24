@@ -211,13 +211,12 @@ unix_socket = "~/.local/state/axon/axon.sock"
 db_path = "~/.local/state/axon/axon.db"
 auth_token = "..."                   # Client Bearer Token
 cluster_secret = "..."               # Peer Mesh HMAC 共享密钥
-hook_secret = "..."                  # Loopback /internal/hook & /internal/adapter HMAC
 # 注：axon 仅管理自身 axon-shim 原生会话，不自动发现或接管用户自有 tmux 会话
 tls_cert = ""                        # 可选：启用原生 HTTPS/WSS + 热重载
 tls_key = ""
 public_url = ""                      # 可选：用于 siligo://pair 二维码
 question_answer_mode = "native"      # native | escape
-allowed_workspaces = []              # 授权本地 POST /v1/channels 的工作区根目录（默认空 = fail-closed）
+allowed_workspaces = []              # 可选：限制本地 POST /v1/channels 与文件上传的工作区根目录（默认空 = 不限目录）
 ```
 
 ```toml

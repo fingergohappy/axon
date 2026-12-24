@@ -163,7 +163,8 @@ pub struct NodeConfig {
     pub openai_api_key: String,
     pub public_url: String,
     pub question_answer_mode: String,
-    /// Local roots authorized for channel documents. An empty list grants no access.
+    /// Optional local workspace root allowlist for channel documents and uploads.
+    /// An empty list imposes no directory restriction.
     #[serde(default)]
     pub allowed_workspaces: Vec<String>,
 }
