@@ -44,6 +44,11 @@ fn control_sequences_and_color_offsets() {
         strip_ansi(screen),
         "  项目 │ ctx 24% used │ 5h 12% │ 7d 20%"
     );
+    assert_eq!(
+        strip_ansi("\x1b[94m>\x1b[C\x1b[90mAuto mode\x1b[m"),
+        "> Auto mode"
+    );
+    assert_eq!(strip_ansi("\x1b[3Cok"), "   ok");
     let s = parse(screen, "claude");
     assert_eq!(s.context_used_pct, Some(24));
     assert_eq!(s.five_hour.unwrap().remaining_pct, 88);
@@ -180,6 +185,10 @@ fn classify_screen_activity() {
         ),
         (
             "      ▄▀▀▄        Antigravity CLI 1.6.4\n────────────────────\n> Auto mode: edits & safe commands\n────────────────────\nctx 0%",
+            Idle,
+        ),
+        (
+            "\x1b[6C\x1b[94;1mAntigravity CLI 1.6.4\x1b[m\n\x1b[90m────────────────────\x1b[m\n\x1b[94m>\x1b[C\x1b[90mAuto mode: edits & safe commands auto-approved\x1b[m\n\x1b[90m────────────────────\x1b[m\nctx 0%",
             Idle,
         ),
         ("Loading...", Working),

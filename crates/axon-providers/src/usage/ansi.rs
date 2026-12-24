@@ -7,8 +7,29 @@ static ANSI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:\x1b\]|\u009d)[^\x07\x1b\u009c]*(?:\x07|\x1b\\|\u009c)|(?:\x1b\[|\u009b)[0-?]*[ -/]*[@-~]").unwrap()
 });
 
+fn cursor_forward_spaces(seq: &str) -> Option<usize> {
+    let body = seq
+        .strip_prefix("\x1b[")
+        .or_else(|| seq.strip_prefix('\u{9b}'))?
+        .strip_suffix('C')?;
+    if body.is_empty() {
+        return Some(1);
+    }
+    body.parse::<usize>().ok().map(|n| n.clamp(1, 256))
+}
+
 pub fn strip_ansi(raw: &str) -> String {
-    ANSI.replace_all(raw, "").into_owned()
+    let mut out = String::with_capacity(raw.len());
+    let mut start = 0;
+    for seq in ANSI.find_iter(raw) {
+        out.push_str(&raw[start..seq.start()]);
+        if let Some(spaces) = cursor_forward_spaces(seq.as_str()) {
+            out.extend(std::iter::repeat_n(' ', spaces));
+        }
+        start = seq.end();
+    }
+    out.push_str(&raw[start..]);
+    out
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,7 +122,12 @@ pub(super) fn colored_text(raw: &str) -> (String, Vec<Color>) {
     for seq in ANSI.find_iter(raw) {
         text.push_str(&raw[start..seq.start()]);
         colors.resize(text.len(), current);
-        current.apply_sgr(seq.as_str());
+        if let Some(spaces) = cursor_forward_spaces(seq.as_str()) {
+            text.extend(std::iter::repeat_n(' ', spaces));
+            colors.resize(text.len(), Color::Other);
+        } else {
+            current.apply_sgr(seq.as_str());
+        }
         start = seq.end();
     }
     text.push_str(&raw[start..]);
