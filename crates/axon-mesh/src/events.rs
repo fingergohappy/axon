@@ -236,13 +236,12 @@ impl Presence {
     /// any client is in the foreground.
     pub(super) fn active(&self, device: Option<&str>) -> bool {
         let local = self.local.lock().unwrap();
-        if device.map_or_else(|| !local.is_empty(), |id| local.contains_key(id)) {
+        if device.map_or(!local.is_empty(), |id| local.contains_key(id)) {
             return true;
         }
         let now = Instant::now();
         self.peers.lock().unwrap().values().any(|l| {
-            now < l.until
-                && device.map_or_else(|| !l.devices.is_empty(), |id| l.devices.contains(id))
+            now < l.until && device.map_or(!l.devices.is_empty(), |id| l.devices.contains(id))
         })
     }
 

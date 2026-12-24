@@ -351,7 +351,9 @@ fn session_events_match_v1_on_replacement_and_deactivation() -> Result<()> {
     let events = store.events_after(0, 10)?.events;
     assert_eq!(events.len(), 4);
     for (pair, session) in events
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .zip([first.session, replacement.session])
     {
         assert_eq!(pair[0].event_type, "session.upsert");
