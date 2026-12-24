@@ -286,3 +286,73 @@ fn failed_layout_event_rolls_back_exit_and_window_revision() -> Result<()> {
     assert_eq!(before.cursor, after.cursor);
     Ok(())
 }
+
+#[test]
+fn reconcile_startup_retires_prior_boot_instances_but_keeps_same_boot_unverified() -> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let tree = WorkspaceTreeService::new(store.clone());
+    tree.create_session("s", "Main")?;
+    let prior_live = tree.create_window("s", "w1", "OldLive", "p-old-live")?;
+    let mut h_old = handshake(&prior_live);
+    h_old.boot_id = "boot-old".into();
+    tree.mark_live(&h_old)?;
+
+    let prior_closing = tree.create_window("s", "w2", "OldClosing", "p-old-closing")?;
+    let mut h_old_closing = handshake(&prior_closing);
+    h_old_closing.boot_id = "boot-old".into();
+    tree.mark_live(&h_old_closing)?;
+    tree.close_window("w2", 1)?;
+
+    let same_boot = tree.create_window("s", "w3", "SameBoot", "p-same-boot")?;
+    let mut h_same = handshake(&same_boot);
+    h_same.boot_id = "boot-cur".into();
+    tree.mark_live(&h_same)?;
+
+    // Queue a dispatch onto prior_live so we also verify exit cleanup runs.
+    let dispatch = crate::DispatchService::new(store.clone());
+    let req = DispatchRequest {
+        dispatch_id: "d-reboot".into(),
+        target: prior_live.pane_key.clone(),
+        round: None,
+        channel_id: Some("owner/ch".parse()?),
+        doc_path: None,
+        headline: "hello".into(),
+        delivery_mode: DispatchDeliveryMode::Queue,
+        stall_timeout_sec: 300,
+        max_timeout_sec: None,
+        idle_grace_sec: 30,
+        sender_node_id: "owner".into(),
+        sender_pane_key: None,
+    };
+    let gate = GateObservation {
+        instance_id: prior_live.instance_id.clone(),
+        run_id: None,
+        state: GateState::Idle,
+        source: "test".into(),
+        observed_at: Utc::now(),
+    };
+    assert_eq!(dispatch.submit(&req, Some(&gate))?.status, DispatchStatus::Queued);
+
+    let report = tree.reconcile_startup_for_boot("boot-cur", &[], &[])?;
+    assert_eq!(report.reboot_exited.len(), 2);
+    assert_eq!(report.unverified.len(), 1);
+    assert_eq!(report.unverified[0].instance_id, same_boot.instance_id);
+
+    let exited_live = tree.instance(&prior_live.instance_id)?;
+    assert_eq!(exited_live.lifecycle_state, Exited);
+    assert_eq!(exited_live.exit_reason.as_deref(), Some("host_rebooted"));
+
+    let exited_closing = tree.instance(&prior_closing.instance_id)?;
+    assert_eq!(exited_closing.lifecycle_state, Exited);
+    assert_eq!(exited_closing.exit_reason.as_deref(), Some("host_rebooted"));
+
+    assert_eq!(tree.instance(&same_boot.instance_id)?.lifecycle_state, Live);
+    assert_eq!(
+        dispatch.receipt("d-reboot")?.status,
+        DispatchStatus::PaneNotFound
+    );
+    assert!(dispatch.pending(&prior_live.pane_key)?.is_empty());
+    assert_eq!(tree.snapshot()?.windows.len(), 1);
+    assert_eq!(tree.snapshot()?.windows[0].summary.window_id, "w3");
+    Ok(())
+}

@@ -432,11 +432,13 @@ impl Mesh {
     async fn startup(&self) -> Result<()> {
         let report = self.mux.reconcile_shims().await?;
         let live_handshakes = report.live.clone();
+        let current_boot = axon_mux::boot_id();
+        let boot_for_tree = current_boot.clone();
         // M3 performs recover_applying atomically inside reconcile_startup.
         let actions = self
             .db(move |m| {
                 Ok(WorkspaceTreeService::new(m.store.clone())
-                    .reconcile_startup(&report.live, &report.exits)?)
+                    .reconcile_startup_for_boot(&boot_for_tree, &report.live, &report.exits)?)
             })
             .await?;
         for exit in &actions.ack_exits {
@@ -459,11 +461,11 @@ impl Mesh {
         }
         tracing::info!(
             recovered = actions.recovered_applying,
+            reboot_exited = actions.reboot_exited.len(),
             isolated = report.isolated.len(),
             unverified = actions.unverified.len(),
             "startup reconciliation"
         );
-        let current_boot = axon_mux::boot_id();
         let ack_exits = actions.ack_exits;
         let unverified_panes = actions.unverified;
         match self
@@ -880,6 +882,202 @@ mod tests {
         let res = mesh.startup().await;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         res?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_dead_shim_and_stuck_creating_pane_transitions_directly_to_exited() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(":memory:", "a")?;
+        let channels = ChannelService::new_unrestricted(store.clone())?;
+        let config = NodeConfig {
+            node_id: "a".into(),
+            cluster_secret: "test-secret".into(),
+            ..Default::default()
+        };
+        let mux = NativePtyBackend::new(
+            "a",
+            dir.path().join("shims"),
+            dir.path().join("socket"),
+            "unused",
+        )?;
+        let (mesh, _) = Mesh::new(
+            config,
+            HashMap::new(),
+            store.clone(),
+            channels,
+            mux,
+            tokio::sync::watch::channel(false).1,
+            None,
+        )?;
+        let tree = WorkspaceTreeService::new(store.clone());
+        // 1. Live pane on current boot whose shim died (no controller, no .sock).
+        let live_pane =
+            tree.create_initial_window("s1", Some("S1"), "w1", "W1", "p-dead", (80, 24))?;
+        tree.mark_live(&axon_proto::v2::ShimHandshake {
+            min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+            max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+            boot_id: axon_mux::boot_id(),
+            pane_id: "p-dead".into(),
+            instance_id: live_pane.instance_id.clone(),
+            child_pid: 999_999,
+            child_start_time: 1,
+            output_offset: 0,
+            control_gen: 1,
+        })?;
+        // 2. Stuck creating pane (e.g. spawn timeout) with no shim.
+        let creating_pane =
+            tree.create_initial_window("s1", None, "w2", "W2", "p-creating", (80, 24))?;
+
+        assert!(!mesh.local_topology().await?.hosts[0].snapshot_complete);
+
+        let _ = panes::close(mesh.clone(), live_pane.pane_key.clone(), false)
+            .await
+            .map_err(|_| anyhow::anyhow!("closing dead-shim live pane failed"))?;
+        assert_eq!(
+            tree.instance(&live_pane.instance_id)?.lifecycle_state,
+            axon_proto::v2::PaneLifecycleState::Exited
+        );
+
+        let _ = panes::close(mesh.clone(), creating_pane.pane_key.clone(), false)
+            .await
+            .map_err(|_| anyhow::anyhow!("closing stuck creating pane failed"))?;
+        assert_eq!(
+            tree.instance(&creating_pane.instance_id)?.lifecycle_state,
+            axon_proto::v2::PaneLifecycleState::Exited
+        );
+
+        assert!(mesh.local_topology().await?.hosts[0].snapshot_complete);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incomplete_snapshot_still_syncs_peer_events_without_false_pane_removal() -> Result<()>
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let owner_dir = tempfile::tempdir()?;
+        let owner_store = Store::open(":memory:", "owner")?;
+        let (owner_stop_tx, owner_stop_rx) = tokio::sync::watch::channel(false);
+        let (owner, _) = Mesh::new(
+            NodeConfig {
+                node_id: "owner".into(),
+                cluster_secret: "test-secret".into(),
+                ..Default::default()
+            },
+            [(
+                "gw".into(),
+                PeerEntry {
+                    id: "gw".into(),
+                    url: "http://127.0.0.1:0".into(),
+                    quic_addr: String::new(),
+                },
+            )]
+            .into(),
+            owner_store.clone(),
+            ChannelService::new_unrestricted(owner_store.clone())?,
+            NativePtyBackend::new(
+                "owner",
+                owner_dir.path().join("shims"),
+                owner_dir.path().join("socket"),
+                "unused",
+            )?,
+            owner_stop_rx,
+            None,
+        )?;
+        let tree = WorkspaceTreeService::new(owner_store.clone());
+        let live = tree.create_initial_window("s1", Some("S1"), "w1", "W1", "p-live", (80, 24))?;
+        tree.mark_live(&axon_proto::v2::ShimHandshake {
+            min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+            max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+            boot_id: axon_mux::boot_id(),
+            pane_id: "p-live".into(),
+            instance_id: live.instance_id.clone(),
+            child_pid: 999_998,
+            child_start_time: 1,
+            output_offset: 0,
+            control_gen: 1,
+        })?;
+        // A second pane stays in `creating`, making owner snapshot_complete=false.
+        let _creating =
+            tree.create_initial_window("s1", None, "w2", "W2", "p-creating", (80, 24))?;
+        assert!(!owner.local_topology().await?.hosts[0].snapshot_complete);
+
+        let gw_dir = tempfile::tempdir()?;
+        let gw_store = Store::open(":memory:", "gw")?;
+        let (gw_stop_tx, gw_stop_rx) = tokio::sync::watch::channel(false);
+        let peer = PeerEntry {
+            id: "owner".into(),
+            url: format!("http://{}", listener.local_addr()?),
+            quic_addr: String::new(),
+        };
+        let (gw, _) = Mesh::new(
+            NodeConfig {
+                node_id: "gw".into(),
+                cluster_secret: "test-secret".into(),
+                ..Default::default()
+            },
+            [("owner".into(), peer)].into(),
+            gw_store.clone(),
+            ChannelService::new_unrestricted(gw_store.clone())?,
+            NativePtyBackend::new(
+                "gw",
+                gw_dir.path().join("shims"),
+                gw_dir.path().join("socket"),
+                "unused",
+            )?,
+            gw_stop_rx,
+            None,
+        )?;
+
+        let server = tokio::spawn(axum::serve(listener, owner.routes(false)).into_future());
+        let project = tokio::spawn({
+            let gw = gw.clone();
+            async move { gw.project().await }
+        });
+
+        // Emit a real owner event while owner's snapshot_complete is false.
+        owner_store.append_event(
+            "pane.read",
+            None,
+            serde_json::json!({"paneKey": "owner:p-live", "readThrough": 7}),
+        )?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_event = false;
+        while tokio::time::Instant::now() < deadline {
+            let page = gw_store.events_after(0, 200)?;
+            if page
+                .events
+                .iter()
+                .any(|e| e.event_type == "pane.read" && e.payload["readThrough"] == 7)
+            {
+                saw_event = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        gw_stop_tx.send_replace(true);
+        owner_stop_tx.send_replace(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), project).await;
+        server.abort();
+
+        assert!(
+            saw_event,
+            "peer event pull must not stall when snapshot_complete=false"
+        );
+        let final_page = gw_store.events_after(0, 200)?;
+        for e in &final_page.events {
+            if e.event_type == "topology.delta" {
+                assert!(
+                    e.payload["removedPaneKeys"]
+                        .as_array()
+                        .unwrap_or(&vec![])
+                        .iter()
+                        .all(|k| k.as_str() != Some("owner:p-live")),
+                    "must not falsely remove live pane while snapshot_complete=false: {e:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

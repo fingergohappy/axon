@@ -350,14 +350,30 @@ impl Mesh {
                 return old.clone();
             }
             // An in-progress create/close is not evidence of absence. Keep
-            // previously visible tabs until an authoritative snapshot lands.
-            if !current.snapshot_complete && !old.panes.is_empty() && node != self.store.owner() {
+            // previously visible tabs until an authoritative snapshot lands,
+            // while still advancing cursors and merging any new panes.
+            if !current.snapshot_complete
+                && !old.panes.is_empty()
+                && node != self.store.owner()
+                && previous.log_epoch == current.log_epoch
+                && previous.boot_id == current.boot_id
+            {
                 let mut stale = old.clone();
                 stale.hosts[0].online = current.online;
                 stale.hosts[0].snapshot_complete = false;
                 stale.hosts[0].rtt_ms = current.rtt_ms;
                 stale.hosts[0].updated_at = current.updated_at;
                 stale.hosts[0].error = "incomplete snapshot".into();
+                stale.hosts[0].latest_seq = current.latest_seq;
+                stale.latest_seq = view.latest_seq;
+                stale.cursors = view.cursors;
+                for pane in view.panes {
+                    if let Some(slot) = stale.panes.iter_mut().find(|p| p.key == pane.key) {
+                        *slot = pane;
+                    } else {
+                        stale.panes.push(pane);
+                    }
+                }
                 view = stale;
             }
             let accepted = &view.hosts[0];

@@ -427,7 +427,7 @@ pub(crate) async fn close_checked(
     expected: Option<axon_dispatch::SessionRecord>,
 ) -> Api<Value> {
     let _guard = m.lifecycle.lock().await;
-    let pane = m
+    let (pane, was_creating) = m
         .db(move |m| {
             let tree = WorkspaceTreeService::new(m.store.clone());
             if let Some(r) = expected {
@@ -442,15 +442,21 @@ pub(crate) async fn close_checked(
                     return Err(Error::Conflict("session replaced").into());
                 }
             }
-            let closing = tree
-                .snapshot()?
+            let snap = tree.snapshot()?;
+            let existing = snap
                 .pane_instances
                 .into_iter()
-                .find(|p| p.pane_key == key && p.lifecycle_state == Life::Closing);
-            let pane = if let Some(p) = closing {
-                p
+                .find(|p| p.pane_key == key && p.lifecycle_state != Life::Exited)
+                .ok_or(Error::NotFound)?;
+            let was_creating = existing.lifecycle_state == Life::Creating;
+            let pane = if existing.lifecycle_state == Life::Closing {
+                existing
             } else {
-                let w = m.window(&key)?;
+                let w = snap
+                    .windows
+                    .into_iter()
+                    .find(|w| w.summary.window_id == existing.window_id)
+                    .context("missing window")?;
                 if w.summary.split_tree.pane_ids().len() == 1 {
                     if split_only {
                         return Err(Error::Conflict("last pane requires killTree").into());
@@ -463,17 +469,67 @@ pub(crate) async fn close_checked(
                 }
             };
             let _ = axon_dispatch::PersistService::new(m.store.clone()).clear_for_pane(&key);
-            Ok(pane)
+            Ok((pane, was_creating))
         })
         .await?;
-    let report = m
+    let grace = Duration::from_millis(500);
+    let report = match m
         .mux
-        .kill_pane_tree(
-            pane.pane_key.pane_id(),
-            &pane.instance_id,
-            Duration::from_millis(500),
-        )
-        .await?;
+        .kill_pane_tree(pane.pane_key.pane_id(), &pane.instance_id, grace)
+        .await
+    {
+        Ok(report) => report,
+        Err(_) => {
+            match m
+                .mux
+                .force_close_without_controller(
+                    pane.pane_key.pane_id(),
+                    &pane.instance_id,
+                    pane.boot_id.as_deref(),
+                    pane.child_pid,
+                    pane.child_start_time,
+                    grace,
+                )
+                .await?
+            {
+                axon_mux::ForceCloseOutcome::Reaped(report) => report,
+                axon_mux::ForceCloseOutcome::ExitRecorded(record) => {
+                    let pane_id = record.pane_id.clone();
+                    let instance_id = record.instance_id.clone();
+                    m.db(move |m| {
+                        WorkspaceTreeService::new(m.store.clone()).record_exit(&record)?;
+                        let _ = m.prune_dispatches_in_db();
+                        Ok(())
+                    })
+                    .await?;
+                    let _ = m.mux.ack_exit_record(&pane_id, &instance_id).await;
+                    axon_mux::ReapReport::default()
+                }
+                axon_mux::ForceCloseOutcome::ConfirmedAbsent(report) => {
+                    let reason = if was_creating {
+                        "spawn_timeout"
+                    } else {
+                        "shim_lost"
+                    };
+                    let synthetic = ShimExitRecord {
+                        pane_id: pane.pane_key.pane_id().to_owned(),
+                        instance_id: pane.instance_id.clone(),
+                        exit_code: None,
+                        exit_reason: reason.into(),
+                        exited_at: Utc::now(),
+                        final_offset: 0,
+                    };
+                    m.db(move |m| {
+                        WorkspaceTreeService::new(m.store.clone()).record_exit(&synthetic)?;
+                        let _ = m.prune_dispatches_in_db();
+                        Ok(())
+                    })
+                    .await?;
+                    report
+                }
+            }
+        }
+    };
     Ok(Json(json!(report)))
 }
 #[derive(Serialize, Deserialize, Default)]

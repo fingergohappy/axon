@@ -329,6 +329,64 @@ impl Mesh {
                 warn!(%error, "cannot acknowledge shim exit");
             }
         }
+        // Under self.lifecycle, no spawn_with_pane_id is in progress. Retire
+        // stale `creating` panes (spawn timeout > 15s) or already-`closing`
+        // panes whose shim is confirmed absent so they never pin snapshot_complete=false.
+        let now = Utc::now().timestamp();
+        let candidates = self
+            .db(move |m| {
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                let mut list = tree.stale_creating(now - 15)?;
+                list.extend(tree.closing_instances()?);
+                Ok(list)
+            })
+            .await?;
+        let current_boot = axon_mux::boot_id();
+        let mut absent_exits = Vec::new();
+        for pane in candidates {
+            if live.contains_key(&pane.instance_id) {
+                continue;
+            }
+            if !self
+                .mux
+                .probe_shim_absent(pane.pane_key.pane_id(), &pane.instance_id)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if pane.lifecycle_state == PaneLifecycleState::Closing
+                && pane.boot_id.as_deref() == Some(current_boot.as_str())
+                && let (Some(pid), Some(start)) = (pane.child_pid, pane.child_start_time)
+                && axon_mux::read_start_time(pid) == Some(start)
+            {
+                continue;
+            }
+            let reason = if pane.lifecycle_state == PaneLifecycleState::Creating {
+                "spawn_timeout"
+            } else {
+                "shim_lost"
+            };
+            absent_exits.push(axon_proto::v2::ShimExitRecord {
+                pane_id: pane.pane_key.pane_id().to_owned(),
+                instance_id: pane.instance_id,
+                exit_code: None,
+                exit_reason: reason.into(),
+                exited_at: Utc::now(),
+                final_offset: 0,
+            });
+        }
+        if !absent_exits.is_empty() {
+            self.db(move |m| {
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                for exit in &absent_exits {
+                    let _ = tree.record_exit(exit);
+                }
+                let _ = m.prune_dispatches_in_db();
+                Ok(())
+            })
+            .await?;
+        }
         Ok(live)
     }
 

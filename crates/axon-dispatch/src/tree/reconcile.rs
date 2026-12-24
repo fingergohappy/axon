@@ -17,6 +17,7 @@ pub struct ReconcileReport {
     pub live: Vec<PaneInstance>,
     pub retry_close: Vec<PaneInstance>,
     pub ack_exits: Vec<ShimExitRecord>,
+    pub reboot_exited: Vec<PaneInstance>,
     pub unverified: Vec<PaneInstance>,
     pub unmatched_handshakes: Vec<ShimHandshake>,
     pub unmatched_exits: Vec<ShimExitRecord>,
@@ -46,6 +47,18 @@ impl WorkspaceTreeService {
     /// per instance and cannot prevent recovery of unrelated in-flight writes.
     pub fn reconcile_startup(
         &self,
+        live_handshakes: &[ShimHandshake],
+        exit_records: &[ShimExitRecord],
+    ) -> Result<ReconcileReport> {
+        self.reconcile_startup_for_boot("", live_handshakes, exit_records)
+    }
+
+    /// Startup reconciliation with the current OS boot ID. Non-exited instances
+    /// known to belong to a prior boot cannot still be alive and are retired
+    /// with `host_rebooted`, while same-boot unverified instances remain intact.
+    pub fn reconcile_startup_for_boot(
+        &self,
+        current_boot_id: &str,
         live_handshakes: &[ShimHandshake],
         exit_records: &[ShimExitRecord],
     ) -> Result<ReconcileReport> {
@@ -80,7 +93,7 @@ impl WorkspaceTreeService {
                     && live_by_pane[&h.pane_id] == 1
                     && let Some(pane) = accept_handshake(tx, h)?
                 {
-                    verified.insert(&h.instance_id);
+                    verified.insert(h.instance_id.clone());
                     if pane.lifecycle_state == Closing {
                         report.retry_close.push(pane);
                     } else {
@@ -90,15 +103,42 @@ impl WorkspaceTreeService {
                     report.unmatched_handshakes.push(h.clone());
                 }
             }
-            let mut stmt = tx.prepare(
-                "SELECT * FROM pane_instances WHERE lifecycle_state <> 'exited' ORDER BY pane_id",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let pane = instance_row(row)?;
-                if !verified.contains(&pane.instance_id) {
-                    report.unverified.push(pane);
+            let remaining: Vec<PaneInstance> = {
+                let mut stmt = tx.prepare(
+                    "SELECT * FROM pane_instances WHERE lifecycle_state <> 'exited' ORDER BY pane_id",
+                )?;
+                let mut rows = stmt.query([])?;
+                let mut items = Vec::new();
+                while let Some(row) = rows.next()? {
+                    items.push(instance_row(row)?);
                 }
+                items
+            };
+            for pane in remaining {
+                if verified.contains(&pane.instance_id) {
+                    continue;
+                }
+                let prior_boot = !current_boot_id.is_empty()
+                    && pane
+                        .boot_id
+                        .as_deref()
+                        .is_some_and(|boot| !boot.is_empty() && boot != current_boot_id);
+                if prior_boot {
+                    let synthetic = ShimExitRecord {
+                        pane_id: pane.pane_key.pane_id().to_owned(),
+                        instance_id: pane.instance_id.clone(),
+                        exit_code: None,
+                        exit_reason: "host_rebooted".into(),
+                        final_offset: 0,
+                        exited_at: chrono::Utc::now(),
+                    };
+                    if accept_exit(tx, &synthetic)? {
+                        let exited = load_instance(tx, &pane.instance_id)?.unwrap_or(pane);
+                        report.reboot_exited.push(exited);
+                        continue;
+                    }
+                }
+                report.unverified.push(pane);
             }
             Ok(report)
         })
@@ -184,14 +224,19 @@ fn accept_exit(tx: &Transaction<'_>, exit: &ShimExitRecord) -> Result<bool> {
     // Explicit closes already detached the leaf. A spontaneous exit must also
     // update its current window, even if it was moved since the last handshake.
     if pane.lifecycle_state != Closing {
-        let mut window = load_window(tx, &pane.window_id, None)?;
-        let tree = &mut window.summary.split_tree;
-        if tree.remove(exit.pane_id.as_str()) {
-            save_window(tx, window)?;
-        } else if tree.contains(exit.pane_id.as_str()) {
-            retire_window(tx, &window)?;
-        } else {
-            return Err(Error::Conflict("missing pane in persisted window"));
+        match load_window(tx, &pane.window_id, None) {
+            Ok(mut window) => {
+                let tree = &mut window.summary.split_tree;
+                if tree.remove(exit.pane_id.as_str()) {
+                    save_window(tx, window)?;
+                } else if tree.contains(exit.pane_id.as_str()) {
+                    retire_window(tx, &window)?;
+                } else {
+                    return Err(Error::Conflict("missing pane in persisted window"));
+                }
+            }
+            Err(Error::NotFound) => {}
+            Err(err) => return Err(err),
         }
     }
     Ok(true)

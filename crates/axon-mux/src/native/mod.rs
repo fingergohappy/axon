@@ -37,6 +37,12 @@ impl Drop for Connection {
     }
 }
 
+pub enum ForceCloseOutcome {
+    Reaped(ReapReport),
+    ExitRecorded(ShimExitRecord),
+    ConfirmedAbsent(ReapReport),
+}
+
 pub struct NativePtyBackend {
     dir: PathBuf,
     node: String,
@@ -193,6 +199,95 @@ impl NativePtyBackend {
             return reject("exit identity mismatch");
         }
         Ok(record)
+    }
+
+    /// Confirm whether the shim for `(pane, instance)` is demonstrably gone
+    /// (missing socket or `ECONNREFUSED` dead socket, with no exit record and
+    /// no active controller). Never infers death when connect succeeds, times
+    /// out, or returns a permission error.
+    pub async fn probe_shim_absent(&self, pane: &str, instance: &InstanceId) -> Result<bool> {
+        validate_id(pane)?;
+        if self
+            .controls
+            .lock()
+            .unwrap()
+            .get(pane)
+            .is_some_and(|(ep, control)| &ep.hello.instance_id == instance && connected(&control.0))
+        {
+            return Ok(false);
+        }
+        let exit_file = exit_path(&self.dir, pane, instance)?;
+        if self.exit(&exit_file).is_ok() {
+            return Ok(false);
+        }
+        let path = socket_path(&self.dir, pane)?;
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(_) => return Ok(false),
+            Ok(meta) if !meta.file_type().is_socket() => return Ok(false),
+            Ok(_) => {}
+        }
+        match timeout(Duration::from_millis(500), UnixStream::connect(&path)).await {
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Fallback close path when `kill_pane_tree` has no controller.
+    /// Reattaches if the shim is actually alive; reaps any matching orphaned
+    /// child tree and cleans stale dead sockets if the shim is confirmed gone.
+    pub async fn force_close_without_controller(
+        &self,
+        pane: &str,
+        instance: &InstanceId,
+        boot_id: Option<&str>,
+        child_pid: Option<u32>,
+        child_start_time: Option<u64>,
+        grace: Duration,
+    ) -> Result<ForceCloseOutcome> {
+        validate_id(pane)?;
+        let exit_file = exit_path(&self.dir, pane, instance)?;
+        if let Ok(record) = self.exit(&exit_file) {
+            return Ok(ForceCloseOutcome::ExitRecorded(record));
+        }
+        if self.probe_or_attach(pane, Some(instance)).await.is_ok() {
+            let report = self.kill_pane_tree(pane, instance, grace).await?;
+            return Ok(ForceCloseOutcome::Reaped(report));
+        }
+        let path = socket_path(&self.dir, pane)?;
+        let stale_socket = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.file_type().is_socket() => {
+                return reject("unsafe shim socket");
+            }
+            Ok(_) => match timeout(Duration::from_millis(500), UnixStream::connect(&path)).await {
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => true,
+                Ok(Ok(_)) => return reject("socket owned by another live shim"),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(elapsed) => return Err(elapsed.into()),
+            },
+        };
+        let mut report = ReapReport::default();
+        if boot_id == Some(crate::boot_id().as_str())
+            && let (Some(pid), Some(start)) = (child_pid, child_start_time)
+            && crate::proc::identity(pid)
+                .is_some_and(|p| p.start == start && p.pgid == pid && !p.zombie)
+        {
+            report = tokio::task::spawn_blocking(move || {
+                crate::reap::reap_process_tree(pid, start, "", grace)
+            })
+            .await
+            .map_err(|e| MuxError::Rejected(format!("reap task failed: {e}")))?;
+        }
+        if stale_socket {
+            let _ = fs::remove_file(&path);
+        }
+        self.controls
+            .lock()
+            .unwrap()
+            .retain(|key, (ep, _)| key != pane || &ep.hello.instance_id != instance);
+        Ok(ForceCloseOutcome::ConfirmedAbsent(report))
     }
 }
 

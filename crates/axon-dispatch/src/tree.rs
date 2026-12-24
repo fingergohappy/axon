@@ -129,6 +129,38 @@ impl WorkspaceTreeService {
             .read(|tx| load_instance(tx, id)?.ok_or(Error::NotFound))
     }
 
+    pub fn stale_creating(&self, older_than_ts: i64) -> Result<Vec<PaneInstance>> {
+        self.store.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT * FROM pane_instances
+                 WHERE lifecycle_state='creating' AND created_at<=?1
+                 ORDER BY created_at, pane_id",
+            )?;
+            let mut rows = stmt.query([older_than_ts])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(instance_row(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn closing_instances(&self) -> Result<Vec<PaneInstance>> {
+        self.store.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT * FROM pane_instances
+                 WHERE lifecycle_state='closing'
+                 ORDER BY updated_at, pane_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(instance_row(row)?);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn create_session(&self, session_id: &str, name: &str) -> Result<()> {
         validate_id(session_id)?;
         self.store

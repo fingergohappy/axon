@@ -30,6 +30,32 @@ fn complete(view: &TopologyResponse) -> bool {
         .is_some_and(|h| h.online && h.snapshot_complete)
 }
 
+fn online(view: &TopologyResponse) -> bool {
+    view.hosts
+        .first()
+        .is_some_and(|h| h.online && h.log_epoch != 0)
+}
+
+/// Keep previously known panes in the projection baseline while a snapshot is
+/// incomplete so window/pane deletions are deferred until an authoritative
+/// complete snapshot arrives, without blocking upserts or event pulling.
+fn merge_baseline(
+    previous: Option<TopologyResponse>,
+    mut view: TopologyResponse,
+) -> TopologyResponse {
+    if !complete(&view)
+        && let Some(old) = previous
+        && !generation_changed(&old, &view)
+    {
+        for pane in old.panes {
+            if !view.panes.iter().any(|p| p.key == pane.key) {
+                view.panes.push(pane);
+            }
+        }
+    }
+    view
+}
+
 // Keep the projection baseline independent of the REST cache. A concurrent
 // /topology request may already have replaced that cache after a partition.
 #[derive(Default)]
@@ -143,16 +169,14 @@ impl Mesh {
                     .await?;
                 if last.as_ref() != Some(&state) {
                     let view = self.local_topology().await?;
-                    if complete(&view) {
-                        let event = delta(previous.as_ref(), &view);
-                        let rev = state.0;
-                        if self
-                            .db(move |m| Ok(m.store.publish_topology(rev, event)?))
-                            .await?
-                        {
-                            previous = Some(view);
-                            last = Some(state);
-                        }
+                    let event = delta(previous.as_ref(), &view);
+                    let rev = state.0;
+                    if self
+                        .db(move |m| Ok(m.store.publish_topology(rev, event)?))
+                        .await?
+                    {
+                        previous = Some(merge_baseline(previous.take(), view));
+                        last = Some(state);
                     }
                 }
                 Ok::<_, anyhow::Error>(())
@@ -262,7 +286,7 @@ impl Mesh {
                 .await?;
         }
         feed.last = Some(h.clone());
-        if !complete(&view) {
+        if !online(&view) {
             return Ok(false);
         }
         let next = view.cursors[node];
@@ -280,31 +304,36 @@ impl Mesh {
             .await?;
             self.evict_bootstrap(node);
         }
-        feed.baseline = Some(view);
+        feed.baseline = Some(merge_baseline(feed.baseline.take(), view));
         Ok(!replace)
     }
 
     fn needs_refresh(&self, node: &str, feed: &PeerFeed) -> bool {
         // Heartbeat and REST can independently invalidate or replace a view.
-        // Recheck it even when the owner's event log has not advanced.
+        // Recheck it even when the owner's event log has not advanced, but do
+        // not stall event pulling solely because snapshot_complete is false.
         let stale = self
             .topologies
             .lock()
             .unwrap()
             .get(node)
             .is_none_or(|cached| {
-                !complete(cached)
+                !online(cached)
                     || feed
                         .baseline
                         .as_ref()
                         .is_none_or(|old| generation_changed(old, cached))
+                    || feed
+                        .last
+                        .as_ref()
+                        .is_some_and(|last| last.snapshot_complete != cached.hosts[0].snapshot_complete)
             });
         feed.retry
             || stale
             || feed
                 .last
                 .as_ref()
-                .is_none_or(|h| !h.online || !h.snapshot_complete)
+                .is_none_or(|h| !h.online || h.log_epoch == 0)
     }
 
     async fn pull(&self, node: &str, epoch: u64, after: i64) -> Result<EventsResponse> {
