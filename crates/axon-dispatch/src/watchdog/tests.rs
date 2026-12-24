@@ -136,13 +136,14 @@ fn shell_must_persist_and_exit_is_immediate() -> Result<()> {
 
 #[test]
 fn idle_needs_running_and_both_round_specific_confirmations() -> Result<()> {
-    for first in [ReportStored, NotificationDelivered] {
+    // NotificationDelivered alone without ReportStored still fires IdleWithoutReport.
+    {
         let svc = target()?;
         let instance = "targetInstance".parse()?;
         assert!(tick(&svc, 0, Gate(Idle), false)?.is_empty());
         assert!(tick(&svc, 45, Gate(Idle), false)?.is_empty());
         tick(&svc, 46, Gate(Running), true)?;
-        svc.confirm_reply("d1", &instance, Some(2), first)?;
+        svc.confirm_reply("d1", &instance, Some(2), NotificationDelivered)?;
         assert!(
             svc.confirm_reply("d1", &instance, Some(1), ReportStored)
                 .is_err()
@@ -154,6 +155,20 @@ fn idle_needs_running_and_both_round_specific_confirmations() -> Result<()> {
             tick(&svc, 80, Gate(Idle), false)?,
             [Kind::IdleWithoutReport]
         );
+    }
+    // Once ReportStored is confirmed, IdleWithoutReport must NOT fire even while
+    // NotificationDelivered is still queued/pending (P1 #6).
+    {
+        let svc = target()?;
+        let instance = "targetInstance".parse()?;
+        tick(&svc, 10, Gate(Running), true)?;
+        svc.confirm_reply("d1", &instance, Some(2), ReportStored)?;
+        assert!(tick(&svc, 20, Gate(Done), false)?.is_empty());
+        assert!(tick(&svc, 80, Gate(Idle), false)?.is_empty());
+        // Watch remains open until NotificationDelivered also arrives.
+        assert_eq!(svc.active_dispatches()?.len(), 1);
+        svc.confirm_reply("d1", &instance, Some(2), NotificationDelivered)?;
+        assert!(svc.active_dispatches()?.is_empty());
     }
     let svc = target()?;
     tick(&svc, 1, Gate(Running), true)?;

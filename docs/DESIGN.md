@@ -100,7 +100,7 @@
 4. **Dispatch Watchdog（防卡死傻等监督器）**：
    - 发起方依然 **0 轮询、0 token 浪费**；由两端常驻 `axon` 联合监测 5 类异常并自动回敲 `BLOCKED: [watchdog] ...`（附带限长脱敏的最后 20 行现场）：
      1. **进程崩溃 / OOM / 退回裸 shell**：`axon-shim` 退出即写入退出记录，目标机通过**主动 Push Watchdog 告警 RPC** 秒报发起方（不依赖 15s 心跳轮询）；退回裸 shell 做持续复核防短时子 shell 误报。
-     2. **干完忘调 `reply`**：状态由 `running` 回到 `idle`/`done` 超过宽限期（默认 `--idle-grace 30` 秒）且本轮仍无已确认的 `## Report` 或通知未达 → 主动 Push 唤醒发起方。
+     2. **干完忘调 `reply`**：状态由 `running` 回到 `idle`/`done` 超过宽限期（默认 `--idle-grace 30` 秒）且本轮仍无已落盘确认的 `## Report`（回报已落盘但通知仍在排队时不再误报 `IdleWithoutReport`）→ 主动 Push 唤醒发起方。
      3. **卡在权限确认框 / 提问弹窗**：停留 `waiting` 超过阈值（默认 3 分钟）→ 推送 SiliGo iOS / Nekox 提醒人工确认，并通知发起方正在等待审批。
      4. **API 假死 / 死循环无响应**：投递后起算，PTY 零字节输出且 transcript 零写入超过 `--stall-timeout`（默认 5 分钟），或超过总时长 `--timeout`（总期限不被输出续期）→ 自动唤醒并附最后 20 行现场。
      5. **远端离线 / 重启**：发起方本机 `axon` 通过 Peer 心跳超时先标 `peer_unreachable`，待重连或 `boot_id` 变化对账确认后再触发告警。

@@ -263,7 +263,9 @@ impl Task {
         if gate != TargetState::Gate(GateState::Waiting) {
             state.waiting_since = None;
         }
-        if !matches!(gate, TargetState::Gate(GateState::Idle | GateState::Done)) {
+        if !matches!(gate, TargetState::Gate(GateState::Idle | GateState::Done))
+            || state.report_stored
+        {
             state.idle_since = None;
         }
         match gate {
@@ -281,7 +283,9 @@ impl Task {
                     alerts.push(Kind::WaitingTimeout);
                 }
             }
-            TargetState::Gate(GateState::Idle | GateState::Done) if state.ran => {
+            TargetState::Gate(GateState::Idle | GateState::Done)
+                if state.ran && !state.report_stored =>
+            {
                 if elapsed(
                     *state.idle_since.get_or_insert(now),
                     self.request.idle_grace_sec,
