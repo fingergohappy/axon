@@ -72,6 +72,10 @@ fn normalize_ws(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn normalize_ws_preserve_case(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
@@ -121,7 +125,9 @@ fn extract_notification_tool(text: &str) -> Option<String> {
 pub(crate) struct ApprovalPopup {
     pub(crate) body_fingerprint: String,
     pub(crate) tool_name: Option<String>,
-    pub(crate) commands: Vec<String>,
+    /// Non-header, non-question, non-option lines inside the current popup in screen order
+    /// (per-line whitespace normalized, case preserved).
+    pub(crate) body_lines: Vec<String>,
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
@@ -160,14 +166,18 @@ fn is_footer_hint_line(line: &str) -> bool {
 
 fn is_confirmation_question_line(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
+    let asks = lower.contains('?') || lower.contains("[y/n]") || lower.contains("(y/n)");
     lower.contains("do you want to proceed")
         || lower.contains("would you like to run")
         || lower.contains("do you want to allow")
+        || lower.contains("do you want to make this edit")
+        || lower.contains("do you want to create ")
         || lower.contains("allow once")
         || lower.contains("allow always")
-        || lower.starts_with("allow ")
-        || lower.starts_with("approve ")
-        || lower.starts_with("confirm ")
+        || (asks
+            && (lower.starts_with("allow ")
+                || lower.starts_with("approve ")
+                || lower.starts_with("confirm ")))
         || lower.contains("permission to use ")
         || lower.contains("permission to run ")
 }
@@ -179,26 +189,81 @@ fn strip_box_chrome(line: &str) -> &str {
         .trim()
 }
 
-fn parse_tool_call_line(line: &str) -> Option<(String, String)> {
-    let open = line.find('(')?;
-    let prefix = line[..open].trim();
+fn unwrap_tool_call_body(tool_name: &mut Option<String>, body_lines: &mut Vec<String>) {
+    if tool_name.is_some() || body_lines.is_empty() {
+        return;
+    }
+    let Some(open) = body_lines[0].find('(') else {
+        return;
+    };
+    let prefix = &body_lines[0][..open];
     if prefix.is_empty()
         || !prefix
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     {
-        return None;
+        return;
     }
-    let after = &line[open + 1..];
-    let arg = match after.rfind(')') {
-        Some(close) if after[close + 1..].trim().is_empty() => &after[..close],
-        _ => after,
-    };
-    let arg_norm = normalize_ws(arg);
-    if arg_norm.is_empty() {
-        return None;
+    let tool = prefix.to_ascii_lowercase();
+    if body_lines[0].ends_with(')') {
+        let inner = normalize_ws_preserve_case(&body_lines[0][open + 1..body_lines[0].len() - 1]);
+        *tool_name = Some(tool);
+        if inner.is_empty() {
+            body_lines.remove(0);
+        } else {
+            body_lines[0] = inner;
+        }
+        return;
     }
-    Some((prefix.to_ascii_lowercase(), arg_norm))
+
+    let mut depth = 1usize;
+    let mut close_loc = None;
+    'outer: for (line_idx, line) in body_lines.iter().enumerate() {
+        let start = if line_idx == 0 { open + 1 } else { 0 };
+        for (rel_idx, ch) in line[start..].char_indices() {
+            let abs_idx = start + rel_idx;
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if line[abs_idx + 1..].trim().is_empty() {
+                            close_loc = Some((line_idx, abs_idx));
+                        }
+                        break 'outer;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some((close_line, close_pos)) = close_loc {
+        *tool_name = Some(tool);
+        let first_inner = normalize_ws_preserve_case(&body_lines[0][open + 1..]);
+        let close_inner = normalize_ws_preserve_case(&body_lines[close_line][..close_pos]);
+        if close_inner.is_empty() {
+            body_lines.remove(close_line);
+        } else {
+            body_lines[close_line] = close_inner;
+        }
+        if first_inner.is_empty() {
+            body_lines.remove(0);
+        } else {
+            body_lines[0] = first_inner;
+        }
+    } else if body_lines
+        .last()
+        .is_some_and(|l| l.ends_with('…') || l.ends_with("..."))
+    {
+        *tool_name = Some(tool);
+        let first_inner = normalize_ws_preserve_case(&body_lines[0][open + 1..]);
+        if first_inner.is_empty() {
+            body_lines.remove(0);
+        } else {
+            body_lines[0] = first_inner;
+        }
+    }
 }
 
 fn parse_tool_header(line: &str) -> Option<String> {
@@ -217,7 +282,7 @@ fn parse_tool_header(line: &str) -> Option<String> {
 }
 
 /// Isolate the currently active approval popup at the bottom of `clean` (ANSI-stripped)
-/// and extract its normalized body fingerprint, tool name, and displayed command(s).
+/// and extract its normalized body fingerprint, tool name, and ordered body lines.
 /// Excludes history above dividers and excludes numbered choice option lines (e.g.
 /// `2. Yes, and don't ask again for git push commands`).
 pub(crate) fn extract_approval_popup(clean: &str) -> Option<ApprovalPopup> {
@@ -242,10 +307,9 @@ pub(crate) fn extract_approval_popup(clean: &str) -> Option<ApprovalPopup> {
     let anchor_end = last_option.or(last_question)?;
 
     // Walk up from `anchor_end` to find the start of this popup.
-    let min_start = anchor_end.saturating_sub(20);
     let mut popup_start = anchor_end;
     let mut idx = anchor_end;
-    while idx > min_start {
+    while idx > 0 {
         idx -= 1;
         let line = tail[idx];
         let trimmed = line.trim();
@@ -260,8 +324,7 @@ pub(crate) fn extract_approval_popup(clean: &str) -> Option<ApprovalPopup> {
 
     let mut content_lines: Vec<String> = Vec::new();
     let mut tool_name: Option<String> = None;
-    let mut commands: Vec<String> = Vec::new();
-    let mut raw_cmd_lines: Vec<String> = Vec::new();
+    let mut body_lines: Vec<String> = Vec::new();
 
     for line in &tail[popup_start..=anchor_end] {
         let stripped = strip_box_chrome(line);
@@ -272,36 +335,37 @@ pub(crate) fn extract_approval_popup(clean: &str) -> Option<ApprovalPopup> {
         {
             continue;
         }
-        let norm = normalize_ws(stripped);
-        if norm.is_empty() {
+        let norm_lower = normalize_ws(stripped);
+        if norm_lower.is_empty() {
             continue;
         }
-        content_lines.push(norm.clone());
+        content_lines.push(norm_lower);
         if is_confirmation_question_line(stripped) {
             continue;
         }
-        if let Some((tool, arg)) = parse_tool_call_line(stripped) {
-            if tool_name.is_none() {
-                tool_name = Some(tool);
-            }
-            commands.push(arg);
+        if tool_name.is_none()
+            && body_lines.is_empty()
+            && !stripped.starts_with("$ ")
+            && let Some(tool) = parse_tool_header(stripped)
+        {
+            tool_name = Some(tool);
             continue;
         }
-        if let Some(tool) = parse_tool_header(stripped) {
-            if tool_name.is_none() {
-                tool_name = Some(tool);
-            }
-            continue;
-        }
-        let cmd_candidate = stripped.strip_prefix("$ ").unwrap_or(stripped).trim();
-        if !cmd_candidate.is_empty() {
-            let candidate_norm = normalize_ws(cmd_candidate);
-            commands.push(candidate_norm.clone());
-            raw_cmd_lines.push(candidate_norm);
+        let body_norm = normalize_ws_preserve_case(stripped);
+        if !body_norm.is_empty() {
+            body_lines.push(body_norm);
         }
     }
-    if raw_cmd_lines.len() >= 2 {
-        commands.push(raw_cmd_lines.join(" "));
+    unwrap_tool_call_body(&mut tool_name, &mut body_lines);
+    if let Some(first) = body_lines.first_mut()
+        && let Some(rest) = first.strip_prefix("$ ")
+    {
+        let trimmed = rest.trim().to_owned();
+        if trimmed.is_empty() {
+            body_lines.remove(0);
+        } else {
+            *first = trimmed;
+        }
     }
     if content_lines.is_empty() {
         return None;
@@ -309,12 +373,12 @@ pub(crate) fn extract_approval_popup(clean: &str) -> Option<ApprovalPopup> {
     Some(ApprovalPopup {
         body_fingerprint: content_lines.join("\n"),
         tool_name,
-        commands,
+        body_lines,
     })
 }
 
-fn command_matches_displayed(card_cmd: &str, displayed: &str) -> bool {
-    if displayed == card_cmd {
+fn text_matches_displayed(expected: &str, displayed: &str) -> bool {
+    if displayed == expected {
         return true;
     }
     let truncated_prefix = displayed
@@ -323,11 +387,40 @@ fn command_matches_displayed(card_cmd: &str, displayed: &str) -> bool {
         .map(str::trim);
     if let Some(prefix) = truncated_prefix
         && prefix.chars().count() >= 6
-        && card_cmd.starts_with(prefix)
+        && expected.starts_with(prefix)
     {
         return true;
     }
     false
+}
+
+fn displayed_command_for_approval(
+    body_lines: &[String],
+    approval_description: &str,
+) -> Option<String> {
+    if body_lines.is_empty() {
+        return None;
+    }
+    let desc_norm = normalize_ws_preserve_case(approval_description);
+    let cmd_lines = if !desc_norm.is_empty() {
+        // In Claude's approval popup, `tool_input.description` renders on trailing line(s)
+        // immediately after the command block. Strip that trailing block only on whole-line
+        // boundaries while keeping at least one command line before it (#70).
+        let split_at = (1..body_lines.len()).find(|&idx| {
+            let tail = body_lines[idx..].join(" ");
+            text_matches_displayed(&desc_norm, &tail)
+        });
+        match split_at {
+            Some(idx) => &body_lines[..idx],
+            None => body_lines,
+        }
+    } else {
+        body_lines
+    };
+    if cmd_lines.is_empty() {
+        return None;
+    }
+    Some(cmd_lines.join(" "))
 }
 
 fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
@@ -366,7 +459,8 @@ fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
     }
 
     // 2. Explicit command / path approval (`PermissionRequest`, Codex `exec_command`, etc.):
-    //    compare strictly against the command(s) extracted from the CURRENT popup only.
+    //    compare the whole displayed command block (with known trailing description
+    //    separated) against the card command (#68, #70).
     let raw_cmd = approval.command.trim();
     let stripped_cmd = raw_cmd
         .split_once(": ")
@@ -374,14 +468,18 @@ fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
             !prefix.is_empty() && prefix.chars().all(|c| is_word_char(c) || c == '-')
         })
         .map_or(raw_cmd, |(_, rest)| rest.trim());
-    let cmd_norm = normalize_ws(stripped_cmd);
-    if cmd_norm.chars().count() < 2 || GENERIC_EXACT.contains(&cmd_norm.as_str()) {
+    let cmd_norm = normalize_ws_preserve_case(stripped_cmd);
+    if cmd_norm.chars().count() < 2
+        || GENERIC_EXACT.contains(&cmd_norm.to_ascii_lowercase().as_str())
+    {
         return false;
     }
-    popup
-        .commands
-        .iter()
-        .any(|disp| command_matches_displayed(&cmd_norm, disp))
+    let Some(displayed_cmd) =
+        displayed_command_for_approval(&popup.body_lines, &approval.description)
+    else {
+        return false;
+    };
+    text_matches_displayed(&cmd_norm, &displayed_cmd)
 }
 
 fn question_matches_screen(clean: &str, question: &PendingQuestion) -> bool {
@@ -1049,6 +1147,197 @@ mod tests {
             ..claude_notif_bash
         };
         assert!(!approval_matches_screen(screen_ls, &unverified_notif));
+    }
+
+    #[test]
+    fn approval_matches_screen_compares_whole_command_and_separates_description() {
+        let card = |command: &str, description: &str| PendingApproval {
+            perm_id: "p70".into(),
+            session_id: "node:s".into(),
+            command: command.into(),
+            summary: format!("Bash: {command}"),
+            description: description.into(),
+            ..Default::default()
+        };
+
+        // #70 Case 1: Multi-line script where one line matches the card command.
+        let multiline_screen = "\
+────────────────────────────────────────
+ Bash command
+
+   rm -rf ../src
+   make test
+   Clean and test
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+";
+        assert!(!approval_matches_screen(
+            multiline_screen,
+            &card("make test", "Clean and test")
+        ));
+        assert!(!approval_matches_screen(
+            multiline_screen,
+            &card("make test", "")
+        ));
+        assert!(approval_matches_screen(
+            multiline_screen,
+            &card("rm -rf ../src\nmake test", "Clean and test")
+        ));
+
+        // #70 Case 2: Description line happens to equal the card command.
+        let desc_equals_cmd_screen = "\
+────────────────────────────────────────
+ Bash command
+
+   git push --force origin main
+   git push
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+";
+        assert!(!approval_matches_screen(
+            desc_equals_cmd_screen,
+            &card("git push", "")
+        ));
+        assert!(!approval_matches_screen(
+            desc_equals_cmd_screen,
+            &card("git push", "git push")
+        ));
+        assert!(approval_matches_screen(
+            desc_equals_cmd_screen,
+            &card("git push --force origin main", "git push")
+        ));
+
+        // #70 Case 3: Same long command soft-wrapped onto two lines.
+        let full_cmd = "cargo test --workspace --features quic --offline --locked -- --nocapture";
+        let wrapped_screen = "\
+────────────────────────────────────────
+ Bash command
+
+   cargo test --workspace --features quic
+   --offline --locked -- --nocapture
+   Run tests
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+";
+        assert!(approval_matches_screen(
+            wrapped_screen,
+            &card(full_cmd, "Run tests")
+        ));
+        // Without description (cannot separate command from description) -> fail closed.
+        assert!(!approval_matches_screen(
+            wrapped_screen,
+            &card(full_cmd, "")
+        ));
+        // Wrong description -> fail closed.
+        assert!(!approval_matches_screen(
+            wrapped_screen,
+            &card(full_cmd, "Build only")
+        ));
+        // Wrapped screen without description line + card without description -> match.
+        let wrapped_no_desc_screen = "\
+────────────────────────────────────────
+ Bash command
+
+   cargo test --workspace --features quic
+   --offline --locked -- --nocapture
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+";
+        assert!(approval_matches_screen(
+            wrapped_no_desc_screen,
+            &card(full_cmd, "")
+        ));
+
+        // Extra edge cases:
+        // 1. Multi-line wrapped description.
+        let wrapped_desc_screen = "\
+────────────────────────────────────────
+ Bash command
+
+   cargo test --workspace --features quic
+   --offline --locked -- --nocapture
+   Run workspace tests
+   with QUIC enabled
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+";
+        assert!(approval_matches_screen(
+            wrapped_desc_screen,
+            &card(full_cmd, "Run workspace tests with QUIC enabled")
+        ));
+        assert!(!approval_matches_screen(
+            wrapped_desc_screen,
+            &card(full_cmd, "Run workspace tests")
+        ));
+
+        // 2. Case mismatch must be rejected.
+        let case_screen = "\
+────────────────────────────────────────
+ Bash command
+
+   rm -rf Build
+   Clean output
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+";
+        assert!(!approval_matches_screen(
+            case_screen,
+            &card("rm -rf build", "Clean output")
+        ));
+        assert!(approval_matches_screen(
+            case_screen,
+            &card("rm -rf Build", "Clean output")
+        ));
+
+        // 3. Mid-token newline must NOT collapse spaces between separate tokens.
+        let split_token_screen = "\
+────────────────────────────────────────
+ Bash command
+
+   rm -rf /tmp/
+   foo
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+";
+        assert!(!approval_matches_screen(
+            split_token_screen,
+            &card("rm -rf /tmp/foo", "")
+        ));
+
+        // 4. Description starting with "Allow " must not be swallowed as a question line.
+        let allow_desc_screen = "\
+────────────────────────────────────────
+ Bash command
+
+   sudo ufw allow 8080
+   Allow local port 8080
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+";
+        assert!(approval_matches_screen(
+            allow_desc_screen,
+            &card("sudo ufw allow 8080", "Allow local port 8080")
+        ));
+        assert!(!approval_matches_screen(
+            allow_desc_screen,
+            &card("sudo ufw allow 8080", "")
+        ));
     }
 
     #[tokio::test]

@@ -641,6 +641,7 @@ async fn desktop_presence_suppresses_done_delays_waiting_and_syncs_across_peers(
             session_id: session_id.clone(),
             command: "echo hi".into(),
             summary: "bash".into(),
+            description: String::new(),
             screen_tail: String::new(),
             status: ApprovalStatus::Pending,
             created_at: Utc::now(),

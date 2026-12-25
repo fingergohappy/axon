@@ -253,6 +253,8 @@ pub struct PendingApproval {
     pub session_id: String,
     pub command: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub screen_tail: String,
     pub status: ApprovalStatus,
     #[serde(with = "crate::rfc3339_secs")]

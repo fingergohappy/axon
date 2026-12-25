@@ -295,17 +295,24 @@ impl Mesh {
             ..Default::default()
         };
         if event.event_type == Event::Permission {
-            let command = ["command", "file_path", "path"]
+            let command = ["command", "cmd", "file_path", "path"]
                 .iter()
                 .filter_map(|k| raw["tool_input"][k].as_str().map(str::trim))
                 .find(|v| !v.is_empty())
                 .unwrap_or(&event.summary)
+                .to_owned();
+            let description = raw["tool_input"]["description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default()
                 .to_owned();
             let approval = PendingApproval {
                 perm_id: id,
                 session_id: session_id.clone(),
                 command,
                 summary: event.summary,
+                description,
                 screen_tail: popup_snapshot.unwrap_or_default(),
                 created_at: now,
                 ..Default::default()

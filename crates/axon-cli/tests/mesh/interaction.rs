@@ -952,5 +952,100 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         "{unverified_resp:?}"
     );
     assert_eq!(fs::read(&input).unwrap(), b"\r\r");
+
+    // 4. #70: Whole-command comparison + description separation + wrapped command matching
+    //    using Claude's real boxed popup layout (`Bash command`, command, description, question).
+    // 4a. Multi-line script where one line matches (`make test`) must be rejected (409).
+    show_screen(
+        "────────────────────────────────────────\n Bash command\n\n   rm -rf ../src\n   make test\n   Clean and test\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n",
+        "Clean and test",
+    );
+    hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "Bash",
+        "tool_input": {"command": "make test", "description": "Clean and test"}
+    }));
+    let perm_multiline = latest_pending_perm_id();
+    let multiline_resp = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_multiline, "decision": "allow"}),
+    );
+    assert_eq!(multiline_resp.0, StatusCode::CONFLICT, "{multiline_resp:?}");
+    assert_eq!(fs::read(&input).unwrap(), b"\r\r");
+
+    // 4b. Description line equals card command (`git push`) must be rejected (409).
+    show_screen(
+        "────────────────────────────────────────\n Bash command\n\n   git push --force origin main\n   git push\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n",
+        "git push --force origin main",
+    );
+    hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "Bash",
+        "tool_input": {"command": "git push"}
+    }));
+    let perm_desc_eq = latest_pending_perm_id();
+    let desc_eq_resp = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_desc_eq, "decision": "allow"}),
+    );
+    assert_eq!(desc_eq_resp.0, StatusCode::CONFLICT, "{desc_eq_resp:?}");
+    assert_eq!(fs::read(&input).unwrap(), b"\r\r");
+
+    // 4c. Soft-wrapped long command with description:
+    //     without `tool_input.description` -> cannot separate -> 409;
+    //     with `tool_input.description: "Run tests"` -> 200 OK and writes third `\r`.
+    let long_cmd = "cargo test --workspace --features quic --offline --locked -- --nocapture";
+    show_screen(
+        "────────────────────────────────────────\n Bash command\n\n   cargo test --workspace --features quic\n   --offline --locked -- --nocapture\n   Run tests\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n",
+        "--offline --locked -- --nocapture",
+    );
+    hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "Bash",
+        "tool_input": {"command": long_cmd}
+    }));
+    let perm_wrapped_nodesc = latest_pending_perm_id();
+    let wrapped_nodesc_resp = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_wrapped_nodesc, "decision": "allow"}),
+    );
+    assert_eq!(
+        wrapped_nodesc_resp.0,
+        StatusCode::CONFLICT,
+        "{wrapped_nodesc_resp:?}"
+    );
+    assert_eq!(fs::read(&input).unwrap(), b"\r\r");
+
+    hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "Bash",
+        "tool_input": {"command": long_cmd, "description": "Run tests"}
+    }));
+    let perm_wrapped_ok = latest_pending_perm_id();
+    let wrapped_ok_resp = ok(request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_wrapped_ok, "decision": "allow"}),
+    ));
+    assert_eq!(wrapped_ok_resp["approval"]["status"], "approved");
+    eventually("matching wrapped PermissionRequest wrote third CR", || {
+        fs::read(&input).unwrap() == b"\r\r\r"
+    });
+
     owner.cli(None, &["kill", &key.to_string()]);
 }
