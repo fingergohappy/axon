@@ -4,6 +4,8 @@
 mod control;
 #[path = "mesh/files.rs"]
 mod files;
+#[path = "mesh/headless.rs"]
+mod headless;
 #[path = "mesh/interaction.rs"]
 mod interaction;
 #[path = "mesh/retention.rs"]
@@ -142,17 +144,23 @@ unix_socket = "{}/axon.sock"
             .env_remove("TMUX_PANE")
             .env_remove("AXON_SOCK")
             .env_remove("AXON_PANE_ID")
+            .env_remove("AXON_PANE_KEY")
             .env_remove("AXON_INSTANCE_ID");
         cmd
     }
 
     fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    fn start_with(&mut self, env: &[(&str, &str)]) {
         assert!(self.daemon.is_none());
         self.daemon = Some(
             self.command()
                 .args(["daemon", "--config", "config.toml"])
                 // As if started from a pane whose shell runs the shell-init hook.
                 .env("AXON_LAUNCH_COMMAND", "axon")
+                .envs(env.iter().copied())
                 .spawn()
                 .unwrap(),
         );

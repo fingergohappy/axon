@@ -32,6 +32,9 @@
   - 通过 PTY 直接注入 bracketed paste 字节流（`axon dispatch` / `axon reply` / `axon channel`），内置门禁机制防止误触 `waiting` 审批确认弹窗。
   - 持久化 **Dispatch Watchdog** 自动监测进程退出、完成后忘回信、审批等待超时、任务卡死与远端离线/重启 5 类异常，并按 `dispatchId` 去重唤醒发起方。
   - 原生支持**父子 Agent 血缘标记（`parentPaneKey`）**（在 Axon Pane 内自动继承 `$AXON_PANE_KEY`，支持 `--parent` / `--standalone`）及 `GET /v1/dispatches` + 富 `dispatch.status` 实时事件，供客户端渲染子 Agent 折叠与派单关系图。
+- **无头 Worker（`axon worker spawn`）**
+  - 直接运行官方原版 `claude` / `codex` / `agy` / `pi` 的 JSON 流模式，一轮一个进程，不占 Pane。最终输出由 Axon 写进任务文档并通知派单方；追问时恢复同一个会话。
+  - 每台机器自己配置多账号 profile，从不猜默认账号；限制并发数；daemon 重启不打断正在跑的一轮。
 - **多 Agent 自动识别、跨机全局搜索与历史续聊**
   - 结合进程树检测与 Hook（`axon setup`）自动识别 `claude`、`codex`、`agy`、`pi`、`opencode` 与 `shell`，实时追踪运行状态（`waiting` / `running` / `done` / `idle`）、上下文占用与配额信息。
   - `axon grep` 一键跨机搜索实时终端屏幕、元数据与对话时间线。
@@ -184,6 +187,15 @@ axon kill <target>
 # 向本机或远端 Agent 派发 Markdown 任务文档并回信
 axon dispatch <node:pane_id> docs/task.md "Review auth middleware" --mode safe
 axon reply <sender_pane> <channel_id> "DONE: All tests passing"
+
+# 或者不开终端直接跑任务：输出 worker 的 key（w-...）
+axon worker spawn docs/task.md "修好那个偶发失败的测试" --profile team2
+axon worker spawn docs/task.md "移植过去" --provider codex --host mac-mini --cwd /Users/me/repo
+axon worker list
+axon peek <worker>                              # 看它跑到哪一步
+axon channel append <channel_id> "选 A"         # 回答 QUESTION，再让它接着跑
+axon dispatch <worker> docs/task.md "继续"
+axon kill <worker>
 
 # 跨所有在线节点全局搜索（实时屏幕 / 元数据 / 对话时间线）
 axon grep "migration" --scope all -C 1

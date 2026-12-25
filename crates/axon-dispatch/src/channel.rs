@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::{Error, Result, Store, emit};
 use document::{Document, Workspace};
 pub(crate) use markdown::validate_report;
+pub use markdown::{embed, is_report_section, prose_lines, sections};
 
 // Limit the complete UTF-8 projection, including separators and headings.
 const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;

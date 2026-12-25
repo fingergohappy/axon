@@ -45,7 +45,7 @@ pub fn valid_native_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn normalize_env_path(raw: &str, home: &str) -> Option<String> {
+pub(crate) fn normalize_env_path(raw: &str, home: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;

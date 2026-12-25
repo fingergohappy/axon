@@ -4,7 +4,8 @@ const LINE_LIMIT: usize = 160;
 
 /// Walk the original capture so a PEM header or an OSC opener outside the
 /// retained window still protects everything up to its terminator.
-pub(super) fn redact(lines: &[String]) -> Vec<String> {
+/// Mask what looks like a credential in the last lines of captured output.
+pub fn redact(lines: &[String]) -> Vec<String> {
     let start = lines.len().saturating_sub(20);
     let mut result = Vec::with_capacity(lines.len() - start);
     let mut terminal = Terminal::Text;

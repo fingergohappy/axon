@@ -10,6 +10,7 @@ mod control;
 mod dialogs;
 mod events;
 mod files;
+mod headless;
 mod history;
 mod interaction;
 #[cfg(test)]
@@ -272,6 +273,7 @@ struct Inner {
     topology_wake: Notify,
     outbox_wake: Notify,
     heartbeat_wake: Notify,
+    headless: headless::Headless,
     outbox_result: tokio::sync::broadcast::Sender<(ChannelId, String)>,
     lifecycle: tokio::sync::Mutex<()>,
     restore_lock: tokio::sync::Mutex<()>,
@@ -511,6 +513,7 @@ impl Mesh {
             topology_wake: Notify::new(),
             outbox_wake: Notify::new(),
             heartbeat_wake: Notify::new(),
+            headless: headless::Headless::default(),
             outbox_result: tokio::sync::broadcast::channel(128).0,
             lifecycle: tokio::sync::Mutex::default(),
             restore_lock: tokio::sync::Mutex::default(),

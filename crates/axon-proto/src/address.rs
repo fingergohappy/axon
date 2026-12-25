@@ -213,6 +213,24 @@ impl PaneKey {
     pub fn pane_id(&self) -> &str {
         &self.pane_id
     }
+
+    /// Headless workers share this address space but own no PTY.
+    pub fn is_worker(&self) -> bool {
+        self.backend == PaneBackend::Native && is_worker_id(&self.pane_id)
+    }
+
+    pub fn fresh_worker(node_id: &str) -> Result<Self, AddressError> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        Self::new(node_id, PaneBackend::Native, format!("w-{}", &id[..16]))
+    }
+}
+
+/// `w-` and 16 lowercase hex digits. Workspace panes are always allocated as
+/// `p-`, so the full shape is checked only to leave imported IDs alone.
+pub fn is_worker_id(id: &str) -> bool {
+    id.strip_prefix("w-").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 impl FromStr for PaneKey {

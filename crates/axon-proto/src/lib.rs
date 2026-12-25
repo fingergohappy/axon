@@ -3,6 +3,7 @@
 pub mod address;
 pub mod auth;
 pub mod config;
+pub mod headless;
 pub mod layout;
 mod rfc3339_secs;
 pub mod term_frame;

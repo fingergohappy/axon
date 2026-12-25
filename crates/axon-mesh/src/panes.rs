@@ -442,6 +442,10 @@ impl Mesh {
     }
     pub(super) fn remote(&self, peer: Option<Extension<Sender>>, key: &PaneKey) -> Result<bool> {
         ensure!(key.backend() == PaneBackend::Native, "requires native pane");
+        ensure!(
+            !key.is_worker(),
+            "not available for a headless worker, which has no terminal; use axon peek, axon dispatch or axon kill"
+        );
         self.remote_host(peer, key.node_id())
     }
     pub(super) fn remote_host(&self, peer: Option<Extension<Sender>>, host: &str) -> Result<bool> {
@@ -489,7 +493,12 @@ pub(super) async fn kill(
     if !req.kill_tree {
         return Err(Error::Invalid("killTree must be true").into());
     }
-    if m.remote(peer, &key)? {
+    if key.is_worker() && !m.remote_host(peer.clone(), key.node_id())? {
+        return Ok(Json(
+            tokio::spawn(async move { m.stop_worker(key).await }).await??,
+        ));
+    }
+    if key.is_worker() || m.remote(peer, &key)? {
         return Ok(Json(
             m.rpc(
                 key.node_id(),

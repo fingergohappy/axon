@@ -221,8 +221,8 @@ _axon_subcommands() {
     'split:Split an existing pane horizontally or vertically'
     'move-pane:Move a split pane to a new or existing window without stopping it'
     'attach:Attach interactively to a pane'
-    'kill:Kill a pane and its process tree'
-    'peek:Read recent terminal output from a pane'
+    'kill:Kill a pane or headless worker and its process tree'
+    'peek:Read recent terminal output from a pane or the steps of a headless worker'
     'interrupt:Send an interrupt key (esc or ctrl_c) to a pane'
     'rename-pane:Set or clear a pane display name'
     'rename-session:Rename a workspace session'
@@ -230,7 +230,8 @@ _axon_subcommands() {
     'persist:Enable or disable opt-in Agent persistence for a pane across reboots'
     'restore:List or restore persisted Agents across hosts'
     'queue:List or resolve quarantined deliveries blocking a pane'
-    'dispatch:Dispatch a Markdown task document to a target pane'
+    'worker:Run an agent without a terminal, one process per turn'
+    'dispatch:Dispatch a Markdown task document to a target pane or headless worker'
     'reply:Append a report section and notify the dispatching pane'
     'channel:Manage shared Markdown dispatch channels'
     'help:Print help for axon or a subcommand'
@@ -315,6 +316,58 @@ _axon_queue() {
           ;;
         help)
           _describe -t commands 'queue action' subcmds
+          ;;
+      esac
+      ;;
+  esac
+}
+
+(( $+functions[_axon_worker] )) ||
+_axon_worker() {
+  local -a global_opts=("$@")
+  local -a subcmds=(
+    'spawn:Start a headless worker on a task document'
+    'list:List headless workers across hosts'
+    'help:Print help for a worker subcommand'
+  )
+  local context state state_descr line
+  typeset -A opt_args
+  _arguments -s -S \
+    "${global_opts[@]}" \
+    '1:worker action:->action' \
+    '*::arg:->args' && return 0
+
+  case $state in
+    action)
+      _describe -t commands 'worker action' subcmds
+      ;;
+    args)
+      case $line[1] in
+        spawn)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '(--provider --config-dir)--profile=[Account from worker_profiles on the target host]:profile:' \
+            '(--profile)--provider=[Agent to run with its default account]:provider:(claude agy codex pi)' \
+            '(--profile)--config-dir=[Account directory on the target host]:directory:_directories' \
+            '--host=[Target host node ID]:host:_axon_hosts' \
+            '--cwd=[Working directory on the target host]:directory:_directories' \
+            '--name=[Display name]:name:' \
+            '--model=[Model]:model:' \
+            '--effort=[Reasoning effort]:effort:' \
+            '--timeout=[End the turn after this many seconds]:seconds:' \
+            '--stall-timeout=[Remind after this many silent seconds]:seconds:' \
+            '--json[Output raw JSON response]' \
+            '1:task document:_files -g "*.md"' \
+            '2:headline:'
+          ;;
+        list)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--host=[Only this host node ID]:host:_axon_hosts' \
+            '--json[Output raw JSON response]'
+          ;;
+        help)
+          _describe -t commands 'worker action' subcmds
           ;;
       esac
       ;;
@@ -633,6 +686,9 @@ _axon() {
             '1:sender pane:{_axon_panes -d}' \
             '2:channel id or path:_files' \
             '3:status:(DONE BLOCKED QUESTION)'
+          ;;
+        worker)
+          _axon_worker "${global_opts[@]}"
           ;;
         channel)
           _axon_channel "${global_opts[@]}"

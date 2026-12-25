@@ -32,6 +32,9 @@ Every machine runs an identical, symmetric `axon` peer — there is no central h
   - Direct bracketed-paste PTY injection (`axon dispatch`, `axon reply`, `axon channel`) with gate protection that refuses to trample interactive approval prompts (`waiting` state).
   - Durable **Dispatch Watchdog** detects process exit, idle-without-report, waiting timeouts, stalls, and peer offline/reboot events — deduplicated by `dispatchId`.
   - Built-in **parent/child lineage (`parentPaneKey`)** via `$AXON_PANE_KEY` auto-inheritance (`--parent` / `--standalone`) and real-time `GET /v1/dispatches` + `dispatch.status` events for dispatch-graph UIs.
+- **Headless Workers (`axon worker spawn`)**
+  - Runs the unmodified `claude`, `codex`, `agy` or `pi` CLI in its JSON stream mode, one process per turn, without a pane. Axon writes the final answer into the task document and notifies the lead. A follow-up resumes the same conversation.
+  - Named account profiles per host, no default account, a limit on parallel workers, and turns that survive a daemon restart.
 - **Multi-Provider Detection, Global Search & Session History**
   - Automatically detects `claude`, `codex`, `agy`, `pi`, `opencode`, and `shell` via process-tree inspection + provider hooks (`axon setup`), tracking state (`waiting` / `running` / `done` / `idle`), context usage, and quota metrics.
   - Cross-node `axon grep` searches live terminal screens, pane metadata, and agent timelines.
@@ -184,6 +187,15 @@ axon kill <target>
 # Dispatch a Markdown task document to a local or remote agent pane
 axon dispatch <node:pane_id> docs/task.md "Review auth middleware" --mode safe
 axon reply <sender_pane> <channel_id> "DONE: All tests passing"
+
+# Or run the task without a terminal: prints the worker key (w-...)
+axon worker spawn docs/task.md "Fix the flaky test" --profile team2
+axon worker spawn docs/task.md "Port it" --provider codex --host mac-mini --cwd /Users/me/repo
+axon worker list
+axon peek <worker>                                 # its steps
+axon channel append <channel_id> "Use option A"    # answer a QUESTION, then resume it
+axon dispatch <worker> docs/task.md "Continue"
+axon kill <worker>
 
 # Search across all online hosts (live screens, metadata, timelines)
 axon grep "migration" --scope all -C 1

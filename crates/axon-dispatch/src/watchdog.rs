@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::{Error, Result, Store, dispatch, emit};
 mod redaction;
-use redaction::redact;
+pub use redaction::redact;
 
 mod delivery;
 pub use delivery::{AlertDelivery, InboxClaim, QuarantinedAlert};

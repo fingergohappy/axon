@@ -4,6 +4,7 @@
 pub mod channel;
 pub mod dispatch;
 mod drafts;
+pub mod headless;
 pub mod outbox;
 pub mod persist;
 mod projection;
@@ -19,6 +20,7 @@ pub mod watchdog;
 pub use channel::{ChannelService, RecoverReport};
 pub use dispatch::{DISPATCH_FALLBACK_RETENTION_SECS, DispatchService};
 pub use drafts::{DraftService, InputDraft};
+pub use headless::HeadlessService;
 pub use outbox::OutboxService;
 pub use persist::{PersistService, PersistedAgentRow, ReconcilePersistReport};
 pub use prompts::{ApprovalService, PromptState, QuestionService};

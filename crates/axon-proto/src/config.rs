@@ -2,7 +2,7 @@
 //! Paths retain "~" until the daemon resolves them for its runtime user.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt,
     net::{IpAddr, SocketAddr},
     str::FromStr,
@@ -12,7 +12,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use url::{Url, form_urlencoded};
 
-use crate::address::{AddressError, normalized_node_name, sanitize_node_name, validate_node_name};
+use crate::{
+    address::{
+        AddressError, normalized_node_name, sanitize_node_name, validate_id, validate_node_name,
+    },
+    v1::ProviderId,
+};
+
+pub const DEFAULT_MAX_HEADLESS_WORKERS: usize = 4;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -43,6 +50,10 @@ pub enum ConfigError {
     DuplicatePeer(String),
     #[error("peer {0} requires an HTTP(S) URL without credentials, query or fragment")]
     InvalidPeerUrl(String),
+    #[error("max_headless_workers must be positive")]
+    ZeroHeadlessWorkers,
+    #[error("invalid worker profile name {0:?}")]
+    InvalidWorkerProfile(String),
     #[error("peer {0} requires a host:port quic_addr with a nonzero port")]
     InvalidPeerQuicAddr(String),
 }
@@ -167,6 +178,21 @@ pub struct NodeConfig {
     /// An empty list imposes no directory restriction.
     #[serde(default)]
     pub allowed_workspaces: Vec<String>,
+    /// Headless turns running at once on this node. Further ones wait.
+    pub max_headless_workers: usize,
+    /// Named launch settings for headless workers, resolved on this node only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub worker_profiles: BTreeMap<String, WorkerProfile>,
+}
+
+/// One account for headless workers. The daemon checks `env` against the
+/// provider's configuration directory variables before every launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerProfile {
+    pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -208,6 +234,8 @@ impl Default for NodeConfig {
             public_url: String::new(),
             question_answer_mode: "native".into(),
             allowed_workspaces: Vec::new(),
+            max_headless_workers: DEFAULT_MAX_HEADLESS_WORKERS,
+            worker_profiles: BTreeMap::new(),
         }
     }
 }
@@ -256,6 +284,16 @@ impl NodeConfig {
             "native" | "escape" | "tui" | "chat"
         ) {
             return Err(ConfigError::InvalidAnswerMode);
+        }
+        if self.max_headless_workers == 0 {
+            return Err(ConfigError::ZeroHeadlessWorkers);
+        }
+        if let Some(name) = self
+            .worker_profiles
+            .keys()
+            .find(|name| validate_id(name).is_err())
+        {
+            return Err(ConfigError::InvalidWorkerProfile(name.clone()));
         }
         Ok(())
     }
@@ -502,6 +540,49 @@ mod tests {
                 .unwrap(),
             cfg
         );
+    }
+
+    #[test]
+    fn worker_profiles_are_optional_and_round_trip() {
+        let cfg: NodeConfig = "".parse().unwrap();
+        assert_eq!(cfg.max_headless_workers, 4);
+        assert!(cfg.worker_profiles.is_empty());
+        let cfg: NodeConfig = r#"
+            max_headless_workers = 2
+            [worker_profiles.cl]
+            provider = "claude"
+            [worker_profiles.clt]
+            provider = "claude"
+            env = { CLAUDE_CONFIG_DIR = "~/.claude-team" }
+        "#
+        .parse()
+        .unwrap();
+        assert_eq!(cfg.max_headless_workers, 2);
+        assert!(cfg.worker_profiles["cl"].env.is_empty());
+        assert_eq!(cfg.worker_profiles["clt"].provider, ProviderId::Claude);
+        assert_eq!(
+            cfg.worker_profiles["clt"].env["CLAUDE_CONFIG_DIR"],
+            "~/.claude-team"
+        );
+        assert_eq!(
+            toml::to_string(&cfg)
+                .unwrap()
+                .parse::<NodeConfig>()
+                .unwrap(),
+            cfg
+        );
+        assert_eq!(
+            "max_headless_workers = 0".parse::<NodeConfig>(),
+            Err(ConfigError::ZeroHeadlessWorkers)
+        );
+        for bad in [
+            "[worker_profiles.'a b']\nprovider='claude'",
+            "[worker_profiles.a]",
+            "[worker_profiles.a]\nprovider='nope'",
+            "[worker_profiles.a]\nprovider='claude'\ntoken='x'",
+        ] {
+            assert!(bad.parse::<NodeConfig>().is_err(), "{bad}");
+        }
     }
 
     #[test]

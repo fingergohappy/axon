@@ -113,6 +113,11 @@ pub fn started_at(pid: u32) -> Option<std::time::SystemTime> {
     Some(std::time::UNIX_EPOCH + since_epoch)
 }
 
+/// False once the process has exited, even while it still waits to be reaped.
+pub fn is_running(pid: u32, start_time: u64) -> bool {
+    identity(pid).is_some_and(|info| info.start == start_time && !info.zombie)
+}
+
 pub(crate) fn identity(pid: u32) -> Option<Identity> {
     if !(2..=i32::MAX as u32).contains(&pid) {
         return None;

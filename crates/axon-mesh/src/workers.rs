@@ -34,7 +34,7 @@ enum Destination {
 
 impl Mesh {
     pub(crate) async fn workers(&self) {
-        tokio::join!(self.drain(), self.supervise());
+        tokio::join!(self.drain(), self.supervise(), self.headless());
     }
 
     fn pending_work(&self) -> Result<HashMap<Destination, Vec<AlertDelivery>>> {

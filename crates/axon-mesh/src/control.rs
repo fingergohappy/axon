@@ -46,6 +46,8 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/persisted", get(crate::persist::list))
         .route("/persisted/{key}", delete(crate::persist::remove))
         .route("/restore", post(crate::persist::restore))
+        .route("/workers", get(crate::headless::list))
+        .route("/machines/{host}/workers", post(crate::headless::create))
         .route("/machines/{host}/sessions", post(create_session))
         .route(
             "/machines/{host}/sessions/{id}/windows",
@@ -648,7 +650,10 @@ async fn peek(
     if !(1..=2000).contains(&lines) || ansi > 1 {
         return Err(Error::Invalid("invalid lines or ansi").into());
     }
-    if m.remote(peer, &key)? {
+    if key.is_worker() && !m.remote_host(peer.clone(), key.node_id())? {
+        return Ok(Json(m.peek_worker(key, lines).await?));
+    }
+    if key.is_worker() || m.remote(peer, &key)? {
         return Ok(Json(
             m.get(
                 key.node_id(),

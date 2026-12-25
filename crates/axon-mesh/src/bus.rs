@@ -375,6 +375,15 @@ pub(super) async fn dispatch(
                 && let Some(pane) = m.caller_pane_sync(pid, false)?
             {
                 req.sender_pane_key = Some(pane.pane_key);
+            } else if req.sender_pane_key.as_ref().is_some_and(PaneKey::is_worker)
+                || caller_pid
+                    .map(|pid| m.caller_is_worker(pid))
+                    .transpose()?
+                    .unwrap_or(false)
+            {
+                anyhow::bail!(
+                    "a headless worker cannot dispatch: it has no terminal to receive the reply. End the turn with QUESTION: and let the lead dispatch"
+                );
             }
             let req = m.channels.prepare_dispatch(req)?;
             let service = DispatchService::new(m.store.clone());
@@ -418,6 +427,7 @@ pub(super) async fn dispatch(
         })
         .await?;
     let node = req.target.node_id();
+    let (worker, host) = (req.target.is_worker(), node.to_owned());
     let result = if node == m.store.owner() {
         let result = m.submit(&req).await?;
         if let Some(sender) = sender
@@ -466,7 +476,11 @@ pub(super) async fn dispatch(
                         })
                         .await;
                 }
-                return Err(e.into());
+                return Err(if worker {
+                    crate::headless::explain_peer(&host, e).into()
+                } else {
+                    e.into()
+                });
             }
             Err(_) if old.is_some() => return Ok(Json(old.unwrap())),
             Err((e, all_connect)) => {
@@ -1106,6 +1120,9 @@ impl Mesh {
             req.target.node_id() == self.store.owner() && req.headline.len() <= 65536,
             "wrong target or oversized headline"
         );
+        if req.target.is_worker() {
+            return self.submit_worker(req).await;
+        }
         let gate = match self.live_pane(&req.target).await {
             Ok(p) => Some(self.gate_settled(&req.target, &p.instance_id).await),
             Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::NotFound)) => None,

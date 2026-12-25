@@ -11,6 +11,7 @@ mod search;
 mod service;
 mod setup;
 mod target;
+mod worker;
 mod wrap;
 
 use anyhow::{Context, Result, ensure};
@@ -198,14 +199,14 @@ enum Command {
         #[arg(long, default_value = "ctrl-]")]
         detach_key: String,
     },
-    /// Kill a pane and its process tree.
+    /// Kill a pane or headless worker and its process tree.
     Kill {
-        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        /// Target pane (exact key, unique prefix, or [host:]session/window) or headless worker.
         target: String,
     },
-    /// Read recent terminal output from a pane without taking the interactive lease.
+    /// Read recent terminal output from a pane without taking the interactive lease, or the steps of a headless worker.
     Peek {
-        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        /// Target pane (exact key, unique prefix, or [host:]session/window) or headless worker.
         target: String,
         /// Number of lines to capture (1..=2000).
         #[arg(long, default_value_t = 40)]
@@ -282,8 +283,12 @@ enum Command {
         #[command(subcommand)]
         action: QueueAction,
     },
+    /// Run an agent without a terminal, one process per turn.
+    #[command(subcommand)]
+    Worker(worker::Action),
+    /// Send a task document to a pane, or the next turn to a headless worker.
     Dispatch {
-        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        /// Target pane (exact key, unique prefix, or [host:]session/window) or headless worker.
         target: String,
         doc_path: String,
         #[arg(default_value = "")]
@@ -293,8 +298,10 @@ enum Command {
         /// cut_in: during any turn. interrupt: stop the turn first.
         #[arg(long,default_value="safe",value_parser=["safe","auto","queue","cut_in","interrupt"])]
         mode: String,
+        /// Report the target after this many seconds without output.
         #[arg(long, default_value_t = 300)]
         stall_timeout: u64,
+        /// Report the target after this many seconds in total. A headless worker is also ended.
         #[arg(long)]
         timeout: Option<u64>,
         #[arg(long, default_value_t = 30)]
@@ -456,6 +463,10 @@ fn field<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 async fn resolve_target(api: &ApiClient, node: &str, raw: &str) -> Result<PaneKey> {
+    // Workers have no pane and therefore no place in the topology.
+    if let Some(key) = worker::resolve(api, raw).await? {
+        return Ok(key);
+    }
     let topo = api.topology().await?;
     resolve_pane_target(raw, node, &topo)
 }
@@ -521,6 +532,15 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let node = api.node_id().await?;
     let sender = || -> Result<Option<PaneKey>> {
+        // A headless worker has no pane ID: provider hooks must not take it
+        // for a pane.
+        if let Some(key) = env::var("AXON_PANE_KEY")
+            .ok()
+            .and_then(|key| key.parse::<PaneKey>().ok())
+            .filter(PaneKey::is_worker)
+        {
+            return Ok(Some(key));
+        }
         env::var("AXON_PANE_ID")
             .ok()
             .filter(|s| !s.is_empty())
@@ -912,6 +932,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
+        Worker(action) => action.run(&api, &node, sender()?).await?,
         Dispatch {
             target,
             doc_path,

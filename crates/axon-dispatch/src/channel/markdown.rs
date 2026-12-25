@@ -36,10 +36,102 @@ fn headline(status: &str) -> Result<String> {
     Ok(value)
 }
 
+/// Fence state while walking lines, shared by everything that has to tell a
+/// real heading from an example inside a code block.
+#[derive(Default)]
+struct Fences(Option<(char, usize)>);
+
+impl Fences {
+    /// True for a line that opens, closes or lies inside a fenced block.
+    fn covers(&mut self, raw: &str) -> bool {
+        let line = raw.trim_start_matches(' ');
+        let shallow = raw.len() - line.len() <= 3;
+        if let Some((marker, width)) = self.0 {
+            let rest = line.trim_start_matches(marker);
+            if shallow && line.len() - rest.len() >= width && rest.trim().is_empty() {
+                self.0 = None;
+            }
+            return true;
+        }
+        if shallow && (line.starts_with("```") || line.starts_with("~~~")) {
+            let marker = if line.starts_with('~') { '~' } else { '`' };
+            let rest = line.trim_start_matches(marker);
+            if marker != '`' || !rest.contains('`') {
+                self.0 = Some((marker, line.len() - rest.len()));
+            }
+            return true;
+        }
+        false
+    }
+}
+
+fn level_two(line: &str) -> bool {
+    let line = line.trim_start();
+    line == "##" || line.starts_with("## ") || line.starts_with("##\t")
+}
+
+/// Lines outside fenced code, for looking up a status marker.
+pub fn prose_lines(text: &str) -> Vec<&str> {
+    let mut fences = Fences::default();
+    text.split(['\n', '\r'])
+        .filter(|line| !fences.covers(line))
+        .collect()
+}
+
+/// Rewrite arbitrary Markdown so that it is accepted as the body of a section:
+/// demote reserved headings and close a block that was left open.
+pub fn embed(text: &str) -> String {
+    let mut fences = Fences::default();
+    let mut out = String::with_capacity(text.len());
+    for line in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        if !fences.covers(line) && level_two(line) {
+            let indent = line.len() - line.trim_start().len();
+            out.push_str(&line[..indent]);
+            out.push('#');
+            out.push_str(&line[indent..]);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    if let Some((marker, width)) = fences.0 {
+        out.extend(std::iter::repeat_n(marker, width));
+        out.push('\n');
+    }
+    out
+}
+
+/// Split a channel document at its section headings. The first part also holds
+/// everything above the first heading, so the parts concatenate to the input.
+pub fn sections(document: &str) -> Vec<&str> {
+    let mut fences = Fences::default();
+    let mut starts = vec![0];
+    let mut at = 0;
+    let mut first = true;
+    for line in document.split_inclusive('\n') {
+        if !fences.covers(line.trim_end_matches(['\n', '\r'])) && level_two(line) {
+            if !first {
+                starts.push(at);
+            }
+            first = false;
+        }
+        at += line.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| &document[start..starts.get(i + 1).copied().unwrap_or(at)])
+        .collect()
+}
+
+pub fn is_report_section(section: &str) -> bool {
+    section.lines().next().is_some_and(is_report)
+}
+
 // The channel grammar reserves ATX level-two headings for section boundaries.
 // Examples inside fenced code must neither open a section nor hide later appends.
 fn validate_text(text: &str, initial: bool) -> Result<()> {
-    let mut fence: Option<(char, usize)> = None;
+    let mut fences = Fences::default();
     let mut has_task = false;
     let mut needs_status = false;
     for raw in text.split(['\n', '\r']) {
@@ -52,26 +144,11 @@ fn validate_text(text: &str, initial: bool) -> Result<()> {
             needs_status = false;
             continue;
         }
-        if let Some((marker, width)) = fence {
-            let rest = line.trim_start_matches(marker);
-            if raw.len() - line.len() <= 3
-                && line.len() - rest.len() >= width
-                && rest.trim().is_empty()
-            {
-                fence = None;
-            }
-            continue;
-        }
-        if raw.len() - line.len() <= 3 && (line.starts_with("```") || line.starts_with("~~~")) {
-            let marker = if line.starts_with('~') { '~' } else { '`' };
-            let rest = line.trim_start_matches(marker);
-            if marker != '`' || !rest.contains('`') {
-                fence = Some((marker, line.len() - rest.len()));
-            }
+        if fences.covers(raw) {
             continue;
         }
         let line = line.trim_start();
-        if line == "##" || line.starts_with("## ") || line.starts_with("##\t") {
+        if level_two(line) {
             if !initial {
                 return Err(Error::Invalid("unexpected channel section in body"));
             }
@@ -84,7 +161,7 @@ fn validate_text(text: &str, initial: bool) -> Result<()> {
             }
         }
     }
-    if fence.is_some() || needs_status || (initial && !has_task) {
+    if fences.0.is_some() || needs_status || (initial && !has_task) {
         return Err(Error::Invalid("incomplete channel document"));
     }
     Ok(())
@@ -140,4 +217,34 @@ pub(super) fn section(req: &ChannelAppendRequest) -> Result<String> {
         section.push('\n');
     }
     Ok(section)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_text_is_always_a_valid_body() {
+        let text = "## Summary\r\nok\n  ## Indented\n```md\n## kept\n```\n##\n### fine\n#hash\n~~~sh\n## open";
+        assert!(validate_text(text, false).is_err());
+        let body = embed(text);
+        validate_text(&body, false).unwrap();
+        assert_eq!(
+            body,
+            "### Summary\nok\n  ### Indented\n```md\n## kept\n```\n###\n### fine\n#hash\n~~~sh\n## open\n~~~\n"
+        );
+        assert_eq!(prose_lines("a\n```\nDONE: x\n```\nb"), ["a", "b"]);
+    }
+
+    #[test]
+    fn sections_split_at_real_headings_only() {
+        let doc = "# T\n\n## Task — a\nx\n```\n## Report\n```\n\n## Follow-up\ny\n\n## Report\n\nDONE: z\n";
+        let parts = sections(doc);
+        assert_eq!(parts.concat(), doc);
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0].starts_with("# T") && parts[0].contains("```\n\n"));
+        assert_eq!(parts[1], "## Follow-up\ny\n\n");
+        assert!(is_report_section(parts[2]) && !is_report_section(parts[1]));
+        assert_eq!(sections("plain"), ["plain"]);
+    }
 }

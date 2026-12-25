@@ -220,6 +220,18 @@ question_answer_mode = "native"      # native | escape
 allowed_workspaces = []              # 可选：限制本地 POST /v1/channels 与文件上传的工作区根目录（默认空 = 不限目录）
 ```
 
+无头 worker 的账号与并发也写在 `config.toml` 里，daemon 启动时读取，改完要重启：
+
+```toml
+max_headless_workers = 4             # 本机同时运行的无头 worker 上限，超出的排队
+
+[worker_profiles.team2]              # axon worker spawn --profile team2
+provider = "claude"                  # claude | codex | agy | pi
+env = { CLAUDE_CONFIG_DIR = "~/.claude-team2" }   # 只接受该 provider 的配置目录变量，~ 由本机展开
+```
+
+`config.toml` 不接受未知字段：先升级 axon，再加这两项。
+
 ```toml
 # ~/.config/axon/peers.toml（集群对等节点表，所有机器可同步同一份）
 [[peers]]
@@ -247,6 +259,8 @@ url = "http://100.z.z.z:7420"
 | **线协议绝对 `PaneKey`** | `<node>:<id>` | 指定节点 `axon-shim` 原生会话 | `ffl:s-01hf...` |
 | **线协议绝对 `PaneKey`** | `<node>:local:<surface_id>` | 指定节点 Nekox 纯本地 `⌘T` Tab（经 adapter） | `mini:local:8f1c...` |
 
+无头 worker 的 key 是 `<node>:w-<16 位 hex>`。它没有终端，也不在拓扑树里：`dispatch`、`peek`、`kill` 接受它，其余 pane 操作明确拒绝。
+
 ### 4.3 四类鉴权与默认安全边界
 
 | 路由范围 | 鉴权方式 | 说明 |
@@ -255,6 +269,29 @@ url = "http://100.z.z.z:7420"
 | `/v1/*`（含 `/v1/ws`、`/v1/ws/term`、`/v1/topology`、`/v1/dispatch`、`/v1/channels/*`） | `Authorization: Bearer <auth_token>` | 常量时间比对（`/v1/media/{id}` 与 WS 兼容 `?token=` 兜底并在日志脱敏）；**`NodeConfig::validate()` 强制非 loopback 监听必须配置非空 `auth_token`**，空令牌仅允许本机回环 / UDS 开发模式 |
 | `/peer/v1/*` | Peer 规范化 HMAC-SHA256 | Header：`X-Axon-Node-ID`、`X-Axon-Timestamp`、`X-Axon-Nonce`、`X-Axon-Signature: sha256=<hex>`；签名原文对 9 字段（`version`、`purpose`、`sender`、`target`、`method`、`path_query`、`body_sha256`、`ts`、`nonce`）逐项按 `<utf8_byte_len>:<val>` 长度前缀拼接（消除分隔符歧义），±5 分钟防重放 + 接收端轻量 TTL Nonce 去重表（Tailscale 个人集群沿用共享 `cluster_secret`） |
 | `/internal/hook`、`/internal/send`、`/internal/session`、`/internal/adapter` | 私有 Unix Socket（`0700`/`0600` + UID 校验）或 Loopback HMAC | `/internal/adapter` 仅限私有 UDS 双工连接，不暴露 TCP |
+
+---
+
+### 4.4 无头 Worker
+
+一个 worker 固定绑定一份 channel 文档、一个工作目录和一个账号。每次派单跑一轮，一轮一个进程：
+
+1. 首轮喂整份文档；之后用各家自己的恢复参数（`--resume` 等）接上会话，只喂上次之后新增的段落。
+2. 进程的 stdin / stdout / stderr 都是 `<db 目录>/workers/<id>/` 下的文件，进程自成一个 session。daemon 重启后按 pid + 启动时间 + boot id 认回进程，从上次读到的位置继续。
+3. 进程退出后，Axon 从最终输出里找 `QUESTION:` / `BLOCKED:` / `DONE:`，写入 `## Report` 并通知派单方。没有正常结果一律报 `BLOCKED`，附退出原因和脱敏后的最后几行报错。worker 自己 `axon reply` 过，就不再写第二份。
+4. 静默只提醒、不结束：等模型超过 `--stall-timeout`（默认 5 分钟），或工具运行超过 30 分钟。只有显式 `--timeout` 会结束进程。
+5. worker 不能再派单，也不能再起 worker。daemon 自己的账号目录、API key 和 `AXON_*` / `CLAUDE_CODE_*` 变量不会传给它。
+
+接口（`/v1`、`/peer/v1` 和 CLI 私有 socket 相同，字段为 camelCase）：
+
+| 路由 | 说明 |
+| :--- | :--- |
+| `POST /v1/machines/{host}/workers` | 创建。`profile` 与 `provider`（可带 `configDir`）二选一，另需 `cwd`、`channelId` |
+| `GET /v1/workers[?local=true]` | 列出全网或本机的 worker：`workerKey`、`state`、`provider`、`profile`、`channelId`、`parentPaneKey`、`queued`、`lastError` 等 |
+| `POST /v1/dispatch` | `target` 为 worker key 时追加一轮；`cut_in` / `interrupt` 会被拒绝 |
+| `POST /v1/panes/{key}/peek`、`/kill` | 与 pane 相同；`peek` 返回步骤记录 |
+
+`state`：`idle_cold`（可继续派）、`running`、`waiting_lead`（等回答）、`failed`（可重试）、`stopped`；`promoted` 预留给转成终端窗口的功能。
 
 ---
 

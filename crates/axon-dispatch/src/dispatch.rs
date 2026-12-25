@@ -489,7 +489,10 @@ impl DispatchService {
                 let mut stmt = tx.prepare(
                     "SELECT pane_key FROM pane_instances WHERE lifecycle_state <> 'exited'
                      UNION
-                     SELECT pane_key FROM persisted_agents WHERE pending_restore = 1",
+                     SELECT pane_key FROM persisted_agents WHERE pending_restore = 1
+                     UNION
+                     SELECT worker_key FROM headless_workers
+                     WHERE state NOT IN ('stopped','promoted')",
                 )?;
                 stmt.query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<HashSet<_>>>()?
@@ -1096,7 +1099,7 @@ fn literal(value: impl Serialize) -> Result<String> {
         .ok_or(Error::Invalid("enum literal"))
 }
 
-fn insert(
+pub(crate) fn insert(
     tx: &Transaction<'_>,
     req: &DispatchRequest,
     raw: &str,

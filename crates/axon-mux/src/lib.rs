@@ -18,7 +18,7 @@ pub mod shim;
 mod wire;
 pub use native::{ForceCloseOutcome, NativePtyBackend, StreamFrame, StreamWriter, Subscription};
 pub use proc::{
-    ProcessInfo, ProcessSnapshot, boot_id, process_ancestors, read_process_env_keys,
+    ProcessInfo, ProcessSnapshot, boot_id, is_running, process_ancestors, read_process_env_keys,
     read_process_env_keys_from_root, read_start_time,
 };
 pub use reap::ReapReport;
