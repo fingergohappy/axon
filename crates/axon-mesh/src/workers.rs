@@ -278,12 +278,20 @@ impl Mesh {
             } else {
                 None
             };
+            let close_notice = match &claim.item().delivery {
+                Delivery::Dispatch(req)
+                    if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) =>
+                {
+                    Some(req.dispatch_id.clone())
+                }
+                _ => None,
+            };
             self.db(move |m| {
-                DispatchService::new(m.store.clone()).finish(
-                    &claim,
-                    outcome,
-                    Utc::now().timestamp(),
-                )?;
+                let service = DispatchService::new(m.store.clone());
+                service.finish(&claim, outcome, Utc::now().timestamp())?;
+                if let Some(id) = close_notice {
+                    let _ = service.close_watch(&id);
+                }
                 Ok(())
             })
             .await?;
@@ -449,7 +457,8 @@ impl Mesh {
             .db(|m| Ok(WatchdogService::new(m.store.clone()).active_dispatches()?))
             .await?
         {
-            if req.target.node_id() == self.store.owner() && !req.dispatch_id.starts_with("reply-")
+            if req.target.node_id() == self.store.owner()
+                && !axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
             {
                 targets.entry(instance).or_default().push(req);
             }
@@ -535,7 +544,7 @@ fn pointer(delivery: &Delivery) -> Result<(String, DispatchDeliveryMode)> {
 }
 
 fn dispatch_pointer(req: &DispatchRequest) -> Result<String> {
-    if req.dispatch_id.starts_with("reply-") {
+    if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
         return Ok(req.headline.clone());
     }
     let channel = req.channel_id.as_ref().context("missing channel")?;
@@ -575,4 +584,28 @@ fn push_rejections_allow_receipt_race() {
     assert!(!permanent_push(404, 2));
     assert!(permanent_push(404, 3));
     assert!(!permanent_push(503, 10));
+}
+
+#[test]
+fn notice_dispatch_prefixes_deliver_verbatim_without_task_wrapper() {
+    for prefix in ["reply-abc", "chconf-abc", "notice-abc"] {
+        let req = DispatchRequest {
+            dispatch_id: prefix.into(),
+            target: "a:p1".parse().unwrap(),
+            round: None,
+            channel_id: Some("a/ch1".parse().unwrap()),
+            doc_path: None,
+            headline: "BLOCKED: [channel] external edit conflict channel=a/ch1 | review disk changes then run: axon channel accept a/ch1".into(),
+            delivery_mode: DispatchDeliveryMode::Queue,
+            stall_timeout_sec: 300,
+            max_timeout_sec: None,
+            idle_grace_sec: 30,
+            sender_node_id: "b".into(),
+            sender_pane_key: None,
+        };
+        let rendered = dispatch_pointer(&req).unwrap();
+        assert_eq!(rendered, req.headline, "prefix={prefix}");
+        assert!(!rendered.contains("[axon] dispatch="));
+        assert!(!rendered.contains("axon reply"));
+    }
 }

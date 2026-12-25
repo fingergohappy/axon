@@ -261,6 +261,8 @@ impl Store {
                      SELECT dispatch_id
                      FROM dispatches
                      WHERE dispatch_id NOT LIKE 'reply-%'
+                       AND dispatch_id NOT LIKE 'chconf-%'
+                       AND dispatch_id NOT LIKE 'notice-%'
                        AND target_pane_key LIKE ?1 ESCAPE '\\'
                        AND status IN ('queued', 'applying', 'delivered')
                        AND watch_closed = 0",

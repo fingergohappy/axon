@@ -24,6 +24,13 @@ use crate::{Error, Result, Store, emit};
 /// Fallback retention for dispatches whose remote target stays unreachable.
 pub const DISPATCH_FALLBACK_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 
+/// Returns true for system-generated notification dispatches (`reply-`, `chconf-`,
+/// `notice-`) that must be delivered verbatim without wrapping as a new task or
+/// starting watchdog supervision.
+pub fn is_notice_dispatch_id(id: &str) -> bool {
+    id.starts_with("reply-") || id.starts_with("chconf-") || id.starts_with("notice-")
+}
+
 mod queue;
 pub use queue::{Claim, Delivery, PromptContext, QueueItem, WriteOutcome};
 pub(crate) use queue::{
@@ -341,6 +348,19 @@ impl DispatchService {
     pub fn retire_exited_instances(&self, now: i64) -> Result<usize> {
         self.0.write(|tx| queue::retire_exited_instances(tx, now))
     }
+
+    /// Mark a dispatch row's watchdog supervision as closed (used for
+    /// system-generated notifications such as `chconf-` / `notice-`).
+    pub fn close_watch(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        self.0.write(|tx| {
+            tx.execute(
+                "UPDATE dispatches SET watch_closed=1 WHERE dispatch_id=?1",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
 }
 
 /// Authoritative target-side liveness and pending-reply state from a peer's
@@ -367,6 +387,8 @@ impl DispatchService {
                 "SELECT EXISTS(
                     SELECT 1 FROM dispatches
                     WHERE dispatch_id NOT LIKE 'reply-%'
+                      AND dispatch_id NOT LIKE 'chconf-%'
+                      AND dispatch_id NOT LIKE 'notice-%'
                       AND target_pane_key LIKE ?1
                       AND created_at >= ?2
                 )",
@@ -416,7 +438,9 @@ impl DispatchService {
                 let mut stmt = tx.prepare(
                     "SELECT dispatch_id, status, target_pane_key, watch_closed, created_at, updated_at
                      FROM dispatches
-                     WHERE dispatch_id NOT LIKE 'reply-%'",
+                     WHERE dispatch_id NOT LIKE 'reply-%'
+                       AND dispatch_id NOT LIKE 'chconf-%'
+                       AND dispatch_id NOT LIKE 'notice-%'",
                 )?;
                 stmt.query_map([], |r| {
                     Ok(RowInfo {
@@ -542,7 +566,9 @@ impl DispatchService {
                     "SELECT dispatch_id, status, target_pane_key, sender_node_id,
                             channel_id, round, watch_closed, updated_at
                      FROM dispatches
-                     WHERE dispatch_id LIKE 'reply-%'",
+                     WHERE dispatch_id LIKE 'reply-%'
+                        OR dispatch_id LIKE 'chconf-%'
+                        OR dispatch_id LIKE 'notice-%'",
                 )?;
                 stmt.query_map([], |r| {
                     Ok(ReplyRow {

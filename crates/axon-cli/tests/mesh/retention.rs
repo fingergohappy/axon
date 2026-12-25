@@ -670,7 +670,28 @@ fn external_channel_edit_notifies_sender_retries_and_succeeds_after_accept() {
         task.reply(&b, &worker, &sender, "DONE: after accept"),
         DispatchStatus::PendingOwner
     );
-    local.expect("BLOCKED: [channel] external edit conflict");
+    let expected_notice = format!(
+        "BLOCKED: [channel] external edit conflict channel={} | review disk changes then run: axon channel accept {}",
+        task.channel, task.channel
+    );
+    local.expect(&expected_notice);
+    let screen = a.cli(None, &["peek", &sender.to_string()]);
+    let unwrapped = screen.replace(['\r', '\n'], "");
+    assert!(
+        unwrapped.contains(&expected_notice),
+        "sender must receive full conflict notice verbatim: {screen}"
+    );
+    assert!(
+        !screen.contains("[axon] dispatch=chconf-") && !screen.contains("axon reply"),
+        "chconf notice must NOT be wrapped as a new task: {screen}"
+    );
+    assert!(
+        !a.exists(
+            "SELECT 1 FROM dispatches WHERE dispatch_id LIKE 'chconf-%' AND watch_closed=0 AND channel_id=?",
+            &task.channel
+        ),
+        "chconf notice must NOT be supervised by watchdog"
+    );
     assert!(
         b.exists(
             "SELECT 1 FROM reply_outbox WHERE channel_id=? AND status='pending_owner'",

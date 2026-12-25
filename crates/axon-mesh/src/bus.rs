@@ -272,7 +272,7 @@ pub(super) async fn dispatch(
     peer: Option<Extension<axum::extract::ConnectInfo<crate::LocalPeer>>>,
     Json(mut req): Json<DispatchRequest>,
 ) -> Api<DispatchReceipt> {
-    if req.dispatch_id.starts_with("reply-") {
+    if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
         return Err(Error::Forbidden.into());
     }
     let caller_pid = peer.and_then(|Extension(c)| c.0.pid);
@@ -462,7 +462,9 @@ pub(super) async fn receipts(
 }
 impl Mesh {
     pub(crate) async fn notify_unknown_sender(&self, req: &DispatchRequest) {
-        if req.dispatch_id.starts_with("reply-") || req.sender_node_id != self.store.owner() {
+        if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
+            || req.sender_node_id != self.store.owner()
+        {
             return;
         }
         let Some(sender) = &req.sender_pane_key else {
@@ -648,7 +650,14 @@ impl Mesh {
         };
         let request = req.clone();
         let receipt = self
-            .db(move |m| Ok(DispatchService::new(m.store.clone()).submit(&request, gate.as_ref())?))
+            .db(move |m| {
+                let service = DispatchService::new(m.store.clone());
+                let r = service.submit(&request, gate.as_ref())?;
+                if axon_dispatch::dispatch::is_notice_dispatch_id(&request.dispatch_id) {
+                    let _ = service.close_watch(&request.dispatch_id);
+                }
+                Ok(r)
+            })
             .await?;
         if receipt.status != Status::Queued {
             return Ok(receipt);
