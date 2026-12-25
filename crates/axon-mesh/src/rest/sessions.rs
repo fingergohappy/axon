@@ -701,4 +701,107 @@ mod tests {
         assert_eq!(p2_moved[1].id, p2[1].id);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn timeline_rest_endpoint_hydrates_resolved_and_expired_prompts() -> Result<()> {
+        use axon_dispatch::ApprovalService;
+        use axon_proto::topology::{AgentProvider, AgentState, PaneStateEvent};
+        use axon_proto::v1::{
+            ApprovalStatus, PendingApproval, PendingQuestion, QuestionStatus, TimelineItemType,
+        };
+
+        let (_tmp, mesh) = search_fixture()?;
+        let mut record = mesh.providers.new_session(
+            &PaneInstance {
+                pane_key: "a:p4".parse()?,
+                instance_id: "i4".parse()?,
+                window_id: "w4".into(),
+                pane_index: 1,
+                lifecycle_state: PaneLifecycleState::Live,
+                operation_id: "op".into(),
+                boot_id: None,
+                child_pid: None,
+                child_start_time: None,
+                control_gen: None,
+                exit_code: None,
+                exit_reason: None,
+                final_offset: None,
+                exited_at: None,
+            },
+            ProviderId::Claude,
+        )?;
+        record.session.status = SessionStatus::Waiting;
+        let sessions = SessionService::new(mesh.store.clone());
+        let approvals = ApprovalService::new(mesh.store.clone());
+        let waiting_state = PaneStateEvent {
+            pane_key: record.pane_key.parse()?,
+            provider: AgentProvider::Claude,
+            state: AgentState::Waiting,
+            updated_at: Utc::now(),
+            unread_done: false,
+            hook_msg: String::new(),
+        };
+        let approval_item = TimelineItem {
+            id: "appr-1".into(),
+            item_type: TimelineItemType::Approval,
+            ts: Utc::now(),
+            text: String::new(),
+            approval: Some(PendingApproval {
+                perm_id: "perm-1".into(),
+                session_id: record.session.id.clone(),
+                command: "ls".into(),
+                summary: "Run ls".into(),
+                status: ApprovalStatus::Pending,
+                created_at: Utc::now(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sessions.ingest(&record, &waiting_state, false, &[approval_item])?;
+        approvals.claim(&record.session.id, &record.run_id, "perm-1")?;
+        approvals.resolve(
+            &record.session.id,
+            &record.run_id,
+            "perm-1",
+            ApprovalStatus::Approved,
+        )?;
+
+        let question_item = TimelineItem {
+            id: "ask-1".into(),
+            item_type: TimelineItemType::Question,
+            ts: Utc::now(),
+            text: String::new(),
+            question: Some(PendingQuestion {
+                ask_id: "q-1".into(),
+                session_id: record.session.id.clone(),
+                title: "Proceed?".into(),
+                status: QuestionStatus::Pending,
+                created_at: Utc::now(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sessions.ingest(&record, &waiting_state, false, &[question_item])?;
+        // Transitioning out of waiting expires pending prompts in DB.
+        record.session.status = SessionStatus::Idle;
+        let idle_state = PaneStateEvent {
+            state: AgentState::Idle,
+            ..waiting_state
+        };
+        sessions.ingest(&record, &idle_state, false, &[])?;
+
+        let (items, _) = fetch_page(&mesh, &record, "limit=10").await?;
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].approval.as_ref().unwrap().status,
+            ApprovalStatus::Approved
+        );
+        assert!(items[0].approval.as_ref().unwrap().resolved_at.is_some());
+        assert_eq!(
+            items[1].question.as_ref().unwrap().status,
+            QuestionStatus::Cancelled
+        );
+        assert!(items[1].question.as_ref().unwrap().resolved_at.is_some());
+        Ok(())
+    }
 }

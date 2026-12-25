@@ -38,6 +38,7 @@ pub(crate) trait Prompt: Serialize + DeserializeOwned {
     const NAME: &'static str;
     fn session(&self) -> &str;
     fn id(&self) -> &str;
+    fn created_at(&self) -> chrono::DateTime<Utc>;
     fn pending(&self) -> bool;
     fn expire(&mut self);
 
@@ -62,6 +63,9 @@ impl Prompt for PendingApproval {
     fn id(&self) -> &str {
         &self.perm_id
     }
+    fn created_at(&self) -> chrono::DateTime<Utc> {
+        self.created_at
+    }
     fn pending(&self) -> bool {
         self.status == ApprovalStatus::Pending && self.resolved_at.is_none()
     }
@@ -80,6 +84,9 @@ impl Prompt for PendingQuestion {
     }
     fn id(&self) -> &str {
         &self.ask_id
+    }
+    fn created_at(&self) -> chrono::DateTime<Utc> {
+        self.created_at
     }
     fn pending(&self) -> bool {
         self.status == QuestionStatus::Pending
@@ -144,6 +151,39 @@ fn get<P: Prompt>(tx: &Transaction<'_>, key: [&str; 3]) -> Result<Option<(Prompt
         _ => return Err(Error::Invalid("prompt state")),
     };
     Ok(Some((state, serde_json::from_str(&data)?)))
+}
+
+/// Look up the authoritative prompt state from `approvals`/`questions` for a
+/// timeline card so timeline reads always reflect resolved/expired state
+/// without dual-writing `timeline_items`.
+pub(crate) fn latest_for_timeline<P: Prompt>(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    prompt_id: &str,
+    stored_created_at: chrono::DateTime<Utc>,
+) -> Result<Option<P>> {
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT status, data_json FROM {} WHERE session_id=?1 AND {}=?2 ORDER BY rowid DESC",
+        P::TABLE,
+        P::KEY
+    ))?;
+    let mut rows = stmt.query([session_id, prompt_id])?;
+    let mut latest: Option<P> = None;
+    while let Some(row) = rows.next()? {
+        let state: String = row.get(0)?;
+        let data: String = row.get(1)?;
+        let mut prompt: P = serde_json::from_str(&data)?;
+        if state == "expired" && prompt.pending() {
+            prompt.expire();
+        }
+        if prompt.created_at() == stored_created_at {
+            return Ok(Some(prompt));
+        }
+        if latest.is_none() {
+            latest = Some(prompt);
+        }
+    }
+    Ok(latest)
 }
 
 fn claim<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<P> {

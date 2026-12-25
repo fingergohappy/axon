@@ -581,6 +581,30 @@ impl TimelineService {
         Ok(inserted != 0)
     }
 
+    fn hydrate_item(tx: &Transaction<'_>, session_id: &str, item: &mut TimelineItem) -> Result<()> {
+        if let Some(stored) = &mut item.approval
+            && let Some(live) = prompts::latest_for_timeline::<axon_proto::v1::PendingApproval>(
+                tx,
+                session_id,
+                &stored.perm_id,
+                stored.created_at,
+            )?
+        {
+            *stored = live;
+        }
+        if let Some(stored) = &mut item.question
+            && let Some(live) = prompts::latest_for_timeline::<axon_proto::v1::PendingQuestion>(
+                tx,
+                session_id,
+                &stored.ask_id,
+                stored.created_at,
+            )?
+        {
+            *stored = live;
+        }
+        Ok(())
+    }
+
     pub fn get_with_ordinal(
         &self,
         session_id: &str,
@@ -593,7 +617,11 @@ impl TimelineService {
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
-            .map(|(ord, raw)| Ok((ord, serde_json::from_str(&raw)?)))
+            .map(|(ord, raw)| {
+                let mut item: TimelineItem = serde_json::from_str(&raw)?;
+                Self::hydrate_item(tx, session_id, &mut item)?;
+                Ok((ord, item))
+            })
             .transpose()
         })
     }
@@ -614,10 +642,10 @@ impl TimelineService {
             let mut items = stmt
                 .query(params![session_id, before_ordinal, limit.clamp(1, 5001)])?
                 .and_then(|r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        serde_json::from_str(&r.get::<_, String>(1)?)?,
-                    ))
+                    let ord = r.get::<_, i64>(0)?;
+                    let mut item: TimelineItem = serde_json::from_str(&r.get::<_, String>(1)?)?;
+                    Self::hydrate_item(tx, session_id, &mut item)?;
+                    Ok((ord, item))
                 })
                 .collect::<Result<Vec<_>>>()?;
             items.reverse();
@@ -686,7 +714,11 @@ impl TimelineService {
             )?;
             let mut items = stmt
                 .query(params![session_id, before, limit.clamp(1, 1001)])?
-                .and_then(|r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?))
+                .and_then(|r| {
+                    let mut item: TimelineItem = serde_json::from_str(&r.get::<_, String>(0)?)?;
+                    Self::hydrate_item(tx, session_id, &mut item)?;
+                    Ok(item)
+                })
                 .collect::<Result<Vec<_>>>()?;
             items.reverse();
             Ok(items)

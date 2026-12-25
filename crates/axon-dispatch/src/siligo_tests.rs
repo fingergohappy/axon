@@ -898,3 +898,167 @@ fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn timeline_reads_reflect_resolved_and_expired_prompt_states_without_dual_writes() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let sessions = SessionService::new(store.clone());
+    let approvals = ApprovalService::new(store.clone());
+    let questions = QuestionService::new(store.clone());
+    let timeline = TimelineService::new(store.clone());
+    let rec = session(&store)?;
+
+    let a_ok = PendingApproval {
+        perm_id: "perm-ok".into(),
+        session_id: rec.session.id.clone(),
+        command: "cargo test".into(),
+        ..Default::default()
+    };
+    let a_exp = PendingApproval {
+        perm_id: "perm-exp".into(),
+        session_id: rec.session.id.clone(),
+        command: "rm -rf /tmp/old".into(),
+        ..Default::default()
+    };
+    let q_ok = PendingQuestion {
+        ask_id: "ask-ok".into(),
+        session_id: rec.session.id.clone(),
+        title: "Choose".into(),
+        ..Default::default()
+    };
+    let q_exp = PendingQuestion {
+        ask_id: "ask-exp".into(),
+        session_id: rec.session.id.clone(),
+        title: "Stale".into(),
+        ..Default::default()
+    };
+    approvals.create(&rec.run_id, &a_ok)?;
+    approvals.create(&rec.run_id, &a_exp)?;
+    questions.create(&rec.run_id, &q_ok)?;
+    questions.create(&rec.run_id, &q_exp)?;
+
+    // Persist initial pending cards in timeline_items (same as existing rows in axon.db).
+    for (id, item) in [
+        (
+            "tl-a-ok",
+            TimelineItem {
+                id: "tl-a-ok".into(),
+                item_type: TimelineItemType::Approval,
+                approval: Some(a_ok.clone()),
+                ..Default::default()
+            },
+        ),
+        (
+            "tl-a-exp",
+            TimelineItem {
+                id: "tl-a-exp".into(),
+                item_type: TimelineItemType::Approval,
+                approval: Some(a_exp.clone()),
+                ..Default::default()
+            },
+        ),
+        (
+            "tl-q-ok",
+            TimelineItem {
+                id: "tl-q-ok".into(),
+                item_type: TimelineItemType::Question,
+                question: Some(q_ok.clone()),
+                ..Default::default()
+            },
+        ),
+        (
+            "tl-q-exp",
+            TimelineItem {
+                id: "tl-q-exp".into(),
+                item_type: TimelineItemType::Question,
+                question: Some(q_exp.clone()),
+                ..Default::default()
+            },
+        ),
+    ] {
+        assert!(timeline.append(&rec.session.id, &item)?, "{id}");
+    }
+
+    // Resolve perm-ok (Approved) and ask-ok (Submitted with answers).
+    approvals.claim(&rec.session.id, &rec.run_id, "perm-ok")?;
+    approvals.resolve(
+        &rec.session.id,
+        &rec.run_id,
+        "perm-ok",
+        ApprovalStatus::Approved,
+    )?;
+    let mut ans = QuestionAnswers::new();
+    ans.insert(
+        "q1".into(),
+        QuestionAnswer {
+            selected_ids: vec!["opt-1".into()],
+            custom_text: String::new(),
+        },
+    );
+    questions.claim(&rec.session.id, &rec.run_id, "ask-ok")?;
+    questions.answer(&rec.session.id, &rec.run_id, "ask-ok", ans.clone())?;
+
+    // Expire remaining pending prompts (perm-exp -> ResolvedTerminal, ask-exp -> Cancelled).
+    let mut idle_rec = rec.clone();
+    idle_rec.session.status = SessionStatus::Idle;
+    let state = axon_proto::topology::PaneStateEvent {
+        pane_key: rec.pane_key.parse()?,
+        provider: axon_proto::topology::AgentProvider::Claude,
+        state: axon_proto::topology::AgentState::Idle,
+        updated_at: chrono::Utc::now(),
+        unread_done: false,
+        hook_msg: String::new(),
+    };
+    sessions.ingest(&idle_rec, &state, false, &[])?;
+
+    // All three TimelineService read paths must hydrate live states from approvals/questions tables.
+    let list_items = timeline.list(&rec.session.id, None, 10)?;
+    let ord_items: Vec<_> = timeline
+        .list_with_ordinals(&rec.session.id, None, 10)?
+        .into_iter()
+        .map(|(_, i)| i)
+        .collect();
+    assert_eq!(list_items, ord_items);
+
+    let by_id = |id: &str| {
+        let from_list = list_items.iter().find(|i| i.id == id).unwrap().clone();
+        let from_get = timeline
+            .get_with_ordinal(&rec.session.id, id)
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(from_list, from_get);
+        from_list
+    };
+
+    let item_a_ok = by_id("tl-a-ok");
+    assert_eq!(
+        item_a_ok.approval.as_ref().unwrap().status,
+        ApprovalStatus::Approved
+    );
+    assert!(item_a_ok.approval.as_ref().unwrap().resolved_at.is_some());
+
+    let item_a_exp = by_id("tl-a-exp");
+    assert_eq!(
+        item_a_exp.approval.as_ref().unwrap().status,
+        ApprovalStatus::ResolvedTerminal
+    );
+    assert!(item_a_exp.approval.as_ref().unwrap().resolved_at.is_some());
+
+    let item_q_ok = by_id("tl-q-ok");
+    assert_eq!(
+        item_q_ok.question.as_ref().unwrap().status,
+        QuestionStatus::Submitted
+    );
+    assert_eq!(item_q_ok.question.as_ref().unwrap().answers, Some(ans));
+    assert!(item_q_ok.question.as_ref().unwrap().resolved_at.is_some());
+
+    let item_q_exp = by_id("tl-q-exp");
+    assert_eq!(
+        item_q_exp.question.as_ref().unwrap().status,
+        QuestionStatus::Cancelled
+    );
+    assert!(item_q_exp.question.as_ref().unwrap().resolved_at.is_some());
+
+    Ok(())
+}
