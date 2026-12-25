@@ -1089,20 +1089,19 @@ async fn event_focus(m: &Mesh, addrs: [&str; 2], url: &str) -> Result<()> {
         for expected in ["timeline.changed", "timeline.append"] {
             assert_eq!(events.recv().await?["type"], expected);
         }
-        // The confirmation comes after everything that was left out before.
-        let state = json!({"session":{"backgroundTasks":[{"id":"1","status":"done"}]}});
-        m.store
-            .append_event("session.upsert", Some("b"), state.clone())?;
-        let short = events.recv().await?;
-        assert_eq!(short["payload"]["session"]["backgroundTasks"], json!([]));
+        let state = json!({"session":{"backgroundTasks":[{"id":"1"}]}});
+        for expected in [state.clone(), json!({"session":{}})] {
+            m.store
+                .append_event("session.upsert", Some("b"), state.clone())?;
+            assert_eq!(events.recv().await?["payload"], expected);
+        }
         events.send_focus(&["b"]).await?;
-        let whole = events.recv().await?;
-        assert_eq!((&whole["seq"], &whole["payload"]), (&json!(0), &state));
-        assert_eq!(whole["sessionId"], "b");
         assert_eq!(events.recv().await?["type"], "events.focused");
         // A bad list is refused, and the one from before stays.
         events.send_focus(&["x".repeat(300).as_str()]).await?;
-        assert_eq!(events.recv().await?["type"], "events.error");
+        let error = events.recv().await?;
+        assert_eq!(error["type"], "events.error");
+        assert_eq!(error["payload"]["code"], "invalid_focus");
         step("b")?;
         assert_eq!(events.recv().await?["type"], "timeline.append");
         events.unsubscribe().await?;

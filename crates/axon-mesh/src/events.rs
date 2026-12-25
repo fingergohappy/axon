@@ -2,7 +2,7 @@
 //! both replay and live delivery, including events imported by this gateway.
 use crate::{
     ApiError, Mesh, auth,
-    focus::{self, State as SessionState, View},
+    focus::{self, View},
     rest,
 };
 use anyhow::Result;
@@ -382,31 +382,6 @@ pub(crate) async fn subscribe(
     Ok((feed, client))
 }
 
-/// The state of sessions that the client opens and got shortened before.
-async fn send_states(
-    m: &Mesh,
-    view: &mut View,
-    opened: Vec<String>,
-    out: &mpsc::Sender<EventEnvelope>,
-) -> Result<()> {
-    for id in opened {
-        let payload = match view.state(&id) {
-            SessionState::Known => continue,
-            SessionState::Cut(event) => event.payload,
-            SessionState::Unseen => match rest::bootstrap::session(m, &id).await? {
-                Some(session) => json!({"session":session}),
-                None => continue,
-            },
-        };
-        out.send(EventEnvelope {
-            session_id: Some(id),
-            ..focus::control("session.upsert", payload)
-        })
-        .await?;
-    }
-    Ok(())
-}
-
 pub(crate) async fn forward(
     m: &Mesh,
     feed: Feed,
@@ -419,7 +394,6 @@ pub(crate) async fn forward(
         mut view,
         focus: mut changes,
     } = feed;
-    let mut opened = view.as_ref().map(View::open).unwrap_or_default();
     let mut overflow = false;
     loop {
         // Catch up to a fixed cut. Notifications received during paging
@@ -456,11 +430,8 @@ pub(crate) async fn forward(
                 break;
             }
         }
-        if let Some(view) = &mut view {
-            send_states(m, view, std::mem::take(&mut opened), &out).await?;
-            if let Some(cursor) = view.cursor(after) {
-                out.send(cursor).await?;
-            }
+        if let Some(cursor) = view.as_mut().and_then(|view| view.cursor(after)) {
+            out.send(cursor).await?;
         }
         // Between two batches, so that nothing of an earlier view follows the
         // confirmation.
@@ -469,9 +440,7 @@ pub(crate) async fn forward(
                 biased;
                 Some(open) = changes.recv() => {
                     let ids: Vec<_> = open.iter().cloned().collect();
-                    let view = view.get_or_insert_default();
-                    let opened = view.set(open);
-                    send_states(m, view, opened, &out).await?;
+                    view.get_or_insert_default().set(open);
                     out.send(focus::control("events.focused", json!({"sessionIds":ids}))).await?;
                 }
                 event = live.recv() => match event {

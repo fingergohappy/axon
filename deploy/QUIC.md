@@ -164,24 +164,27 @@ A client that says which sessions it has open gets less about the others. Add
 `"focus":["<sessionId>"]` to the subscription, `[]` when none is open. For
 `/v1/ws` that is `&focus=<id>,<id>` with encoded IDs, and `&focus=` for none.
 Send `{"type":"events.focus","sessionIds":["<id>"]}` on each change. A client
-that never does gets every event. About the other sessions it gets:
+that never does gets every event. For one that does:
 
-- `timeline.append` for the final answer of a turn and for assistant messages
-  with attachments. Anything else is one `timeline.changed` with the
-  `sessionId`, and no second one until the session was open.
-- `session.upsert` with only the running `backgroundTasks`, without `subtitle`,
-  `logPath` and `detail`. When the session is opened, the full state follows
-  with `seq` 0.
-- `events.cursor` after many events that were left out. It has their last `seq`
-  and nothing else. Store that number like the one of any event, or a reconnect
-  may need `resync.required`. The numbers in between are never sent.
+- `timeline.append` of a session that is not open comes only for the final
+  answer of a turn and for assistant messages with attachments. Anything else
+  is one `timeline.changed` with the `sessionId`, and no second one until the
+  session was open.
+- `session.upsert` of any session leaves out `backgroundTasks` when the list is
+  the same as in the last one on this connection: keep the one you have. An
+  empty list is sent as `[]`.
+- `events.cursor` comes after many events that were left out. It has their last
+  `seq` and nothing else. Store that number like the one of any event, or a
+  reconnect may need `resync.required`. The numbers in between are never sent.
 
 `{"seq":0,"type":"events.focused","payload":{"sessionIds":[...]}}` confirms a
 change. Read the timeline of the session after it, so that nothing is missed in
-between. An older Axon does not answer and sends everything. More than 64
-sessions or an ID over 256 bytes is answered with `events.error` and
-`"code":"invalid_focus"`: the list from before stays. In the subscription
-itself it is refused.
+between. An older Axon does not answer and sends everything.
+
+More than 64 sessions or an ID over 256 bytes is refused in the subscription.
+Later it is answered with
+`{"seq":0,"type":"events.error","payload":{"code":"invalid_focus","message":"..."}}`,
+and the list from before stays.
 
 Replay after the cursor and subsequent live events use the same
 `EventEnvelope` as `/v1/ws`. The optional `sessionId` is omitted when absent.

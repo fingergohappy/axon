@@ -14,6 +14,7 @@ const MAX_ID: usize = 256;
 /// longer gap it would have to load everything again when it reconnects.
 const MAX_SILENT: usize = 20;
 const MAX_SILENT_BYTES: usize = 1 << 20;
+const MAX_LISTS: usize = 256;
 
 pub(crate) fn parse(open: Vec<String>) -> axon_dispatch::Result<HashSet<String>> {
     let open: HashSet<_> = open.into_iter().filter(|id| !id.is_empty()).collect();
@@ -28,19 +29,10 @@ pub(crate) struct View {
     open: HashSet<String>,
     /// The client knows already that these have something new.
     marked: HashSet<String>,
-    /// The sessions whose state has passed here: the whole of it if the client
-    /// got it shortened.
-    states: HashMap<String, Option<EventEnvelope>>,
+    /// The background tasks that the client has got for each session.
+    tasks: HashMap<String, Value>,
     silent: usize,
     silent_bytes: usize,
-}
-
-pub(crate) enum State {
-    /// The client has it.
-    Known,
-    Cut(Box<EventEnvelope>),
-    /// Nothing about it has passed on this connection.
-    Unseen,
 }
 
 impl View {
@@ -51,16 +43,9 @@ impl View {
         }
     }
 
-    pub(crate) fn open(&self) -> Vec<String> {
-        self.open.iter().cloned().collect()
-    }
-
-    /// Returns the sessions that were not open before.
-    pub(crate) fn set(&mut self, open: HashSet<String>) -> Vec<String> {
-        let new = open.difference(&self.open).cloned().collect();
+    pub(crate) fn set(&mut self, open: HashSet<String>) {
         self.marked.retain(|id| !open.contains(id));
         self.open = open;
-        new
     }
 
     /// The client loads everything again.
@@ -68,28 +53,10 @@ impl View {
         *self = Self::new(std::mem::take(&mut self.open));
     }
 
-    /// What the client lacks of the state of a session that it opens.
-    pub(crate) fn state(&mut self, id: &str) -> State {
-        match self.states.insert(id.into(), None) {
-            Some(Some(event)) => State::Cut(Box::new(event)),
-            Some(None) => State::Known,
-            None => State::Unseen,
-        }
-    }
-
     pub(crate) fn pass(&mut self, event: EventEnvelope) -> Option<EventEnvelope> {
-        let len = |event: &EventEnvelope| event.payload.to_string().len();
-        let size = if event.event_type == "timeline.append" {
-            len(&event)
-        } else {
-            0
-        };
         let event = self.filter(event);
         if event.is_some() {
             (self.silent, self.silent_bytes) = (0, 0);
-        } else {
-            self.silent += 1;
-            self.silent_bytes += size;
         }
         event
     }
@@ -113,25 +80,46 @@ impl View {
         let is_open = self.open.contains(&id);
         match event.event_type.as_str() {
             "timeline.append" if !is_open && !is_shown_outside(&event.payload) => {
-                self.marked.insert(id.clone()).then(|| EventEnvelope {
+                if !self.marked.insert(id.clone()) {
+                    self.silent += 1;
+                    self.silent_bytes += event.payload.to_string().len();
+                    return None;
+                }
+                Some(EventEnvelope {
                     event_type: "timeline.changed".into(),
                     payload: json!({"sessionId":id}),
                     ..event
                 })
             }
             "session.upsert" => {
-                let whole = event.clone();
-                let is_cut = !is_open && shorten(&mut event.payload);
-                self.states.insert(id, is_cut.then_some(whole));
+                self.leave_out_known_tasks(id, &mut event.payload);
                 Some(event)
             }
             "session.remove" => {
                 self.marked.remove(&id);
-                self.states.remove(&id);
+                self.tasks.remove(&id);
                 Some(event)
             }
             _ => Some(event),
         }
+    }
+
+    /// The list is long, and hardly ever what has changed in a session.
+    fn leave_out_known_tasks(&mut self, id: String, payload: &mut Value) {
+        let Some(session) = payload.get_mut("session").and_then(Value::as_object_mut) else {
+            return;
+        };
+        // An older host means an empty list when it sends none.
+        let tasks = session.remove("backgroundTasks").unwrap_or(json!([]));
+        if self.tasks.get(&id) == Some(&tasks) {
+            return;
+        }
+        session.insert("backgroundTasks".into(), tasks.clone());
+        // Not every session says that it ends. The lists are only sent again.
+        if self.tasks.len() >= MAX_LISTS {
+            self.tasks.clear();
+        }
+        self.tasks.insert(id, tasks);
     }
 }
 
@@ -156,25 +144,6 @@ fn is_shown_outside(payload: &Value) -> bool {
                 .is_some_and(|a| !a.is_empty()))
 }
 
-/// Only the number of running tasks is visible from outside.
-fn shorten(payload: &mut Value) -> bool {
-    let Some(tasks) = payload
-        .get_mut("session")
-        .and_then(|session| session.get_mut("backgroundTasks"))
-        .and_then(Value::as_array_mut)
-        .filter(|tasks| !tasks.is_empty())
-    else {
-        return false;
-    };
-    tasks.retain(|task| task["status"] == "running");
-    for task in tasks {
-        if let Some(task) = task.as_object_mut() {
-            task.retain(|key, _| !matches!(key.as_str(), "subtitle" | "logPath" | "detail"));
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,13 +161,11 @@ mod tests {
     fn step(session: &str) -> EventEnvelope {
         item(session, json!({"type":"steps","stepText":"cargo build"}))
     }
-    fn upsert(session: &str) -> EventEnvelope {
+    fn upsert(session: &str, status: &str, tasks: Value) -> EventEnvelope {
         event(
             "session.upsert",
             session,
-            json!({"session":{"id":session,"status":"running","backgroundTasks":[
-                {"id":"1","kind":"shell","title":"build","status":"running","subtitle":"cargo build","logPath":"/tmp/1"},
-                {"id":"2","kind":"shell","title":"test","status":"done","detail":"long"}]}}),
+            json!({"session":{"status":status,"backgroundTasks":tasks}}),
         )
     }
     fn view(open: &[&str]) -> View {
@@ -236,10 +203,10 @@ mod tests {
         let draft = json!({"type":"assistant","isFinal":false});
         assert_eq!(kind(&mut view, item("b", draft)), None);
 
-        assert_eq!(view.set(ids(&["b"])), ["b"]);
+        view.set(ids(&["b"]));
         assert_eq!(kind(&mut view, step("b")), append);
         assert_eq!(kind(&mut view, step("a")), changed);
-        assert!(view.set(ids(&[])).is_empty());
+        view.set(ids(&[]));
         assert_eq!(kind(&mut view, step("b")), changed);
         // Everything that is not about the content of a session goes to all.
         assert!(
@@ -253,49 +220,43 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_is_opened_gets_the_last_state_that_was_cut() {
-        let mut view = view(&["c"]);
-        let short = view.pass(upsert("a")).unwrap();
-        assert_eq!(short.payload["session"]["status"], "running");
-        assert_eq!(
-            short.payload["session"]["backgroundTasks"],
-            json!([{"id":"1","kind":"shell","title":"build","status":"running"}])
-        );
-        let State::Cut(whole) = view.state("a") else {
-            panic!("expected the whole state");
-        };
-        assert_eq!(whole.payload, upsert("a").payload);
-        assert!(matches!(view.state("a"), State::Known));
+    fn background_tasks_come_only_when_they_have_changed() {
+        let mut view = view(&["a"]);
+        let mut got = |event: EventEnvelope| view.pass(event).unwrap().payload["session"].clone();
+        let (one, two) = (json!([{"id":"1"}]), json!([{"id":"1"},{"id":"2"}]));
+        for id in ["a", "b"] {
+            let whole = json!({"status":"idle","backgroundTasks":one});
+            assert_eq!(got(upsert(id, "idle", one.clone())), whole);
+            assert_eq!(
+                got(upsert(id, "running", one.clone())),
+                json!({"status":"running"})
+            );
+            for tasks in [&two, &json!([])] {
+                let whole = json!({"status":"idle","backgroundTasks":tasks});
+                assert_eq!(got(upsert(id, "idle", tasks.clone())), whole);
+            }
+        }
+        // An older host leaves out an empty list.
+        let old = |id| event("session.upsert", id, json!({"session":{"status":"idle"}}));
+        assert_eq!(got(old("a")), json!({"status":"idle"}));
+        assert_eq!(got(old("c")), json!({"status":"idle","backgroundTasks":[]}));
 
-        assert_eq!(view.pass(upsert("c")).unwrap().payload, upsert("c").payload);
-        assert!(matches!(view.state("c"), State::Known));
-
-        // A state without tasks follows: the one with tasks is out of date.
-        view.pass(upsert("a"));
-        view.pass(event(
-            "session.upsert",
-            "a",
-            json!({"session":{"backgroundTasks":[]}}),
-        ));
-        assert!(matches!(view.state("a"), State::Known));
-
-        for (n, end) in ["remove", "reset"].iter().enumerate() {
-            let id = format!("s{n}");
-            view.pass(upsert(&id));
-            match *end {
-                "remove" => drop(view.pass(event("session.remove", &id, json!({})))),
+        // The client may not have the list any more.
+        for forget in ["remove", "reset"] {
+            view.pass(upsert("a", "idle", one.clone()));
+            match forget {
+                "remove" => drop(view.pass(event("session.remove", "a", json!({})))),
                 _ => view.reset(),
             }
-            assert!(matches!(view.state(&id), State::Unseen));
+            let again = view.pass(upsert("a", "idle", one.clone())).unwrap();
+            assert_eq!(again.payload["session"]["backgroundTasks"], one, "{forget}");
         }
-    }
-
-    #[test]
-    fn an_older_host_may_leave_out_the_tasks() {
-        for payload in [json!({"session":{"id":"a"}}), json!({})] {
-            let got = view(&[]).pass(event("session.upsert", "a", payload.clone()));
-            assert_eq!(got.unwrap().payload, payload);
+        for n in 0..2 * MAX_LISTS {
+            view.pass(upsert(&n.to_string(), "idle", one.clone()));
         }
+        assert!(view.tasks.len() <= MAX_LISTS);
+        let strange = event("session.upsert", "a", json!({}));
+        assert_eq!(view.pass(strange).unwrap().payload, json!({}));
     }
 
     #[test]

@@ -348,24 +348,6 @@ impl Mesh {
     }
 }
 
-/// The current state of one session, on this host or another.
-pub(crate) async fn session(m: &Mesh, id: &str) -> Result<Option<AgentSession>> {
-    let Ok(node) = owner(id) else {
-        return Ok(None);
-    };
-    if node != m.store.owner() {
-        let cache = m.bootstraps.lock().unwrap();
-        let sessions = cache.get(node).map(|b| &b.response.sessions);
-        return Ok(sessions.and_then(|s| s.iter().find(|s| s.id == id).cloned()));
-    }
-    let id = id.to_owned();
-    m.db(move |m| {
-        let record = SessionService::new(m.store.clone()).get(&id)?;
-        Ok(record.filter(|r| r.active).map(|r| r.session))
-    })
-    .await
-}
-
 async fn local(m: &Mesh) -> Result<BootstrapResponse> {
     // Cut replay before the process snapshot. Concurrent changes may replay
     // twice as upserts, but a slow process sample cannot skip an event.
