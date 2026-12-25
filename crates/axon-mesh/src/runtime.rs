@@ -503,9 +503,16 @@ mod agy_background_done_tests {
         }
     }
 
+    /// Since the store was opened: events do not outlive it.
     fn count_pane_done_events(store: &Store, pane_key: &str) -> usize {
+        let first = store.events_after(0, 1).unwrap().min_retained_seq;
         store
-            .events_after(0, 500)
+            .events_since(
+                store.owner(),
+                store.cursor().unwrap().log_epoch,
+                first.max(1) - 1,
+                500,
+            )
             .unwrap()
             .events
             .into_iter()

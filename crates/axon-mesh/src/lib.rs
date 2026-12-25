@@ -1171,6 +1171,7 @@ impl Mesh {
         // M3 performs recover_applying atomically inside reconcile_startup.
         let actions = self
             .db(move |m| {
+                m.store.restart_log()?;
                 let actions = WorkspaceTreeService::new(m.store.clone())
                     .reconcile_startup_for_boot(&boot_for_tree, &report.live, &report.exits)?;
                 DraftService::new(m.store.clone()).prune()?;

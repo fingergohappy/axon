@@ -386,7 +386,7 @@ pub(crate) async fn forward(
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 // Signal overflow explicitly, but still drain all events
-                // that are recoverable from the durable log.
+                // that are still in the log.
                 overflow = true;
             }
         }

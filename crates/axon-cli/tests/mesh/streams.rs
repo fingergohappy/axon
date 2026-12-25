@@ -11,12 +11,11 @@ pub(super) fn exercise(root: &Path) {
         .local_addr()
         .unwrap();
     let mut node = Node::configure(root, "one", addr, "");
-    // Prepare a real pruned database *before* the daemon opens it.
+    // Events from before the daemon started are gone, only their number stays.
     let db = Store::open(node.dir.join("axon.db"), node.id).unwrap();
     for n in 1..=420 {
         db.append_event("test.event", None, json!({"n":n})).unwrap();
     }
-    assert_eq!(db.prune_events(410).unwrap(), 10);
     drop(db);
     node.start();
     idle_ping(&node);
@@ -94,33 +93,47 @@ fn replay(n: &Node) {
     };
     let page = get(10);
     assert_eq!(page["resyncRequired"], true);
-    assert_eq!(page["minRetainedSeq"], 11);
     assert_eq!(page["events"], json!([]));
-    let page = get(11);
-    assert_eq!(page["hasMore"], true);
-    assert_eq!(page["events"][0]["seq"], 12);
     let mut stale = connect(n, &format!("/v1/ws?after_seq=10&token={TOKEN}"), false);
     let v = event(&mut stale);
     assert_eq!(v["seq"], 0);
     assert_eq!(v["type"], "resync.required");
-    assert_eq!(v["payload"]["minRetainedSeq"], 11);
-    let mut live = connect(n, "/v1/ws?after_seq=11&device_id=test", true);
-    // Trigger a live mutation before draining the >2-page replay.
+
     let key = n.cli(None, &["new", "--cmd", "exec /bin/cat"]);
-    let mut seq = 11;
+    let rename = |name: &str| {
+        n.http
+            .patch(format!("{base}/v1/panes/{key}"))
+            .bearer_auth(TOKEN)
+            .json(&json!({"displayName": name}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    rename("first");
+    let mut seq = get(0)["latestSeq"].as_i64().unwrap();
+    assert!(seq > 420);
+    // Three events for each: the layout, the window and the pane.
+    let (from, count) = (seq, 140);
+    for i in 0..count {
+        rename(&format!("n{i}"));
+    }
+    let page = get(from);
+    assert_eq!(page["hasMore"], true);
+    assert_eq!(page["events"][0]["seq"], from + 1);
+    let mut live = connect(n, &format!("/v1/ws?after_seq={from}&device_id=test"), true);
+    // Trigger a live mutation before draining the >2-page replay.
+    rename("last");
     loop {
         let e = event(&mut live);
         seq += 1;
         assert_eq!(e["seq"], seq);
-        if seq <= 420 {
-            assert_eq!(e["payload"]["n"], seq);
-        }
-        if e["type"] == "pane.lifecycle" && e["payload"]["paneKey"] == key {
+        if e["type"] == "pane.meta" && e["payload"]["displayName"] == "last" {
             break;
         }
-        assert!(seq < 450);
+        assert!(seq < from + 4 * count);
     }
-    assert!(seq > 420);
+    assert!(seq > from + 2 * 200);
     for msg in [
         json!({"type":"client.state","state":"background"}),
         json!({"type":"ping"}),

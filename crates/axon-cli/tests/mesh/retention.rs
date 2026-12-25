@@ -582,8 +582,7 @@ fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
     a.start();
     let (mut local, screen) = Terminal::open(&a, &sender);
     eventually("both nodes record reply.unmatched event", || {
-        a.exists("SELECT 1 FROM events WHERE type=?", "reply.unmatched")
-            && b.exists("SELECT 1 FROM events WHERE type=?", "reply.unmatched")
+        a.logged("reply.unmatched", |_| true) && b.logged("reply.unmatched", |_| true)
     });
     assert!(
         !screen.contains("DONE: late unmatched"),

@@ -308,17 +308,16 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
         )["error"]["code"],
         "session_not_found"
     );
-    assert!(b.exists(
-        "SELECT 1 FROM events WHERE session_id=? AND type='session.remove'",
-        id
-    ));
-    // Once the gateway projects session.remove, a subsequent peer outage must
-    // not resurrect the closed session from the cached bootstrap snapshot.
-    eventually("gateway projected session.remove", || {
-        a.exists(
-            "SELECT 1 FROM events WHERE session_id=? AND type='session.remove'",
-            id,
-        )
+    assert!(b.logged("session.remove", |e| e["sessionId"] == *id));
+    // Once the gateway has caught up, by the event or by a new snapshot, a
+    // subsequent peer outage must not resurrect the closed session from the
+    // cached bootstrap snapshot.
+    let seq = |node: &Node, query: &str| -> i64 {
+        node.db().query_row(query, [], |row| row.get(0)).unwrap()
+    };
+    let removed = seq(b, "SELECT latest_seq FROM meta");
+    eventually("gateway caught up with the removal", || {
+        seq(a, "SELECT seq FROM projection_cursors WHERE node='b'") >= removed
     });
     b.stop(false);
     let offline = rpc(a, Method::GET, "bootstrap", Value::Null, StatusCode::OK);
@@ -436,9 +435,6 @@ fn cold_history(a: &Node, b: &Node) {
     let first = history();
     assert_eq!(first["items"][0]["markdown"], "older answer");
     assert_eq!(history(), first);
-    assert!(!b.exists(
-        "SELECT 1 FROM events WHERE type='timeline.append' AND session_id=?",
-        &id
-    ));
+    assert!(!b.logged("timeline.append", |e| e["sessionId"] == *id));
     b.cli(None, &["kill", &pane.to_string()]);
 }

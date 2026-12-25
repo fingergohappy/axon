@@ -62,6 +62,7 @@ fn merge_baseline(
 #[derive(Default)]
 struct PeerFeed {
     last: Option<HostSummary>,
+    /// Only to notice a restart or a new log.
     baseline: Option<TopologyResponse>,
     retry: bool,
 }
@@ -86,11 +87,10 @@ fn boot_changed(old: &TopologyResponse, new: &TopologyResponse) -> bool {
 
 fn delta(previous: Option<&TopologyResponse>, view: &TopologyResponse) -> TopologyDeltaEvent {
     let old = previous.map_or(&[][..], |p| p.panes.as_slice());
-    let reboot = previous.is_some_and(|prev| epoch_changed(prev, view) || boot_changed(prev, view));
     let upserted_panes = view
         .panes
         .iter()
-        .filter(|p| reboot || !old.contains(p))
+        .filter(|p| !old.contains(p))
         .cloned()
         .collect();
     let removed_pane_keys = old
@@ -101,12 +101,7 @@ fn delta(previous: Option<&TopologyResponse>, view: &TopologyResponse) -> Topolo
     TopologyDeltaEvent {
         upserted_panes,
         removed_pane_keys,
-        reason: if reboot {
-            "host_rebooted"
-        } else {
-            "pane_closed"
-        }
-        .into(),
+        reason: "pane_closed".into(),
     }
 }
 
@@ -310,19 +305,23 @@ impl Mesh {
             || old.is_some_and(|prev| epoch_changed(prev, &view));
         let rebooted = old.is_some_and(|prev| boot_changed(prev, &view));
         if replace {
-            let change = delta(old, &view);
-            let owner = node.to_owned();
-            self.db(move |m| {
-                Ok(m.store
-                    .project_peer_snapshot(&owner, expected, next, change)?)
-            })
-            .await?;
+            // Before the clients hear of it, and again for a request that was
+            // already on its way.
             self.evict_bootstrap(node);
+            let owner = node.to_owned();
+            self.db(move |m| Ok(m.store.project_peer_snapshot(&owner, expected, next)?))
+                .await?;
+            self.evict_bootstrap(node);
+            // The events in between are not coming any more, and one of them
+            // may have been about a dispatch.
+            if let Err(error) = self.refresh_receipts(node).await {
+                tracing::debug!(node, %error, "receipt refresh after resync failed");
+            }
         } else if rebooted {
             self.evict_bootstrap(node);
             self.views.lock().unwrap().remove(node);
         }
-        feed.baseline = Some(merge_baseline(feed.baseline.take(), view));
+        feed.baseline = Some(view);
         Ok(!replace)
     }
 
@@ -515,12 +514,10 @@ mod tests {
         view.hosts[0].boot_id = "second".into();
         assert!(!epoch_changed(&old, &view));
         assert!(boot_changed(&old, &view));
-        assert_eq!(delta(Some(&old), &view).reason, "host_rebooted");
         view.hosts[0].boot_id = "first".into();
         view.hosts[0].log_epoch = 2;
         assert!(epoch_changed(&old, &view));
         assert!(!boot_changed(&old, &view));
-        assert_eq!(delta(Some(&old), &view).reason, "host_rebooted");
     }
 
     #[tokio::test]
@@ -849,6 +846,7 @@ mod tests {
                 }),
             )?;
         }
+        let client = gw.store.cursor()?.seq;
         let page = gw.pull("owner", epoch, 42).await?;
         assert!(!page.resync_required);
         assert_eq!(page.events.len(), 3);
@@ -861,7 +859,7 @@ mod tests {
                 seq: 45
             })
         );
-        let imported = gw.store.events_after(0, 200)?.events;
+        let imported = gw.store.events_after(client, 200)?.events;
         for seq_tag in ["evt-43", "evt-44", "evt-45"] {
             assert!(
                 imported.iter().any(

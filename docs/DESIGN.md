@@ -68,7 +68,7 @@
 │ Local Execution & State                                              │
 │  axon-mux (NativePtyBackend / axon-shim；不自动接管用户 tmux)         │
 │  axon-providers (agy / claude / codex / pi / opencode + 进程树打分)  │
-│  SQLite WAL (事件/会话/channel/dispatch/device token/unreadDone/pin) │
+│  SQLite WAL (会话/channel/dispatch/device token/unreadDone/pin)      │
 │  Unix Socket /internal/adapter (可选：Nekox.app 本地 ⌘T Tab 桥接)    │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -77,6 +77,8 @@
 - 节点清单来自共享的 `~/.config/axon/peers.toml`（Tailscale DNS/IP + 端口 + `cluster_secret` HMAC）。
 - **心跳与 `boot_id`**：节点周期性探测（默认 15s）并缓存各 peer 的在线状态、RTT、OS `boot_id`、版本号；发现远端 `boot_id` 变化时自动对账清理对应陈旧会话缓存。
 - **Owner 事件日志与跨节点游标**：每个 Owner 节点在本地 SQLite 同事务提交状态与单调事件 `(owner_node, log_epoch, seq)`（数据库重建时递增 `log_epoch`，独立于 OS `boot_id`）。Peer 只提供本地视图快照与增量拉取（`/peer/v1/snapshot`、`/peer/v1/events?after_seq=...&epoch=...`，**禁止递归扇出**）。
+  - **事件只在内存**：事件是发给在线客户端与 Peer 的队列，不是记录；对话在各 agent 自己的 JSONL 里，其余状态在各自的表里。它放在 SQLite 临时表，最多 5000 条、32 MB、24 小时，只有状态和游标落盘。
+  - **丢了就明说**：`event_log` 记住从哪个 `seq` 起是完整的，客户端（收全部事件）与 Peer（只收本节点事件）各记一个。游标落在它之前就返回 `resync.required`，由对方重读当前状态。守护进程启动时也前移一次，因为停机前后的变化可能没有事件。Peer 断档时，网关同样让自己的客户端重读。
   - **新客户端（Nekox / v2）**：使用按节点向量游标 `cursors: Map<hostId, { logEpoch, seq }>`，消除跨节点取 `max(seq)` 导致的静默漏事件。
   - **旧版 SiliGo v1（单整数 `seq`）**：每个接入网关维护本入口的连续投影序号供 `/v1/bootstrap`、`/v1/events`、`/v1/ws` 共用；客户端切换入口时必须重新执行 `GET /v1/bootstrap` 并重订阅（不承诺跨入口复用同一整数 `seq`）。
 - **Owner 路由**：`GET /v1/bootstrap` 与 `GET /v1/topology` 并行聚合所有在线 peer（单节点超时快返，绝不被离线机器拖慢；聚合部分失败时保留该节点旧视图并标陈旧，绝不误发 `removedPaneKeys`）；写操作根据 `hostId` / `sessionId` / `channelId` 的 Owner 字段直接定向转发。
@@ -314,7 +316,7 @@ url = "http://100.z.z.z:7420"
 | `internal/mux` + `internal/mux/tmux` | `axon-mux` | 重构为纯原生 `NativePtyBackend` (`axon-shim`)；不自动接管用户 `tmux` |
 | `internal/proc` | `axon-mux` | 进程树快照、PID 复用防护、Linux/macOS `boot_id` |
 | `internal/provider/*` + `internal/watcher` + `internal/usage` | `axon-providers` | 统一 `AgentProvider` trait，并入 `opencode` 与进程树打分 |
-| `internal/store` | `axon-dispatch`（WAL 核心） | 原 7 表外新增 `workspace_sessions`、`windows`（含 `SplitTree`）、`channels`、`dispatches`（含 Watchdog 字段，目标窗口关闭且回报/告警送完后自动清理，失联兜底 7 天）、`delivery_queue`、`peers_cache`、`pane_meta`（`unreadDone`/`pin`/`customName`）；`events` 保留 24 小时，`timeline_items` 仅留 Axon 自产条目（会话关闭 7 天后清理），对话历史直读 JSONL |
+| `internal/store` | `axon-dispatch`（WAL 核心） | 原 7 表外新增 `workspace_sessions`、`windows`（含 `SplitTree`）、`channels`、`dispatches`（含 Watchdog 字段，目标窗口关闭且回报/告警送完后自动清理，失联兜底 7 天）、`delivery_queue`、`peers_cache`、`pane_meta`（`unreadDone`/`pin`/`customName`）；`events` 只在内存，`timeline_items` 仅留 Axon 自产条目（会话关闭 7 天后清理），对话历史直读 JSONL |
 | *(新增)* | `axon-dispatch` | 通道文档托管/校验、状态感知投递队列、回执 |
 | `internal/cluster` + `internal/hub/{hub,runtime}.go` | `axon-mesh` | 废除 Hub/Node 拆分，改为 Owner-Authoritative Peer Mesh |
 | `internal/api` + `internal/gitdiff` + `internal/filepreview` + `internal/hub/media.go` | `axon-mesh` | `axum` REST + `/v1/ws` + `/v1/ws/term` 二进制终端流 + Range |

@@ -45,7 +45,8 @@ fn approval_only_one_connection_claims_and_restart_never_reopens() -> Result<()>
         let store = Store::open(&path, "node")?;
         session(&store)?;
         let first = ApprovalService::new(store.clone());
-        let second = ApprovalService::new(Store::open(&path, "node")?);
+        let other = Store::open(&path, "node")?;
+        let second = ApprovalService::new(other.clone());
         assert!(first.create("run", &approval())?);
         assert!(!second.create("run", &approval())?);
         assert!(
@@ -53,6 +54,7 @@ fn approval_only_one_connection_claims_and_restart_never_reopens() -> Result<()>
                 .resolve("node:s", "run", "p", ApprovalStatus::Approved)
                 .is_err()
         );
+        let mut events = store.events_after(0, 10)?.events;
         let barrier = Barrier::new(2);
         let results = std::thread::scope(|scope| {
             let claim = |svc: ApprovalService| {
@@ -70,9 +72,13 @@ fn approval_only_one_connection_claims_and_restart_never_reopens() -> Result<()>
                 .count(),
             1
         );
-        let page = store.events_after(0, 10)?;
+        // Only the connection that has claimed it knows the event.
+        let last = events.last().unwrap().seq;
+        for db in [&store, &other] {
+            events.extend(db.events_after(last, 10)?.events);
+        }
         assert_eq!(
-            page.events
+            events
                 .iter()
                 .map(|e| e.event_type.as_str())
                 .collect::<Vec<_>>(),

@@ -1,6 +1,9 @@
 //! Gateway-local sequence numbers are allocated in the same transaction as
 //! the peer checkpoint. Imported events never re-enter a peer event feed.
-use crate::{Error, Result, Store, store::emit_session};
+use crate::{
+    Error, Result, Store,
+    store::{append, gap},
+};
 use axon_proto::{
     address::validate_node_name, topology::TopologyDeltaEvent, v1::EventEnvelope, v2::HostCursor,
 };
@@ -98,8 +101,9 @@ impl Store {
         })
     }
 
-    /// A snapshot is not a row in the owner's log. A new epoch may still
-    /// be empty, and rebooting need not advance the owner's sequence.
+    /// The snapshot stands for events that nobody will send any more, so the
+    /// clients have to read the state again. A new epoch may still be empty,
+    /// and rebooting need not advance the owner's sequence.
     /// After a power loss (`synchronous=NORMAL`), a peer may reboot on the same
     /// `log_epoch` with a slightly smaller `seq`; snapshot replacement resets
     /// the projection watermark downward so reused sequence numbers are never skipped.
@@ -108,18 +112,8 @@ impl Store {
         node: &str,
         expected: Option<HostCursor>,
         next: HostCursor,
-        delta: TopologyDeltaEvent,
     ) -> Result<()> {
-        let event = EventEnvelope {
-            seq: next.seq,
-            ts: chrono::Utc::now(),
-            event_type: "topology.delta".into(),
-            session_id: None,
-            payload: serde_json::to_value(delta)?,
-        };
-        self.commit_peer(node, expected, next, true, |tx, _| {
-            import_event(tx, node, &event)
-        })
+        self.commit_peer(node, expected, next, true, |tx, _| gap(tx, false))
     }
 
     fn commit_peer(
@@ -158,18 +152,13 @@ impl Store {
 }
 
 fn import_event(tx: &Transaction<'_>, node: &str, e: &EventEnvelope) -> Result<()> {
-    emit_session(
+    append(
         tx,
         &e.event_type,
         e.session_id.as_deref(),
         e.payload.clone(),
-    )?;
-    tx.execute(
-        "UPDATE events SET origin_node=?, ts=? WHERE (owner_node,log_epoch,seq)=
-            (SELECT owner_node_id,log_epoch,latest_seq FROM meta)",
-        params![node, e.ts.timestamp()],
-    )?;
-    Ok(())
+        Some((node, e.ts.timestamp())),
+    )
 }
 
 #[cfg(test)]
@@ -232,24 +221,22 @@ mod tests {
         store.project_peer("owner", None, old, &[])?;
         assert_eq!(all.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(owner.try_recv(), Err(TryRecvError::Empty));
-        let delta = TopologyDeltaEvent {
-            reason: "host_rebooted".into(),
-            upserted_panes: vec![],
-            removed_pane_keys: vec!["owner:p".parse()?],
-        };
-        store.project_peer_snapshot("owner", Some(old), new, delta.clone())?;
+        let client = store.cursor()?.seq;
+        store.project_peer_snapshot("owner", Some(old), new)?;
         assert_eq!(all.try_recv(), Ok(()));
         assert_eq!(owner.try_recv(), Err(TryRecvError::Empty));
         assert!(
             store
-                .project_peer_snapshot("owner", Some(old), new, delta.clone())
+                .project_peer_snapshot("owner", Some(old), new)
                 .is_err()
         );
         assert_eq!(store.projected_cursor("owner")?, Some(new));
-        store.project_peer_snapshot("owner", Some(new), new, delta)?;
-        let events = store.events_after(0, 10)?.events;
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].payload["removedPaneKeys"], json!(["owner:p"]));
+        assert!(store.events_after(client, 10)?.resync_required);
+        let client = store.cursor()?.seq;
+        assert!(!store.events_after(client, 10)?.resync_required);
+        store.project_peer_snapshot("owner", Some(new), new)?;
+        assert!(store.events_after(client, 10)?.resync_required);
+        // Nothing of our own is missing.
         assert!(
             store
                 .events_since("gateway", store.cursor()?.log_epoch, 0, 10)?
@@ -260,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn import_is_atomic_durable_and_never_echoed_to_peers() -> Result<()> {
+    fn import_is_atomic_and_never_echoed_to_peers() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let db = tmp.path().join("gateway.db");
         let store = Store::open(&db, "gateway")?;
@@ -290,8 +277,6 @@ mod tests {
         store.project_peer("owner", None, next, std::slice::from_ref(&read))?;
         assert_eq!(all.try_recv(), Ok(()));
         assert_eq!(owner.try_recv(), Err(TryRecvError::Empty));
-        drop(store);
-        let store = Store::open(&db, "gateway")?;
         assert_eq!(store.projected_cursor("owner")?, Some(next));
         assert!(
             store
@@ -305,6 +290,11 @@ mod tests {
         let feed = store.events_since("gateway", store.cursor()?.log_epoch, 0, 10)?;
         assert_eq!(feed.events, page.events[1..]);
         assert!(!feed.has_more);
+        // The position in the peer's log outlives a restart, the events do not.
+        drop(store);
+        let store = Store::open(&db, "gateway")?;
+        assert_eq!(store.projected_cursor("owner")?, Some(next));
+        assert!(store.events_after(1, 10)?.resync_required);
         Ok(())
     }
 

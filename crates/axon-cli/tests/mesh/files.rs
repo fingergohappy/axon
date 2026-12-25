@@ -311,7 +311,9 @@ pub(super) fn exercise(root: &Path) {
             .unwrap()
             .starts_with("fo:")
     );
-    assert!(owner.exists("SELECT 1 FROM events WHERE type='timeline.append' AND json_extract(payload_json,'$.notify')=0 AND json_extract(payload_json,'$.item.id')=?", sent["item"]["id"].as_str().unwrap()));
+    assert!(owner.logged("timeline.append", |e| {
+        e["payload"]["notify"] == false && e["payload"]["item"]["id"] == sent["item"]["id"]
+    }));
     assert!(!gateway.dir.join("media").exists());
 
     // A bare shell pane has no session, but still takes files from another host.

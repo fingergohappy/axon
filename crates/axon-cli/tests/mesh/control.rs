@@ -1,8 +1,7 @@
 //! Control operations go through A, against native PTYs on B. C stays offline.
 use super::*;
 use axon_proto::topology::{
-    HostStatusEvent, PaneExitedEvent, PaneLayoutEvent, PaneMetaEvent, PaneReadEvent,
-    PaneStateEvent, TopologyDeltaEvent,
+    HostStatusEvent, PaneExitedEvent, PaneLayoutEvent, PaneMetaEvent, PaneReadEvent, PaneStateEvent,
 };
 use reqwest::Method;
 use serde_json::from_value;
@@ -385,6 +384,8 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
         created["instanceId"]
     );
     b.start();
+    // What happens before the gateway has caught up is only in the new state.
+    event(&mut live, "resync.required", |_| true);
     terminal.assert_denied(Payload::Input(b"stale".to_vec()));
     drop(terminal);
     for target in [key, second["paneKey"].as_str().unwrap()] {
@@ -447,15 +448,10 @@ fn rebuild_offline_peer(a: &Node, b: &mut Node) {
     // A REST caller can refresh the cache before the projection loop.
     let after = rpc(a, Method::GET, "/topology", Value::Null);
     assert_eq!(after["cursors"]["b"]["logEpoch"], new.log_epoch);
-    let delta: TopologyDeltaEvent = from_value(event(&mut live, "topology.delta", |p| {
-        p["removedPaneKeys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|k| k == key)
-    }))
-    .unwrap();
-    assert_eq!(delta.reason, "host_rebooted");
+    event(&mut live, "resync.required", |_| true);
+    let after = rpc(a, Method::GET, "/topology", Value::Null);
+    let panes = after["panes"].as_array().unwrap();
+    assert!(panes.iter().all(|pane| pane["key"] != key));
     let checkpoint: (u64, i64) = a
         .db()
         .query_row(
@@ -466,4 +462,10 @@ fn rebuild_offline_peer(a: &Node, b: &mut Node) {
         .unwrap();
     assert_eq!(checkpoint.0, new.log_epoch);
     assert!(checkpoint.1 >= new.seq);
+
+    // The events of the time before a restart are gone, so clients of the
+    // other nodes have to read the state again as well.
+    b.stop(true);
+    b.start();
+    event(&mut live, "resync.required", |_| true);
 }

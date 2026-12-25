@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 11),
+            ("user_version", 12),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -337,14 +337,12 @@ fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
     );
     assert_eq!(store.snapshot()?.pane_meta[0].done_rev, 1);
     assert_eq!(store.peers()?[0].latest_seq, 4);
-    assert_eq!(
-        store.events_since("node", 42, 0, 10)?.events[0].event_type,
-        "pane.done"
-    );
+    // The old events are gone: who has not seen them reads the state again.
+    assert!(store.events_since("node", 42, 0, 10)?.resync_required);
     store.read(|tx| {
         assert_eq!(
             tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            11
+            12
         );
         for table in [
             "persisted_agents",
@@ -479,8 +477,7 @@ fn migrate_v10_to_v11_adds_the_tables_of_headless_workers() -> Result<()> {
 }
 
 #[test]
-fn events_after_requires_resync_for_every_pruned_cursor_and_skips_rolled_back_wakeups() -> Result<()>
-{
+fn events_after_requires_resync_for_lost_events_and_skips_rolled_back_wakeups() -> Result<()> {
     let store = Store::open(":memory:", "node")?;
     let mut wake = store.subscribe();
     let result: Result<()> = store.write(|tx| {
@@ -497,7 +494,7 @@ fn events_after_requires_resync_for_every_pruned_cursor_and_skips_rolled_back_wa
     }
     assert!(store.events_after(0, 1)?.has_more);
     store.prune_events(3)?;
-    for after in [0, 1, 2, 6] {
+    for after in [0, 1, 6] {
         assert_eq!(
             store.events_after(after, 1)?,
             EventsResponse {
@@ -508,6 +505,7 @@ fn events_after_requires_resync_for_every_pruned_cursor_and_skips_rolled_back_wa
             }
         );
     }
+    assert_eq!(store.events_after(2, 1)?.events[0].seq, 3);
     let page = store.events_after(3, 1)?;
     assert!(page.has_more && !page.resync_required);
     assert_eq!(page.events[0].seq, 4);
@@ -537,13 +535,11 @@ fn prune_events_before_deletes_only_continuous_prefix_and_handles_out_of_order_p
             (4, cutoff - 7200, Some("peer")),
             (5, t0, None),
         ] {
-            tx.execute(
-                "INSERT INTO events(owner_node,log_epoch,seq,ts,type,session_id,payload_json,origin_node)
-                 VALUES('owner',?1,?2,?3,'test',NULL,?4,?5)",
-                params![epoch, seq, ts, json!({"n": seq}).to_string(), origin],
-            )?;
+            append(tx, "test", None, json!({"n": seq}), Some(("peer", ts)))?;
+            if origin.is_none() {
+                tx.execute("UPDATE events SET origin_node=NULL WHERE seq=?", [seq])?;
+            }
         }
-        tx.execute("UPDATE meta SET latest_seq=5", [])?;
         Ok(())
     })?;
 
@@ -556,7 +552,7 @@ fn prune_events_before_deletes_only_continuous_prefix_and_handles_out_of_order_p
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     assert_eq!(remaining, vec![3, 4, 5]);
-    assert!(store.events_after(2, 10)?.resync_required);
+    assert!(store.events_after(1, 10)?.resync_required);
     assert!(store.events_since("owner", epoch, 1, 10)?.resync_required);
     let peer_page = store.events_since("owner", epoch, 2, 10)?;
     assert!(!peer_page.resync_required);
@@ -578,5 +574,137 @@ fn prune_events_before_deletes_only_continuous_prefix_and_handles_out_of_order_p
     assert!(!store.events_after(5, 10)?.resync_required);
     assert!(!store.events_since("owner", epoch, 5, 10)?.resync_required);
     assert!(!store.v1_events_since(0, 10)?.resync_required);
+    Ok(())
+}
+
+/// Only the state and the dispatches are on disk, not what agents say and do.
+#[test]
+fn events_stay_in_memory_and_the_old_table_gives_its_space_back() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v11.db");
+    let old = Connection::open(&path)?;
+    old.execute_batch("PRAGMA journal_mode=WAL;")?;
+    for sql in MIGRATIONS[..11].iter().copied().flatten() {
+        old.execute_batch(sql)?;
+    }
+    old.execute_batch(
+        "PRAGMA user_version=11;
+         INSERT INTO meta(singleton,owner_node_id,log_epoch,latest_seq) VALUES(1,'node',7,300);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300)
+         INSERT INTO events(owner_node,log_epoch,seq,ts,type,session_id,payload_json)
+         SELECT 'node',7,i,100,'timeline.append','s',json_quote(hex(zeroblob(5000))) FROM n;",
+    )?;
+    drop(old);
+    let before = path.metadata()?.len();
+    let store = Store::open(&path, "node")?;
+    let marker = "only-in-memory";
+    store.append_event("timeline.append", Some("s"), json!(marker))?;
+    assert_eq!(store.cursor()?.seq, 301);
+    assert_eq!(store.events_since("node", 7, 300, 10)?.events.len(), 1);
+    assert!(path.metadata()?.len() < before / 5, "while it is in use");
+    drop(store);
+    for entry in std::fs::read_dir(dir.path())? {
+        let bytes = std::fs::read(entry?.path())?;
+        assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    }
+    // After a restart nobody misses an event without being told.
+    let store = Store::open(&path, "node")?;
+    assert!(store.events_since("node", 7, 300, 10)?.resync_required);
+    assert!(!store.events_since("node", 7, 301, 10)?.resync_required);
+    store.append_event("test", None, json!(1))?;
+    assert_eq!(store.events_since("node", 7, 301, 10)?.events[0].seq, 302);
+    assert_eq!(store.events_after(301, 10)?.events[0].seq, 302);
+    // Nor a change that had no event before the restart.
+    store.restart_log()?;
+    for after in [301, 302] {
+        assert!(store.events_since("node", 7, after, 10)?.resync_required);
+        assert!(store.events_after(after, 10)?.resync_required);
+    }
+    let now = store.cursor()?.seq;
+    assert!(!store.events_since("node", 7, now, 10)?.resync_required);
+    assert!(!store.events_after(now, 10)?.resync_required);
+    Ok(())
+}
+
+#[test]
+fn only_the_latest_events_are_kept() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    store.write(|tx| {
+        for i in 0..EVENTS_KEPT + 10 {
+            emit(tx, "test", json!(i))?;
+        }
+        Ok(())
+    })?;
+    let epoch = store.cursor()?.log_epoch;
+    assert!(store.events_since("node", epoch, 9, 1)?.resync_required);
+    let page = store.events_since("node", epoch, 10, 1)?;
+    assert_eq!((page.min_retained_seq, page.events[0].seq), (11, 11));
+    Ok(())
+}
+
+#[test]
+fn an_event_log_knows_what_it_has_lost() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let epoch = store.cursor()?.log_epoch;
+    let peer = |after| store.events_since("node", epoch, after, 10);
+    // Events of other nodes push out our own, but a peer waits only for ours.
+    store.append_event("own", None, json!(1))?;
+    store.write(|tx| {
+        for i in 0..EVENTS_KEPT + 10 {
+            append(tx, "test", None, json!(i), Some(("other", 1)))?;
+        }
+        Ok(())
+    })?;
+    assert!(peer(0)?.resync_required);
+    assert!(!peer(1)?.resync_required);
+    assert!(store.events_after(1, 10)?.resync_required);
+
+    // A few large ones count as much as many small ones.
+    let large = json!("x".repeat(EVENT_BYTES_KEPT as usize / 4));
+    let start = store.cursor()?.seq;
+    for _ in 0..6 {
+        store.append_event("large", None, large.clone())?;
+    }
+    let bytes = |store: &Store| -> Result<(i64, i64)> {
+        store.read(|tx| {
+            Ok(tx.query_row(
+                "SELECT bytes,(SELECT sum(octet_length(payload_json)) FROM events) FROM event_log",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+    };
+    let (counted, held) = bytes(&store)?;
+    assert!(
+        counted == held && held <= EVENT_BYTES_KEPT,
+        "{counted} {held}"
+    );
+    assert!(peer(start)?.resync_required);
+    assert_eq!(peer(start + 3)?.events.len(), 3);
+    // One alone is kept whatever its size.
+    store.append_event(
+        "huge",
+        None,
+        json!("x".repeat(EVENT_BYTES_KEPT as usize + 1)),
+    )?;
+    assert_eq!(peer(start + 6)?.events.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn events_of_another_connection_are_not_skipped_silently() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("two.db");
+    let (a, b) = (Store::open(&path, "node")?, Store::open(&path, "node")?);
+    let epoch = a.cursor()?.log_epoch;
+    a.append_event("test", None, json!(1))?;
+    b.append_event("test", None, json!(2))?;
+    assert!(a.events_after(1, 10)?.resync_required);
+    a.append_event("test", None, json!(3))?;
+    for after in [0, 1] {
+        assert!(a.events_after(after, 10)?.resync_required);
+        assert!(a.events_since("node", epoch, after, 10)?.resync_required);
+    }
+    assert_eq!(a.events_after(2, 10)?.events[0].seq, 3);
     Ok(())
 }

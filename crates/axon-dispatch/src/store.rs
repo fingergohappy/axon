@@ -17,7 +17,7 @@ use tokio::sync::broadcast;
 
 use crate::{Error, Result, channel, dispatch, outbox, read_state, tree, watchdog};
 
-/// Retain only the most recent 24 hours of events (continuous prefix).
+/// Keep at most the last 24 hours of events (continuous prefix).
 pub const EVENT_RETENTION_SECS: i64 = 24 * 60 * 60;
 
 const CORE: &str = "
@@ -67,7 +67,29 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::persist::LAUNCH_CONFIG_MIGRATION],
     &[crate::session::STATE_KNOWN_MIGRATION, crate::drafts::SCHEMA],
     &[crate::headless::SCHEMA],
+    &["DROP TABLE events;"],
 ];
+
+/// The events are a queue to the clients and peers that are connected, not a
+/// record: what agents say is in their own files, the state of everything else
+/// in the other tables. So they stay in memory. Who has missed some, also
+/// because of a restart, reads the current state again.
+///
+/// `event_log` says from where on nothing is missing: `floor` for clients, who
+/// get everything, and `own_floor` for peers, who get only what happened here.
+/// `last` is the newest event that this connection has written.
+const EVENTS: &str = "PRAGMA temp_store=MEMORY;
+    CREATE TEMP TABLE events (
+        seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, type TEXT NOT NULL,
+        session_id TEXT, payload_json TEXT NOT NULL, origin_node TEXT);
+    CREATE INDEX temp.local_event_type ON events(type,seq) WHERE origin_node IS NULL;
+    CREATE TEMP TABLE event_log AS
+        SELECT latest_seq AS last, latest_seq AS floor, latest_seq AS own_floor, 0 AS bytes
+        FROM meta;";
+/// Enough for an hour of normal work, at about 1 KB each.
+const EVENTS_KEPT: i64 = 5000;
+/// Some hold the whole output of a tool.
+const EVENT_BYTES_KEPT: i64 = 32 << 20;
 
 const PRUNED_TARGET_MAX_ENTRIES: usize = 512;
 
@@ -169,9 +191,12 @@ impl Store {
         if stored != owner {
             return Err(Error::Conflict("database belongs to another owner"));
         }
+        let has_history = cursor(&tx)?.seq > 0;
         tx.commit()?;
-        let has_history: bool =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM events)", [], |r| r.get(0))?;
+        // The space of a dropped table goes back to the disk. Without room for
+        // the copy, or with the file in use, the next start tries again.
+        let _ = shrink(&conn);
+        conn.execute_batch(EVENTS)?;
         let initial_proven_since = if has_history {
             Utc::now().timestamp()
         } else {
@@ -360,8 +385,22 @@ impl Store {
     pub fn rebuild_log(&self) -> Result<HostCursor> {
         self.write(|tx| {
             tx.execute("DELETE FROM events", [])?;
+            tx.execute(
+                "UPDATE event_log SET last=0,floor=0,own_floor=0,bytes=0",
+                [],
+            )?;
             tx.execute("UPDATE meta SET log_epoch=log_epoch+1,latest_seq=0", [])?;
             cursor(tx)
+        })
+    }
+
+    /// To be called once after a start. Something may have changed without
+    /// an event, or with one that nobody has read. So whoever knows the state
+    /// from before has to read it again, even when the numbers agree.
+    pub fn restart_log(&self) -> Result<()> {
+        self.write(|tx| match cursor(tx)?.seq {
+            0 => Ok(()),
+            _ => gap(tx, true),
         })
     }
 
@@ -369,41 +408,24 @@ impl Store {
         if keep_last == 0 {
             return Ok(0);
         }
-        self.write(|tx| {
-            Ok(tx.execute(
-                "DELETE FROM events WHERE owner_node=? AND log_epoch=(SELECT log_epoch FROM meta)
-             AND seq <= (SELECT latest_seq FROM meta)-?",
-                params![self.owner(), keep_last],
-            )?)
-        })
+        self.write(|tx| drop_through(tx, cursor(tx)?.seq - i64::from(keep_last)))
     }
 
     /// Delete only a continuous prefix strictly before the first event whose
     /// timestamp is at or after `cutoff_ts`. Late-arriving peer events with
-    /// older timestamps after that point stay intact so `min_retained_seq`
-    /// never hides holes.
+    /// older timestamps after that point stay intact, so there are no holes.
     pub fn prune_events_before(&self, cutoff_ts: i64) -> Result<usize> {
         self.write(|tx| {
-            let current = cursor(tx)?;
-            let first_keep: Option<i64> = tx.query_row(
-                "SELECT min(seq) FROM events
-                 WHERE owner_node=?1 AND log_epoch=?2 AND ts>=?3",
-                params![self.owner(), current.log_epoch, cutoff_ts],
+            let keep: Option<i64> = tx.query_row(
+                "SELECT min(seq) FROM events WHERE ts>=?",
+                [cutoff_ts],
                 |r| r.get(0),
             )?;
-            let deleted = match first_keep {
-                Some(keep_seq) => tx.execute(
-                    "DELETE FROM events
-                     WHERE owner_node=?1 AND log_epoch=?2 AND seq<?3",
-                    params![self.owner(), current.log_epoch, keep_seq],
-                )?,
-                None => tx.execute(
-                    "DELETE FROM events
-                     WHERE owner_node=?1 AND log_epoch=?2",
-                    params![self.owner(), current.log_epoch],
-                )?,
+            let through = match keep {
+                Some(seq) => seq - 1,
+                None => cursor(tx)?.seq,
             };
-            Ok(deleted)
+            drop_through(tx, through)
         })
     }
 
@@ -423,8 +445,7 @@ impl Store {
         self.event_page(self.owner(), None, after_seq, limit, false)
     }
 
-    /// Gateway replay. Zero starts a fresh log. After pruning even the cursor
-    /// immediately preceding the first retained event needs a new snapshot.
+    /// Gateway replay. Zero is the start of a fresh log.
     pub fn events_after(&self, after_seq: i64, limit: usize) -> Result<EventsResponse> {
         self.event_page(self.owner(), None, after_seq, limit, true)
     }
@@ -446,23 +467,29 @@ impl Store {
         let limit = if limit == 0 { 200 } else { limit.min(1000) };
         self.read(|tx| {
             let current = cursor(tx)?;
-            let min: i64 = tx.query_row(
-                "SELECT coalesce(min(seq),0) FROM events WHERE owner_node=? AND log_epoch=?",
-                params![owner_node, current.log_epoch],
+            let is_peer = peer_epoch.is_some();
+            let (last, floor, own_floor): (i64, i64, i64) =
+                tx.query_row("SELECT last,floor,own_floor FROM event_log", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            let start = match () {
+                // Another connection has written events, which are not here.
+                () if last != current.seq => current.seq,
+                () if is_peer => own_floor,
+                () => floor,
+            };
+            let min = tx.query_row(
+                "SELECT coalesce(min(seq),0) FROM events WHERE seq>?",
+                [start],
                 |r| r.get(0),
             )?;
-            let log_epoch = peer_epoch.unwrap_or(current.log_epoch);
-            let pruned_all = min == 0 && current.seq > 0;
+            let from_oldest = after_seq == 0 && !is_peer && !gateway;
             let mut page = EventsResponse {
                 latest_seq: current.seq,
                 min_retained_seq: min,
-                resync_required: log_epoch != current.log_epoch
+                resync_required: peer_epoch.is_some_and(|epoch| epoch != current.log_epoch)
                     || after_seq > current.seq
-                    || (pruned_all
-                        && after_seq < current.seq
-                        && !(peer_epoch.is_none() && !gateway && after_seq == 0))
-                    || (gateway && min > 1 && after_seq < min)
-                    || (after_seq < min - 1 && !(peer_epoch.is_none() && after_seq == 0)),
+                    || (after_seq < start && !from_oldest),
                 ..Default::default()
             };
             if page.resync_required {
@@ -470,16 +497,9 @@ impl Store {
             }
             let mut stmt = tx.prepare(
                 "SELECT seq,ts,type,session_id,payload_json FROM events
-                 WHERE owner_node=? AND log_epoch=? AND seq>?
-                 AND (? OR origin_node IS NULL) ORDER BY seq LIMIT ?",
+                 WHERE seq>? AND (? OR origin_node IS NULL) ORDER BY seq LIMIT ?",
             )?;
-            let mut rows = stmt.query(params![
-                owner_node,
-                log_epoch,
-                after_seq,
-                peer_epoch.is_none(),
-                limit + 1
-            ])?;
+            let mut rows = stmt.query(params![after_seq.max(start), !is_peer, limit + 1])?;
             while let Some(row) = rows.next()? {
                 if page.events.len() == limit {
                     page.has_more = true;
@@ -618,12 +638,103 @@ pub(crate) fn emit_session(
     session_id: Option<&str>,
     payload: Value,
 ) -> Result<()> {
-    tx.execute("UPDATE meta SET latest_seq=latest_seq+1", [])?;
-    tx.execute(
-        "INSERT INTO events(owner_node,log_epoch,seq,ts,type,session_id,payload_json)
-        SELECT owner_node_id,log_epoch,latest_seq,unixepoch(),?,?,? FROM meta",
-        params![kind, session_id, serde_json::to_string(&payload)?],
+    append(tx, kind, session_id, payload, None)
+}
+
+/// `origin` is the peer that an event comes from, and its time there.
+pub(crate) fn append(
+    tx: &Transaction<'_>,
+    kind: &str,
+    session_id: Option<&str>,
+    payload: Value,
+    origin: Option<(&str, i64)>,
+) -> Result<()> {
+    let payload = serde_json::to_string(&payload)?;
+    let seq: i64 = tx.query_row(
+        "UPDATE meta SET latest_seq=latest_seq+1 RETURNING latest_seq",
+        [],
+        |r| r.get(0),
     )?;
+    tx.prepare_cached(
+        "INSERT INTO events(seq,ts,type,session_id,payload_json,origin_node)
+         VALUES(?,coalesce(?,unixepoch()),?,?,?,?)",
+    )?
+    .execute(params![
+        seq,
+        origin.map(|o| o.1),
+        kind,
+        session_id,
+        payload,
+        origin.map(|o| o.0)
+    ])?;
+    let bytes: i64 = tx
+        .prepare_cached(
+            "UPDATE event_log SET last=?1, bytes=bytes+?2,
+                floor=iif(last=?1-1,floor,?1-1), own_floor=iif(last=?1-1,own_floor,?1-1)
+             RETURNING bytes",
+        )?
+        .query_row(params![seq, payload.len() as i64], |r| r.get(0))?;
+    let mut through = seq - EVENTS_KEPT;
+    let mut excess = bytes - EVENT_BYTES_KEPT;
+    if excess > 0 {
+        let mut stmt = tx.prepare(
+            "SELECT seq,octet_length(payload_json) FROM events WHERE seq<? ORDER BY seq",
+        )?;
+        let mut rows = stmt.query([seq])?;
+        while excess > 0
+            && let Some(row) = rows.next()?
+        {
+            through = through.max(row.get(0)?);
+            excess -= row.get::<_, i64>(1)?;
+        }
+    }
+    drop_through(tx, through)?;
+    Ok(())
+}
+
+/// Forget the events up to `seq`.
+fn drop_through(tx: &Transaction<'_>, seq: i64) -> Result<usize> {
+    let (bytes, own): (i64, i64) = tx
+        .prepare_cached(
+            "SELECT coalesce(sum(octet_length(payload_json)),0),
+                coalesce(max(iif(origin_node IS NULL,seq,0)),0)
+             FROM events WHERE seq<=?",
+        )?
+        .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let deleted = tx
+        .prepare_cached("DELETE FROM events WHERE seq<=?")?
+        .execute([seq])?;
+    if deleted > 0 {
+        tx.prepare_cached(
+            "UPDATE event_log SET bytes=bytes-?, floor=max(floor,?), own_floor=max(own_floor,?)",
+        )?
+        .execute([bytes, seq, own])?;
+    }
+    Ok(deleted)
+}
+
+/// Changes without events: clients have to read the state again. Peers only if
+/// the changes are ours, as they never get what came from another node.
+pub(crate) fn gap(tx: &Transaction<'_>, is_own: bool) -> Result<()> {
+    let seq: i64 = tx.query_row(
+        "UPDATE meta SET latest_seq=latest_seq+1 RETURNING latest_seq",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "UPDATE event_log SET last=?1, floor=?1,
+            own_floor=iif(?2 OR last!=?1-1,?1,own_floor)",
+        params![seq, is_own],
+    )?;
+    Ok(())
+}
+
+fn shrink(conn: &Connection) -> rusqlite::Result<()> {
+    let count = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+    let free = count("freelist_count")?;
+    if free > 256 && free * 4 > count("page_count")? {
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
     Ok(())
 }
 

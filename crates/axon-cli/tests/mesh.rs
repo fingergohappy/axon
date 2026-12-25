@@ -265,6 +265,41 @@ unix_socket = "{}/axon.sock"
             .unwrap()
     }
 
+    /// Whether the event log, which is not in the database, has such an event.
+    fn logged(&self, kind: &str, check: impl Fn(&Value) -> bool) -> bool {
+        let mut after = 0;
+        loop {
+            let page: Value = self
+                .http
+                .get(format!(
+                    "http://{}/v1/events?after_seq={after}&limit=1000",
+                    self.addr
+                ))
+                .bearer_auth(TOKEN)
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            if page["resyncRequired"] == true {
+                // Events from before a restart are gone.
+                let min = page["minRetainedSeq"].as_i64().unwrap();
+                if min <= after + 1 {
+                    return false;
+                }
+                after = min - 1;
+                continue;
+            }
+            let events = page["events"].as_array().unwrap();
+            if events.iter().any(|e| e["type"] == kind && check(e)) {
+                return true;
+            }
+            if page["hasMore"] != true {
+                return false;
+            }
+            after = events.last().unwrap()["seq"].as_i64().unwrap();
+        }
+    }
+
     fn exists(&self, query: &str, id: &str) -> bool {
         self.db()
             .query_row(&format!("SELECT EXISTS({query})"), [id], |row| row.get(0))
