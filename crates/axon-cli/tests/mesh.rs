@@ -204,7 +204,7 @@ unix_socket = "{}/axon.sock"
         if name != "codex" {
             copy_cat(&self.dir.join(name));
         }
-        let command = format!("printf '› \\n'; exec ./{name}");
+        let command = format!("stty raw -echo; printf '› \\r\\n'; exec ./{name}");
         let key: PaneKey = self.cli(None, &["new", "--cmd", &command]).parse().unwrap();
         assert_eq!(key.node_id(), self.id);
         self.started(&key, name);
@@ -858,7 +858,7 @@ fn check_sender_gone(a: &Node, b: &Node, target: &PaneKey) {
 }
 
 fn check_back_to_shell(a: &Node, b: &Node, sender: &PaneKey, local: &mut Terminal) {
-    // Keep the shell as the root launch, with a direct agent child. EOF ends
+    // Keep the shell as the root launch, with a direct agent child. Ctrl+C ends
     // only the agent. The shell inherits the same screen and foreground PTY.
     let target: PaneKey = b
         .cli(
@@ -866,7 +866,7 @@ fn check_back_to_shell(a: &Node, b: &Node, sender: &PaneKey, local: &mut Termina
             &[
                 "new",
                 "--cmd",
-                "printf '› \\n'; ./codex; echo shell-resumed; exec /bin/sh",
+                "trap : INT; stty raw isig -echo; printf '› \\r\\n'; ./codex; stty sane; echo shell-resumed; exec /bin/sh",
             ],
         )
         .parse()
@@ -875,14 +875,14 @@ fn check_back_to_shell(a: &Node, b: &Node, sender: &PaneKey, local: &mut Termina
     let (mut term, _) = Terminal::open(a, &target);
     let task = Task::dispatch(a, b, sender, &target, "shell");
     b.hook(&target, "codex", asks());
-    eventually("approval gate before EOF", || {
+    eventually("approval gate before Ctrl+C", || {
         b.exists(
             "SELECT 1 FROM watchdog_state WHERE dispatch_id=?
                 AND json_extract(state_json,'$.waiting_since') IS NOT NULL",
             &task.id,
         )
     });
-    term.send(Payload::Input(vec![4]));
+    term.send(Payload::Input(vec![3]));
     term.expect("shell-resumed");
     local.expect(&format!(
         "BLOCKED: [watchdog] backToShell dispatch={}",
@@ -1285,7 +1285,7 @@ fn three_node_mesh() {
     assert!(next > generation);
     eprintln!("same shim child PID {pid}, control_gen {generation} -> {next}");
     let (mut remote, screen) = Terminal::open(&a, &target);
-    assert!(screen.contains("survival-marker"), "{screen:?}");
+    assert!(screen.contains(&offline.id), "{screen:?}");
     remote.send(Payload::Input(b"after-restart\r".to_vec()));
     remote.expect("after-restart");
     local.expect("DONE: recovered");

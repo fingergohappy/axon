@@ -133,7 +133,7 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
         a,
         Method::POST,
         "sessions",
-        json!({"machineId":b.id,"provider":"codex","cwd":b.dir,"command":"printf '› \\n'; exec ./codex","title":"original","initialPrompt":"first"}),
+        json!({"machineId":b.id,"provider":"codex","cwd":b.dir,"command":"stty raw -echo; printf '› \\r\\n'; exec ./codex","title":"original","initialPrompt":"first"}),
         StatusCode::CREATED,
     );
     let s = &created["session"];

@@ -235,6 +235,11 @@ struct Inner {
     prompt_reports: Mutex<HashMap<axon_proto::address::InstanceId, Vec<String>>>,
     prompt_reported: tokio::sync::Notify,
     dialogs: Mutex<dialogs::Dialogs>,
+    /// What the agent of each launch does, to handle keys without the database.
+    /// None if there is no agent.
+    statuses: Mutex<HashMap<axon_proto::address::InstanceId, Option<SessionStatus>>>,
+    /// Session files that were read for the state, and how long they were.
+    histories_read: Mutex<HashMap<axon_proto::address::InstanceId, (String, u64)>>,
     prompt_report_ms: std::sync::atomic::AtomicU64,
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
@@ -405,24 +410,8 @@ async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
         latest_seq: m.db(|m| Ok(m.store.cursor()?.seq)).await?,
     }))
 }
-fn is_enter(bytes: &[u8]) -> bool {
-    matches!(bytes, b"\r" | b"\x1b[13u" | b"\x1b[13;1u")
-}
-
-/// Keys that take one of the usual choices of a dialog.
-fn is_choice(bytes: &[u8]) -> bool {
-    is_enter(bytes) || matches!(bytes, [b'1'..=b'3'])
-}
-
 fn without_space(text: &str) -> String {
     text.split_whitespace().collect()
-}
-
-/// Keys that choose something in a menu at once. While an agent waits for an
-/// answer they go to its menu, not into its input box.
-fn is_menu_key(bytes: &[u8]) -> bool {
-    matches!(bytes, [b'0'..=b'9' | b'y' | b'n' | b' ' | b'\t'])
-        || matches!(bytes, [0x1b, b'[' | b'O', b'A'..=b'D'] | b"\x1b[Z")
 }
 
 impl Mesh {
@@ -477,6 +466,8 @@ impl Mesh {
             prompt_reports: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),
             dialogs: Mutex::default(),
+            statuses: Mutex::default(),
+            histories_read: Mutex::default(),
             prompt_report_ms: std::sync::atomic::AtomicU64::new(8000),
             running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
@@ -557,6 +548,14 @@ impl Mesh {
             .lock()
             .unwrap()
             .retain(|id| live.contains_key(id));
+        self.statuses
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains_key(id));
+        self.histories_read
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains_key(id));
     }
 
     /// Whether the input box of this launch holds unsent text.
@@ -581,8 +580,6 @@ impl Mesh {
             .summary())
     }
 
-    /// Call before the keys are written, so that no message can slip in
-    /// behind text that is on its way.
     /// Correct what the keys suggest by something the agent has reported.
     fn settle_input(
         &self,
@@ -600,6 +597,7 @@ impl Mesh {
         let before = state.summary();
         change(state);
         let after = state.summary();
+        drop(states);
         if after != before {
             drafts.set(instance.as_str(), after)?;
         }
@@ -608,13 +606,26 @@ impl Mesh {
 
     /// Agents do not report that a command was allowed, only that it ended,
     /// which can take long.
-    async fn note_choice(&self, instance: &axon_proto::address::InstanceId) -> Result<()> {
+    fn note_choice(&self, instance: &axon_proto::address::InstanceId) {
         if !self.dialogs.lock().unwrap().answered(instance) {
-            return Ok(());
+            return;
         }
+        if let Some(state) = self.drafts.lock().unwrap().get_mut(instance) {
+            state.answered = true;
+        }
+        self.store_draft(instance);
         let id = instance.clone();
-        self.db(move |m| {
-            m.settle_input(&id, |d| d.answered = true)?;
+        self.in_background(move |m| {
+            // The agent has reported something newer.
+            if !m
+                .drafts
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|d| d.answered)
+            {
+                return Ok(());
+            }
             let sessions = SessionService::new(m.store.clone());
             let Some(mut record) = sessions.by_instance(id.as_str())?.filter(|r| r.active) else {
                 return Ok(());
@@ -624,8 +635,60 @@ impl Mesh {
             record.session.unread_count = 0;
             m.publish_session(&mut record, false, &[])?;
             Ok(())
-        })
-        .await
+        });
+    }
+
+    fn store_draft(&self, instance: &axon_proto::address::InstanceId) {
+        let id = instance.clone();
+        self.in_background(move |m| {
+            // Store what holds now: more keys may have followed.
+            let now = m.drafts.lock().unwrap().get(&id).map(DraftState::summary);
+            let drafts = DraftService::new(m.store.clone());
+            Ok(drafts.set(id.as_str(), now.unwrap_or_default())?)
+        });
+    }
+
+    /// Keys must not wait for the database.
+    fn in_background(&self, f: impl FnOnce(&Mesh) -> Result<()> + Send + 'static) {
+        let m = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = m.db(f).await {
+                tracing::warn!(%error, "cannot store what the keys did");
+            }
+        });
+    }
+
+    /// Whether hooks of this launch have arrived since the daemon started.
+    fn has_reported(&self, instance: &axon_proto::address::InstanceId) -> bool {
+        self.prompt_reports.lock().unwrap().contains_key(instance)
+    }
+
+    /// The agent reported a message after the delivery had been given up. Then
+    /// nobody needs to look whether it arrived.
+    fn confirm_late(
+        &self,
+        pane: &axon_proto::address::PaneKey,
+        instance: &axon_proto::address::InstanceId,
+    ) -> Result<()> {
+        use axon_dispatch::dispatch::{Delivery, WriteOutcome};
+        let service = DispatchService::new(self.store.clone());
+        for claim in service.unknown(pane)? {
+            let Delivery::Dispatch(request) = &claim.item().delivery else {
+                continue;
+            };
+            let arrived = self
+                .prompt_reports
+                .lock()
+                .unwrap()
+                .get(instance)
+                .is_some_and(|all| all.iter().any(|p| p.contains(&request.dispatch_id)));
+            if arrived {
+                let now = chrono::Utc::now().timestamp();
+                service.reconcile_unknown(&claim, WriteOutcome::Delivered, now)?;
+                self.heartbeat_wake.notify_one();
+            }
+        }
+        Ok(())
     }
 
     fn note_prompt_report(
@@ -695,57 +758,68 @@ impl Mesh {
         .is_ok()
     }
 
-    async fn reports(
-        &self,
-        instance: &axon_proto::address::InstanceId,
-        status: SessionStatus,
-    ) -> Result<bool> {
-        let id = instance.clone();
-        self.db(move |m| {
-            Ok(SessionService::new(m.store.clone())
-                .by_instance(id.as_str())?
-                .is_some_and(|r| r.active && r.session.status == status))
-        })
-        .await
+    fn note_status(&self, record: &axon_dispatch::SessionRecord) -> Result<()> {
+        self.statuses.lock().unwrap().insert(
+            record.instance_id.parse()?,
+            record.active.then_some(record.session.status),
+        );
+        Ok(())
     }
 
+    /// None if no agent runs there.
+    async fn agent_status(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+    ) -> Result<Option<SessionStatus>> {
+        if let Some(status) = self.statuses.lock().unwrap().get(instance) {
+            return Ok(*status);
+        }
+        let id = instance.clone();
+        let stored = self
+            .db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(id.as_str())?))
+            .await?
+            .and_then(|r| r.active.then_some(r.session.status));
+        let mut statuses = self.statuses.lock().unwrap();
+        Ok(*statuses.entry(instance.clone()).or_insert(stored))
+    }
+
+    /// Call before the keys are written, so that no message can slip in
+    /// behind text that is on its way.
     pub(crate) async fn note_input(
         &self,
         instance: &axon_proto::address::InstanceId,
         bytes: &[u8],
     ) -> Result<()> {
-        if (is_menu_key(bytes) || is_enter(bytes))
-            && self.reports(instance, SessionStatus::Waiting).await?
+        use axon_mux::draft::{DraftTracker, MenuKey, menu_keys};
+        let status = self.agent_status(instance).await?;
+        let before = self.input_draft(instance).await?;
+        // While an agent waits for an answer these go to its dialog, not into
+        // its input box.
+        if status == Some(SessionStatus::Waiting)
+            && let Some(keys) = menu_keys(bytes)
         {
-            if is_choice(bytes) {
-                self.note_choice(instance).await?;
+            for key in keys {
+                if matches!(key, MenuKey::Enter | MenuKey::Number(1..=3)) {
+                    self.note_choice(instance);
+                }
             }
             return Ok(());
         }
-        let before = self.input_draft(instance).await?;
-        let esc = {
+        let after = {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
             state.tracker.feed(bytes);
-            state.interrupted &= state.tracker.escaped();
-            state.tracker.escaped() && !state.interrupted
-        };
-        // Esc in an idle agent leaves the box as it is.
-        if esc {
-            let running = self.reports(instance, SessionStatus::Running).await?;
-            if running && let Some(state) = self.drafts.lock().unwrap().get_mut(instance) {
-                state.interrupted = state.tracker.escaped();
+            // A shell command, which may start an agent with an empty box.
+            if status.is_none() && bytes.ends_with(b"\r") {
+                state.tracker = DraftTracker::default();
             }
-        }
-        if self.input_draft(instance).await? != before {
-            let id = instance.clone();
-            self.db(move |m| {
-                // Two clients can type at once: store what holds now.
-                let now = m.drafts.lock().unwrap().get(&id).map(DraftState::summary);
-                let drafts = DraftService::new(m.store.clone());
-                Ok(drafts.set(id.as_str(), now.unwrap_or_default())?)
-            })
-            .await?;
+            // Esc in an idle agent leaves the box as it is.
+            state.interrupted = state.tracker.escaped()
+                && (state.interrupted || status == Some(SessionStatus::Running));
+            state.summary()
+        };
+        if after != before {
+            self.store_draft(instance);
         }
         Ok(())
     }
@@ -845,13 +919,10 @@ impl Mesh {
         // M3 performs recover_applying atomically inside reconcile_startup.
         let actions = self
             .db(move |m| {
-                Ok(
-                    WorkspaceTreeService::new(m.store.clone()).reconcile_startup_for_boot(
-                        &boot_for_tree,
-                        &report.live,
-                        &report.exits,
-                    )?,
-                )
+                let actions = WorkspaceTreeService::new(m.store.clone())
+                    .reconcile_startup_for_boot(&boot_for_tree, &report.live, &report.exits)?;
+                DraftService::new(m.store.clone()).prune()?;
+                Ok(actions)
             })
             .await?;
         for exit in &actions.ack_exits {

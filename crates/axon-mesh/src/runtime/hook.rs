@@ -191,6 +191,16 @@ impl Mesh {
         let Some(event) = adapter.normalize_hook(&payload) else {
             return Ok(false);
         };
+        // Only matters if it has left a dialog behind.
+        if payload["hook_event_name"] == "SubagentStop"
+            && !self
+                .dialogs
+                .lock()
+                .unwrap()
+                .agent_ended(&instance_id, &payload)
+        {
+            return Ok(false);
+        }
         if !event.session_id.is_empty() {
             validate_id(&event.session_id)?;
         }
@@ -271,13 +281,16 @@ impl Mesh {
             .unwrap()
             .report(&instance_id, kind, &payload);
         let done = apply_hook(&mut record, &event);
-        if open && kind == Event::ToolUse {
+        if open && record.active {
             record.session.status = SessionStatus::Waiting;
         }
         let prompt = request_id
             .map(|id| Self::request_input(&record, event, &payload, id, popup_snapshot))
             .transpose()?;
         let (rev, seq) = self.publish_session(&mut record, done, prompt.as_slice())?;
+        if kind == Event::UserPrompt {
+            self.confirm_late(&pane.pane_key, &instance_id)?;
+        }
         use crate::push::Notice;
         if let Some(a) = prompt.as_ref().and_then(|i| i.approval.as_ref()) {
             self.enqueue(&record, Notice::Approval(&a.perm_id, seq));

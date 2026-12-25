@@ -274,8 +274,11 @@ impl Mesh {
             if !entry.text.is_empty() {
                 session.preview = clip_line(&entry.text, 160);
             }
-            // Pending prompts can overlay older buffered user/assistant text.
-            if session.status != SessionStatus::Waiting {
+            // Pending prompts can overlay older buffered user/assistant text. If
+            // no dialog is known, a hook was missed, as during a restart.
+            if session.status != SessionStatus::Waiting
+                || !self.dialogs.lock().unwrap().is_open(&pane.instance_id)
+            {
                 match entry.role.as_str() {
                     "user" if starts_turn(&entry) => {
                         self.settle_input(&pane.instance_id, |d| d.tracker.reported())?;
@@ -285,6 +288,12 @@ impl Mesh {
                     }
                     "tool" | "thinking" | "tool_result" => {
                         saw_activity_or_bg_finish = true;
+                        if session.status == SessionStatus::Waiting {
+                            session.status = SessionStatus::Running;
+                        }
+                    }
+                    "question" if !self.has_reported(&pane.instance_id) => {
+                        session.status = SessionStatus::Waiting;
                     }
                     "assistant" if entry.is_final == Some(true) => {
                         completed |= session.status == SessionStatus::Running
@@ -335,9 +344,8 @@ pub(super) fn status_after(entries: &[ChatEntry]) -> Option<SessionStatus> {
     entries.iter().rev().find_map(|e| match e.role.as_str() {
         axon_providers::INTERRUPT => Some(SessionStatus::Idle),
         "assistant" if e.is_final == Some(true) => Some(SessionStatus::Idle),
-        "assistant" | "tool" | "thinking" | "tool_result" | "question" => {
-            Some(SessionStatus::Running)
-        }
+        "question" => Some(SessionStatus::Waiting),
+        "assistant" | "tool" | "thinking" | "tool_result" => Some(SessionStatus::Running),
         _ => starts_turn(e).then_some(SessionStatus::Running),
     })
 }

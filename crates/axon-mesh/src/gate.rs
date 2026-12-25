@@ -235,8 +235,8 @@ impl Mesh {
                 .ok()?;
             let (_, last_output_changed) = self.record_pane_output(instance, output_offset);
             let (source, run_id, busy) = classify(&processes);
-            let starting =
-                output_offset == 0 && processes.first().and_then(|r| r.tty_raw) == Some(false);
+            // An agent that is ready for input reads single keys.
+            let starting = processes.first().and_then(|r| r.tty_raw) == Some(false);
             Some((
                 GateObservation {
                     state: GateState::Unknown,
@@ -317,7 +317,9 @@ impl Mesh {
                     .providers
                     .registry
                     .get(record.session.provider)
-                    .is_some_and(|p| p.accepts_input_while_running());
+                    .is_some_and(|p| p.accepts_input_while_running())
+                    // Without hooks nobody knows whether a dialog is open.
+                    && self.has_reported(instance);
                 let provider = format!("{:?}-", record.session.provider);
                 if let Some(run) = gate
                     .run_id

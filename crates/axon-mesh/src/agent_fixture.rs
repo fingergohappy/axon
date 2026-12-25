@@ -119,6 +119,7 @@ impl AgentFixture {
         };
         record.session.status = status;
         record.state_known = true;
+        self.mesh.note_status(&record)?;
         Ok(sessions.upsert(&record)?)
     }
 
@@ -143,7 +144,10 @@ impl AgentFixture {
     pub async fn keys(&self, bytes: &str) -> Result<()> {
         self.mesh
             .note_input(&self.pane.instance_id, bytes.as_bytes())
-            .await
+            .await?;
+        // Let the background work begin, then wait for its turn.
+        tokio::task::yield_now().await;
+        self.mesh.db(|_| Ok(())).await
     }
 
     /// The agent draws something.
@@ -166,6 +170,29 @@ impl AgentFixture {
     pub async fn received(&self) -> Result<String> {
         tokio::time::sleep(Duration::from_millis(150)).await;
         Ok(String::from_utf8_lossy(&std::fs::read(&self.received)?).into_owned())
+    }
+
+    /// Try to deliver. The agent reports a message that arrives, as it does
+    /// if its hooks work.
+    pub async fn deliver(&self) -> Result<bool> {
+        let before = self.received().await?.len();
+        let work = self.mesh.deliver_pane(&self.pane.pane_key, &[]);
+        tokio::pin!(work);
+        let mut reported = false;
+        loop {
+            tokio::select! {
+                done = &mut work => return done,
+                text = self.received(), if !reported => {
+                    if let Some(prompt) = text?[before..].strip_suffix("\x1b[201~\r") {
+                        self.hook(serde_json::json!({
+                            "hook_event_name": "UserPromptSubmit",
+                            "prompt": prompt.trim_start_matches("\x1b[200~"),
+                        }))?;
+                        reported = true;
+                    }
+                }
+            }
+        }
     }
 
     pub fn dispatch(&self, id: &str, mode: DispatchDeliveryMode) -> Result<DispatchRequest> {

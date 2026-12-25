@@ -40,6 +40,7 @@ const CLAUDE: &[&str] = &[
     "Notification",
     "Stop",
     "StopFailure",
+    "SubagentStop",
     "Interrupt",
     "SessionEnd",
 ];
@@ -144,6 +145,7 @@ fn group(event: &str, provider: &str, handlers: &[Value]) -> Value {
         return json!({"matcher":matcher,"hooks":handlers});
     }
     match event {
+        "PreToolUse" if provider == "agy" => json!({"matcher":"ask_question","hooks":handlers}),
         "PreToolUse" => json!({"matcher":"AskUserQuestion","hooks":handlers}),
         "PostToolUse" if provider == "agy" => json!({"matcher":"*","hooks":handlers}),
         _ => json!({"hooks":handlers}),
@@ -205,11 +207,13 @@ fn merge(doc: &mut Value, id: ProviderId, path: &str, install: bool) -> Result<(
         strip(entries, provider, event);
         if install {
             let handler = json!({"type":"command","command":command(path,provider),"timeout":5});
-            entries.push(if id == ProviderId::Agy && event != "PostToolUse" {
-                handler
-            } else {
-                group(event, provider, &[handler])
-            });
+            entries.push(
+                if id == ProviderId::Agy && !matches!(event, "PreToolUse" | "PostToolUse") {
+                    handler
+                } else {
+                    group(event, provider, &[handler])
+                },
+            );
         } else if before > 0 && entries.is_empty() {
             hooks.remove(event);
             removed = true;
@@ -487,6 +491,12 @@ mod tests {
                     contents["hooks"]["PostToolUseFailure"].is_array(),
                     "Claude hooks must include PostToolUseFailure"
                 );
+            }
+            if id == ProviderId::Agy {
+                // agy ignores a handler for tools that is not in a group.
+                let group = &contents["axon"]["PreToolUse"][0];
+                assert_eq!(group["matcher"], "ask_question");
+                assert!(group["hooks"][0]["command"].is_string());
             }
             assert!(!contains(&contents, &command(&old.hook_script_path, name)));
             assert!(contains(&contents, &command(&ctx.hook_script_path, name)));

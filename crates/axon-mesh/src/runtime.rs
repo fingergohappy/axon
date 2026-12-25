@@ -356,6 +356,7 @@ impl Mesh {
         };
         let sessions = SessionService::new(self.store.clone());
         let seq = sessions.ingest_with_options(record, &event, done, items, persist_items)?;
+        self.note_status(record)?;
         self.notify.notify_one();
         Ok((meta.done_rev + u64::from(done), seq))
     }

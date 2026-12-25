@@ -411,6 +411,52 @@ fn migrate_v8_to_v9_preserves_legacy_persisted_agents_with_empty_launch_defaults
     Ok(())
 }
 
+/// The states of old sessions were read off the screen, so none is trusted.
+#[test]
+fn migrate_v9_to_v10_forgets_what_was_known_about_the_agents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy-v9.db");
+    let mut conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    for migration in &MIGRATIONS[..9] {
+        for sql in *migration {
+            conn.execute_batch(sql)?;
+        }
+    }
+    conn.pragma_update(None, "user_version", 9)?;
+    conn.execute(
+        "INSERT INTO meta(singleton,owner_node_id,log_epoch,latest_seq) VALUES(1,'node',7,0)",
+        [],
+    )?;
+    // Fill whatever columns the table had then.
+    let tx = conn.transaction()?;
+    let columns: Vec<(String, String)> = tx
+        .prepare("SELECT name, type FROM pragma_table_info('sessions') WHERE \"notnull\"=1 AND dflt_value IS NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let names = columns.iter().map(|c| c.0.as_str()).collect::<Vec<_>>();
+    let values = columns.iter().map(|(name, kind)| match kind.as_str() {
+        "INTEGER" => "1",
+        _ if name.ends_with("_json") => "'{}'",
+        _ => "'x'",
+    });
+    let values = values.collect::<Vec<_>>().join(",");
+    tx.execute(
+        &format!("INSERT INTO sessions({}) VALUES({values})", names.join(",")),
+        [],
+    )?;
+    tx.commit()?;
+    drop(conn);
+
+    let store = Store::open(&path, "node")?;
+    let known: i64 =
+        store.read(|tx| Ok(tx.query_row("SELECT state_known FROM sessions", [], |r| r.get(0))?))?;
+    assert_eq!(known, 0);
+    let drafts = crate::DraftService::new(store);
+    assert_eq!(drafts.get("i-old")?, crate::InputDraft::default());
+    Ok(())
+}
+
 #[test]
 fn events_after_requires_resync_for_every_pruned_cursor_and_skips_rolled_back_wakeups() -> Result<()>
 {

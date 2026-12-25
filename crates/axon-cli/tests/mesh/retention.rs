@@ -876,7 +876,11 @@ fn idle_pi_receives_queued_dispatch() {
     let pi_pane: PaneKey = a
         .cli(
             None,
-            &["new", "--cmd", "stty -echo; printf 'ready\\n'; exec ./pi"],
+            &[
+                "new",
+                "--cmd",
+                "stty raw -echo; printf 'ready\\r\\n'; exec ./pi",
+            ],
         )
         .parse()
         .unwrap();

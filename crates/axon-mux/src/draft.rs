@@ -20,6 +20,8 @@ pub struct DraftTracker {
     /// now could end up in it.
     menu: bool,
     after_backslash: bool,
+    /// The text has more than one line.
+    lines: bool,
     in_paste: bool,
     /// An escape sequence that continues in the next chunk.
     pending: Vec<u8>,
@@ -33,6 +35,7 @@ impl Default for DraftTracker {
             command: false,
             menu: false,
             after_backslash: false,
+            lines: false,
             in_paste: false,
             pending: Vec::new(),
         }
@@ -142,18 +145,14 @@ impl DraftTracker {
         self.escaped = false;
         self.command = false;
         self.menu = false;
+        self.lines = false;
         self.after_backslash = false;
     }
 
     fn enter(&mut self) {
         if self.after_backslash {
             // A backslash before Enter starts a new line.
-            self.add();
-        } else if self.escaped {
-            // Confirms a menu that Esc opened, such as going back to an
-            // earlier prompt, which then lands in the box.
-            self.typed = None;
-            self.escaped = false;
+            self.new_line();
         } else {
             let unsure = self.menu || self.command || self.typed.is_none();
             self.clear();
@@ -173,6 +172,20 @@ impl DraftTracker {
         }
     }
 
+    fn new_line(&mut self) {
+        self.add();
+        self.lines = true;
+    }
+
+    /// Ctrl+U deletes up to the start of the line.
+    fn delete_line(&mut self) {
+        if self.typed.is_some() && !self.lines {
+            self.typed = Some(0);
+            self.command = false;
+        }
+        self.after_backslash = false;
+    }
+
     fn backspace(&mut self) {
         self.typed = self.typed.map(|n| n.saturating_sub(1));
         self.command &= self.typed != Some(0);
@@ -182,15 +195,18 @@ impl DraftTracker {
     fn byte(&mut self, b: u8) {
         self.command |= b == b'/' && self.typed == Some(0);
         if self.in_paste {
-            if !(0x80..0xc0).contains(&b) {
+            if matches!(b, b'\r' | b'\n') {
+                self.new_line();
+            } else if !(0x80..0xc0).contains(&b) {
                 self.add();
             }
             return;
         }
         match b {
             b'\r' => self.enter(),
-            b'\n' => self.add(),
+            b'\n' => self.new_line(),
             0x03 => self.clear(),
+            0x15 => self.delete_line(),
             0x08 | 0x7f => self.backspace(),
             // Tab accepts a suggestion, Ctrl+P recalls, Ctrl+Y inserts.
             b'\t' | 0x10 | 0x19 => self.typed = None,
@@ -236,7 +252,7 @@ impl DraftTracker {
             Escape::Csi(b"201", b'~') => self.in_paste = false,
             _ if self.in_paste => {}
             Escape::Key => self.esc(),
-            Escape::Alt(b'\r' | b'\n') => self.add(),
+            Escape::Alt(b'\r' | b'\n') => self.new_line(),
             Escape::Alt(b'b' | b'B') => self.moved(),
             Escape::Alt(_) | Escape::Other => {}
             Escape::Ss3(last) => self.arrow(last),
@@ -282,12 +298,13 @@ impl DraftTracker {
     }
 
     fn key(&mut self, code: u32, modifiers: u32) {
+        let code = keypad(code);
         // Caps Lock and Num Lock do not change what a key does.
         let mods = modifiers.saturating_sub(1) & 0x3f;
         let (shift, ctrl) = (1, 4);
         match code {
             13 if mods == 0 => self.enter(),
-            13 => self.add(),
+            13 => self.new_line(),
             27 => self.escape(Escape::Key),
             8 | 127 => self.backspace(),
             9 if mods == shift => {}
@@ -303,6 +320,84 @@ impl DraftTracker {
             }
         }
     }
+}
+
+/// The kitty protocol has codes of their own for the keys of the keypad.
+fn keypad(code: u32) -> u32 {
+    match code {
+        57399..=57408 => code - 57399 + u32::from(b'0'),
+        57409 => u32::from(b'.'),
+        57410 => u32::from(b'/'),
+        57411 => u32::from(b'*'),
+        57412 => u32::from(b'-'),
+        57413 => u32::from(b'+'),
+        57414 => 13,
+        _ => code,
+    }
+}
+
+/// What keys do in a dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    Enter,
+    /// `1` to `9`, which take that choice at once.
+    Number(u8),
+    /// Any other key that moves or answers, but writes nothing.
+    Other,
+}
+
+/// The keys in `bytes` if all of them are keys that a dialog takes. None if
+/// something else is among them.
+pub fn menu_keys(bytes: &[u8]) -> Option<Vec<MenuKey>> {
+    let plain = |code: u32| match code {
+        13 => Some(MenuKey::Enter),
+        n @ 0x31..=0x39 => Some(MenuKey::Number(n as u8 - b'0')),
+        0x30 | 0x20 | 0x09 | 0x79 | 0x6e => Some(MenuKey::Other),
+        _ => None,
+    };
+    let mut keys = Vec::new();
+    let mut rest = bytes;
+    while let Some(&b) = rest.first() {
+        if b != 0x1b {
+            keys.push(plain(b.into())?);
+            rest = &rest[1..];
+            continue;
+        }
+        let (seq, len) = escape(rest)?;
+        rest = &rest[len..];
+        match seq {
+            Escape::Csi(params, _) if released(params) => {}
+            Escape::Csi(params, b'u') => {
+                let code = params
+                    .split(|b| matches!(b, b';' | b':'))
+                    .next()
+                    .and_then(number)?;
+                let modifiers = params
+                    .split(|&b| b == b';')
+                    .nth(1)
+                    .and_then(|p| p.split(|&b| b == b':').next())
+                    .and_then(number)
+                    .unwrap_or(1);
+                // Caps Lock and Num Lock do not change what a key does.
+                if modifiers.saturating_sub(1) & 0x3f != 0 {
+                    return None;
+                }
+                keys.push(plain(keypad(code))?);
+            }
+            Escape::Csi(_, b'A'..=b'D' | b'Z') | Escape::Ss3(b'A'..=b'D') => {
+                keys.push(MenuKey::Other)
+            }
+            _ => return None,
+        }
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
+fn released(params: &[u8]) -> bool {
+    params
+        .split(|&b| b == b';')
+        .nth(1)
+        .is_some_and(|p| p.ends_with(b":3"))
 }
 
 fn number(digits: &[u8]) -> Option<u32> {
@@ -451,5 +546,33 @@ mod tests {
         assert!(t.escaped());
         t.feed(b"\x03");
         assert!(!t.escaped());
+    }
+
+    #[test]
+    fn keypad_and_deleting_a_line() {
+        assert!(has_text(&["\x1b[57400u"]));
+        assert!(!has_text(&["a\x1b[57414u"]));
+        assert!(!has_text(&["hello", "\x15"]));
+        assert!(has_text(&["one\\\r", "two", "\x15"]));
+        assert!(has_text(&["\x1b[200~one\ntwo\x1b[201~", "\x15"]));
+        // Esc in an empty box does nothing, so Enter has nothing to send.
+        assert!(!has_text(&["\x1b", "\r"]));
+    }
+
+    #[test]
+    fn dialogs_take_keys_in_every_encoding() {
+        use super::{MenuKey::*, menu_keys};
+        let keys = |s: &str| menu_keys(s.as_bytes());
+        assert_eq!(keys("1"), Some(vec![Number(1)]));
+        assert_eq!(keys("\x1b[50u"), Some(vec![Number(2)]));
+        assert_eq!(keys("\x1b[50;1:3u"), None);
+        assert_eq!(keys("\x1b[13;129u"), Some(vec![Enter]));
+        assert_eq!(keys("\x1b[B\r"), Some(vec![Other, Enter]));
+        assert_eq!(keys("\x1b[1;1:1B\x1b[1;1:3B"), Some(vec![Other]));
+        assert_eq!(keys("\x1b[57400u"), Some(vec![Number(1)]));
+        assert_eq!(keys("\x1b[49;5u"), None);
+        assert_eq!(keys("yes"), None);
+        assert_eq!(keys("\x1b"), None);
+        assert_eq!(keys("\x1b[200~1\x1b[201~"), None);
     }
 }

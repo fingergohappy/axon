@@ -306,7 +306,12 @@ impl Mesh {
                         .is_some_and(|b| b.transcript_path == record.transcript_path)
                     && let Some(status) = self.status_from_history(&record, agent.pid).await
                 {
-                    record.session.status = status;
+                    // The file does not tell that a tool still waits for permission.
+                    if record.session.status != SessionStatus::Waiting
+                        || status != SessionStatus::Running
+                    {
+                        record.session.status = status;
+                    }
                     record.state_known = true;
                 }
                 record
@@ -341,6 +346,16 @@ impl Mesh {
     async fn status_from_history(&self, record: &SessionRecord, pid: u32) -> Option<SessionStatus> {
         let target = super::transcript::target(record);
         let provider = self.providers.registry.get(target.provider_id)?;
+        // A file that told nothing need not be read again until it grows.
+        let instance: axon_proto::address::InstanceId = record.instance_id.parse().ok()?;
+        let size = tokio::fs::metadata(&record.transcript_path)
+            .await
+            .map_or(0, |m| m.len());
+        let seen = (record.transcript_path.clone(), size);
+        if self.histories_read.lock().unwrap().get(&instance) == Some(&seen) {
+            return None;
+        }
+        self.histories_read.lock().unwrap().insert(instance, seen);
         let page = provider
             .recent_entries(&target.transcript, &self.providers.env)
             .await

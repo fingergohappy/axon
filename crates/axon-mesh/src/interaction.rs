@@ -77,7 +77,10 @@ async fn keys(m: &Mesh, r: &SessionRecord, bytes: &[u8]) -> Result<()> {
     // Keys are for the user to judge: the agent need not have reported a state.
     gate(m, r).await?;
     let instance = r.instance_id.parse()?;
-    m.note_input(&instance, bytes).await?;
+    // Losing track of a draft must not lose the key.
+    if let Err(error) = m.note_input(&instance, bytes).await {
+        tracing::warn!(%error, "cannot track the input box");
+    }
     input(m, &r.pane_key.parse()?, &instance, bytes).await
 }
 

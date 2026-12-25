@@ -113,6 +113,8 @@ impl AgentProvider for ClaudeProvider {
                 summary = tool.into();
                 Event::ToolUse
             }
+            // The agent itself goes on.
+            "SubagentStop" => Event::ToolUse,
             "Stop" => Event::TurnDone,
             "Interrupt" => {
                 summary = "interrupted".into();

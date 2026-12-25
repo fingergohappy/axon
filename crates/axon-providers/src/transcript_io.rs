@@ -458,6 +458,7 @@ where
         });
     }
 
+    let read_from = active_end;
     let mut window_start = active_end;
     let mut step = PAGE_INIT_WINDOW;
     let mut window: Vec<RawLine> = Vec::new();
@@ -575,7 +576,7 @@ where
     }
 
     drop(window);
-    if file_len.saturating_sub(window_start) >= LARGE_READ {
+    if read_from.saturating_sub(window_start) >= LARGE_READ {
         FREED_HEAP.store(true, Ordering::Relaxed);
     }
     crate::turn_diff::attach_summaries(&mut parsed_window, cwd);

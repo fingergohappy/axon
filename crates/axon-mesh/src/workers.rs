@@ -294,7 +294,11 @@ impl Mesh {
         Ok(())
     }
 
-    async fn deliver_pane(&self, key: &PaneKey, alerts: &[AlertDelivery]) -> Result<bool> {
+    pub(crate) async fn deliver_pane(
+        &self,
+        key: &PaneKey,
+        alerts: &[AlertDelivery],
+    ) -> Result<bool> {
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
             return Ok(false);
         }
@@ -455,8 +459,8 @@ impl Mesh {
             if let Ok((_, mode @ (DispatchDeliveryMode::Safe | DispatchDeliveryMode::Auto))) =
                 &mut pointer
                 && takes_input
-                && gate.state == GateState::Running
             {
+                // It may also begin a turn between the text and Enter.
                 *mode = DispatchDeliveryMode::CutIn;
             }
             let is_prompt = matches!(claim.item().delivery, Delivery::Prompt(_));
@@ -489,11 +493,15 @@ impl Mesh {
             } else {
                 None
             };
+            let claim_instance = gate.instance_id.clone();
             self.db(move |m| {
                 let service = DispatchService::new(m.store.clone());
                 service.finish(&claim, outcome, Utc::now().timestamp())?;
                 if let Some(id) = close_notice {
                     let _ = service.close_watch(&id);
+                }
+                if outcome == WriteOutcome::UnknownPartialWrite {
+                    m.confirm_late(&claim.item().target, &claim_instance)?;
                 }
                 Ok(())
             })
@@ -891,18 +899,22 @@ async fn a_running_agent_gets_a_dispatch_at_once_if_its_box_is_empty() -> Result
         v2::DispatchStatus::{BlockedWaiting, Delivered, Queued},
     };
     let f = crate::agent_fixture::AgentFixture::new().await?;
-    let (mesh, key) = (&f.mesh, &f.pane.pane_key);
+    let mesh = &f.mesh;
     let dispatches = DispatchService::new(mesh.store.clone());
     let submit = |id: &'static str, mode| {
         let req = f.dispatch(id, mode);
         async move { Ok::<_, anyhow::Error>(mesh.submit(&req?).await?.status) }
     };
     let status = |id: &str| dispatches.receipt(id).map(|r| r.status);
+    // Without hooks nobody knows whether a dialog is open, so it waits.
     f.report(Running)?;
-
-    // The default does not wait for the end of the turn, and presses Enter.
     submit("now", DispatchDeliveryMode::Safe).await?;
-    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert!(!f.deliver().await?);
+
+    f.hook(serde_json::json!({"hook_event_name": "SessionStart"}))?;
+    f.report(Running)?;
+    // The default does not wait for the end of the turn, and presses Enter.
+    assert!(f.deliver().await?);
     assert_eq!(status("now")?, Delivered);
     let first = f.received().await?;
     assert!(first.contains("dispatch=now"), "{first:?}");
@@ -911,14 +923,14 @@ async fn a_running_agent_gets_a_dispatch_at_once_if_its_box_is_empty() -> Result
     // Unsent text holds it back.
     f.keys("half a sen").await?;
     submit("draft", DispatchDeliveryMode::Safe).await?;
-    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert!(!f.deliver().await?);
     assert_eq!(status("draft")?, Queued);
     assert_eq!(f.received().await?, first);
 
     // So does a menu, where Enter would choose for the user.
     f.keys("\x03").await?;
     f.report(Waiting)?;
-    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert!(!f.deliver().await?);
     assert_eq!(
         submit("menu", DispatchDeliveryMode::Safe).await?,
         BlockedWaiting
@@ -933,18 +945,18 @@ async fn a_running_agent_gets_a_dispatch_at_once_if_its_box_is_empty() -> Result
         .expect("a session");
     record.state_known = false;
     sessions.upsert(&record)?;
-    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert!(!f.deliver().await?);
     assert_eq!(f.received().await?, first);
 
     f.report(Running)?;
-    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert!(f.deliver().await?);
     assert_eq!(status("draft")?, Delivered);
 
     // Queue mode still waits for the end of the turn.
     submit("later", DispatchDeliveryMode::Queue).await?;
-    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert!(!f.deliver().await?);
     f.report(Idle)?;
-    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert!(f.deliver().await?);
     assert_eq!(status("later")?, Delivered);
     f.close().await;
     Ok(())
@@ -1114,6 +1126,91 @@ async fn a_message_counts_as_delivered_only_if_the_agent_reports_it() -> Result<
     limit(300);
     assert!(!mesh.deliver_pane(key, &[]).await?);
     assert_eq!(dispatches.receipt("lost")?.status, DispatchStatus::Unknown);
+
+    // A late report settles it, so that nobody has to look.
+    f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "[axon] dispatch=lost"}))?;
+    assert_eq!(
+        dispatches.receipt("lost")?.status,
+        DispatchStatus::Delivered
+    );
+    assert!(dispatches.unknown(key)?.is_empty());
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_open_dialog_never_gets_a_message() -> Result<()> {
+    use axon_proto::{v1::SessionStatus::*, v2::DispatchStatus};
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let dispatches = DispatchService::new(f.mesh.store.clone());
+    let hook = |event: &str, tool: &str, agent: &str| {
+        f.hook(json!({
+            "hook_event_name": event,
+            "tool_name": tool,
+            "tool_input": {"command": "a"},
+            "agent_id": agent,
+        }))
+    };
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    let request = f.dispatch("d", DispatchDeliveryMode::Safe)?;
+    f.mesh.submit(&request).await?;
+
+    // The dialog of a subagent outlives the turn, and its other tools.
+    hook("PermissionRequest", "Bash", "sub")?;
+    f.hook(json!({"hook_event_name": "Stop"}))?;
+    assert_eq!(f.status()?, Waiting);
+    assert!(!f.deliver().await?);
+    hook("PostToolUse", "Read", "sub")?;
+    assert_eq!(f.status()?, Waiting);
+    assert!(!f.deliver().await?);
+
+    // The user allows it. Messages wait until the agent goes on.
+    f.keys("1").await?;
+    assert_eq!(f.status()?, Running);
+    assert!(!f.deliver().await?);
+    assert_eq!(f.received().await?, "");
+    hook("PostToolUse", "Bash", "sub")?;
+    assert!(f.deliver().await?);
+    assert_eq!(dispatches.receipt("d")?.status, DispatchStatus::Delivered);
+
+    // One that is gone with its subagent no longer blocks anything.
+    hook("PermissionRequest", "Bash", "sub")?;
+    assert_eq!(f.status()?, Waiting);
+    f.hook(json!({"hook_event_name": "SubagentStop", "agent_id": "sub"}))?;
+    assert_eq!(f.status()?, Running);
+
+    // It has been idle for a while. That is no dialog.
+    f.hook(json!({"hook_event_name": "Stop"}))?;
+    let idle = json!({"hook_event_name": "Notification", "notification_type": "idle_prompt"});
+    assert!(f.hook(idle).is_err());
+    assert_eq!(f.status()?, Idle);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dialog_that_was_answered_during_a_restart_ends_with_the_turn() -> Result<()> {
+    use axon_proto::v1::SessionStatus::*;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    f.report(Waiting)?;
+    let record = axon_dispatch::SessionService::new(f.mesh.store.clone())
+        .by_instance(f.pane.instance_id.as_str())?
+        .expect("a session");
+    let entry = |role: &str, last: bool| axon_providers::ChatEntry {
+        role: role.into(),
+        text: "x".into(),
+        is_final: last.then_some(true),
+        ..Default::default()
+    };
+    f.mesh
+        .ingest_for_test(&record, entry("tool_result", false))?;
+    assert_eq!(f.status()?, Running);
+    f.mesh.ingest_for_test(&record, entry("assistant", true))?;
+    assert_eq!(f.status()?, Idle);
+    // An agent without hooks asks something.
+    f.mesh.ingest_for_test(&record, entry("question", false))?;
+    assert_eq!(f.status()?, Waiting);
     f.close().await;
     Ok(())
 }
