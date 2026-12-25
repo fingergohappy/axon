@@ -253,6 +253,10 @@ impl AgentProvider for ClaudeProvider {
         session::native(pid, cwd, fallback, env).await
     }
 
+    fn accepts_input_while_running(&self) -> bool {
+        true
+    }
+
     fn send_now_capability(&self, _env: &EnvMap) -> SendNowInfo {
         SendNowInfo {
             label: "立即发送".into(),

@@ -288,6 +288,9 @@ enum Command {
         doc_path: String,
         #[arg(default_value = "")]
         headline: String,
+        /// safe (same as auto): at once if the input box is empty, also during a
+        /// turn if the agent keeps such messages. queue: after the turn.
+        /// cut_in: during any turn. interrupt: stop the turn first.
         #[arg(long,default_value="safe",value_parser=["safe","auto","queue","cut_in","interrupt"])]
         mode: String,
         #[arg(long, default_value_t = 300)]

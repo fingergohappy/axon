@@ -128,6 +128,8 @@ pub(crate) enum DeferBlockKind {
 pub(crate) struct GateSample {
     pub(crate) gate: GateObservation,
     pub(crate) block_kind: Option<DeferBlockKind>,
+    /// The agent keeps messages that arrive during a turn.
+    pub(crate) takes_input: bool,
     pub(crate) last_output_changed: Option<std::time::Instant>,
 }
 
@@ -158,6 +160,7 @@ impl Mesh {
         GateSample {
             gate,
             block_kind,
+            takes_input: meta.takes_input,
             last_output_changed,
         }
     }
@@ -310,6 +313,11 @@ impl Mesh {
             meta.has_draft = draft.has_text || draft.interrupted;
             if let Some(record) = &record {
                 meta.state_known = record.state_known;
+                meta.takes_input = self
+                    .providers
+                    .registry
+                    .get(record.session.provider)
+                    .is_some_and(|p| p.accepts_input_while_running());
                 let provider = format!("{:?}-", record.session.provider);
                 if let Some(run) = gate
                     .run_id
@@ -637,6 +645,7 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
 struct GateMeta {
     has_draft: bool,
     state_known: bool,
+    takes_input: bool,
 }
 
 /// What the agent itself last reported. `starting` means that it has not
@@ -650,7 +659,8 @@ fn agent_state(
     let reported = match record {
         Some(r) if r.state_known => match r.session.status {
             SessionStatus::Waiting => return GateState::Waiting,
-            _ if starting => GateState::Running,
+            _ if starting && draft_policy == DraftPolicy::DeferToRunning => GateState::Running,
+            _ if starting => GateState::Unknown,
             SessionStatus::Running => GateState::Running,
             SessionStatus::Idle => GateState::Idle,
         },
@@ -1037,13 +1047,14 @@ mod tests {
         let known = |has_draft| GateMeta {
             has_draft,
             state_known: true,
+            takes_input: false,
         };
         for (status, starting, draft, expected) in [
             // [admission, before the paste, before Enter]
             (S::Idle, false, false, [Idle, Idle, Idle]),
             (S::Running, false, false, [Running, Running, Running]),
             (S::Waiting, false, false, [Waiting, Waiting, Waiting]),
-            (S::Idle, true, false, [Running, Running, Running]),
+            (S::Idle, true, false, [Running, Unknown, Unknown]),
             (S::Idle, false, true, [Running, Unknown, Idle]),
             (S::Running, false, true, [Running, Unknown, Running]),
             (S::Waiting, false, true, [Waiting, Waiting, Waiting]),

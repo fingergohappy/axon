@@ -74,7 +74,7 @@ Read the receipt before you report success:
 | `status` | Meaning |
 |---|---|
 | `delivered` | it is in the agent's prompt |
-| `queued` | the agent is busy or still starting; Axon delivers when it is idle |
+| `queued` | not yet: unsent text in its input box, still starting, or busy (Claude also takes messages while busy). Axon delivers by itself when that ends |
 | `blocked_waiting` | nothing was sent: a menu is open, or Axon sees no agent it knows in that pane. `axon peek <target>` once |
 | `pane_not_found`, `peer_offline` | check `axon tree` / `axon peers` |
 | `unknown` | it may or may not have landed. `axon peek` first; dispatch again only if it didn't |

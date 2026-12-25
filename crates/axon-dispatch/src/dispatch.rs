@@ -106,9 +106,15 @@ pub fn prompt_decision(mode: PromptDeliveryMode, state: GateState) -> Decision {
     }
 }
 
-pub fn dispatch_decision(mode: DispatchDeliveryMode, state: GateState) -> Decision {
+/// `takes_input`: the agent keeps a message that arrives during a turn.
+pub fn dispatch_decision(
+    mode: DispatchDeliveryMode,
+    state: GateState,
+    takes_input: bool,
+) -> Decision {
     use DispatchDeliveryMode::*;
     let prompt = match mode {
+        Safe | Auto if takes_input => PromptDeliveryMode::CutIn,
         Safe | Auto => PromptDeliveryMode::Auto,
         Queue => PromptDeliveryMode::Queue,
         CutIn => PromptDeliveryMode::CutIn,
@@ -178,7 +184,7 @@ impl DispatchService {
             let status = if req.sender_pane_key.as_ref() == Some(&req.target) {
                 Status::RejectedSelf
             } else if let Some(state) = state {
-                match dispatch_decision(req.delivery_mode, state) {
+                match dispatch_decision(req.delivery_mode, state, false) {
                     Decision::BlockedWaiting => Status::BlockedWaiting,
                     _ => Status::Queued,
                 }

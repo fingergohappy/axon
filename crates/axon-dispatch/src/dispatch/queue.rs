@@ -240,7 +240,17 @@ impl DispatchService {
     /// An idle drain may consume explicit Queue work. A new instance cannot
     /// inherit old work, even when it has the same pane key.
     pub fn claim(&self, target: &PaneKey, gate: &GateObservation) -> Result<Option<Claim>> {
-        self.claim_next(target, gate, None)
+        self.claim_next(target, gate, None, false)
+    }
+
+    /// Like `claim`, for an agent that keeps messages arriving during a turn.
+    /// Dispatches need not wait for its end, except in queue mode.
+    pub fn claim_during_turn(
+        &self,
+        target: &PaneKey,
+        gate: &GateObservation,
+    ) -> Result<Option<Claim>> {
+        self.claim_next(target, gate, None, true)
     }
 
     /// An explicit send may select a specific queued prompt even when
@@ -252,7 +262,7 @@ impl DispatchService {
         id: i64,
         immediate: bool,
     ) -> Result<Option<Claim>> {
-        self.claim_next(target, gate, Some((id, immediate)))
+        self.claim_next(target, gate, Some((id, immediate)), false)
     }
 
     fn claim_next(
@@ -260,6 +270,7 @@ impl DispatchService {
         target: &PaneKey,
         gate: &GateObservation,
         requested: Option<(i64, bool)>,
+        takes_input: bool,
     ) -> Result<Option<Claim>> {
         self.0.write(|tx| {
             let selected = requested.and_then(|(id, immediate)| immediate.then_some(id));
@@ -291,7 +302,7 @@ impl DispatchService {
                 settle(tx, &item, Status::PaneNotFound, now)?;
             };
             let immediate = match &item.delivery {
-                Delivery::Dispatch(req) => dispatch_decision(req.delivery_mode, state),
+                Delivery::Dispatch(req) => dispatch_decision(req.delivery_mode, state, takes_input),
                 Delivery::Prompt(_) if selected.is_some() => prompt_decision(PromptDeliveryMode::CutIn, state),
                 Delivery::Prompt(req) => prompt_decision(req.delivery_mode, state),
             };

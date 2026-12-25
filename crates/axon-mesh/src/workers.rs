@@ -328,6 +328,7 @@ impl Mesh {
         let gate::GateSample {
             gate,
             block_kind,
+            takes_input,
             last_output_changed,
         } = self.gate_with_meta(key, &physical.instance_id).await;
         if let Some(kind @ (gate::DeferBlockKind::Draft | gate::DeferBlockKind::StateUnknown)) =
@@ -440,10 +441,24 @@ impl Mesh {
         let pane = key.clone();
         let observed = gate.clone();
         if let Some(claim) = self
-            .db(move |m| Ok(DispatchService::new(m.store.clone()).claim(&pane, &observed)?))
+            .db(move |m| {
+                let service = DispatchService::new(m.store.clone());
+                Ok(if takes_input {
+                    service.claim_during_turn(&pane, &observed)?
+                } else {
+                    service.claim(&pane, &observed)?
+                })
+            })
             .await?
         {
-            let pointer = pointer(&claim.item().delivery);
+            let mut pointer = pointer(&claim.item().delivery);
+            if let Ok((_, mode @ (DispatchDeliveryMode::Safe | DispatchDeliveryMode::Auto))) =
+                &mut pointer
+                && takes_input
+                && gate.state == GateState::Running
+            {
+                *mode = DispatchDeliveryMode::CutIn;
+            }
             let is_prompt = matches!(claim.item().delivery, Delivery::Prompt(_));
             let outcome = match &pointer {
                 Ok((text, mode)) if is_prompt => self.inject_prompt(key, &gate, text, *mode).await,
@@ -865,6 +880,72 @@ async fn held_back_dispatch_says_why_and_arrives_by_itself() -> Result<()> {
     assert!(mesh.deliver_pane(key, &[]).await?);
     assert_eq!(dispatches.receipt("d-1")?.status, DispatchStatus::Delivered);
     assert!(f.received().await?.ends_with("\x1b[201~\r"));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_agent_gets_a_dispatch_at_once_if_its_box_is_empty() -> Result<()> {
+    use axon_proto::{
+        v1::SessionStatus::*,
+        v2::DispatchStatus::{BlockedWaiting, Delivered, Queued},
+    };
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key) = (&f.mesh, &f.pane.pane_key);
+    let dispatches = DispatchService::new(mesh.store.clone());
+    let submit = |id: &'static str, mode| {
+        let req = f.dispatch(id, mode);
+        async move { Ok::<_, anyhow::Error>(mesh.submit(&req?).await?.status) }
+    };
+    let status = |id: &str| dispatches.receipt(id).map(|r| r.status);
+    f.report(Running)?;
+
+    // The default does not wait for the end of the turn, and presses Enter.
+    submit("now", DispatchDeliveryMode::Safe).await?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(status("now")?, Delivered);
+    let first = f.received().await?;
+    assert!(first.contains("dispatch=now"), "{first:?}");
+    assert!(first.ends_with("\x1b[201~\r"), "{first:?}");
+
+    // Unsent text holds it back.
+    f.keys("half a sen").await?;
+    submit("draft", DispatchDeliveryMode::Safe).await?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(status("draft")?, Queued);
+    assert_eq!(f.received().await?, first);
+
+    // So does a menu, where Enter would choose for the user.
+    f.keys("\x03").await?;
+    f.report(Waiting)?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(
+        submit("menu", DispatchDeliveryMode::Safe).await?,
+        BlockedWaiting
+    );
+    assert_eq!(f.received().await?, first);
+
+    // An agent that has not reported anything is left alone.
+    f.report(Running)?;
+    let sessions = axon_dispatch::SessionService::new(mesh.store.clone());
+    let mut record = sessions
+        .by_instance(f.pane.instance_id.as_str())?
+        .expect("a session");
+    record.state_known = false;
+    sessions.upsert(&record)?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(f.received().await?, first);
+
+    f.report(Running)?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(status("draft")?, Delivered);
+
+    // Queue mode still waits for the end of the turn.
+    submit("later", DispatchDeliveryMode::Queue).await?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    f.report(Idle)?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(status("later")?, Delivered);
     f.close().await;
     Ok(())
 }
