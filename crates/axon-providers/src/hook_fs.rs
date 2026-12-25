@@ -45,6 +45,15 @@ const CLAUDE: &[&str] = &[
     "SessionEnd",
 ];
 
+/// After these a process waits for messages to Claude and wakes it. If one is
+/// waiting already, the next ends at once.
+const CLAUDE_WAITS: &[&str] = &["SessionStart", "Stop"];
+
+/// The script for them, next to that of the other hooks.
+pub fn wait_script(path: &str) -> String {
+    format!("{path}.wait")
+}
+
 fn command(path: &str, provider: &str) -> String {
     let path = path.replace('\'', r"'\''");
     format!("{MARKER}'{path}' --provider {provider}")
@@ -219,12 +228,22 @@ fn merge(doc: &mut Value, id: ProviderId, path: &str, install: bool) -> Result<(
             } else {
                 group(event, provider, &[handler])
             };
-            // Leave it where it is. Another tool may want to be last as well.
-            if entries.contains(&entry) && owned_count(entries, provider) == 1 {
+            let mut wanted = vec![entry];
+            if id == ProviderId::Claude && CLAUDE_WAITS.contains(&event) {
+                let command = command(&wait_script(path), provider);
+                let day = 24 * 60 * 60;
+                let handler =
+                    json!({"type":"command","command":command,"asyncRewake":true,"timeout":day});
+                wanted.push(group(event, provider, &[handler]));
+            }
+            // Leave them where they are. Another tool may want to be last as well.
+            if wanted.iter().all(|w| entries.contains(w))
+                && owned_count(entries, provider) == wanted.len()
+            {
                 continue;
             }
             strip(entries, provider, event);
-            entries.push(entry);
+            entries.extend(wanted);
             continue;
         }
         strip(entries, provider, event);
@@ -349,9 +368,9 @@ pub fn maintain(ctx: &HookInstallContext, off: &[ProviderId]) -> Vec<HookInstall
 }
 
 fn calls_another_script(path: &Path, id: ProviderId, ctx: &HookInstallContext) -> bool {
-    fn any(v: &Value, ours: &str) -> bool {
+    fn any(v: &Value, ours: &[String]) -> bool {
         match v {
-            Value::String(s) => s.starts_with(MARKER) && s != ours,
+            Value::String(s) => s.starts_with(MARKER) && !ours.contains(s),
             Value::Object(m) => m.values().any(|v| any(v, ours)),
             Value::Array(a) => a.iter().any(|v| any(v, ours)),
             _ => false,
@@ -362,7 +381,8 @@ fn calls_another_script(path: &Path, id: ProviderId, ctx: &HookInstallContext) -
         ProviderId::Codex => "codex",
         _ => "claude",
     };
-    let ours = command(&ctx.hook_script_path, provider);
+    let script = &ctx.hook_script_path;
+    let ours = [script.clone(), wait_script(script)].map(|path| command(&path, provider));
     matches!(load(path), Ok(Some((doc, _))) if any(&doc, &ours))
 }
 
@@ -558,6 +578,12 @@ mod tests {
                     contents["hooks"]["PostToolUseFailure"].is_array(),
                     "Claude hooks must include PostToolUseFailure"
                 );
+                let wait = command(&wait_script(&ctx.hook_script_path), name);
+                for event in ["SessionStart", "Stop"] {
+                    let groups = contents["hooks"][event].as_array().unwrap();
+                    let handler = |g: &Value| g["hooks"][0]["command"] == wait;
+                    assert_eq!(groups.iter().filter(|g| handler(g)).count(), 1, "{event}");
+                }
             }
             if id == ProviderId::Agy {
                 // agy ignores a handler for tools that is not in a group.

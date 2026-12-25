@@ -51,7 +51,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "proces
 toml = "1"
 tracing = "0.1"
 url = "2"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [profile.release]
 panic = "abort"

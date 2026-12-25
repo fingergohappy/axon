@@ -122,6 +122,9 @@ enum Command {
     Hook {
         #[arg(long,value_parser=["agy","claude","codex","pi","opencode"])]
         provider: String,
+        /// Wait for a message to the agent of this pane and print it.
+        #[arg(long)]
+        wait: bool,
     },
     /// Install or remove agent hooks without contacting the daemon.
     Setup(setup::Setup),
@@ -403,7 +406,10 @@ fn main() -> Result<()> {
             std::io::stdin().lock(),
         )?)?);
     }
-    if let Command::Hook { provider } = cli.command {
+    if let Command::Hook { provider, wait } = cli.command {
+        if wait {
+            std::process::exit(hook::wait(cli.config, provider));
+        }
         hook::deliver(cli.config, provider);
         return Ok(());
     }

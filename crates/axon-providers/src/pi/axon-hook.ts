@@ -4,10 +4,12 @@ import { execFile } from "node:child_process";
 const script = __AXON_SCRIPT__;
 const questions = new Set(["ask_user_question", "AskUserQuestion", "ask_question", "ask_user"]);
 
+const hasTerminal = (ctx: any) => (typeof ctx?.mode === "string" ? ctx.mode === "tui" : ctx?.hasUI !== false);
+
 function emit(ctx: any, name: string, fields: Record<string, unknown> = {}, timeout = 2500) {
   return new Promise<void>((resolve) => {
     try {
-      if (typeof ctx?.mode === "string" ? ctx.mode !== "tui" : ctx?.hasUI === false) {
+      if (!hasTerminal(ctx)) {
         resolve();
         return;
       }
@@ -32,12 +34,54 @@ function emit(ctx: any, name: string, fields: Record<string, unknown> = {}, time
   });
 }
 
+/// Waits for messages to this agent. They reach it past the editor, so what the user has typed stays.
+/// Returns how to stop.
+function listen(pi: any, wake: () => void) {
+  let over = false;
+  let child: ReturnType<typeof execFile> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const next = () => {
+    child = execFile(script, ["--provider", "pi", "--wait"], (error, text) => {
+      if (over) return;
+      if (!error && text.trim()) {
+        wake();
+        pi.sendMessage(
+          { customType: "axon", content: text.trim(), display: true },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+        next();
+        return;
+      }
+      // An axon that does not know the option. It will not learn it either.
+      if (typeof error?.code === "number") return;
+      // Another process waits, or another program is in front for the moment.
+      timer = setTimeout(next, 10_000);
+      timer.unref?.();
+    });
+    child.on("error", () => {});
+    child.stdin?.end();
+  };
+  next();
+  return () => {
+    over = true;
+    clearTimeout(timer);
+    child?.kill();
+  };
+}
+
 export default function axonPiExtension(pi: any) {
+  let stop = () => {};
+  let woken = false;
   pi.on("session_start", (e: any, ctx: any) => {
     void emit(ctx, "session_start", { reason: e?.reason });
+    stop();
+    if (hasTerminal(ctx) && process.env.AXON_INSTANCE_ID) stop = listen(pi, () => (woken = true));
   });
   pi.on("before_agent_start", (e: any, ctx: any) => {
+    // What the user has typed is still in the editor if a message from axon began the turn.
     if (e?.messageType !== "custom") void emit(ctx, "user_prompt");
+    else if (woken) void emit(ctx, "user_prompt", { by_itself: true });
+    woken = false;
   });
   pi.on("tool_call", (e: any, ctx: any) => {
     if (questions.has(e?.toolName)) {
@@ -50,12 +94,14 @@ export default function axonPiExtension(pi: any) {
     }
   });
   pi.on("agent_settled", (e: any, ctx: any) => {
+    woken = false;
     void emit(ctx, "agent_settled", { aborted: e?.aborted });
   });
   pi.on("ui_prompt_start", (e: any, ctx: any) => {
     void emit(ctx, "ui_prompt_start", { kind: e?.kind, title: e?.title });
   });
   pi.on("session_shutdown", (e: any, ctx: any) => {
+    stop();
     return emit(ctx, "session_shutdown", { reason: e?.reason }, 1500);
   });
 }

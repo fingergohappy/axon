@@ -468,6 +468,8 @@ const PI_ARGS: &str = concat!(
     r"(?i)@(?:earendil-works|mariozechner)/pi-coding-agent\b",
     r"|(?:^|[/\s])pi-coding-agent(?:[/\s]|$)",
     r"|^\S*(?:node|nodejs|bun|deno)\s+(?:--?\S+\s+)*(?:\S*/)?pi(?:\.[cm]?js)?(?:\s|$)",
+    // Its title takes the place of the arguments. On macOS the name remains node.
+    r"|^pi\s*$",
 );
 
 fn build(provider_id: ProviderId, label: &'static str, comm: &str, args: &str) -> DetectSignature {
@@ -650,6 +652,7 @@ mod tests {
             ("2.1.326", "/bin/claude", Claude, 0.92),
             ("bun", "bun @openai/codex", Codex, 0.92),
             ("nodejs", "nodejs /bin/pi.js", Pi, 0.92),
+            ("node", "pi      ", Pi, 0.92),
             ("python3", "python3 @opencode-ai", OpenCode, 0.92),
         ] {
             let hit = detect_best_signature(&context(vec![proc(1, comm, args)])).unwrap();

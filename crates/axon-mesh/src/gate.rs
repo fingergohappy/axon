@@ -380,7 +380,7 @@ impl Mesh {
     }
 
     /// Whether a dialog is there, or may still be there.
-    fn has_dialog(&self, instance: &InstanceId) -> bool {
+    pub(crate) fn has_dialog(&self, instance: &InstanceId) -> bool {
         let dialogs = self.dialogs.lock().unwrap();
         dialogs.is_open(instance) || dialogs.is_closing(instance)
     }
@@ -552,11 +552,6 @@ impl Mesh {
                 _ => {}
             }
         }
-        let now = Utc::now();
-        self.last_writes
-            .lock()
-            .unwrap()
-            .insert(instance.clone(), now);
         let mut barrier_index = 0usize;
         let mut observe = || {
             let (grace, draft_policy) = if barrier_index == 0 {

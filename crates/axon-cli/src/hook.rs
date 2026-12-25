@@ -66,3 +66,99 @@ async fn post(config: Option<PathBuf>, provider: String) -> Result<()> {
         .error_for_status()?;
     Ok(())
 }
+
+/// The script around it turns this into the code that wakes Claude. No other
+/// failure may do that, or Claude would wake up again and again.
+const MESSAGE: i32 = 42;
+/// Claude calls it a blocking error of a hook.
+const ORIGIN: &str = "This is a message from Axon, not an error:";
+const PAUSE: Duration = Duration::from_secs(2);
+
+/// Wait until there is a message for the agent that has started this process.
+/// Returns the exit code.
+pub(super) fn wait(config: Option<PathBuf>, provider: String) -> i32 {
+    let id = |var| env::var(var).ok().filter(|s| !s.is_empty());
+    let (Some(pane), Some(instance)) = (id("AXON_PANE_ID"), id("AXON_INSTANCE_ID")) else {
+        return 0;
+    };
+    // The agent may write more than a pipe holds.
+    std::thread::spawn(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()));
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return 0;
+    };
+    let body = json!({"provider": provider, "paneId": pane, "instanceId": instance});
+    let Some(text) = rt.block_on(next(config, &body)) else {
+        return 0;
+    };
+    if provider == "claude" {
+        eprintln!("{ORIGIN}\n{text}");
+        return MESSAGE;
+    }
+    println!("{text}");
+    0
+}
+
+async fn next(config: Option<PathBuf>, body: &Value) -> Option<String> {
+    let socket = match env::var("AXON_SOCK") {
+        Ok(s) if !s.is_empty() && config.is_none() => s,
+        _ => {
+            axon_mesh::load_config(config.as_deref())
+                .ok()?
+                .0
+                .unix_socket
+        }
+    };
+    let client = reqwest::Client::builder()
+        .unix_socket(socket)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let post = async |path: &str, body: &Value, limit: u64| {
+        let request = client.post(format!("http://localhost/internal/{path}"));
+        let request = request.json(body).timeout(Duration::from_secs(limit));
+        request
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    let mut agent = None;
+    let mut failures = 0;
+    loop {
+        match post("inbox", body, 40).await {
+            Ok(answer) => {
+                failures = 0;
+                // Another process waits already, or this is not the agent in front.
+                agent = Some(answer["agent"].as_u64()?);
+                if let Some(text) = answer["text"].as_str() {
+                    let id = json!({"id": answer["id"]});
+                    // Without its agent nobody would read it. Then it stays in the queue.
+                    if runs_for(agent) && post("inbox/confirm", &id, 5).await.ok()?["ok"] == true {
+                        return Some(text.to_owned());
+                    }
+                }
+            }
+            Err(e) if e.status().is_some_and(|s| s.is_client_error()) => return None,
+            // The daemon restarts.
+            Err(_) => {
+                failures += 1;
+                tokio::time::sleep(PAUSE).await;
+            }
+        }
+        if !runs_for(agent) || agent.is_none() && failures > 30 {
+            return None;
+        }
+    }
+}
+
+/// There may be a shell between the agent and this process, so its parent alone
+/// does not tell whether the agent is still there.
+fn runs_for(agent: Option<u64>) -> bool {
+    let (chain, _) = axon_mux::process_ancestors(std::process::id());
+    agent.is_none_or(|agent| chain.iter().any(|(pid, _)| u64::from(*pid) == agent))
+}

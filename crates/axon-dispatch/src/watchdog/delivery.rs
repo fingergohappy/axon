@@ -194,6 +194,47 @@ impl WatchdogService {
         now: i64,
         takes_input: bool,
     ) -> Result<Option<InboxClaim>> {
+        self.claim_inbox_with(
+            id,
+            kind,
+            gate,
+            now,
+            takes_input,
+            crate::dispatch::write_blocked,
+        )
+    }
+
+    /// For a sender that gets the alert past its input box.
+    pub fn claim_inbox_direct(
+        &self,
+        id: &str,
+        kind: Kind,
+        gate: &GateObservation,
+        now: i64,
+    ) -> Result<Option<InboxClaim>> {
+        self.claim_inbox_with(
+            id,
+            kind,
+            Some(gate),
+            now,
+            true,
+            crate::dispatch::direct_blocked,
+        )
+    }
+
+    fn claim_inbox_with(
+        &self,
+        id: &str,
+        kind: Kind,
+        gate: Option<&GateObservation>,
+        now: i64,
+        takes_input: bool,
+        is_blocked: impl Fn(
+            &rusqlite::Transaction<'_>,
+            &axon_proto::address::PaneKey,
+            &axon_proto::address::InstanceId,
+        ) -> Result<bool>,
+    ) -> Result<Option<InboxClaim>> {
         self.store.write(|tx| {
             let task = Task::load(tx, id)?;
             if task.request.sender_node_id != self.store.owner() {
@@ -210,7 +251,7 @@ impl WatchdogService {
             if instance != gate.instance_id || !ready {
                 return Ok(None);
             }
-            if crate::dispatch::write_blocked(tx, &pane_key, &instance)? || !crate::tree::allows_delivery(tx, &pane_key, &instance)? {
+            if is_blocked(tx, &pane_key, &instance)? || !crate::tree::allows_delivery(tx, &pane_key, &instance)? {
                 return Ok(None);
             }
             let key = kind_key(kind)?;

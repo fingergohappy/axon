@@ -8,7 +8,7 @@ use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result};
 use axon_dispatch::{
-    DispatchService, WatchdogService, WorkspaceTreeService,
+    DispatchService, SessionService, WatchdogService, WorkspaceTreeService,
     dispatch::{Delivery, WriteOutcome},
     watchdog::{AlertDelivery, TargetObservation, TargetState},
 };
@@ -294,6 +294,183 @@ impl Mesh {
         Ok(())
     }
 
+    /// Does not let a message of unknown fate block the pane for good. An agent
+    /// that has come to rest has no message left that it still has to handle.
+    /// So one that it never reported is gone if other words have left the box
+    /// since. An alert says nothing that is worth more than all that follows.
+    /// Neither is sent again: it may have arrived after all.
+    fn give_up_lost(&self, pane: &PaneKey, instance: &InstanceId) -> Result<()> {
+        const REST: Duration = Duration::from_secs(5);
+        const ALERT: Duration = Duration::from_secs(60);
+        let at_rest = SessionService::new(self.store.clone())
+            .by_instance(instance.as_str())?
+            .is_some_and(|r| {
+                r.active && r.state_known && r.session.status == axon_proto::v1::SessionStatus::Idle
+            });
+        if !at_rest {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        let dispatches = DispatchService::new(self.store.clone());
+        for claim in dispatches.unknown(pane)? {
+            let id = claim.item().id;
+            let since = self.vanished.lock().unwrap().get(&id).copied();
+            if since.is_some_and(|t| t.elapsed() >= REST) {
+                warn!(%pane, item = id, "a message was removed from the input box");
+                dispatches.discard_unknown(&claim, now)?;
+                self.vanished.lock().unwrap().remove(&id);
+            }
+        }
+        let watchdog = WatchdogService::new(self.store.clone());
+        for lost in watchdog.quarantined_for_pane(pane)? {
+            if lost.sender_instance.as_ref() != Some(instance) {
+                continue;
+            }
+            let key = (lost.alert.dispatch_id.clone(), lost.alert.kind);
+            let mut seen = self.lost_alerts.lock().unwrap();
+            if seen
+                .entry(key.clone())
+                .or_insert_with(std::time::Instant::now)
+                .elapsed()
+                >= ALERT
+            {
+                warn!(%pane, dispatch = key.0, "gave up an alert whose delivery remained unknown");
+                watchdog.resolve_in_flight(&key.0, key.1, false, now)?;
+                seen.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands the next message to the process that waits for it on behalf of the
+    /// agent. True if one was taken.
+    async fn deliver_direct(
+        &self,
+        key: &PaneKey,
+        physical: &axon_proto::v2::GateObservation,
+        alerts: &[AlertDelivery],
+    ) -> Result<bool> {
+        let instance = physical.instance_id.clone();
+        let launch = instance.clone();
+        let session = self
+            .db(move |m| {
+                let sessions = SessionService::new(m.store.clone());
+                Ok(sessions.by_instance(launch.as_str())?.filter(|r| r.active))
+            })
+            .await?;
+        use axon_proto::v1::{ProviderId, SessionStatus};
+        let Some(record) = session.filter(|r| r.state_known) else {
+            return Ok(false);
+        };
+        // Claude does not take what a hook says for the word of its user. So a
+        // new task still goes through the prompt. News about the tasks it has
+        // given to others may come this way, once its turn is over.
+        let tasks = record.session.provider != ProviderId::Claude;
+        let idle = match record.session.status {
+            SessionStatus::Idle => true,
+            SessionStatus::Running if tasks => false,
+            _ => return Ok(false),
+        };
+        if self.has_dialog(&instance) {
+            return Ok(false);
+        }
+        let gate = axon_proto::v2::GateObservation {
+            state: GateState::Running,
+            source: "inbox".into(),
+            observed_at: Utc::now(),
+            ..physical.clone()
+        };
+        for alert in alerts {
+            let id = alert.alert.dispatch_id.clone();
+            let kind = alert.alert.kind;
+            let observed = gate.clone();
+            let Some(claim) = self
+                .db(move |m| {
+                    let watchdog = WatchdogService::new(m.store.clone());
+                    let now = Utc::now().timestamp();
+                    Ok(watchdog.claim_inbox_direct(&id, kind, &observed, now)?)
+                })
+                .await?
+            else {
+                continue;
+            };
+            let outcome = self.put(&instance, &claim.pointer).await;
+            self.finish_alert(alert, claim.attempt, outcome).await?;
+            return Ok(outcome == WriteOutcome::Delivered);
+        }
+        let pane = key.clone();
+        let launch = instance.clone();
+        let Some(claim) = self
+            .db(move |m| {
+                let service = DispatchService::new(m.store.clone());
+                Ok(service.claim_direct(&pane, &launch, idle, tasks)?)
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Delivery::Dispatch(req) = &claim.item().delivery else {
+            anyhow::bail!("only dispatches go past the input box");
+        };
+        let (id, text) = (req.dispatch_id.clone(), dispatch_pointer(req));
+        let outcome = match &text {
+            Ok(text) => self.put(&instance, text).await,
+            Err(_) => WriteOutcome::ZeroWritten,
+        };
+        let done = id.clone();
+        self.db(move |m| {
+            let service = DispatchService::new(m.store.clone());
+            service.finish(&claim, outcome, Utc::now().timestamp())?;
+            m.forget_status(&instance);
+            if axon_dispatch::dispatch::is_notice_dispatch_id(&done) {
+                let _ = service.close_watch(&done);
+            }
+            Ok(())
+        })
+        .await?;
+        text?;
+        if outcome == WriteOutcome::Delivered {
+            self.defer_blocked_since.lock().unwrap().remove(&id);
+            self.defer_notified
+                .lock()
+                .unwrap()
+                .retain(|(other, _), _| *other != id);
+        }
+        Ok(outcome == WriteOutcome::Delivered)
+    }
+
+    async fn put(&self, instance: &InstanceId, text: &str) -> WriteOutcome {
+        if self.mailboxes.put(instance, text).await {
+            WriteOutcome::Delivered
+        } else {
+            WriteOutcome::ZeroWritten
+        }
+    }
+
+    async fn finish_alert(
+        &self,
+        alert: &AlertDelivery,
+        attempt: u64,
+        outcome: WriteOutcome,
+    ) -> Result<()> {
+        let id = alert.alert.dispatch_id.clone();
+        let kind = alert.alert.kind;
+        let remote_target = alert.alert.pane_key.node_id() != self.store.owner();
+        self.db(move |m| {
+            let watchdog = WatchdogService::new(m.store.clone());
+            watchdog.finish_inbox(&id, kind, attempt, outcome)?;
+            if outcome == WriteOutcome::Delivered {
+                watchdog.mark_acked(&id, kind, Utc::now().timestamp())?;
+                let _ = m.prune_dispatches_in_db();
+                if remote_target {
+                    m.heartbeat_wake.notify_one();
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn deliver_pane(
         &self,
         key: &PaneKey,
@@ -306,12 +483,18 @@ impl Mesh {
             self.clear_defer_tracking_for_pane(key);
             return Ok(false);
         };
+        if self.mailboxes.is_open(&physical.instance_id)
+            && self.deliver_direct(key, &physical, alerts).await?
+        {
+            return Ok(true);
+        }
         let pane = key.clone();
         let instance = physical.instance_id.clone();
         // pending_panes also lists quarantined writes. Do not poll the
         // physical process or try to drain them until explicitly resolved.
         let quarantined = self
             .db(move |m| {
+                m.give_up_lost(&pane, &instance)?;
                 let has_unknown_item = DispatchService::new(m.store.clone())
                     .unknown(&pane)?
                     .iter()
@@ -430,21 +613,7 @@ impl Mesh {
                 let outcome = self
                     .inject_unconfirmed(key, &gate, &claim.pointer, mode)
                     .await;
-                let id = alert.alert.dispatch_id.clone();
-                let remote_target = alert.alert.pane_key.node_id() != self.store.owner();
-                self.db(move |m| {
-                    let watchdog = WatchdogService::new(m.store.clone());
-                    watchdog.finish_inbox(&id, kind, claim.attempt, outcome)?;
-                    if outcome == WriteOutcome::Delivered {
-                        watchdog.mark_acked(&id, kind, Utc::now().timestamp())?;
-                        let _ = m.prune_dispatches_in_db();
-                        if remote_target {
-                            m.heartbeat_wake.notify_one();
-                        }
-                    }
-                    Ok(())
-                })
-                .await?;
+                self.finish_alert(alert, claim.attempt, outcome).await?;
                 return Ok(outcome == WriteOutcome::Delivered);
             }
         }
@@ -1724,8 +1893,6 @@ async fn a_prompt_that_was_not_confirmed_is_settled_when_the_agent_got_it() -> R
         let claim = service.claim(key, &gate)?.expect("a prompt");
         service.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
         assert_eq!(service.unknown(key)?.len(), 1);
-        let id = f.pane.instance_id.clone();
-        f.mesh.last_writes.lock().unwrap().insert(id, Utc::now());
         Ok(())
     };
     // A short one may be a part of anything.
@@ -1762,6 +1929,76 @@ async fn a_prompt_that_was_not_confirmed_is_settled_when_the_agent_got_it() -> R
     let sent = entry("make the input box higher\nand wider", Utc::now());
     f.mesh.ingest_for_test(&record, sent)?;
     assert!(service.unknown(key)?.is_empty());
+
+    // Other words have left the box since. Until the agent has come to rest, it
+    // may still have the message in a queue of its own.
+    let later = Utc::now() + chrono::Duration::minutes(1);
+    let settle = |text: &str| f.mesh.ingest_for_test(&record, entry(text, later));
+    let age = || {
+        let mut vanished = f.mesh.vanished.lock().unwrap();
+        for since in vanished.values_mut() {
+            *since -= Duration::from_secs(6);
+        }
+        !vanished.is_empty()
+    };
+    let give_up = |status| -> Result<usize> {
+        f.report(status)?;
+        f.mesh.give_up_lost(key, &f.pane.instance_id)?;
+        Ok(service.unknown(key)?.len())
+    };
+    use axon_proto::v1::SessionStatus::{Idle, Running};
+    stuck("make the input box lower")?;
+    for other in ["/model", "<task-notification>", ""] {
+        settle(other)?;
+        assert!(!age(), "{other}");
+    }
+    settle("queued before it")?;
+    assert_eq!(give_up(Idle)?, 1, "it has only just come to rest");
+    assert!(age());
+    assert_eq!(give_up(Running)?, 1);
+    settle("make the input box lower")?;
+    assert!(
+        service.unknown(key)?.is_empty() && !age(),
+        "it came after all"
+    );
+
+    // The user has removed it. It is not sent again, and holds up nothing.
+    stuck("make the input box lower")?;
+    settle("something else")?;
+    assert!(age());
+    assert_eq!(give_up(Idle)?, 0);
+    assert!(service.pending(key)?.is_empty());
+
+    // The user has gone on writing after a short one.
+    stuck("go on")?;
+    settle("go on, and run the tests")?;
+    assert!(!age());
+    settle("go on")?;
+    assert!(service.unknown(key)?.is_empty());
+
+    // Of the same second: only a long one is surely the same.
+    let second = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let since = second + chrono::Duration::milliseconds(800);
+    assert!(crate::sent_since(second, since, true) && !crate::sent_since(second, since, false));
+    let before = second + chrono::Duration::milliseconds(100);
+    assert!(!crate::sent_since(before, since, true) && crate::sent_since(since, since, false));
+
+    // A report settles in the same way.
+    let mut reply = f.dispatch("reply-1", DispatchDeliveryMode::Safe)?;
+    reply.headline = "DONE: the box is lower now".into();
+    let gate = GateObservation {
+        observed_at: Utc::now(),
+        ..gate.clone()
+    };
+    service.submit(&reply, Some(&gate))?;
+    let claim = service.claim(key, &gate)?.expect("a report");
+    service.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
+    f.mesh
+        .ingest_for_test(&record, entry(&reply.headline, Utc::now()))?;
+    assert_eq!(
+        service.receipt("reply-1")?.status,
+        axon_proto::v2::DispatchStatus::Delivered
+    );
     f.close().await;
     Ok(())
 }
@@ -1785,6 +2022,75 @@ async fn silence_after_esc_ends_a_turn_that_nothing_reported() -> Result<()> {
     tokio::time::sleep(Duration::from_millis(3200)).await;
     sample().await?;
     assert_eq!(f.status()?, SessionStatus::Idle);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_process_gets_messages_whatever_the_input_box_holds() -> Result<()> {
+    use axon_proto::{
+        v1::{ProviderId, SessionStatus},
+        v2::DispatchStatus,
+    };
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+    let service = DispatchService::new(mesh.store.clone());
+    let status = |d: &str| Ok::<_, anyhow::Error>(service.receipt(d)?.status);
+    f.report(SessionStatus::Running)?;
+    f.keys("my unsent text").await?;
+    let submit = async |id: &str| -> Result<()> {
+        mesh.submit(&f.dispatch(id, DispatchDeliveryMode::Queue)?)
+            .await?;
+        Ok(())
+    };
+    submit("d-1").await?;
+    submit("reply-1").await?;
+    // Nobody waits, and the box is in use.
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+
+    // Not in the middle of a turn, nor while the agent asks something.
+    let message = mesh.mailboxes.reader(id);
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    f.report(SessionStatus::Waiting)?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    f.report(SessionStatus::Idle)?;
+    // What the database still says after a restart may be out of date.
+    let sessions = SessionService::new(mesh.store.clone());
+    let mut record = sessions.by_instance(id.as_str())?.expect("a session");
+    record.state_known = false;
+    sessions.upsert(&record)?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert!(!message.is_finished());
+    f.report(SessionStatus::Idle)?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert!(message.await?.is_some());
+    assert_eq!(status("reply-1")?, DispatchStatus::Delivered);
+
+    // A new task for Claude needs the prompt, and that is in use.
+    let message = mesh.mailboxes.reader(id);
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert!(!message.is_finished());
+    assert_eq!(status("d-1")?, DispatchStatus::Queued);
+
+    // Another agent takes it, but not while it asks something.
+    let mut record = sessions.by_instance(id.as_str())?.expect("a session");
+    record.session.provider = ProviderId::Pi;
+    record.session.status = SessionStatus::Waiting;
+    sessions.upsert(&record)?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    record.session.status = SessionStatus::Idle;
+    sessions.upsert(&record)?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert!(message.await?.unwrap().contains("dispatch=d-1"));
+
+    // It has not confirmed the message, which stays in the queue.
+    let message = mesh.mailboxes.reader(id);
+    message.abort();
+    let _ = message.await;
+    submit("reply-2").await?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(status("reply-2")?, DispatchStatus::Queued);
+    assert_eq!(f.received().await?, "", "nothing went into the box");
     f.close().await;
     Ok(())
 }

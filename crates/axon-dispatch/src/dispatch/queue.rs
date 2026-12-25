@@ -50,6 +50,25 @@ impl Claim {
     pub fn item(&self) -> &QueueItem {
         &self.item
     }
+
+    /// When the delivery began. None for one of an older version.
+    pub fn claimed_at(&self) -> Option<chrono::DateTime<Utc>> {
+        began(self.item.attempt.as_ref()?.parse().ok()?)
+    }
+}
+
+fn began(token: Uuid) -> Option<chrono::DateTime<Utc>> {
+    let (secs, nanos) = token.get_timestamp()?.to_unix();
+    chrono::DateTime::from_timestamp(secs.try_into().ok()?, nanos)
+}
+
+#[test]
+fn a_claim_knows_when_it_began() {
+    let now = Utc::now().timestamp();
+    let at = began(Uuid::now_v7()).unwrap().timestamp();
+    assert!((now..now + 5).contains(&at));
+    // The older version made these.
+    assert_eq!(began(Uuid::new_v4()), None);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +285,42 @@ impl DispatchService {
         self.claim_next(target, gate, Some((id, immediate)), false)
     }
 
+    /// The next dispatch for an agent that gets it past its input box, whatever
+    /// was typed there. A write into the box whose result is unknown holds up
+    /// new tasks, which may depend on it, but neither reports nor notices.
+    /// `idle`: a message that shall wait for the end of the turn may go as well.
+    pub fn claim_direct(
+        &self,
+        target: &PaneKey,
+        instance: &InstanceId,
+        idle: bool,
+        tasks: bool,
+    ) -> Result<Option<Claim>> {
+        self.0.write(|tx| {
+            if direct_blocked(tx, target, instance)?
+                || !crate::tree::allows_delivery(tx, target, instance)?
+            {
+                return Ok(None);
+            }
+            let tasks = tasks && !write_blocked(tx, target, instance)?;
+            let next = load_items(tx, target, "queued", -1, None)?
+                .into_iter()
+                .find(|item| {
+                    let Delivery::Dispatch(req) = &item.delivery else {
+                        // The user has written this one. It belongs into the box.
+                        return false;
+                    };
+                    item.instance_id == *instance
+                        && (tasks || super::is_notice_dispatch_id(&req.dispatch_id))
+                        && (idle
+                            || dispatch_decision(delivery_mode(req), GateState::Running, true)
+                                == Decision::Deliver)
+                });
+            next.map(|item| take(tx, item, Utc::now().timestamp()))
+                .transpose()
+        })
+    }
+
     fn claim_next(
         &self,
         target: &PaneKey,
@@ -282,12 +337,13 @@ impl DispatchService {
                 return Ok(None);
             }
             let mut items = load_items(tx, target, "queued", -1, selected)?.into_iter();
-            let (mut item, now) = loop {
+            let (item, now) = loop {
                 let Some(item) = items.next() else {
                     return Ok(None);
                 };
                 if let Some((id, _)) = requested
-                    && (id != item.id || !matches!(item.delivery, Delivery::Prompt(_))
+                    && (id != item.id
+                        || !matches!(item.delivery, Delivery::Prompt(_))
                         || item.instance_id != gate.instance_id)
                 {
                     return Ok(None);
@@ -320,25 +376,7 @@ impl DispatchService {
                     return Ok(None);
                 }
             };
-            let token = Uuid::new_v4();
-            if tx.execute(
-                "UPDATE delivery_queue SET status='applying',claim_token=? WHERE id=? AND status='queued'",
-                params![token.to_string(), item.id],
-            )? != 1
-            {
-                return Err(Error::Conflict("claim lost"));
-            }
-            if let Delivery::Dispatch(req) = &item.delivery
-                && tx.execute(
-                    "UPDATE dispatches SET status='applying',updated_at=? WHERE dispatch_id=? AND status='queued'",
-                    params![now, req.dispatch_id],
-                )? != 1
-            {
-                return Err(Error::Conflict("not queued"));
-            }
-            emit(tx, "queue.applying", json!({"paneKey":target,"itemId":item.id,"instanceId":item.instance_id}))?;
-            item.attempt = Some(token.to_string());
-            Ok(Some(Claim { item }))
+            take(tx, item, now).map(Some)
         })
     }
 
@@ -389,6 +427,25 @@ pub(crate) fn write_blocked(
 ) -> Result<bool> {
     blocked(tx, target, instance, false)
 }
+/// Another delivery or an answer is under way, or the user has paused the queue.
+pub(crate) fn direct_blocked(
+    tx: &Transaction<'_>,
+    target: &PaneKey,
+    instance: &InstanceId,
+) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM paused_queues WHERE pane_key=?1)
+          OR EXISTS(SELECT 1 FROM delivery_queue WHERE pane_key=?1 AND status='applying')
+          OR EXISTS(SELECT 1 FROM sessions s
+                    WHERE s.active=1 AND s.pane_key=?1 AND s.instance_id=?2
+                      AND (EXISTS(SELECT 1 FROM questions q WHERE q.session_id=s.id
+                                  AND q.run_id=s.run_id AND q.status='applying')
+                        OR EXISTS(SELECT 1 FROM approvals a WHERE a.session_id=s.id
+                                  AND a.run_id=s.run_id AND a.status='applying')))",
+        params![target.to_string(), instance.as_str()],
+        |r| r.get(0),
+    )?)
+}
 fn blocked(
     tx: &Transaction<'_>,
     target: &PaneKey,
@@ -414,6 +471,33 @@ fn blocked(
         params![target.to_string(), instance.as_str(), ignore_pause],
         |r| r.get(0),
     )?)
+}
+
+fn take(tx: &Transaction<'_>, mut item: QueueItem, now: i64) -> Result<Claim> {
+    // Tells when, which outlives a restart.
+    let token = Uuid::now_v7();
+    if tx.execute(
+        "UPDATE delivery_queue SET status='applying',claim_token=? WHERE id=? AND status='queued'",
+        params![token.to_string(), item.id],
+    )? != 1
+    {
+        return Err(Error::Conflict("claim lost"));
+    }
+    if let Delivery::Dispatch(req) = &item.delivery
+        && tx.execute(
+            "UPDATE dispatches SET status='applying',updated_at=? WHERE dispatch_id=? AND status='queued'",
+            params![now, req.dispatch_id],
+        )? != 1
+    {
+        return Err(Error::Conflict("not queued"));
+    }
+    emit(
+        tx,
+        "queue.applying",
+        json!({"paneKey":item.target,"itemId":item.id,"instanceId":item.instance_id}),
+    )?;
+    item.attempt = Some(token.to_string());
+    Ok(Claim { item })
 }
 
 fn load_items(

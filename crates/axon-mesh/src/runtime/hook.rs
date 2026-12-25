@@ -305,6 +305,10 @@ impl Mesh {
         let (rev, seq) = self.publish_session(&mut record, done, prompt.as_slice())?;
         if kind == Event::UserPrompt {
             self.confirm_late(&pane.pane_key, &instance_id)?;
+            if let Some(text) = payload["prompt"].as_str() {
+                let sent = (text.to_owned(), Utc::now());
+                self.settle_by_prompts(&pane.pane_key, &instance_id, &[sent])?;
+            }
         }
         use crate::push::Notice;
         if let Some(a) = prompt.as_ref().and_then(|i| i.approval.as_ref()) {

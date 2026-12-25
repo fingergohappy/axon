@@ -13,6 +13,7 @@ mod files;
 mod headless;
 mod history;
 mod interaction;
+mod mailbox;
 #[cfg(test)]
 mod naming_tests;
 mod origins;
@@ -248,12 +249,16 @@ struct Inner {
     last_sent: Mutex<HashMap<axon_proto::address::InstanceId, chrono::DateTime<chrono::Utc>>>,
     started: chrono::DateTime<chrono::Utc>,
     /// When the daemon last began to write a message to this agent.
-    last_writes: Mutex<HashMap<axon_proto::address::InstanceId, chrono::DateTime<chrono::Utc>>>,
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
     /// Prompts that agents reported since the last message was sent to them.
     /// Has an entry only for launches whose hooks are known to work.
     hook_reports: Mutex<HashMap<axon_proto::address::InstanceId, HookReports>>,
     prompt_reported: tokio::sync::Notify,
+    mailboxes: Arc<mailbox::Mailboxes>,
+    /// Unknown messages that may have been removed from the box, and since when.
+    vanished: Mutex<HashMap<i64, std::time::Instant>>,
+    /// Alerts whose delivery has remained unknown, and since when.
+    lost_alerts: Mutex<HashMap<(String, axon_proto::v2::WatchdogAlertKind), std::time::Instant>>,
     dialogs: Mutex<dialogs::Dialogs>,
     /// What the agent of each launch does, to handle keys without the database.
     /// None if there is no agent.
@@ -438,8 +443,33 @@ async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
 /// user may have added something before sending it. A short one says little.
 fn is_prompt(got: &str, message: &str) -> bool {
     let message = without_space(message);
-    !message.is_empty()
-        && (got == message || message.chars().count() >= 12 && got.contains(&message))
+    !message.is_empty() && (got == message || long(&message) && got.contains(&message))
+}
+
+/// Such a message is not the same as another one by chance.
+fn long(message: &str) -> bool {
+    message.chars().filter(|c| !c.is_whitespace()).count() >= 12
+}
+
+/// Some session files know the time to the second only. Then a prompt of the
+/// very same second may have been sent before.
+fn sent_since(
+    sent: chrono::DateTime<chrono::Utc>,
+    since: chrono::DateTime<chrono::Utc>,
+    unique: bool,
+) -> bool {
+    sent >= since
+        || unique && sent.timestamp_subsec_nanos() == 0 && sent.timestamp() == since.timestamp()
+}
+
+/// The write itself has long ended by then.
+const GONE_AFTER_SECS: i64 = 15;
+
+/// Whether these words were sent from the input box. Agents also wake
+/// themselves, and a command leaves no trace of what else was in the box.
+fn from_box(text: &str) -> bool {
+    let text = text.trim_start();
+    !text.is_empty() && !text.starts_with(['<', '/', '!'])
 }
 
 fn without_space(text: &str) -> String {
@@ -494,11 +524,13 @@ impl Mesh {
                     .unwrap_or(60),
             ),
             pane_output_activity: Mutex::default(),
-            last_writes: Mutex::default(),
             last_sent: Mutex::default(),
             started: chrono::Utc::now(),
             drafts: Mutex::default(),
             hook_reports: Mutex::default(),
+            mailboxes: Default::default(),
+            vanished: Mutex::default(),
+            lost_alerts: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),
             dialogs: Mutex::default(),
             statuses: Mutex::default(),
@@ -586,7 +618,6 @@ impl Mesh {
         absent.extend(self.dialogs.lock().unwrap().instances().cloned());
         absent.extend(self.statuses.lock().unwrap().keys().cloned());
         absent.extend(self.histories_read.lock().unwrap().keys().cloned());
-        absent.extend(self.last_writes.lock().unwrap().keys().cloned());
         absent.extend(self.last_sent.lock().unwrap().keys().cloned());
         absent.retain(|id| !live.contains_key(id));
         if absent.is_empty() {
@@ -609,7 +640,6 @@ impl Mesh {
         self.dialogs.lock().unwrap().retain(kept);
         self.statuses.lock().unwrap().retain(|id, _| kept(id));
         self.histories_read.lock().unwrap().retain(|id, _| kept(id));
-        self.last_writes.lock().unwrap().retain(|id, _| kept(id));
         self.last_sent.lock().unwrap().retain(|id, _| kept(id));
         Ok(())
     }
@@ -780,34 +810,63 @@ impl Mesh {
         Ok(settled)
     }
 
-    /// The same, from the session file of an agent that does not report its
-    /// prompts. `sent`: when that prompt was submitted. It counts only after
-    /// the last attempt to write, which is the one that remained unknown.
-    fn confirm_from_history(
+    /// The same, from prompts and when they were sent, as the session file or a
+    /// hook tells. Only those since the delivery began count.
+    ///
+    /// If other words have left the box since then, these may not wait there any
+    /// more. `give_up_lost` decides about that once the agent has come to rest,
+    /// because until then it may still have the message in a queue of its own.
+    fn settle_by_prompts(
         &self,
         pane: &axon_proto::address::PaneKey,
         instance: &axon_proto::address::InstanceId,
-        text: &str,
-        sent: chrono::DateTime<chrono::Utc>,
+        prompts: &[(String, chrono::DateTime<chrono::Utc>)],
     ) -> Result<()> {
         use axon_dispatch::dispatch::{Delivery, WriteOutcome};
-        let last = self.last_writes.lock().unwrap().get(instance).copied();
-        if last.is_none_or(|last| sent < last) {
+        if prompts.is_empty() {
             return Ok(());
         }
         let service = DispatchService::new(self.store.clone());
-        let text = without_space(text);
         for claim in service.unknown(pane)? {
             let item = claim.item();
-            let Delivery::Prompt(prompt) = &item.delivery else {
+            if item.instance_id != *instance {
                 continue;
+            }
+            // An older version did not note when. It ended before this one started.
+            let since = claim.claimed_at().unwrap_or(self.started);
+            let message = match &item.delivery {
+                Delivery::Prompt(prompt) => prompt.text.clone(),
+                Delivery::Dispatch(request) => workers::dispatch_pointer(request)?,
             };
-            if item.instance_id == *instance && is_prompt(&text, &prompt.text) {
+            let mut others = false;
+            let mut arrived = false;
+            for (text, sent) in prompts {
+                if !sent_since(*sent, since, long(&message)) {
+                    continue;
+                }
+                let text = without_space(text);
+                if is_prompt(&text, &message) {
+                    arrived = true;
+                } else if !text.contains(&without_space(&message)) {
+                    others |= from_box(&text)
+                        && *sent >= since + chrono::Duration::seconds(GONE_AFTER_SECS);
+                }
+            }
+            if arrived {
                 let now = chrono::Utc::now().timestamp();
                 service.reconcile_unknown(&claim, WriteOutcome::Delivered, now)?;
+                self.vanished.lock().unwrap().remove(&item.id);
                 self.forget_status(instance);
-                self.notify.notify_one();
+                self.heartbeat_wake.notify_one();
+            } else if others {
+                let mut vanished = self.vanished.lock().unwrap();
+                vanished
+                    .entry(item.id)
+                    .or_insert_with(std::time::Instant::now);
+            } else {
+                continue;
             }
+            self.notify.notify_one();
         }
         Ok(())
     }
@@ -836,7 +895,8 @@ impl Mesh {
         }
         let prompt = payload["prompt"].as_str().unwrap_or_default();
         // The agent wakes itself with these, whatever the user has open.
-        let by_itself = prompt.trim_start().starts_with("<task-notification");
+        let by_itself =
+            prompt.trim_start().starts_with("<task-notification") || payload["by_itself"] == true;
         let interrupted = payload["hook_event_name"] == "Interrupt";
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| {
@@ -1055,6 +1115,8 @@ impl Mesh {
                     get(|State(m): State<Mesh>| async move { Json(m.config.node_id.clone()) }),
                 )
                 .route("/internal/hook", post(runtime::hook))
+                .route("/internal/inbox", post(mailbox::wait))
+                .route("/internal/inbox/confirm", post(mailbox::confirm))
                 .merge(rest::private())
                 // CLI uses the same handlers over the uid-checked socket,
                 // without distributing the client bearer to child processes.

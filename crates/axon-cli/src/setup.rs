@@ -26,6 +26,14 @@ pub(super) struct Setup {
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(60);
 const SCRIPT_NAME: &str = "axon-hook.sh";
 const SCRIPT: &str = "#!/bin/sh\n# Managed by axon setup\nexec axon hook \"$@\"\n";
+/// Claude wakes up if a hook ends with 2. An older axon does so too, because it
+/// does not know the option, and would wake it again and again.
+const WAIT_SCRIPT: &str = "#!/bin/sh
+# Managed by axon setup
+axon hook --wait \"$@\"
+[ $? -eq 42 ] && exit 2
+exit 0
+";
 impl Setup {
     fn script_path(&self, env: &EnvMap) -> Result<PathBuf> {
         let home = user_home(env);
@@ -119,9 +127,17 @@ impl Setup {
         );
         if active && self.uninstall && managed(path)? && !hook_fs::script_in_use(ctx) {
             fs::remove_file(path)?;
+            let wait = wait_script(path);
+            if is_script(&wait, WAIT_SCRIPT)? {
+                fs::remove_file(wait)?;
+            }
         }
         Ok(())
     }
+}
+
+fn wait_script(path: &Path) -> PathBuf {
+    hook_fs::wait_script(&path.to_string_lossy()).into()
 }
 
 fn environment() -> EnvMap {
@@ -193,6 +209,7 @@ fn maintain(state_dir: &Path, env: EnvMap) -> Result<Vec<HookInstallReport>> {
     if !managed(&script)? {
         return Ok(Vec::new());
     }
+    install_script(&script)?;
     let off = read_off(Path::new(user_home(&env)))?;
     let ctx = HookInstallContext {
         env,
@@ -240,17 +257,27 @@ pub(super) async fn keep_installed(db_path: PathBuf) {
 }
 
 fn managed(path: &Path) -> Result<bool> {
+    is_script(path, SCRIPT)
+}
+
+fn is_script(path: &Path, content: &str) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.is_file()
-            && meta.len() == SCRIPT.len() as u64
-            && fs::read(path)? == SCRIPT.as_bytes()),
+            && meta.len() == content.len() as u64
+            && fs::read(path)? == content.as_bytes()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
 
+/// With the one that waits for messages.
 fn install_script(path: &Path) -> Result<()> {
-    let replace = managed(path)?;
+    install(path, SCRIPT)?;
+    install(&wait_script(path), WAIT_SCRIPT)
+}
+
+fn install(path: &Path, content: &str) -> Result<()> {
+    let replace = is_script(path, content)?;
     if replace && path.metadata()?.permissions().mode() & 0o7777 == 0o700 {
         return Ok(());
     }
@@ -258,7 +285,7 @@ fn install_script(path: &Path) -> Result<()> {
         replace || !path.try_exists()?,
         "refusing to overwrite an unmanaged script"
     );
-    hook_fs::atomic_write(path, SCRIPT.as_bytes(), 0o700, replace)
+    hook_fs::atomic_write(path, content.as_bytes(), 0o700, replace)
 }
 
 #[cfg(test)]
@@ -382,5 +409,27 @@ mod tests {
             fs::write(file, &moved).unwrap();
         }
         assert!(home.maintain().is_empty());
+    }
+
+    #[test]
+    fn only_a_message_wakes_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(SCRIPT_NAME);
+        install_script(&script).unwrap();
+        install_script(&script).unwrap();
+        // 2 is what an older axon says to an option that it does not know.
+        for (code, wakes) in [(42, true), (2, false), (0, false), (127, false)] {
+            let axon = dir.path().join("axon");
+            fs::write(&axon, format!("#!/bin/sh\necho \"$*\" >&2\nexit {code}\n")).unwrap();
+            fs::set_permissions(&axon, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = format!("{}:{}", dir.path().display(), env::var("PATH").unwrap());
+            let run = std::process::Command::new(wait_script(&script))
+                .args(["--provider", "claude"])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(if wakes { 2 } else { 0 }), "{code}");
+            assert_eq!(run.stderr, b"hook --wait --provider claude\n");
+        }
     }
 }

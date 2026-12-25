@@ -34,8 +34,8 @@ pub fn is_notice_dispatch_id(id: &str) -> bool {
 mod queue;
 pub use queue::{Claim, Delivery, PromptContext, QueueItem, WriteOutcome};
 pub(crate) use queue::{
-    recover_applying, retire_exited_instance, retire_exited_instances, retire_prompts,
-    write_blocked,
+    direct_blocked, recover_applying, retire_exited_instance, retire_exited_instances,
+    retire_prompts, write_blocked,
 };
 #[cfg(test)]
 mod tests;

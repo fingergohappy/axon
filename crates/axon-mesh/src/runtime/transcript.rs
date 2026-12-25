@@ -233,11 +233,13 @@ impl Mesh {
         // Claude writes down when it began to handle a prompt, not when it got
         // it. Its hooks know better.
         if !(claude && self.has_reported(&instance)) {
-            for entry in update.entries.iter().filter(|e| e.role == "user") {
-                if let Some(at) = written(entry) {
-                    self.confirm_from_history(&key, &instance, &entry.text, at)?;
-                }
-            }
+            let prompts: Vec<_> = update
+                .entries
+                .iter()
+                .filter(|e| e.role == "user")
+                .filter_map(|e| Some((e.text.clone(), written(e)?)))
+                .collect();
+            self.settle_by_prompts(&key, &instance, &prompts)?;
         }
         let Some(mut record) = current()? else {
             return Ok(());
