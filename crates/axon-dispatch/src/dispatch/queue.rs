@@ -548,6 +548,7 @@ pub(crate) fn retire_exited_instance(
             SELECT 1 FROM persisted_agents pa
             LEFT JOIN pane_instances p ON p.instance_id = pa.instance_id
             WHERE pa.instance_id = ?1
+              AND pa.restore_failed = 0
               AND (
                   pa.pending_restore = 1
                   OR (

@@ -295,16 +295,64 @@ impl Mesh {
                         %error,
                         "failed restoring persisted agent root pane"
                     );
+                    let failed_keys: Vec<PaneKey> =
+                        by_old_pane.values().map(|(r, _)| r.pane_key.clone()).collect();
+                    self.handle_restore_spawn_failure(
+                        failed_keys,
+                        &current_boot,
+                        &error.to_string(),
+                    )
+                    .await;
                     response.failed += by_old_pane.len();
                     continue;
                 }
             };
 
-            self.spawn_restored_children(&pruned_root, &root_key, &by_old_pane, &mut response)
-                .await;
+            self.spawn_restored_children(
+                &pruned_root,
+                &root_key,
+                &by_old_pane,
+                &current_boot,
+                &mut response,
+            )
+            .await;
         }
 
         Ok(response)
+    }
+
+    async fn handle_restore_spawn_failure(
+        &self,
+        pane_keys: Vec<PaneKey>,
+        current_boot: &str,
+        reason: &str,
+    ) {
+        let boot = current_boot.to_owned();
+        let queued_dispatches = self
+            .db(move |m| {
+                let persist = PersistService::new(m.store.clone());
+                let dispatch = axon_dispatch::DispatchService::new(m.store.clone());
+                let mut waiting = Vec::new();
+                for key in &pane_keys {
+                    if let Ok(items) = dispatch.pending(key) {
+                        for item in items {
+                            if let axon_dispatch::dispatch::Delivery::Dispatch(req) = item.delivery
+                                && !axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
+                            {
+                                waiting.push(*req);
+                            }
+                        }
+                    }
+                    let _ = persist.mark_restore_failed(key, &boot);
+                }
+                let _ = dispatch.retire_exited_instances_for_boot(&boot, Utc::now().timestamp());
+                Ok(waiting)
+            })
+            .await
+            .unwrap_or_default();
+        for req in queued_dispatches {
+            self.notify_restore_failed_sender(&req, reason).await;
+        }
     }
 
     async fn find_live_session_id(&self, session_name: &str) -> Result<Option<String>> {
@@ -336,6 +384,7 @@ impl Mesh {
         node: &'a SplitNode<String>,
         anchor_key: &'a PaneKey,
         by_old_pane: &'a HashMap<String, (PersistedAgentRow, String)>,
+        current_boot: &'a str,
         response: &'a mut RestoreAgentsResponse,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
@@ -371,13 +420,19 @@ impl Mesh {
                         %error,
                         "failed restoring persisted split agent pane"
                     );
+                    self.handle_restore_spawn_failure(
+                        vec![second_row.pane_key.clone()],
+                        current_boot,
+                        &error.to_string(),
+                    )
+                    .await;
                     response.failed += 1;
                     return;
                 }
             };
-            self.spawn_restored_children(first, anchor_key, by_old_pane, response)
+            self.spawn_restored_children(first, anchor_key, by_old_pane, current_boot, response)
                 .await;
-            self.spawn_restored_children(second, &second_key, by_old_pane, response)
+            self.spawn_restored_children(second, &second_key, by_old_pane, current_boot, response)
                 .await;
         })
     }
@@ -661,6 +716,163 @@ mod tests {
                 pane_id: "p2".into()
             }
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_spawn_failure_marks_restore_failed_retires_queue_and_notifies_sender()
+    -> Result<()> {
+        use axon_dispatch::{DispatchService, Store};
+        use axon_proto::v2::{
+            DispatchDeliveryMode, DispatchRequest, DispatchStatus, GateObservation, GateState,
+            SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let mut cfg: crate::NodeConfig = format!(
+            "node_id = \"node\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
+            dir.path().display(),
+            dir.path().display(),
+            dir.path().display()
+        )
+        .parse()?;
+        cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
+        cfg.db_path = crate::expand(&cfg.db_path)?;
+        let store = Store::open(&cfg.db_path, "node")?;
+        let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+        // `/bin/true` as shim program makes spawn_pane fail before startup handshake.
+        let mux = axon_mux::NativePtyBackend::new(
+            "node",
+            dir.path().join("shims"),
+            &cfg.unix_socket,
+            "/bin/true",
+        )?;
+        let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (mesh, _worker) = Mesh::new(
+            cfg,
+            HashMap::new(),
+            store.clone(),
+            channels,
+            mux,
+            stop_rx,
+            None,
+        )?;
+
+        let tree = WorkspaceTreeService::new(store.clone());
+        let sender = tree.create_initial_window(
+            "s-1",
+            Some("work"),
+            "w-sender",
+            "sender",
+            "p-sender",
+            (80, 24),
+        )?;
+        tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+            boot_id: axon_mux::boot_id(),
+            pane_id: "p-sender".into(),
+            instance_id: sender.instance_id.clone(),
+            child_pid: 1111,
+            child_start_time: 1,
+            control_gen: 1,
+            output_offset: 0,
+        })?;
+
+        let target = tree.create_window("s-1", "w-target", "agent", "p-target")?;
+        tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+            boot_id: "boot-old".into(),
+            pane_id: "p-target".into(),
+            instance_id: target.instance_id.clone(),
+            child_pid: 2222,
+            child_start_time: 2,
+            control_gen: 1,
+            output_offset: 0,
+        })?;
+        let persist = PersistService::new(store.clone());
+        persist.upsert(&PersistedAgentRow {
+            pane_key: target.pane_key.clone(),
+            instance_id: target.instance_id.as_str().into(),
+            boot_id: "boot-old".into(),
+            session_id: "s-1".into(),
+            session_name: "work".into(),
+            window_id: "w-target".into(),
+            window_name: "agent".into(),
+            window_index: 1,
+            split_tree_json: r#"{"type":"leaf","paneId":"p-target"}"#.into(),
+            display_name: "agent".into(),
+            pinned: false,
+            provider: ProviderId::Claude,
+            native_session_id: "sid-fail".into(),
+            cwd: dir.path().to_string_lossy().into(),
+            pending_restore: false,
+            updated_at: 1,
+            restored_at: 0,
+            restore_failed: false,
+        })?;
+
+        let svc = DispatchService::new(store.clone());
+        let req = DispatchRequest {
+            dispatch_id: "d-restore-fail".into(),
+            target: target.pane_key.clone(),
+            round: Some(1),
+            channel_id: Some("node/ch-rf".parse()?),
+            doc_path: None,
+            headline: "waiting for restored agent".into(),
+            delivery_mode: DispatchDeliveryMode::Queue,
+            stall_timeout_sec: 300,
+            max_timeout_sec: None,
+            idle_grace_sec: 30,
+            sender_node_id: "node".into(),
+            sender_pane_key: Some(sender.pane_key.clone()),
+        };
+        let gate = GateObservation {
+            instance_id: target.instance_id.clone(),
+            run_id: Some("Claude-2222".into()),
+            state: GateState::Running,
+            source: "process".into(),
+            observed_at: Utc::now(),
+        };
+        assert_eq!(svc.submit(&req, Some(&gate))?.status, DispatchStatus::Queued);
+
+        // Reboot to current boot -> target becomes pending_restore=1 with queued dispatch preserved.
+        let current_boot = axon_mux::boot_id();
+        tree.reconcile_startup_for_boot(&current_boot, &[], &[])?;
+        let rep = persist.reconcile_startup(&current_boot, &[], &[], &[])?;
+        assert_eq!(rep.pending_restore, 1);
+
+        // Auto-restore fails at spawn -> marks restore_failed=1, pending_restore=0,
+        // retires queued dispatch to PaneNotFound, and notifies sender pane.
+        let res = mesh.restore_persisted_agents(false).await?;
+        assert_eq!(res.failed, 1);
+        assert!(persist.pending_restore()?.is_empty());
+        let failed_rows = persist.pending_restore_filtered(true)?;
+        assert_eq!(failed_rows.len(), 1);
+        assert!(failed_rows[0].restore_failed);
+        assert!(!failed_rows[0].pending_restore);
+        assert_eq!(svc.receipt("d-restore-fail")?.status, DispatchStatus::PaneNotFound);
+
+        let notice_id = format!(
+            "reply-{}",
+            &axon_proto::auth::sha256_hex("restore-failed:d-restore-fail")[..48]
+        );
+        let sender_items = svc.pending(&sender.pane_key)?;
+        let notice = sender_items
+            .iter()
+            .find_map(|i| match &i.delivery {
+                axon_dispatch::dispatch::Delivery::Dispatch(r) if r.dispatch_id == notice_id => {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .expect("sender must receive restore_failed notification");
+        assert!(notice.headline.contains("目标持久化 agent 恢复失败"));
+
+        // Subsequent same-boot daemon restart must NOT loop retrying restore_failed=1.
+        let rep_again = persist.reconcile_startup(&current_boot, &[], &[], &[])?;
+        assert_eq!(rep_again.pending_restore, 0);
         Ok(())
     }
 }

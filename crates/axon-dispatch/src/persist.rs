@@ -158,6 +158,26 @@ impl PersistService {
         self.0.write(|tx| clear_for_pane_in_tx(tx, key))
     }
 
+    /// Mark a persisted agent whose restore spawn failed as `restore_failed = 1`
+    /// and `pending_restore = 0` on `current_boot_id` so subsequent same-boot
+    /// daemon restarts do not loop forever while manual retry or a future reboot
+    /// remains possible.
+    pub fn mark_restore_failed(&self, key: &PaneKey, current_boot_id: &str) -> Result<()> {
+        self.check(key)?;
+        self.0.write(|tx| {
+            tx.execute(
+                "UPDATE persisted_agents
+                 SET restore_failed = 1,
+                     pending_restore = 0,
+                     boot_id = CASE WHEN ?2 <> '' THEN ?2 ELSE boot_id END,
+                     updated_at = unixepoch()
+                 WHERE pane_key = ?1",
+                params![key.to_string(), current_boot_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Clear persistence for a pane that exited cleanly during normal same-boot runtime.
     pub fn delete_for_instance(&self, instance_id: &str) -> Result<bool> {
         self.0.write(|tx| {

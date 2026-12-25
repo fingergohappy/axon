@@ -737,6 +737,84 @@ impl Mesh {
         }
     }
 
+    pub(crate) async fn notify_restore_failed_sender(&self, req: &DispatchRequest, reason: &str) {
+        if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
+            return;
+        }
+        let Some(sender) = req.sender_pane_key.clone() else {
+            return;
+        };
+        if sender == req.target {
+            return;
+        }
+        let digest = sha256_hex(format!("restore-failed:{}", req.dispatch_id));
+        let brief: String = reason
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(120)
+            .collect();
+        let headline = format!(
+            "BLOCKED: [dispatch] restore_failed dispatch={} target={} | 目标持久化 agent 恢复失败（{}），排队派单已取消",
+            req.dispatch_id, req.target, brief
+        );
+        if sender.node_id() == self.store.owner() {
+            let notice = DispatchRequest {
+                dispatch_id: format!("reply-{}", &digest[..48]),
+                target: sender.clone(),
+                round: req.round,
+                channel_id: req.channel_id.clone(),
+                doc_path: None,
+                headline,
+                delivery_mode: DispatchDeliveryMode::Queue,
+                stall_timeout_sec: 300,
+                max_timeout_sec: None,
+                idle_grace_sec: 30,
+                sender_node_id: self.config.node_id.clone(),
+                sender_pane_key: None,
+            };
+            if let Err(error) = self.submit(&notice).await {
+                tracing::debug!(
+                    dispatch = %req.dispatch_id,
+                    sender = %sender,
+                    %error,
+                    "failed to notify local sender of restore failure"
+                );
+            }
+        } else {
+            let notice = DispatchRequest {
+                dispatch_id: format!("notice-{}", &digest[..48]),
+                target: sender.clone(),
+                round: req.round,
+                channel_id: req.channel_id.clone(),
+                doc_path: None,
+                headline,
+                delivery_mode: DispatchDeliveryMode::Queue,
+                stall_timeout_sec: 300,
+                max_timeout_sec: None,
+                idle_grace_sec: 30,
+                sender_node_id: self.config.node_id.clone(),
+                sender_pane_key: None,
+            };
+            let peer = sender.node_id().to_owned();
+            if let Err(error) = self
+                .post_with_timeout::<PeerReceipt>(
+                    &peer,
+                    "/peer/v1/dispatch",
+                    &notice,
+                    DISPATCH_RPC_TIMEOUT,
+                )
+                .await
+            {
+                tracing::debug!(
+                    dispatch = %req.dispatch_id,
+                    sender = %sender,
+                    %error,
+                    "failed to notify remote sender of restore failure"
+                );
+            }
+        }
+    }
+
     pub(crate) async fn notify_unconfirmed_missing_sender(&self, req: &DispatchRequest) {
         if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
             || req.sender_node_id != self.store.owner()
