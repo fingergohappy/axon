@@ -1,6 +1,10 @@
 //! A broadcast is only a wakeup. The WAL is the single ordered queue for
 //! both replay and live delivery, including events imported by this gateway.
-use crate::{ApiError, Mesh, auth, focus::Focus, rest};
+use crate::{
+    ApiError, Mesh, auth,
+    focus::{self, State as SessionState, View},
+    rest,
+};
 use anyhow::Result;
 use axon_dispatch::resync_event;
 use axon_proto::{
@@ -207,7 +211,7 @@ pub(crate) struct Client {
     presence: Presence,
     device: String,
     foreground: bool,
-    pub(crate) focus: Focus,
+    focus: mpsc::Sender<HashSet<String>>,
 }
 impl Presence {
     #[cfg(test)]
@@ -253,7 +257,8 @@ impl Presence {
             presence: self.clone(),
             device,
             foreground: false,
-            focus: Focus::default(),
+            // Replaced when it subscribes.
+            focus: mpsc::channel(1).0,
         };
         client.foreground(true);
         client
@@ -276,19 +281,14 @@ impl Client {
                     .eq_ignore_ascii_case("background"),
             ),
             Some("events.focus") => {
-                let open: Vec<String> = serde_json::from_value(msg["sessionIds"].clone())?;
-                let missed = self.focus.set(open.clone())?;
-                // From here on nothing about these is left out. What came
-                // before is in the timeline that the client asks for next.
-                let ack = EventEnvelope {
-                    seq: 0,
-                    ts: Utc::now(),
-                    event_type: "events.focused".into(),
-                    session_id: None,
-                    payload: json!({"sessionIds":open}),
-                };
-                for event in missed.into_iter().chain([ack]) {
-                    out.send(event).await?;
+                let open = serde_json::from_value(msg["sessionIds"].clone());
+                match open.ok().and_then(|open| focus::parse(open).ok()) {
+                    Some(open) => self.focus.send(open).await?,
+                    // The list from before stays.
+                    None => {
+                        let error = json!({"code":"invalid_focus","message":"invalid sessionIds"});
+                        out.send(focus::control("events.error", error)).await?;
+                    }
                 }
             }
             Some("ping") => {
@@ -341,49 +341,85 @@ pub(super) async fn upgrade(
         return Err(axon_dispatch::Error::Invalid("negative after_seq").into());
     }
     let device = device_id(&headers, &q.device_id)?;
-    let focus = Focus::new(q.focus.map(|ids| {
-        ids.split(',')
-            .filter(|id| !id.is_empty())
-            .map(String::from)
-            .collect()
-    }))?;
-    let (live, latest, client) = subscribe(&m, device, focus).await?;
+    let open = q
+        .focus
+        .map(|ids| ids.split(',').map(String::from).collect());
+    let (feed, client) = subscribe(&m, device, open.map(focus::parse).transpose()?).await?;
+    let after = q.after_seq.unwrap_or(feed.latest);
     Ok(ws
         .max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
-            let _ = serve(
-                socket,
-                m,
-                client,
-                live,
-                q.after_seq.unwrap_or(latest),
-                latest,
-            )
-            .await;
+            let _ = serve(socket, m, client, feed, after).await;
         }))
+}
+
+/// What one connection reads from.
+pub(crate) struct Feed {
+    live: broadcast::Receiver<()>,
+    pub(crate) latest: i64,
+    /// None: the client has not said what is open and gets everything.
+    view: Option<View>,
+    focus: mpsc::Receiver<HashSet<String>>,
 }
 
 // Subscribe before the watermark and before acknowledging either transport.
 pub(crate) async fn subscribe(
     m: &Mesh,
     device: String,
-    focus: Focus,
-) -> Result<(broadcast::Receiver<()>, i64, Client)> {
+    open: Option<HashSet<String>>,
+) -> Result<(Feed, Client)> {
     let live = m.store.subscribe();
     let latest = m.db(|m| Ok(m.store.cursor()?.seq)).await?;
     let mut client = m.presence.connect(device);
-    client.focus = focus;
-    Ok((live, latest, client))
+    let (changes, focus) = mpsc::channel(8);
+    client.focus = changes;
+    let feed = Feed {
+        live,
+        latest,
+        view: open.map(View::new),
+        focus,
+    };
+    Ok((feed, client))
+}
+
+/// The state of sessions that the client opens and got shortened before.
+async fn send_states(
+    m: &Mesh,
+    view: &mut View,
+    opened: Vec<String>,
+    out: &mpsc::Sender<EventEnvelope>,
+) -> Result<()> {
+    for id in opened {
+        let payload = match view.state(&id) {
+            SessionState::Known => continue,
+            SessionState::Cut(event) => event.payload,
+            SessionState::Unseen => match rest::bootstrap::session(m, &id).await? {
+                Some(session) => json!({"session":session}),
+                None => continue,
+            },
+        };
+        out.send(EventEnvelope {
+            session_id: Some(id),
+            ..focus::control("session.upsert", payload)
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn forward(
     m: &Mesh,
-    mut live: broadcast::Receiver<()>,
+    feed: Feed,
     mut after: i64,
-    mut watermark: i64,
-    focus: Focus,
     out: mpsc::Sender<EventEnvelope>,
 ) -> Result<()> {
+    let Feed {
+        mut live,
+        latest: mut watermark,
+        mut view,
+        focus: mut changes,
+    } = feed;
+    let mut opened = view.as_ref().map(View::open).unwrap_or_default();
     let mut overflow = false;
     loop {
         // Catch up to a fixed cut. Notifications received during paging
@@ -396,6 +432,9 @@ pub(crate) async fn forward(
             if overflow || page.resync_required {
                 out.send(resync_event(after, &page)).await?;
                 overflow = false;
+                if let Some(view) = &mut view {
+                    view.reset();
+                }
             }
             if page.resync_required {
                 after = page.latest_seq;
@@ -404,7 +443,11 @@ pub(crate) async fn forward(
             for event in page.events {
                 if event.seq > after && event.seq <= watermark {
                     after = event.seq;
-                    if let Some(event) = focus.pass(event) {
+                    let event = match &mut view {
+                        Some(view) => view.pass(event),
+                        None => Some(event),
+                    };
+                    if let Some(event) = event {
                         out.send(event).await?;
                     }
                 }
@@ -413,13 +456,34 @@ pub(crate) async fn forward(
                 break;
             }
         }
-        match live.recv().await {
-            Ok(()) => {}
-            Err(broadcast::error::RecvError::Closed) => return Ok(()),
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                // Signal overflow explicitly, but still drain all events
-                // that are still in the log.
-                overflow = true;
+        if let Some(view) = &mut view {
+            send_states(m, view, std::mem::take(&mut opened), &out).await?;
+            if let Some(cursor) = view.cursor(after) {
+                out.send(cursor).await?;
+            }
+        }
+        // Between two batches, so that nothing of an earlier view follows the
+        // confirmation.
+        loop {
+            tokio::select! {
+                biased;
+                Some(open) = changes.recv() => {
+                    let ids: Vec<_> = open.iter().cloned().collect();
+                    let view = view.get_or_insert_default();
+                    let opened = view.set(open);
+                    send_states(m, view, opened, &out).await?;
+                    out.send(focus::control("events.focused", json!({"sessionIds":ids}))).await?;
+                }
+                event = live.recv() => match event {
+                    Ok(()) => break,
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Signal overflow explicitly, but still drain all events
+                        // that are still in the log.
+                        overflow = true;
+                        break;
+                    }
+                },
             }
         }
         live = live.resubscribe();
@@ -427,17 +491,9 @@ pub(crate) async fn forward(
     }
 }
 
-async fn serve(
-    ws: WebSocket,
-    m: Mesh,
-    mut client: Client,
-    live: broadcast::Receiver<()>,
-    after: i64,
-    watermark: i64,
-) -> Result<()> {
+async fn serve(ws: WebSocket, m: Mesh, mut client: Client, feed: Feed, after: i64) -> Result<()> {
     let mut stop = m.stop.clone();
     let (out, mut events) = mpsc::channel(32);
-    let focus = client.focus.clone();
     let (mut sink, mut input) = ws.split();
     let (control, mut controls) = mpsc::channel(1);
     let (mut terminals, mut frames) = crate::term::legacy::Subscriptions::new();
@@ -500,7 +556,7 @@ async fn serve(
         _ = stop.wait_for(|s| *s) => {},
         r = writer => return r,
         r = reader => return r,
-        r = forward(&m, live, after, watermark, focus, out.clone()) => return r,
+        r = forward(&m, feed, after, out.clone()) => return r,
     }
     let _ = timeout(Duration::from_millis(500), sink.send(Message::Close(None))).await;
     Ok(())

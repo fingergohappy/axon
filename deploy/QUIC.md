@@ -161,21 +161,27 @@ Send `{"type":"client.state","state":"background"}` or use
 `"foreground"` on each transition to update push suppression.
 
 A client that says which sessions it has open gets less about the others. Add
-`"focus":["<sessionId>"]` to the subscription (`/v1/ws`: `&focus=<id>,<id>`),
-`[]` when none is open, and send `{"type":"events.focus","sessionIds":["<id>"]}`
-on each change. A client that never does gets every event. For the other
-sessions:
+`"focus":["<sessionId>"]` to the subscription, `[]` when none is open. For
+`/v1/ws` that is `&focus=<id>,<id>` with encoded IDs, and `&focus=` for none.
+Send `{"type":"events.focus","sessionIds":["<id>"]}` on each change. A client
+that never does gets every event. About the other sessions it gets:
 
-- `timeline.append` comes only for the final answer of a turn and for messages
+- `timeline.append` for the final answer of a turn and for assistant messages
   with attachments. Anything else is one `timeline.changed` with the
   `sessionId`, and no second one until the session was open.
-- `session.upsert` lists only running `backgroundTasks`, without `subtitle`,
-  `logPath` and `detail`. The full one follows when the session is opened.
+- `session.upsert` with only the running `backgroundTasks`, without `subtitle`,
+  `logPath` and `detail`. When the session is opened, the full state follows
+  with `seq` 0.
+- `events.cursor` after many events that were left out. It has their last `seq`
+  and nothing else. Store that number like the one of any event, or a reconnect
+  may need `resync.required`. The numbers in between are never sent.
 
 `{"seq":0,"type":"events.focused","payload":{"sessionIds":[...]}}` confirms a
 change. Read the timeline of the session after it, so that nothing is missed in
-between. An older Axon does not answer and sends everything. Numbers of events
-that were left out are missing from `seq`.
+between. An older Axon does not answer and sends everything. More than 64
+sessions or an ID over 256 bytes is answered with `events.error` and
+`"code":"invalid_focus"`: the list from before stays. In the subscription
+itself it is refused.
 
 Replay after the cursor and subsequent live events use the same
 `EventEnvelope` as `/v1/ws`. The optional `sessionId` is omitted when absent.

@@ -1,8 +1,7 @@
 //! A single length-prefixed JSON subscription per authenticated client.
 use super::*;
 use crate::{
-    events as feed,
-    focus::Focus,
+    events as feed, focus,
     term::link::{Socket, connect_ws},
 };
 use futures_util::{
@@ -10,7 +9,7 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::{collections::HashSet, sync::atomic::Ordering};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -44,7 +43,7 @@ enum Request {
 async fn subscription(
     rx: &mut RecvStream,
     leading_zero_consumed: bool,
-) -> Result<(Option<i64>, String, Focus)> {
+) -> Result<(Option<i64>, String, Option<HashSet<String>>)> {
     // Only the multiplex dispatcher consumes the first byte of the length.
     let mut prefix = [0; 4];
     rx.read_exact(&mut prefix[usize::from(leading_zero_consumed)..])
@@ -52,13 +51,13 @@ async fn subscription(
     let Request::Subscribe {
         after,
         device,
-        focus,
+        focus: open,
     } = read_body(rx, prefix, MAX_CONTROL).await?;
     ensure!(after.is_none_or(|n| n >= 0), "negative afterSeq");
     Ok((
         after,
         feed::validate_device_id(&device)?,
-        Focus::new(focus)?,
+        open.map(focus::parse).transpose()?,
     ))
 }
 
@@ -145,7 +144,7 @@ async fn serve_inner(
             return Ok(None);
         }
         let guard = Active(active);
-        let (after, device, focus) = match subscription(&mut rx, leading_zero_consumed).await {
+        let (after, device, open) = match subscription(&mut rx, leading_zero_consumed).await {
             Ok(request) => request,
             Err(_) => {
                 drop(guard);
@@ -159,7 +158,8 @@ async fn serve_inner(
                 return Ok(None);
             }
         };
-        let (live, latest, client) = feed::subscribe(&mesh, device, focus).await?;
+        let (feed, client) = feed::subscribe(&mesh, device, open).await?;
+        let latest = feed.latest;
         let after = after.unwrap_or(latest);
         write_frame(
             &mut tx,
@@ -167,9 +167,9 @@ async fn serve_inner(
             EVENT,
         )
         .await?;
-        Ok::<_, anyhow::Error>(Some((guard, live, latest, client, after)))
+        Ok::<_, anyhow::Error>(Some((guard, feed, client, after)))
     };
-    let Some((guard, live, latest, mut client, after)) = (tokio::select! {
+    let Some((guard, feed, mut client, after)) = (tokio::select! {
         biased;
         _ = stop.wait_for(|s| *s) => return Ok(()),
         r = timeout_at(deadline, start) => r??,
@@ -178,7 +178,6 @@ async fn serve_inner(
     };
 
     let (out, mut events) = mpsc::channel(32);
-    let focus = client.focus.clone();
     let reader = async {
         while let Some(msg) = next_json(&mut rx, COMMAND).await? {
             if msg["type"] == "events.unsubscribe" {
@@ -215,7 +214,7 @@ async fn serve_inner(
         _ = stop.wait_for(|s| *s) => true,
         r = &mut writer => return r,
         r = reader => { r?; false },
-        r = feed::forward(&mesh, live, after, latest, focus, out.clone()) => return r,
+        r = feed::forward(&mesh, feed, after, out.clone()) => return r,
     };
     // FIN acknowledges release. Let the writer finish any partial frame,
     // but never start another queued event once the reader has ended.
@@ -315,7 +314,7 @@ impl QuicEventsStream {
 
     /// The sessions that are open here. `events.focused` confirms them.
     pub async fn send_focus(&mut self, sessions: &[&str]) -> Result<()> {
-        self.send(&focus(sessions)).await
+        self.send(&open(sessions)).await
     }
 
     pub async fn ping(&mut self) -> Result<()> {
@@ -342,7 +341,7 @@ fn state(foreground: bool) -> Value {
     json!({"type":"client.state","state": if foreground {"foreground"} else {"background"}})
 }
 
-fn focus(sessions: &[&str]) -> Value {
+fn open(sessions: &[&str]) -> Value {
     json!({"type":"events.focus","sessionIds":sessions})
 }
 
@@ -433,7 +432,7 @@ impl EventsStream {
     }
 
     pub async fn send_focus(&mut self, sessions: &[&str]) -> Result<()> {
-        self.send(focus(sessions)).await
+        self.send(open(sessions)).await
     }
 
     pub async fn ping(&mut self) -> Result<()> {
