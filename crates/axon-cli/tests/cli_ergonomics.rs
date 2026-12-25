@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, PermissionsExt},
@@ -182,14 +182,15 @@ fn eventually(label: &str, mut cond: impl FnMut() -> bool) {
 }
 
 /// Not one that the system chooses: it could give the same to somebody else
-/// before the daemon takes it.
+/// before the daemon takes it. Asks by connecting, because a process that
+/// another test starts at that moment can inherit a listener and keep the port.
 fn free_tcp() -> SocketAddr {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     loop {
         let n = std::process::id() * 100 + NEXT.fetch_add(1, Ordering::Relaxed);
         let addr = SocketAddr::from(([127, 0, 0, 1], 20_000 + (n % 12_000) as u16));
-        if TcpListener::bind(addr).is_ok() {
+        if TcpStream::connect(addr).is_err() {
             return addr;
         }
     }
@@ -197,11 +198,7 @@ fn free_tcp() -> SocketAddr {
 
 #[cfg(feature = "quic")]
 fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    free_tcp().port()
 }
 
 fn open_pty() -> (fs::File, fs::File) {
