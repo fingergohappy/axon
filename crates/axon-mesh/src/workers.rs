@@ -724,14 +724,20 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
     use axon_mux::{Mux, SpawnRequest};
     use std::os::unix::fs::PermissionsExt;
 
-    let axon_bin = std::env::current_exe()?
+    let expected_bin = std::env::current_exe()?
         .parent()
         .and_then(|p| p.parent())
-        .map(|p| p.join("axon"))
-        .filter(|p| p.is_file());
-    let Some(axon_bin) = axon_bin else {
-        return Ok(());
-    };
+        .map(|p| p.join("axon"));
+    let axon_bin = std::env::var_os("CARGO_BIN_EXE_axon")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| expected_bin.clone().filter(|p| p.is_file()))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing axon binary at {:?}; build it first with `cargo build -p axon-cli` before running `cargo test -p axon-mesh`",
+                expected_bin
+            )
+        });
 
     let dir = tempfile::tempdir()?;
     let fake_claude = dir.path().join("claude");

@@ -280,7 +280,7 @@ fn parse_procargs2_argv(raw: &[u8]) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn parse_procargs2(raw: &[u8]) -> Option<String> {
     parse_procargs2_argv(raw).map(|parts| parts.join(" "))
 }
@@ -378,7 +378,7 @@ fn macos_proc_argv(pid: u32) -> Option<Vec<String>> {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 fn macos_proc_args(pid: u32) -> Option<String> {
     macos_proc_argv(pid).map(|parts| parts.join(" "))
 }
