@@ -947,3 +947,36 @@ fn report_stored_suppresses_stalled_and_all_progress_alerts() -> Result<()> {
     assert!(svc.pending()?.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_stored_report_settles_alerts_that_were_not_sent() -> Result<()> {
+    let target = target()?;
+    tick(&target, 1, Gate(Running), true)?;
+    tick(&target, 2, Gate(Idle), false)?;
+    assert_eq!(
+        tick(&target, 40, Gate(Idle), false)?,
+        [Kind::IdleWithoutReport]
+    );
+    let push = target.begin_push("d1", Kind::IdleWithoutReport)?.unwrap();
+    let instance = "targetInstance".parse()?;
+
+    // The alert waits, and then the report arrives.
+    let svc = origin()?;
+    assert!(svc.receive_push("edge", &push)?);
+    assert_eq!(svc.pending()?.len(), 1);
+    svc.confirm_reply("d1", &instance, Some(2), ReportStored)?;
+    assert!(svc.pending()?.is_empty());
+
+    // The report arrives first.
+    let svc = origin()?;
+    svc.confirm_reply("d1", &instance, Some(2), ReportStored)?;
+    assert!(!svc.receive_push("edge", &push)?);
+    assert!(svc.pending()?.is_empty());
+
+    // The end of the process is still worth a message.
+    let mut exited = push.clone();
+    exited.alert.kind = Kind::ProcessExited;
+    exited.seq += 1;
+    assert!(svc.receive_push("edge", &exited)?);
+    Ok(())
+}

@@ -325,6 +325,20 @@ impl Task {
         })
     }
 
+    /// The report is on its way to the sender. An alert that has not been sent
+    /// yet would only say that there is none.
+    fn settle_progress(&self, tx: &Transaction<'_>) -> Result<()> {
+        for kind in PROGRESS {
+            tx.execute(
+                "UPDATE watchdog_dedup SET delivery_status='acked',acked_at=unixepoch()
+                 WHERE dispatch_id=? AND alert_kind=? AND delivery_status='pending_inbox'
+                   AND in_flight=0",
+                params![self.request.dispatch_id, kind_key(kind)?],
+            )?;
+        }
+        Ok(())
+    }
+
     // Allocate wire sequences per target instance. Inbound watermarks are per dispatch.
     fn sequence(&self, tx: &Transaction<'_>) -> Result<u64> {
         Ok(tx
@@ -400,7 +414,11 @@ impl WatchdogService {
             {
                 return Ok(Vec::new());
             }
-            if observation.state == TargetState::Exited {
+            // The report exists, although its channel does not have it yet.
+            if matches!(
+                observation.state,
+                TargetState::Exited | TargetState::Gate(GateState::Idle | GateState::Done)
+            ) {
                 let reply_in_flight: bool = tx.query_row(
                     "SELECT EXISTS(
                         SELECT 1 FROM reply_outbox
@@ -469,7 +487,11 @@ impl WatchdogService {
                     task.state.notification_delivered = true
                 }
             }
-            task.state.save(tx, id)
+            task.state.save(tx, id)?;
+            if task.state.report_stored && task.request.sender_node_id == self.store.owner() {
+                task.settle_progress(tx)?;
+            }
+            Ok(())
         })
     }
 
@@ -505,6 +527,9 @@ impl WatchdogService {
             if alert.kind == Kind::ProcessExited {
                 task.state.exited = true;
                 task.state.save(tx, id)?;
+            }
+            if task.state.report_stored && is_progress(alert.kind) {
+                return Ok(false);
             }
             let clean = WatchdogAlert {
                 dispatch_id: alert.dispatch_id.clone(),
@@ -587,6 +612,19 @@ impl WatchdogService {
             Ok(None)
         })
     }
+}
+
+/// What an agent does before it has reported.
+const PROGRESS: [Kind; 5] = [
+    Kind::IdleWithoutReport,
+    Kind::Stalled,
+    Kind::WaitingTimeout,
+    Kind::BackToShell,
+    Kind::MaxTimeout,
+];
+
+fn is_progress(kind: Kind) -> bool {
+    PROGRESS.contains(&kind)
 }
 
 fn kind_key(kind: Kind) -> Result<String> {

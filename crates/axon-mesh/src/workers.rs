@@ -1167,6 +1167,16 @@ async fn a_report_reaches_a_running_agent_at_once() -> Result<()> {
     reply.headline = "DONE: finished".into();
     mesh.submit(&reply).await?;
 
+    // An agent that would drop it gets it later, in the old order.
+    let gate = axon_proto::v2::GateObservation {
+        instance_id: f.pane.instance_id.clone(),
+        run_id: None,
+        state: axon_proto::v2::GateState::Running,
+        source: "hook".into(),
+        observed_at: Utc::now(),
+    };
+    assert!(dispatches.claim(&f.pane.pane_key, &gate)?.is_none());
+
     // The user is typing.
     f.keys("half a sen").await?;
     assert!(!f.deliver().await?);
