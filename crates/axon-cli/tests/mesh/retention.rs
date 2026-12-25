@@ -844,3 +844,79 @@ fn direct_jsonl_timeline_survives_restart_and_prunes_legacy_rows() {
     a.cli(None, &["kill", &pane.to_string()]);
     a.stop(false);
 }
+
+#[test]
+fn idle_pi_receives_queued_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let addr_a = free_addr();
+    let peers = format!("[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n");
+    let mut a = Node::configure(root.path(), "a", addr_a, &peers);
+    // Reuse the fake agent binary under name `pi` so detect.rs identifies ProviderId::Pi.
+    fs::copy(a.dir.join("codex"), a.dir.join("pi")).unwrap();
+    a.start();
+
+    let sender = a.agent();
+    // Start Pi showing a busy spinner above its real divider input box so the dispatch queues.
+    let pi_busy_cmd = concat!(
+        "stty -echo; ",
+        "printf '⠋ Thinking...\\n",
+        "────────────────────────────────────────\\n",
+        "\\n",
+        "────────────────────────────────────────\\n",
+        "/tmp/demo\\n",
+        "$0.000 (sub) 0.0%/1.0M (auto)\\n'; ",
+        "exec ./pi"
+    );
+    let pi_pane: PaneKey = a.cli(None, &["new", "--cmd", pi_busy_cmd]).parse().unwrap();
+    let proc_url = format!("http://{}/v1/panes/{pi_pane}/processes", a.addr);
+    eventually("pi foreground", || {
+        a.http
+            .get(&proc_url)
+            .bearer_auth(TOKEN)
+            .send()
+            .ok()
+            .and_then(|r| r.json::<Value>().ok())
+            .is_some_and(|v| {
+                v["processes"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|p| p["comm"] == "pi"))
+            })
+    });
+
+    let (mut term, _) = Terminal::open(&a, &pi_pane);
+    let doc = a.dir.join("docs/axon-channel/pi-queue-task.md");
+    fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    fs::write(&doc, "# Pi Queue\n\n## Task\nDeliver queued task to idle Pi.\n").unwrap();
+    let raw = a.cli(
+        Some(&sender),
+        &["dispatch", &pi_pane.to_string(), doc.to_str().unwrap(), "pi-queued-headline"],
+    );
+    let receipt: DispatchReceipt = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        receipt.status,
+        DispatchStatus::Queued,
+        "busy Pi must queue dispatch: {raw}"
+    );
+
+    // Transition Pi to its real idle divider-box screen (no >, ❯, or › marker).
+    let pi_idle_redraw = concat!(
+        "\x1b[2J\x1b[H",
+        "────────────────────────────────────────\r\n",
+        "\x1b[7m\x1b[39m \x1b[0m\r\n",
+        "────────────────────────────────────────\r\n",
+        "/tmp/demo\r\n",
+        "$0.000 (sub) 0.0%/1.0M (auto)\r\n"
+    );
+    term.send(Payload::Input(pi_idle_redraw.as_bytes().to_vec()));
+    term.expect("pi-queued-headline");
+    eventually("pi queued dispatch reaches delivered", || {
+        a.exists(
+            "SELECT 1 FROM dispatches WHERE dispatch_id=? AND status='delivered'",
+            &receipt.dispatch_id,
+        )
+    });
+
+    a.cli(None, &["kill", &pi_pane.to_string()]);
+    a.cli(None, &["kill", &sender.to_string()]);
+    a.stop(false);
+}

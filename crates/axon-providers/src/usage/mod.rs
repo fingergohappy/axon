@@ -64,13 +64,13 @@ fn input_prompt(lines: &[&str]) -> Option<usize> {
     Some(i)
 }
 
-pub fn has_input_prompt(screen: &str) -> bool {
+pub fn has_input_prompt(screen: &str, provider: &str) -> bool {
     let clean = strip_ansi(screen);
     if clean.trim().is_empty() {
         return false;
     }
     matches!(
-        inspect_input_box(screen),
+        inspect_input_box(screen, provider),
         InputBoxState::Empty | InputBoxState::Draft
     )
 }

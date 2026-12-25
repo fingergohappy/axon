@@ -190,9 +190,13 @@ impl Mesh {
                 .ok()?;
             }
             let screen = self.mux.peek_capture(key.pane_id(), 60, true).await.ok()?;
+            let provider_label = match foreground(&processes) {
+                Foreground::Agent(agent) | Foreground::Busy(agent) => agent.label,
+                _ => String::new(),
+            };
             let (source, state, run_id, busy) =
                 classify_detailed(&processes, &screen, draft_policy);
-            let screen_meta = ScreenMeta::from_screen(&screen);
+            let screen_meta = ScreenMeta::from_screen(&screen, &provider_label);
             Some((
                 GateObservation {
                     state,
@@ -597,12 +601,12 @@ struct ScreenMeta {
 }
 
 impl ScreenMeta {
-    fn from_screen(screen: &str) -> Self {
-        let raw = detect_screen_activity(screen, "");
-        let box_state = inspect_input_box(screen);
+    fn from_screen(screen: &str, provider: &str) -> Self {
+        let raw = detect_screen_activity(screen, provider);
+        let box_state = inspect_input_box(screen, provider);
         Self {
             activity: raw,
-            has_prompt: has_input_prompt(screen),
+            has_prompt: has_input_prompt(screen, provider),
             has_draft: raw != ScreenActivity::Waiting && box_state == InputBoxState::Draft,
             non_empty: !axon_providers::usage::strip_ansi(screen).trim().is_empty(),
         }
@@ -653,7 +657,7 @@ fn classify_detailed(
                 state = GateState::Running;
             } else if state == GateState::Idle
                 && matches!(
-                    inspect_input_box(screen),
+                    inspect_input_box(screen, &agent.label),
                     InputBoxState::Draft | InputBoxState::PromptNotFound
                 )
             {
@@ -1166,30 +1170,51 @@ mod tests {
     fn screen_meta_dismisses_stale_waiting_on_esc_draft_or_aged_idle_prompt() {
         let esc = ScreenMeta::from_screen(
             "Interrupted by user\n────────────────────\n❯ \n────────────────────\n",
+            "Claude Code",
         );
         assert!(esc.dismisses_stale_waiting(0));
 
         let draft = ScreenMeta::from_screen(
             "────────────────────\n❯ unfinished user text\n────────────────────\n",
+            "Claude Code",
         );
         assert!(draft.dismisses_stale_waiting(0));
 
-        let idle_prompt =
-            ScreenMeta::from_screen("────────────────────\n❯ \n────────────────────\n");
+        let idle_prompt = ScreenMeta::from_screen(
+            "────────────────────\n❯ \n────────────────────\n",
+            "Claude Code",
+        );
         assert!(!idle_prompt.dismisses_stale_waiting(1));
         assert!(idle_prompt.dismisses_stale_waiting(2));
 
-        let waiting =
-            ScreenMeta::from_screen("Do you want to proceed?\nBash(cargo test)\n1. Yes\n2. No\n");
+        let waiting = ScreenMeta::from_screen(
+            "Do you want to proceed?\nBash(cargo test)\n1. Yes\n2. No\n",
+            "Claude Code",
+        );
         assert!(!waiting.dismisses_stale_waiting(30));
 
         // #10: CutIn must refuse a non-empty Running screen when no input box is recognized.
-        let modal_no_prompt = ScreenMeta::from_screen("⠋ Unknown modal dialog without prompt");
+        let modal_no_prompt =
+            ScreenMeta::from_screen("⠋ Unknown modal dialog without prompt", "Claude Code");
         assert!(!cut_in_allowed(Running, modal_no_prompt));
         let running_with_prompt = ScreenMeta::from_screen(
             "⠋ Thinking...\n────────────────────\n❯ \n────────────────────\n",
+            "Claude Code",
         );
         assert!(cut_in_allowed(Running, running_with_prompt));
+
+        // #63: Pi divider input box counts as a recognized prompt for CutIn and draft detection.
+        let pi_running = ScreenMeta::from_screen(
+            "⠋ Thinking...\n────────────────────────────────────────\n\n────────────────────────────────────────\n~/code/axon\n$0.000 (sub) 0.0%/1.0M (auto)",
+            "Pi",
+        );
+        assert!(pi_running.has_prompt);
+        assert!(!pi_running.has_draft);
+        assert!(cut_in_allowed(Running, pi_running));
+
+        let pi_no_box = ScreenMeta::from_screen("⠋ Working without divider box", "Pi");
+        assert!(!pi_no_box.has_prompt);
+        assert!(!cut_in_allowed(Running, pi_no_box));
     }
 
     #[test]
@@ -1259,7 +1284,104 @@ mod tests {
         }
 
         // PromptNotFound must NOT falsely dismiss a stale DB Waiting hook.
-        let scrolled_meta = ScreenMeta::from_screen(&format!("{body20}\n{footer}"));
+        let scrolled_meta = ScreenMeta::from_screen(&format!("{body20}\n{footer}"), "Claude Code");
         assert!(!scrolled_meta.dismisses_stale_waiting(30));
+
+        // #63: Idle Pi and OpenCode must return Idle (NOT deferred to Running / Unknown),
+        // while drafts and unrecognizable screens still defer/block.
+        let pi = process("pi");
+        let pi_idle = concat!(
+            "────────────────────────────────────────\n",
+            "\x1b[7m\x1b[39m \x1b[0m\n",
+            "────────────────────────────────────────\n",
+            "~/some/dir\n",
+            "$0.000 (sub) 0.0%/1.0M (auto)   (google-ai-ultra) gemini-4-neon • high\n",
+        );
+        let pi_draft = concat!(
+            "────────────────────────────────────────\n",
+            "draft text not sent\n",
+            "────────────────────────────────────────\n",
+            "~/some/dir\n",
+            "$0.000 (sub) 0.0%/1.0M (auto)\n",
+        );
+        assert_eq!(
+            classify_detailed(std::slice::from_ref(&pi), pi_idle, DraftPolicy::DeferToRunning).1,
+            Idle
+        );
+        assert_eq!(
+            classify_detailed(std::slice::from_ref(&pi), pi_idle, DraftPolicy::BlockPaste).1,
+            Idle
+        );
+        assert_eq!(
+            classify_detailed(std::slice::from_ref(&pi), pi_draft, DraftPolicy::DeferToRunning).1,
+            Running
+        );
+        assert_eq!(
+            classify_detailed(std::slice::from_ref(&pi), pi_draft, DraftPolicy::BlockPaste).1,
+            Unknown
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&pi),
+                "unrecognized modal text",
+                DraftPolicy::DeferToRunning
+            )
+            .1,
+            Running
+        );
+
+        let opencode = process("opencode");
+        let oc_idle = concat!(
+            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m   \x1b[48;2;10;10;10m\n",
+            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;128;128;128mAsk anything... \"Fix broken tests\"\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m\n",
+            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m   \x1b[48;2;10;10;10m\n",
+            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mGLM-5.3\x1b[38;2;128;128;128m · \x1b[38;2;245;167;66mhigh\x1b[0m\n",
+            "             \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[38;2;255;255;255m\n",
+            "             tab agents  ctrl+p commands\n",
+        );
+        let oc_draft = concat!(
+            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m   \x1b[48;2;10;10;10m\n",
+            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;238;238;238mopencode draft text\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m\n",
+            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m   \x1b[48;2;10;10;10m\n",
+            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mGLM-5.3\x1b[38;2;128;128;128m · \x1b[38;2;245;167;66mhigh\x1b[0m\n",
+            "             \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[38;2;255;255;255m\n",
+            "             tab agents  ctrl+p commands\n",
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&opencode),
+                oc_idle,
+                DraftPolicy::DeferToRunning
+            )
+            .1,
+            Idle
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&opencode),
+                oc_idle,
+                DraftPolicy::BlockPaste
+            )
+            .1,
+            Idle
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&opencode),
+                oc_draft,
+                DraftPolicy::DeferToRunning
+            )
+            .1,
+            Running
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&opencode),
+                oc_draft,
+                DraftPolicy::BlockPaste
+            )
+            .1,
+            Unknown
+        );
     }
 }

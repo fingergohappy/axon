@@ -93,11 +93,11 @@ static STARTUP_LOADING: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A permission prompt can overlay an existing spinner. A cancellation marker
 /// only applies immediately above the input box and before new work begins.
-pub fn detect_screen_activity(screen: &str, _provider: &str) -> ScreenActivity {
+pub fn detect_screen_activity(screen: &str, provider: &str) -> ScreenActivity {
     let clean = strip_ansi(screen);
     let lines = tail_lines(&clean, 18);
     let recent = &lines[lines.len().saturating_sub(12)..];
-    let prompt_idx = input_prompt(recent);
+    let prompt_idx = prompt_anchor(recent, parse_input_provider(provider));
     // Approval wording in a completed answer is stale once input returns.
     // A spinner, however, can still be active above the prompt.
     let waiting_area = &recent[prompt_idx.unwrap_or(0)..];
@@ -149,6 +149,7 @@ fn is_known_placeholder(text: &str) -> bool {
     lower.is_empty()
         || lower == "ask anything"
         || lower == "ask anything..."
+        || lower.starts_with("ask anything...")
         || lower == "ask codex"
         || lower == "ask codex..."
         || lower.starts_with("try \"")
@@ -204,6 +205,12 @@ impl SgrStyle {
                     self.muted_fg = max.saturating_sub(min) <= 24 && max <= 175;
                     i += 4;
                 }
+                48 | 58 if i + 2 < nums.len() && nums[i + 1] == 5 => {
+                    i += 2;
+                }
+                48 | 58 if i + 4 < nums.len() && nums[i + 1] == 2 => {
+                    i += 4;
+                }
                 _ => {}
             }
             i += 1;
@@ -215,7 +222,65 @@ impl SgrStyle {
     }
 }
 
-fn line_has_user_text(raw_line: &str, strip_prompt_marker: bool) -> bool {
+#[derive(Clone, Copy)]
+enum PromptPrefix {
+    None,
+    Marker,
+    VerticalBar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputProvider {
+    PromptMarker,
+    Pi,
+    OpenCode,
+}
+
+fn parse_input_provider(provider: &str) -> InputProvider {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "pi" => InputProvider::Pi,
+        "opencode" | "open_code" | "open-code" => InputProvider::OpenCode,
+        _ => InputProvider::PromptMarker,
+    }
+}
+
+static PI_SCROLL_DIVIDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[─━═]{2,}\s*[↑↓]\s*\d+\s+more\s*[─━═]{10,}$").unwrap());
+
+static OPENCODE_BOTTOM_BORDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^╹▀{10,}$").unwrap());
+
+fn is_pi_divider(line: &str) -> bool {
+    DIVIDER.is_match(line) || PI_SCROLL_DIVIDER.is_match(line)
+}
+
+fn prompt_anchor(lines: &[&str], provider: InputProvider) -> Option<usize> {
+    match provider {
+        InputProvider::PromptMarker => input_prompt(lines),
+        InputProvider::Pi => {
+            let bottom_idx = lines.iter().rposition(|l| is_pi_divider(l))?;
+            if lines.len().saturating_sub(1 + bottom_idx) > 6 {
+                return None;
+            }
+            lines[..bottom_idx].iter().rposition(|l| is_pi_divider(l))
+        }
+        InputProvider::OpenCode => {
+            let bottom_idx = lines
+                .iter()
+                .rposition(|l| OPENCODE_BOTTOM_BORDER.is_match(l))?;
+            if lines.len().saturating_sub(1 + bottom_idx) > 8 {
+                return None;
+            }
+            let mut top_bar = bottom_idx;
+            while top_bar > 0 && lines[top_bar - 1].starts_with('┃') {
+                top_bar -= 1;
+            }
+            (bottom_idx - top_bar >= 2).then_some(top_bar)
+        }
+    }
+}
+
+fn line_has_user_text(raw_line: &str, prefix: PromptPrefix) -> bool {
     let bytes = raw_line.as_bytes();
     let mut i = 0;
     let mut style = SgrStyle::default();
@@ -275,19 +340,38 @@ fn line_has_user_text(raw_line: &str, strip_prompt_marker: bool) -> bool {
             break;
         }
     }
-    if strip_prompt_marker {
-        let Some(&(marker, _)) = slice.first() else {
-            return false;
-        };
-        if !matches!(marker, '>' | '❯' | '›') {
-            return false;
+    match prefix {
+        PromptPrefix::None => {}
+        PromptPrefix::Marker => {
+            let Some(&(marker, _)) = slice.first() else {
+                return false;
+            };
+            if !matches!(marker, '>' | '❯' | '›') {
+                return false;
+            }
+            slice = &slice[1..];
+            while let Some(&(c, _)) = slice.first() {
+                if c.is_whitespace() || c == '\u{a0}' {
+                    slice = &slice[1..];
+                } else {
+                    break;
+                }
+            }
         }
-        slice = &slice[1..];
-        while let Some(&(c, _)) = slice.first() {
-            if c.is_whitespace() || c == '\u{a0}' {
-                slice = &slice[1..];
-            } else {
-                break;
+        PromptPrefix::VerticalBar => {
+            let Some(&(marker, _)) = slice.first() else {
+                return false;
+            };
+            if marker != '┃' {
+                return false;
+            }
+            slice = &slice[1..];
+            while let Some(&(c, _)) = slice.first() {
+                if c.is_whitespace() || c == '\u{a0}' {
+                    slice = &slice[1..];
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -340,11 +424,76 @@ fn draft_input_prompt(lines: &[&str]) -> Option<usize> {
     Some(i)
 }
 
+fn pi_input_box(pairs: &[(&str, String)], stripped: &[&str]) -> InputBoxState {
+    let Some(bottom_idx) = stripped.iter().rposition(|l| is_pi_divider(l)) else {
+        return InputBoxState::PromptNotFound;
+    };
+    if stripped.len().saturating_sub(1 + bottom_idx) > 6 {
+        return InputBoxState::PromptNotFound;
+    }
+    let Some(top_idx) = stripped[..bottom_idx]
+        .iter()
+        .rposition(|l| is_pi_divider(l))
+    else {
+        return InputBoxState::PromptNotFound;
+    };
+    if PI_SCROLL_DIVIDER.is_match(stripped[top_idx])
+        || PI_SCROLL_DIVIDER.is_match(stripped[bottom_idx])
+    {
+        return InputBoxState::Draft;
+    }
+    for (raw, _) in &pairs[top_idx + 1..bottom_idx] {
+        if line_has_user_text(raw, PromptPrefix::None) {
+            return InputBoxState::Draft;
+        }
+    }
+    InputBoxState::Empty
+}
+
+fn opencode_input_box(pairs: &[(&str, String)], stripped: &[&str]) -> InputBoxState {
+    let Some(bottom_idx) = stripped
+        .iter()
+        .rposition(|l| OPENCODE_BOTTOM_BORDER.is_match(l))
+    else {
+        return InputBoxState::PromptNotFound;
+    };
+    if stripped.len().saturating_sub(1 + bottom_idx) > 8 {
+        return InputBoxState::PromptNotFound;
+    }
+    let mut top_bar = bottom_idx;
+    while top_bar > 0 && stripped[top_bar - 1].starts_with('┃') {
+        top_bar -= 1;
+    }
+    if bottom_idx - top_bar < 2 {
+        return InputBoxState::PromptNotFound;
+    }
+    let content_end = if stripped[bottom_idx - 1]
+        .trim_start_matches('┃')
+        .trim()
+        .contains('·')
+    {
+        bottom_idx - 1
+    } else {
+        bottom_idx
+    };
+    if content_end <= top_bar {
+        return InputBoxState::PromptNotFound;
+    }
+    for (raw, _) in &pairs[top_bar..content_end] {
+        if line_has_user_text(raw, PromptPrefix::VerticalBar) {
+            return InputBoxState::Draft;
+        }
+    }
+    InputBoxState::Empty
+}
+
 /// Inspect the agent's input box across up to 64 trailing non-empty lines so
 /// long multiline drafts do not scroll the prompt marker out of view.
-/// When a non-empty screen has no recognizable prompt marker, returns
-/// `PromptNotFound` instead of falsely reporting `Empty`.
-pub fn inspect_input_box(ansi_screen: &str) -> InputBoxState {
+/// Uses provider-specific box recognition (Pi divider box, OpenCode `┃`/`╹▀`
+/// box, and `>`/`❯`/`›` prompt markers for Claude/Codex/Agy). When a non-empty
+/// screen has no recognizable input box, returns `PromptNotFound` instead of
+/// falsely reporting `Empty`.
+pub fn inspect_input_box(ansi_screen: &str, provider: &str) -> InputBoxState {
     let mut pairs: Vec<(&str, String)> = ansi_screen
         .rsplit(['\r', '\n'])
         .filter_map(|raw| {
@@ -359,10 +508,15 @@ pub fn inspect_input_box(ansi_screen: &str) -> InputBoxState {
     }
     pairs.reverse();
     let stripped: Vec<&str> = pairs.iter().map(|(_, s)| s.as_str()).collect();
+    match parse_input_provider(provider) {
+        InputProvider::Pi => return pi_input_box(&pairs, &stripped),
+        InputProvider::OpenCode => return opencode_input_box(&pairs, &stripped),
+        InputProvider::PromptMarker => {}
+    }
     let Some(prompt_idx) = draft_input_prompt(&stripped) else {
         return InputBoxState::PromptNotFound;
     };
-    if line_has_user_text(pairs[prompt_idx].0, true) {
+    if line_has_user_text(pairs[prompt_idx].0, PromptPrefix::Marker) {
         return InputBoxState::Draft;
     }
     if let Some(rel_end) = stripped[prompt_idx + 1..]
@@ -370,7 +524,7 @@ pub fn inspect_input_box(ansi_screen: &str) -> InputBoxState {
         .position(|line| DIVIDER.is_match(line))
     {
         for (raw, _) in &pairs[prompt_idx + 1..prompt_idx + 1 + rel_end] {
-            if line_has_user_text(raw, false) {
+            if line_has_user_text(raw, PromptPrefix::None) {
                 return InputBoxState::Draft;
             }
         }
@@ -381,9 +535,9 @@ pub fn inspect_input_box(ansi_screen: &str) -> InputBoxState {
 /// Detect whether the user has typed uncommitted draft text into the agent's
 /// input box (or whether a non-empty screen has no visible prompt line, e.g.
 /// when a long draft scrolled the prompt off the top of the viewport).
-pub fn has_uncommitted_input(ansi_screen: &str) -> bool {
+pub fn has_uncommitted_input(ansi_screen: &str, provider: &str) -> bool {
     matches!(
-        inspect_input_box(ansi_screen),
+        inspect_input_box(ansi_screen, provider),
         InputBoxState::Draft | InputBoxState::PromptNotFound
     )
 }

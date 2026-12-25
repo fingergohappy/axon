@@ -285,7 +285,7 @@ impl Mesh {
                 let age = Utc::now().timestamp() - record.session.updated_at.timestamp();
                 let clean = usage::strip_ansi(&screen);
                 let raw_activity = usage::detect_screen_activity(&clean, id);
-                let has_prompt = usage::has_input_prompt(&clean);
+                let has_prompt = usage::has_input_prompt(&clean, id);
                 let activity = match raw_activity {
                     ScreenActivity::Waiting => GateState::Waiting,
                     ScreenActivity::Working => GateState::Running,

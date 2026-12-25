@@ -281,7 +281,7 @@ fn detect_uncommitted_input_distinguishes_drafts_from_placeholders_and_output() 
         "› \x1b[38;2;120;120;120mRGB muted placeholder\x1b[m",
     ] {
         assert!(
-            !has_uncommitted_input(idle),
+            !has_uncommitted_input(idle, "claude"),
             "expected NO uncommitted input for: {idle:?}"
         );
     }
@@ -295,7 +295,7 @@ fn detect_uncommitted_input_distinguishes_drafts_from_placeholders_and_output() 
         "────────────────────\n❯\nsecond line of draft\n────────────────────\nctx 10%",
     ] {
         assert!(
-            has_uncommitted_input(draft),
+            has_uncommitted_input(draft, "claude"),
             "expected uncommitted input for: {draft:?}"
         );
     }
@@ -309,25 +309,220 @@ fn detect_uncommitted_input_distinguishes_drafts_from_placeholders_and_output() 
     let long_claude = format!(
         "────────────────────────────────────────\n❯ first line of long draft\n{body20}\n{status_bar}"
     );
-    assert_eq!(inspect_input_box(&long_claude), InputBoxState::Draft);
-    assert!(has_uncommitted_input(&long_claude));
-    assert!(has_input_prompt(&long_claude));
+    assert_eq!(
+        inspect_input_box(&long_claude, "claude"),
+        InputBoxState::Draft
+    );
+    assert!(has_uncommitted_input(&long_claude, "claude"));
+    assert!(has_input_prompt(&long_claude, "claude"));
 
     let long_ascii = format!(
         "────────────────────────────────────────\n> first line of long draft\n{body20}\n{status_bar}"
     );
-    assert_eq!(inspect_input_box(&long_ascii), InputBoxState::Draft);
-    assert!(has_uncommitted_input(&long_ascii));
+    assert_eq!(inspect_input_box(&long_ascii, "agy"), InputBoxState::Draft);
+    assert!(has_uncommitted_input(&long_ascii, "agy"));
 
     // When the 20-line draft overflows a 24-row viewport and scrolls `❯` off the top,
     // missing prompt must NOT be treated as an empty input box.
     let scrolled_off = format!("{body20}\n{status_bar}");
     assert_eq!(
-        inspect_input_box(&scrolled_off),
+        inspect_input_box(&scrolled_off, "claude"),
         InputBoxState::PromptNotFound
     );
-    assert!(has_uncommitted_input(&scrolled_off));
-    assert!(!has_input_prompt(&scrolled_off));
+    assert!(has_uncommitted_input(&scrolled_off, "claude"));
+    assert!(!has_input_prompt(&scrolled_off, "claude"));
+}
+
+#[test]
+fn inspect_input_box_covers_all_five_providers() {
+    let body20: String = (1..=20)
+        .map(|i| format!("draft line {i}: multiline prompt text"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 1. Claude: empty, short draft, 20-line draft, missing prompt.
+    let claude_footer = "────────────────────────────────────────\n  ~/code/axon | main | Opus 5.6 | ctx 12%";
+    assert_eq!(
+        inspect_input_box(
+            &format!("────────────────────────────────────────\n❯\u{a0}Try \"fix tests\"\n{claude_footer}"),
+            "Claude Code"
+        ),
+        InputBoxState::Empty
+    );
+    assert_eq!(
+        inspect_input_box(
+            &format!("────────────────────────────────────────\n❯ fix auth\n{claude_footer}"),
+            "Claude Code"
+        ),
+        InputBoxState::Draft
+    );
+    assert_eq!(
+        inspect_input_box(
+            &format!("────────────────────────────────────────\n❯ line 0\n{body20}\n{claude_footer}"),
+            "Claude Code"
+        ),
+        InputBoxState::Draft
+    );
+    assert_eq!(
+        inspect_input_box(&format!("{body20}\n{claude_footer}"), "Claude Code"),
+        InputBoxState::PromptNotFound
+    );
+
+    // 2. Codex: empty, short draft, 20-line draft, missing prompt.
+    let codex_footer = "  gpt-5.4 high · 95% left · ~/code/axon";
+    assert_eq!(
+        inspect_input_box(&format!("› Ask anything\n{codex_footer}"), "Codex"),
+        InputBoxState::Empty
+    );
+    assert_eq!(
+        inspect_input_box(&format!("› explain gate.rs\n{codex_footer}"), "Codex"),
+        InputBoxState::Draft
+    );
+    assert_eq!(
+        inspect_input_box(&format!("› line 0\n{body20}\n{codex_footer}"), "Codex"),
+        InputBoxState::Draft
+    );
+    assert_eq!(
+        inspect_input_box(&format!("{body20}\n{codex_footer}"), "Codex"),
+        InputBoxState::PromptNotFound
+    );
+
+    // 3. Agy: empty, short draft, 20-line draft, missing prompt.
+    let agy_footer = "────────────────────────────────────────\n  ~/code/axon | ctx 14%";
+    assert_eq!(
+        inspect_input_box(
+            &format!("────────────────────────────────────────\n> Auto mode: edits & safe commands\n{agy_footer}"),
+            "agy"
+        ),
+        InputBoxState::Empty
+    );
+    assert_eq!(
+        inspect_input_box(
+            &format!("────────────────────────────────────────\n> check tests\n{agy_footer}"),
+            "agy"
+        ),
+        InputBoxState::Draft
+    );
+    assert_eq!(
+        inspect_input_box(
+            &format!("────────────────────────────────────────\n> line 0\n{body20}\n{agy_footer}"),
+            "agy"
+        ),
+        InputBoxState::Draft
+    );
+    assert_eq!(
+        inspect_input_box(&format!("{body20}\n{agy_footer}"), "agy"),
+        InputBoxState::PromptNotFound
+    );
+
+    // 4. Pi (real Pi 1.10.0 captures): empty (plain + ANSI cursor), short draft, 20-line pasted & typed, missing box.
+    let pi_rule = "────────────────────────────────────────────────────────────────────────────────────────────────────";
+    let pi_footer = "/tmp/demo\n$0.000 (sub) 0.0%/1.0M (auto)                                 (google-ai-ultra) gemini-4-neon • high\n🔌 MCP: 1 server enabled (1 disabled) /tmp/demo";
+    let pi_empty_plain = format!("{pi_rule}\n\n{pi_rule}\n{pi_footer}");
+    let pi_empty_ansi = format!(
+        "\x1b[38;2;195;94;10m{pi_rule}\n\x1b[7m\x1b[39m \x1b[0m\n\x1b[38;2;195;94;10m{pi_rule}\n\x1b[39m{pi_footer}"
+    );
+    assert_eq!(inspect_input_box(&pi_empty_plain, "pi"), InputBoxState::Empty);
+    assert_eq!(inspect_input_box(&pi_empty_ansi, "Pi"), InputBoxState::Empty);
+    assert!(has_input_prompt(&pi_empty_ansi, "pi"));
+
+    let pi_short_ansi = format!(
+        "\x1b[38;2;195;94;10m{pi_rule}\n\x1b[39mdraft text not sent\x1b[7m \x1b[0m\n\x1b[38;2;195;94;10m{pi_rule}\n{pi_footer}"
+    );
+    assert_eq!(inspect_input_box(&pi_short_ansi, "Pi"), InputBoxState::Draft);
+    assert!(has_input_prompt(&pi_short_ansi, "pi"));
+
+    let pi_20_pasted = format!("{pi_rule}\ndraft text not sent[paste #1 +21 lines]\n{pi_rule}\n{pi_footer}");
+    assert_eq!(inspect_input_box(&pi_20_pasted, "pi"), InputBoxState::Draft);
+
+    let pi_20_typed = format!(
+        "─── ↑ 11 more ──────────────────────────────────────────────────────────────────────────────────────\n{body20}\n{pi_rule}\n{pi_footer}"
+    );
+    assert_eq!(inspect_input_box(&pi_20_typed, "pi"), InputBoxState::Draft);
+
+    let pi_missing_top = format!("{body20}\n{pi_rule}\n{pi_footer}");
+    assert_eq!(
+        inspect_input_box(&pi_missing_top, "pi"),
+        InputBoxState::PromptNotFound
+    );
+    assert!(!has_input_prompt(&pi_missing_top, "pi"));
+
+    // 5. OpenCode (real OpenCode 1.18.18 captures): empty (plain + ANSI with 48;2 bg), short draft (with 48;2 bg), 20-line pasted & typed, missing box.
+    let oc_empty_plain = concat!(
+        "             ┃\n",
+        "             ┃  Ask anything... \"Fix broken tests\"\n",
+        "             ┃\n",
+        "             ┃  Build · GLM-5.3 OpenCode Go · high\n",
+        "             ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n",
+        "             tab agents  ctrl+p commands\n",
+        "  /tmp/demo                                                                      1.18.18\n",
+    );
+    let oc_empty_ansi = concat!(
+        "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m                                                                          \x1b[48;2;10;10;10m\n",
+        "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;128;128;128mAsk anything... \"What is the tech stack of this project?\"\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m\n",
+        "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m                                                                          \x1b[48;2;10;10;10m\n",
+        "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;92;156;245mBuild\x1b[38;2;255;255;255m \x1b[38;2;128;128;128m·\x1b[38;2;255;255;255m \x1b[38;2;238;238;238mGLM-5.3\x1b[38;2;128;128;128m OpenCode Go · \x1b[1m\x1b[38;2;245;167;66mhigh\x1b[0m\n",
+        "             \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[38;2;255;255;255m\n",
+        "             tab agents  ctrl+p commands\n",
+    );
+    assert_eq!(
+        inspect_input_box(oc_empty_plain, "opencode"),
+        InputBoxState::Empty
+    );
+    assert_eq!(
+        inspect_input_box(oc_empty_ansi, "OpenCode"),
+        InputBoxState::Empty
+    );
+    assert!(has_input_prompt(oc_empty_ansi, "opencode"));
+
+    // ANSI short draft with `\x1b[48;2;30;30;30m` background proves SGR 48;2 does NOT set dim.
+    let oc_short_ansi = concat!(
+        "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m                                                                          \x1b[48;2;10;10;10m\n",
+        "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;238;238;238mopencode draft text\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m\n",
+        "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m                                                                          \x1b[48;2;10;10;10m\n",
+        "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mGLM-5.3\x1b[38;2;128;128;128m · \x1b[1m\x1b[38;2;245;167;66mhigh\x1b[0m\n",
+        "             \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[38;2;255;255;255m\n",
+        "             tab agents  ctrl+p commands\n",
+    );
+    assert_eq!(
+        inspect_input_box(oc_short_ansi, "OpenCode"),
+        InputBoxState::Draft
+    );
+    assert!(has_input_prompt(oc_short_ansi, "opencode"));
+
+    let oc_20_typed_lines: String = (1..=20)
+        .map(|i| format!("             ┃  oc line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let oc_20_typed = format!(
+        "             ┃\n{oc_20_typed_lines}\n             ┃\n             ┃  Build · GLM-5.3 OpenCode Go · high\n             ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n             tab agents  ctrl+p commands\n"
+    );
+    assert_eq!(
+        inspect_input_box(&oc_20_typed, "opencode"),
+        InputBoxState::Draft
+    );
+
+    let oc_20_pasted = concat!(
+        "             ┃\n",
+        "             ┃  opencode draft text[Pasted ~20 lines]\n",
+        "             ┃\n",
+        "             ┃  Build · GLM-5.3 OpenCode Go · high\n",
+        "             ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n",
+        "             tab agents  ctrl+p commands\n",
+    );
+    assert_eq!(
+        inspect_input_box(oc_20_pasted, "opencode"),
+        InputBoxState::Draft
+    );
+
+    assert_eq!(
+        inspect_input_box("OpenCode modal without prompt border\nEsc to close", "opencode"),
+        InputBoxState::PromptNotFound
+    );
+    assert!(!has_input_prompt(
+        "OpenCode modal without prompt border\nEsc to close",
+        "opencode"
+    ));
 }
 
 #[test]
