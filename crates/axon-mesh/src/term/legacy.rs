@@ -4,7 +4,7 @@ use super::*;
 use crate::{Api, compat::encode_shortcut_keys, rest};
 use axon_proto::{
     address::{validate_id, validate_node_name},
-    term_frame::{MAX_COLS, MAX_ROWS},
+    term_frame::{MAX_COLS, MAX_ROWS, split_history},
     v1::EventEnvelope,
 };
 use axon_providers::{Shortcut, default_shortcuts};
@@ -345,7 +345,12 @@ impl Link {
                     ..
                 } if connected => {
                     (cols, rows) = (c, r);
-                    ("terminal.snapshot", raw_bytes, true)
+                    // Phones get every snapshot as JSON, so leave out the scrollback.
+                    let bytes = match split_history(&raw_bytes) {
+                        Some((head, _, screen)) => [head, screen].concat(),
+                        None => raw_bytes,
+                    };
+                    ("terminal.snapshot", bytes, true)
                 }
                 Payload::Output(bytes) if connected => ("terminal.output", bytes, false),
                 _ => return Ok("disconnected"),

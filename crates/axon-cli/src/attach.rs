@@ -4,6 +4,7 @@ use axon_proto::{
     address::{InstanceId, PaneKey},
     term_frame::{
         FrameHeader, HEADER_LEN, MAX_COLS, MAX_ROWS, Payload, StreamStatus, Subscribe, TermFrame,
+        split_history,
     },
 };
 use std::{
@@ -775,6 +776,7 @@ pub(crate) async fn session(
     let mode = if read_only { "read-only, " } else { "" };
     let mut buf = [0; 8192];
     let mut printed_attached = false;
+    let mut history_shown = false;
 
     // Initial subscribe fails fast on connection error so `axon attach` against a stopped daemon
     // reports the error immediately, while `Reconnecting` transitions into the reconnect loop.
@@ -810,7 +812,24 @@ pub(crate) async fn session(
                 tokio::select! {
                     frame = transport.recv() => {
                         match frame {
-                            Ok(Payload::HydrateSnapshot { raw_bytes, .. } | Payload::Output(raw_bytes)) => {
+                            Ok(Payload::HydrateSnapshot { raw_bytes, .. }) => {
+                                let mut out = io::stdout().lock();
+                                match split_history(&raw_bytes) {
+                                    // The scrollback here also holds what was there before. Add
+                                    // the history of the pane once and never clear anything.
+                                    Some((head, history, screen)) => {
+                                        out.write_all(head)?;
+                                        if !history_shown {
+                                            out.write_all(history)?;
+                                        }
+                                        out.write_all(screen)?;
+                                    }
+                                    None => out.write_all(&raw_bytes)?,
+                                }
+                                history_shown = true;
+                                out.flush()?;
+                            }
+                            Ok(Payload::Output(raw_bytes)) => {
                                 let mut out = io::stdout().lock();
                                 out.write_all(&raw_bytes)?;
                                 out.flush()?;

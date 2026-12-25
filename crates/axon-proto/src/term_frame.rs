@@ -18,6 +18,11 @@ pub const MAX_CELLS: usize = 262_144;
 pub const SYNC_FRAME: u16 = 0x01;
 pub const ALT_SCREEN: u16 = 0x02;
 pub const CURSOR_VISIBLE: u16 = 0x04;
+/// A snapshot first replaces the scrollback of the main screen. That part is
+/// between these two sequences, so clients that keep their own can drop it.
+/// The end resets origin mode, which is off at that point anyway.
+pub const HISTORY_START: &[u8] = b"\x1b[3J";
+pub const HISTORY_END: &[u8] = b"\x1b[?6l";
 /// Reserved until the transport supports compression.
 pub const ZSTD_COMPRESSED: u16 = 0x08;
 
@@ -31,6 +36,20 @@ const HYDRATE_SNAPSHOT: u8 = 0x10;
 const OUTPUT: u8 = 0x11;
 const STREAM_STATE: u8 = 0x12;
 const ERROR: u8 = 0x13;
+
+/// Splits the bytes of a snapshot around its scrollback, without the markers.
+/// Snapshots of older versions have none.
+pub fn split_history(raw: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let find = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).position(|w| w == part);
+    let start = find(raw, HISTORY_START)?;
+    let history = &raw[start + HISTORY_START.len()..];
+    let end = find(history, HISTORY_END)?;
+    Some((
+        &raw[..start],
+        &history[..end],
+        &history[end + HISTORY_END.len()..],
+    ))
+}
 
 /// The fixed-width, big-endian prefix of a terminal frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

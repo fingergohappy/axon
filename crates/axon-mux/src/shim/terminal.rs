@@ -3,13 +3,16 @@
 use std::io::Write as _;
 
 use axon_proto::term_frame::{
-    ALT_SCREEN, CURSOR_VISIBLE, MAX_PAYLOAD_LEN, Payload, SYNC_FRAME, TermFrame,
+    ALT_SCREEN, CURSOR_VISIBLE, HISTORY_END, HISTORY_START, MAX_PAYLOAD_LEN, Payload, SYNC_FRAME,
+    TermFrame,
 };
 use unicode_width::UnicodeWidthChar;
 use vt100::{Parser, Screen};
 
 const MAX_CONTROL: usize = 512;
 const SCROLLBACK: usize = 2000;
+/// Every resize sends a snapshot, so bound the scrollback in it.
+const HISTORY_LIMIT: usize = 1024 * 1024;
 const CAPTURE_JSON_LIMIT: usize = crate::wire::MAX_CONTROL * 3 / 4;
 
 #[derive(Default)]
@@ -204,6 +207,7 @@ impl Terminal {
                     });
                     self.repeat(count);
                 }
+                b"\x1b[3J" => self.clear_history(),
                 b"\x1b[?1047h" => self.vt.process(b"\x1b[?47h"),
                 b"\x1b[?1047l" => self.vt.process(b"\x1b[?47l"),
                 _ => {
@@ -213,6 +217,19 @@ impl Terminal {
             }
         }
         self.pending.clear();
+    }
+
+    /// vt100 ignores ED 3 and has no other way to drop only its scrollback.
+    /// Programs that print everything again would leave a copy of it there.
+    fn clear_history(&mut self) {
+        let screen = self.vt.screen();
+        if screen.alternate_screen() {
+            return;
+        }
+        let (rows, cols) = screen.size();
+        let raw = self.restore(false);
+        self.vt = Parser::new(rows, cols, SCROLLBACK);
+        self.vt.process(&raw);
     }
 
     pub(super) fn resize(&mut self, cols: u16, rows: u16) {
@@ -247,7 +264,25 @@ impl Terminal {
         if !screen.hide_cursor() {
             flags |= CURSOR_VISIBLE;
         }
+        if screen.alternate_screen() {
+            flags |= ALT_SCREEN;
+        }
 
+        TermFrame {
+            flags,
+            stream_id,
+            payload: Payload::HydrateSnapshot {
+                cursor_x,
+                cursor_y,
+                cols,
+                rows,
+                raw_bytes: self.restore(true),
+            },
+        }
+    }
+
+    fn restore(&self, with_history: bool) -> Vec<u8> {
+        let screen = self.vt.screen();
         // Switch a clone to read the inactive grid. DECRST 1049 restores
         // the saved cursor and SGR, whereas DEC 47 only swaps the grids.
         let mut other = Parser::new(1, 1, 0);
@@ -257,31 +292,31 @@ impl Terminal {
         } else {
             switch_grid(&mut other);
         }
-        let mut raw_bytes =
+        let mut raw =
             b"\x1b[?2026h\x1b[?1049l\x1b[?6l\x1b[r\x1b[?9;1000;1002;1003;1005;1006l".to_vec();
+        let mut screens = Vec::new();
         if screen.alternate_screen() {
-            flags |= ALT_SCREEN;
-            paint(&mut raw_bytes, other.screen());
-            raw_bytes.extend_from_slice(b"\x1b[?1049h");
+            paint(&mut screens, other.screen());
+            screens.extend_from_slice(b"\x1b[?1049h");
         } else {
-            raw_bytes.extend_from_slice(b"\x1b[?47h");
-            paint(&mut raw_bytes, other.screen());
-            raw_bytes.extend_from_slice(b"\x1b[?47l");
+            screens.extend_from_slice(b"\x1b[?47h");
+            paint(&mut screens, other.screen());
+            screens.extend_from_slice(b"\x1b[?47l");
         }
-        paint(&mut raw_bytes, screen);
-        raw_bytes.extend(screen.input_mode_formatted());
-        raw_bytes.extend_from_slice(b"\x1b[?2026l");
-        TermFrame {
-            flags,
-            stream_id,
-            payload: Payload::HydrateSnapshot {
-                cursor_x,
-                cursor_y,
-                cols,
-                rows,
-                raw_bytes,
-            },
+        paint(&mut screens, screen);
+        screens.extend(screen.input_mode_formatted());
+        screens.extend_from_slice(b"\x1b[?2026l");
+        if with_history {
+            if other.screen().alternate_screen() {
+                switch_grid(&mut other);
+            }
+            let room = MAX_PAYLOAD_LEN - 1024 - raw.len() - screens.len();
+            raw.extend_from_slice(HISTORY_START);
+            replay_history(&mut raw, other.screen_mut(), room.min(HISTORY_LIMIT));
+            raw.extend_from_slice(HISTORY_END);
         }
+        raw.extend(screens);
+        raw
     }
 
     pub(super) fn capture(&mut self, lines: usize, keep_ansi: bool) -> String {
@@ -373,6 +408,58 @@ fn switch_grid(vt: &mut Parser) {
     });
 }
 
+/// Prints the scrollback and scrolls it off the screen, oldest row first.
+/// Without room for everything, the newest rows stay.
+fn replay_history(raw: &mut Vec<u8>, screen: &mut Screen, mut room: usize) {
+    let (rows, cols) = screen.size();
+    let mut lines = Vec::new();
+    for offset in 1..=SCROLLBACK {
+        screen.set_scrollback(offset);
+        if screen.scrollback() < offset {
+            break;
+        }
+        let mut line = screen.rows_formatted(0, cols).next().unwrap_or_default();
+        line.extend_from_slice(b"\x1b[m");
+        line.extend_from_slice(if offset == 1 {
+            b"\r\n"
+        } else {
+            line_end(screen, cols)
+        });
+        if line.len() > room {
+            break;
+        }
+        room -= line.len();
+        lines.push(line);
+    }
+    screen.set_scrollback(0);
+    if lines.is_empty() {
+        return;
+    }
+    raw.extend_from_slice(b"\x1b[m\x1b[H\x1b[J");
+    raw.extend(lines.into_iter().rev().flatten());
+    raw.extend(std::iter::repeat_n(b'\n', usize::from(rows) - 1));
+}
+
+/// Ends the top row. A wrapped line continues, so that clients can reflow it.
+fn line_end(screen: &Screen, cols: u16) -> &'static [u8] {
+    let filled = |col: u16| {
+        screen
+            .cell(0, col)
+            .is_some_and(|cell| cell.has_contents() || cell.is_wide_continuation())
+    };
+    // Rows keep the width they had when they left the screen.
+    if !screen.row_wrapped(0) || screen.cell(0, cols).is_some() {
+        b"\r\n"
+    } else if filled(cols - 1) {
+        // Wrap now, as the next row may start with a gap.
+        b" \x08\x1b[X"
+    } else if cols > 2 && filled(cols - 2) && screen.cell(1, 0).is_some_and(vt100::Cell::is_wide) {
+        b"" // The wide glyph did not fit and wraps again.
+    } else {
+        b"\r\n"
+    }
+}
+
 fn paint(raw: &mut Vec<u8>, screen: &Screen) {
     let formatted = screen.contents_formatted();
     if formatted.len() <= (MAX_PAYLOAD_LEN - 1024) / 2 {
@@ -402,6 +489,7 @@ fn paint(raw: &mut Vec<u8>, screen: &Screen) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axon_proto::term_frame::split_history;
 
     fn decode(term: &Terminal, expected_flags: u16) -> Vec<u8> {
         let frame = term.snapshot(7);
@@ -760,5 +848,150 @@ mod tests {
         assert!(target.screen().contents() == term.vt.screen().contents());
         assert_eq!(target.screen().cursor_position(), (511, 512));
         assert_eq!(target.screen().fgcolor(), term.vt.screen().fgcolor());
+    }
+
+    /// All rows, history first, with attributes and wrapping.
+    fn rows(vt: &mut Parser) -> Vec<(Vec<u8>, bool)> {
+        let screen = vt.screen_mut();
+        let (rows, cols) = screen.size();
+        screen.set_scrollback(usize::MAX);
+        let mut all = Vec::new();
+        while screen.scrollback() > 0 {
+            all.push((
+                screen.rows_formatted(0, cols).next().unwrap(),
+                screen.row_wrapped(0),
+            ));
+            screen.set_scrollback(screen.scrollback() - 1);
+        }
+        all.extend(
+            screen
+                .rows_formatted(0, cols)
+                .zip((0..rows).map(|y| screen.row_wrapped(y))),
+        );
+        all
+    }
+
+    fn assert_restores(term: &mut Terminal, client: &mut Parser) {
+        let raw = term.restore(true);
+        client.process(&raw);
+        let mut expected = rows(&mut term.vt);
+        let height = usize::from(term.vt.screen().size().0);
+        // The last row above the screen no longer continues on it.
+        if let Some(i) = expected.len().checked_sub(height + 1) {
+            expected[i].1 = false;
+        }
+        assert_eq!(rows(client), expected);
+        let (screen, own) = (client.screen(), term.vt.screen());
+        assert_eq!(screen.cursor_position(), own.cursor_position());
+        assert_eq!(screen.fgcolor(), own.fgcolor());
+        assert_eq!(screen.input_mode_formatted(), own.input_mode_formatted());
+        assert_eq!(own.scrollback(), 0);
+    }
+
+    #[test]
+    fn snapshot_restores_the_history_once() {
+        let mut term = Terminal::new(12, 4);
+        term.process("plain\r\n\r\n\x1b[31mred \x1b[1;44mbold\x1b[m\r\n".as_bytes());
+        term.process("界界界界界界界界\r\nx界界界界界界界\r\n".as_bytes());
+        term.process(b"a line that is wrapped more than once\r\n");
+        // A continuation that starts with a gap, and a coloured rest of a row.
+        term.process(b"123456789012   gap\r\n\x1b[42mgreen\x1b[K\x1b[m\r\n    indented\r\n");
+        term.process(b"\x1b[?2004h\x1b[35mlast\r\nrow\x1b[4D");
+        let mut client = Parser::new(4, 12, SCROLLBACK);
+        client.process(b"old\r\n\x1b[41mstale");
+        assert_restores(&mut term, &mut client);
+        let count = rows(&mut client).len();
+        assert!(count > 15);
+        // Reconnecting replaces the scrollback instead of adding to it. vt100 ignores ED 3.
+        let mut terminal = Terminal::new(12, 4);
+        for _ in 0..3 {
+            terminal.process(&term.restore(true));
+            assert_eq!(rows(&mut terminal.vt).len(), count);
+        }
+        term.process(b"\r\nmore\r\nand more");
+        let mut client = Parser::new(4, 12, SCROLLBACK);
+        assert_restores(&mut term, &mut client);
+    }
+
+    #[test]
+    fn snapshot_restores_history_in_small_grids_and_after_resizing() {
+        for (cols, rows) in [(1, 1), (2, 1), (1, 4), (2, 2), (12, 1), (3, 2)] {
+            let mut term = Terminal::new(cols, rows);
+            term.process("ab界cd\r\n\r\nxyz 界界 end".as_bytes());
+            assert_restores(&mut term, &mut Parser::new(rows, cols, SCROLLBACK));
+        }
+        for cols in [6, 20] {
+            let mut term = Terminal::new(12, 3);
+            term.process("wrapped 界界界界 text\r\n  two\r\n3\r\n4\r\n5\r\n".as_bytes());
+            term.resize(cols, 3);
+            term.process(b"6\r\n7\r\n8");
+            let mut client = Parser::new(3, cols, SCROLLBACK);
+            client.process(&term.restore(true));
+            let text = |vt: &mut Parser| -> Vec<_> {
+                vt.screen_mut().set_scrollback(usize::MAX);
+                let rows = rows(vt);
+                rows.into_iter()
+                    .map(|(line, _)| {
+                        let mut row = Parser::new(1, cols, 0);
+                        row.process(&line);
+                        row.screen().contents()
+                    })
+                    .collect()
+            };
+            assert_eq!(text(&mut client), text(&mut term.vt));
+        }
+    }
+
+    #[test]
+    fn history_of_the_main_screen_survives_the_alternate_screen() {
+        let mut term = Terminal::new(12, 3);
+        term.process(b"1\r\n2\r\n3\r\n4\r\n5");
+        let expected = rows(&mut term.vt);
+        term.process(b"\x1b[?1049h\x1b[?1003;1006halt");
+        let mut client = Parser::new(3, 12, SCROLLBACK);
+        client.process(&decode(&term, CURSOR_VISIBLE | ALT_SCREEN));
+        assert_eq!(client.screen().contents(), "alt");
+        assert_eq!(
+            client.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::AnyMotion
+        );
+        client.process(b"\x1b[?1049l");
+        assert_eq!(rows(&mut client), expected);
+    }
+
+    // agy clears everything and prints the conversation again.
+    #[test]
+    fn clearing_the_history_keeps_the_screen_and_modes() {
+        let mut term = Terminal::new(12, 3);
+        term.process(b"1\r\n2\r\n3\r\n4\r\n\x1b[?2004h\x1b[31mfive");
+        let before = term.restore(false);
+        term.process(b"\x1b[3J");
+        assert_eq!(term.restore(false), before);
+        assert_eq!(term.capture(usize::MAX, false), "3\n4\nfive");
+        term.process(b"\r\n6");
+        assert_eq!(term.capture(usize::MAX, false), "3\n4\nfive\n6");
+        // The alternate screen has no history of its own.
+        term.process(b"\x1b[?1049h\x1b[3J\x1b[?1049l");
+        assert_eq!(term.capture(usize::MAX, false), "3\n4\nfive\n6");
+    }
+
+    #[test]
+    fn long_history_keeps_its_newest_rows_within_the_limit() {
+        let mut term = Terminal::new(512, 512);
+        let row = b"\x1b[38;2;100;123;192mA\x1b[38;2;112;123;192mB".repeat(250);
+        for i in 0..2512 {
+            term.process(&row);
+            term.process(format!("\x1b[m{i}\r\n").as_bytes());
+        }
+        let raw = decode(&term, CURSOR_VISIBLE);
+        let (_, history, _) = split_history(&raw).unwrap();
+        assert!((HISTORY_LIMIT / 2..HISTORY_LIMIT + 1024).contains(&history.len()));
+        let mut client = Parser::new(512, 512, SCROLLBACK);
+        client.process(&raw);
+        let (own, restored) = (rows(&mut term.vt), rows(&mut client));
+        assert!(restored.len() > 600);
+        // The screen itself is too dense to keep all its colours.
+        let above = own.len() - 512;
+        assert!(restored[..restored.len() - 512] == own[own.len() - restored.len()..above]);
     }
 }
