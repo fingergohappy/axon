@@ -62,7 +62,8 @@ Every machine runs an identical, symmetric `axon` peer — there is no central h
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS** (14+) | Apple Silicon (`aarch64`) | `.tar.gz` | `launchd` (`axon service install`) | Supported |
 | **macOS** (14+) | Intel (`x86_64`) | `.tar.gz` | `launchd` (`axon service install`) | Supported |
-| **Fedora / Linux** | `x86_64` | `.rpm` & `.tar.gz` | `systemd --user` (`axon service install`) | Supported |
+| **Fedora / Linux** | `x86_64` | `.rpm`, `.deb`, `gnu` & static `musl` `.tar.gz` | `systemd --user` (`axon service install`) | Supported |
+| **Debian / Ubuntu / Raspberry Pi OS (64-bit)** | `aarch64` (`arm64`) / `x86_64` (`amd64`) | `.deb`, static `musl` & `gnu` `.tar.gz` | `systemd --user` (`axon service install`) | Supported |
 | **Fedora / Linux** | `aarch64` | `.rpm` & `.tar.gz` | `systemd --user` (`axon service install`) | Supported |
 | **Windows** | `x86_64` / `aarch64` | Linux `.tar.gz` via **WSL2** | `systemd` in WSL2 | Via WSL2 (native on roadmap) |
 
@@ -82,7 +83,17 @@ sudo dnf install ./axon-<version>-1.fc*.<arch>.rpm
 axon --version
 ```
 
+#### Debian / Ubuntu / Raspberry Pi OS (`.deb`)
+
+```bash
+# Raspberry Pi (64-bit ARM64) or amd64; packages the static musl binary (no glibc floor)
+sudo apt install ./axon_<version>_arm64.deb
+axon --version
+```
+
 #### macOS & Linux (`.tar.gz`)
+
+> For Raspberry Pi OS (Bullseye / Bookworm / Trixie) or older Linux distros, prefer the static `*-unknown-linux-musl.tar.gz` tarball (zero glibc dependency).
 
 ```bash
 # Example: macOS Apple Silicon

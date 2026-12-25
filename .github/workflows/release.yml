@@ -23,20 +23,26 @@ jobs:
           - name: macos
             os: macos-latest
             targets: "aarch64-apple-darwin x86_64-apple-darwin"
+            musl_target: ""
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
             build_rpm: false
+            deb_arch: ""
             macosx_deployment_target: "14.0"
           - name: linux-x86_64
             os: ubuntu-24.04
             targets: "x86_64-unknown-linux-gnu"
-            rust_targets: "x86_64-unknown-linux-gnu"
+            musl_target: "x86_64-unknown-linux-musl"
+            rust_targets: "x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl"
             build_rpm: true
+            deb_arch: "amd64"
             macosx_deployment_target: ""
           - name: linux-aarch64
             os: ubuntu-24.04-arm
             targets: "aarch64-unknown-linux-gnu"
-            rust_targets: "aarch64-unknown-linux-gnu"
+            musl_target: "aarch64-unknown-linux-musl"
+            rust_targets: "aarch64-unknown-linux-gnu,aarch64-unknown-linux-musl"
             build_rpm: true
+            deb_arch: "arm64"
             macosx_deployment_target: ""
 
     steps:
@@ -64,6 +70,16 @@ jobs:
         with:
           key: release-${{ matrix.name }}
 
+      - name: Install Zig (for static musl builds)
+        if: matrix.musl_target != ''
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.musl_target != ''
+        uses: taiki-e/install-action@cargo-zigbuild
+
       - name: Build, verify, and package tarballs
         shell: bash
         env:
@@ -89,6 +105,59 @@ jobs:
             cp README.md README.zh-CN.md LICENSE "$STAGE/"
             tar -C dist -czf "dist/axon-${VERSION}-${TARGET}.tar.gz" "axon-${VERSION}-${TARGET}"
             rm -rf "$STAGE"
+          done
+
+      - name: Build static musl tarball (Raspberry Pi / universal Linux)
+        if: matrix.musl_target != ''
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          MUSL_TARGET="${{ matrix.musl_target }}"
+          mkdir -p dist
+          echo "=== Building static ${MUSL_TARGET} ==="
+          cargo zigbuild --release --features quic --target "${MUSL_TARGET}" -p axon-cli
+          BIN="target/${MUSL_TARGET}/release/axon"
+          ls -lh "$BIN"
+          file "$BIN"
+          LDD_OUT=$(ldd "$BIN" 2>&1 || true)
+          echo "$LDD_OUT"
+          echo "$LDD_OUT" | grep -qE 'not a dynamic executable|statically linked'
+          "$BIN" --version
+          STAGE="dist/axon-${VERSION}-${MUSL_TARGET}"
+          mkdir -p "$STAGE/completions"
+          install -m 0755 "$BIN" "${STAGE}/axon"
+          cp completions/_axon "${STAGE}/completions/_axon"
+          cp README.md README.zh-CN.md LICENSE "$STAGE/"
+          tar -C dist -czf "dist/axon-${VERSION}-${MUSL_TARGET}.tar.gz" "axon-${VERSION}-${MUSL_TARGET}"
+          rm -rf "$STAGE"
+
+      - name: Package and verify Debian / Raspberry Pi OS .deb
+        if: matrix.deb_arch != ''
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          MUSL_TARGET="${{ matrix.musl_target }}"
+          DEB_ARCH="${{ matrix.deb_arch }}"
+          RAW_VER="${VERSION#v}"
+          if [[ "$RAW_VER" == *-* ]]; then
+            DEB_VERSION="${RAW_VER/-/\~}"
+          else
+            DEB_VERSION="$RAW_VER"
+          fi
+          DEB_VERSION="$DEB_VERSION" \
+          DEB_ARCH="$DEB_ARCH" \
+          BIN_PATH="target/${MUSL_TARGET}/release/axon" \
+          SRC_DIR="$PWD" \
+          OUT_DIR="$PWD/dist" \
+            bash packaging/deb/build-deb.sh
+          for IMG in debian:bookworm-slim debian:trixie-slim; do
+            echo "=== Verifying .deb in ${IMG} ==="
+            docker run --rm -v "$PWD:/work:ro" "$IMG" bash -euo pipefail -c "
+              dpkg -i /work/dist/axon_${DEB_VERSION}_${DEB_ARCH}.deb
+              /usr/bin/axon --version
+              test -f /usr/share/zsh/site-functions/_axon
+              dpkg -I /work/dist/axon_${DEB_VERSION}_${DEB_ARCH}.deb
+            "
           done
 
       - name: Package and verify Fedora RPM
