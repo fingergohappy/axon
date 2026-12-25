@@ -1,6 +1,16 @@
-use super::{DIVIDER, input_prompt, is_prompt, strip_ansi, tail_lines};
+use super::{DIVIDER, MENU_OPTION, STATUS_HINT, input_prompt, is_prompt, strip_ansi, tail_lines};
 use regex::Regex;
 use std::sync::LazyLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputBoxState {
+    /// Prompt marker found (or blank screen) with no user-typed draft text.
+    Empty,
+    /// Prompt marker found and input box contains user-typed draft text.
+    Draft,
+    /// Non-empty screen with no recognizable prompt line — cannot assume empty.
+    PromptNotFound,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenActivity {
@@ -315,10 +325,26 @@ fn line_has_user_text(raw_line: &str, strip_prompt_marker: bool) -> bool {
     normal_non_ws > 0 || inverse_non_ws > 1 || (inverse_non_ws == 1 && muted_non_ws == 0)
 }
 
-/// Detect whether the user has typed uncommitted draft text into the agent's
-/// input box. Accepts either ANSI-styled or plain screen captures while
-/// ignoring dim/gray TUI placeholders and unbordered output below the prompt.
-pub fn has_uncommitted_input(ansi_screen: &str) -> bool {
+fn draft_input_prompt(lines: &[&str]) -> Option<usize> {
+    let i = lines.iter().rposition(|line| is_prompt(line))?;
+    let line = lines[i];
+    if MENU_OPTION.is_match(line) {
+        return None;
+    }
+    if line.starts_with('>') && line != ">" {
+        let chrome = |l: &&str| DIVIDER.is_match(l) || STATUS_HINT.is_match(l);
+        if !(lines[..i].last().is_some_and(chrome) || lines[i + 1..].iter().any(chrome)) {
+            return None;
+        }
+    }
+    Some(i)
+}
+
+/// Inspect the agent's input box across up to 64 trailing non-empty lines so
+/// long multiline drafts do not scroll the prompt marker out of view.
+/// When a non-empty screen has no recognizable prompt marker, returns
+/// `PromptNotFound` instead of falsely reporting `Empty`.
+pub fn inspect_input_box(ansi_screen: &str) -> InputBoxState {
     let mut pairs: Vec<(&str, String)> = ansi_screen
         .rsplit(['\r', '\n'])
         .filter_map(|raw| {
@@ -326,27 +352,38 @@ pub fn has_uncommitted_input(ansi_screen: &str) -> bool {
             let trimmed = clean.trim();
             (!trimmed.is_empty()).then(|| (raw, trimmed.to_owned()))
         })
-        .take(18)
+        .take(64)
         .collect();
+    if pairs.is_empty() {
+        return InputBoxState::Empty;
+    }
     pairs.reverse();
-    let start = pairs.len().saturating_sub(12);
-    let recent = &pairs[start..];
-    let stripped: Vec<&str> = recent.iter().map(|(_, s)| s.as_str()).collect();
-    let Some(prompt_idx) = input_prompt(&stripped) else {
-        return false;
+    let stripped: Vec<&str> = pairs.iter().map(|(_, s)| s.as_str()).collect();
+    let Some(prompt_idx) = draft_input_prompt(&stripped) else {
+        return InputBoxState::PromptNotFound;
     };
-    if line_has_user_text(recent[prompt_idx].0, true) {
-        return true;
+    if line_has_user_text(pairs[prompt_idx].0, true) {
+        return InputBoxState::Draft;
     }
     if let Some(rel_end) = stripped[prompt_idx + 1..]
         .iter()
         .position(|line| DIVIDER.is_match(line))
     {
-        for (raw, _) in &recent[prompt_idx + 1..prompt_idx + 1 + rel_end] {
+        for (raw, _) in &pairs[prompt_idx + 1..prompt_idx + 1 + rel_end] {
             if line_has_user_text(raw, false) {
-                return true;
+                return InputBoxState::Draft;
             }
         }
     }
-    false
+    InputBoxState::Empty
+}
+
+/// Detect whether the user has typed uncommitted draft text into the agent's
+/// input box (or whether a non-empty screen has no visible prompt line, e.g.
+/// when a long draft scrolled the prompt off the top of the viewport).
+pub fn has_uncommitted_input(ansi_screen: &str) -> bool {
+    matches!(
+        inspect_input_box(ansi_screen),
+        InputBoxState::Draft | InputBoxState::PromptNotFound
+    )
 }

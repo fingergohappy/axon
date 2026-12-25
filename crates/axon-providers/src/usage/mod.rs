@@ -7,7 +7,9 @@ mod quota;
 use regex::Regex;
 use std::sync::LazyLock;
 
-pub use activity::{ScreenActivity, detect_screen_activity, has_uncommitted_input};
+pub use activity::{
+    InputBoxState, ScreenActivity, detect_screen_activity, has_uncommitted_input, inspect_input_box,
+};
 pub use ansi::strip_ansi;
 pub use background::{
     ScreenBackgroundShell, ScreenBackgroundSnapshot, detect_screen_background_tasks,
@@ -64,9 +66,13 @@ fn input_prompt(lines: &[&str]) -> Option<usize> {
 
 pub fn has_input_prompt(screen: &str) -> bool {
     let clean = strip_ansi(screen);
-    let lines = tail_lines(&clean, 18);
-    let recent = &lines[lines.len().saturating_sub(12)..];
-    input_prompt(recent).is_some()
+    if clean.trim().is_empty() {
+        return false;
+    }
+    matches!(
+        inspect_input_box(screen),
+        InputBoxState::Empty | InputBoxState::Draft
+    )
 }
 
 #[cfg(test)]

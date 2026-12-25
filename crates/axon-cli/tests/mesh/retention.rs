@@ -122,7 +122,7 @@ fn dispatch_retention_and_reboot_restore_lifecycle() {
     });
 
     // Return sender to idle -> receives processExited alert -> a prunes t2.
-    local.send(Payload::Input(b"\x1b[2J\x1b[Hidle\r".to_vec()));
+    local.send(Payload::Input(b"\x1b[2J\x1b[H\xe2\x80\xba \r".to_vec()));
     local.expect(&format!(
         "BLOCKED: [watchdog] processExited dispatch={}",
         t2.id
@@ -628,7 +628,7 @@ fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
     );
     assert!(a.exists("SELECT 1 FROM dispatches WHERE dispatch_id=?", &t4.id));
 
-    local.send(Payload::Input(b"\x1b[2J\x1b[Hidle\r".to_vec()));
+    local.send(Payload::Input(b"\x1b[2J\x1b[H\xe2\x80\xba \r".to_vec()));
     let out = local.expect("DONE: local close");
     assert!(!out.contains("processExited"), "{out}");
     eventually("a prunes local t4 after DONE delivery", || {

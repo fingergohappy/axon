@@ -14,7 +14,9 @@ use axon_proto::{
 };
 use axon_providers::{
     DetectContext, DetectResult, detect_best_signature, is_bare_shell,
-    usage::{ScreenActivity, detect_screen_activity, has_input_prompt, has_uncommitted_input},
+    usage::{
+        InputBoxState, ScreenActivity, detect_screen_activity, has_input_prompt, inspect_input_box,
+    },
 };
 use chrono::Utc;
 use tokio::time::{Instant, sleep, timeout};
@@ -187,7 +189,7 @@ impl Mesh {
                 .await
                 .ok()?;
             }
-            let screen = self.mux.peek_capture(key.pane_id(), 20, true).await.ok()?;
+            let screen = self.mux.peek_capture(key.pane_id(), 60, true).await.ok()?;
             let (source, state, run_id, busy) =
                 classify_detailed(&processes, &screen, draft_policy);
             let screen_meta = ScreenMeta::from_screen(&screen);
@@ -597,10 +599,11 @@ struct ScreenMeta {
 impl ScreenMeta {
     fn from_screen(screen: &str) -> Self {
         let raw = detect_screen_activity(screen, "");
+        let box_state = inspect_input_box(screen);
         Self {
             activity: raw,
             has_prompt: has_input_prompt(screen),
-            has_draft: raw != ScreenActivity::Waiting && has_uncommitted_input(screen),
+            has_draft: raw != ScreenActivity::Waiting && box_state == InputBoxState::Draft,
             non_empty: !axon_providers::usage::strip_ansi(screen).trim().is_empty(),
         }
     }
@@ -648,7 +651,12 @@ fn classify_detailed(
                 && rows.first().and_then(|r| r.tty_raw) == Some(false)
             {
                 state = GateState::Running;
-            } else if state == GateState::Idle && has_uncommitted_input(screen) {
+            } else if state == GateState::Idle
+                && matches!(
+                    inspect_input_box(screen),
+                    InputBoxState::Draft | InputBoxState::PromptNotFound
+                )
+            {
                 state = match draft_policy {
                     DraftPolicy::DeferToRunning => GateState::Running,
                     DraftPolicy::BlockPaste => GateState::Unknown,
@@ -1216,5 +1224,42 @@ mod tests {
             .1,
             Idle
         );
+
+        // #45: 20-line draft + bottom status bar (prompt visible AND prompt scrolled off).
+        let body20: String = (1..=20)
+            .map(|i| format!("  draft line {i}: editing a long prompt"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let footer =
+            "────────────────────────────────────────\n  ~/code/axon | main | Opus | ctx 48%";
+        for long_screen in [
+            format!("────────────────────────────────────────\n❯ line 0\n{body20}\n{footer}"),
+            format!("{body20}\n{footer}"),
+        ] {
+            assert_eq!(
+                classify_detailed(
+                    std::slice::from_ref(&claude),
+                    &long_screen,
+                    DraftPolicy::DeferToRunning
+                )
+                .1,
+                Running,
+                "long draft must defer admission: {long_screen}"
+            );
+            assert_eq!(
+                classify_detailed(
+                    std::slice::from_ref(&claude),
+                    &long_screen,
+                    DraftPolicy::BlockPaste
+                )
+                .1,
+                Unknown,
+                "long draft must block paste: {long_screen}"
+            );
+        }
+
+        // PromptNotFound must NOT falsely dismiss a stale DB Waiting hook.
+        let scrolled_meta = ScreenMeta::from_screen(&format!("{body20}\n{footer}"));
+        assert!(!scrolled_meta.dismisses_stale_waiting(30));
     }
 }

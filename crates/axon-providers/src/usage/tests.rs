@@ -299,6 +299,35 @@ fn detect_uncommitted_input_distinguishes_drafts_from_placeholders_and_output() 
             "expected uncommitted input for: {draft:?}"
         );
     }
+
+    // #45: Realistic 20-line draft + bottom status bar (both with prompt visible and scrolled off).
+    let body20: String = (1..=20)
+        .map(|i| format!("  draft line {i}: explaining the refactor details"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let status_bar = "────────────────────────────────────────\n  ~/code/mycode/axon | main | Opus 5.6 | ctx 48% | 5h 89%/1h21m\n  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+    let long_claude = format!(
+        "────────────────────────────────────────\n❯ first line of long draft\n{body20}\n{status_bar}"
+    );
+    assert_eq!(inspect_input_box(&long_claude), InputBoxState::Draft);
+    assert!(has_uncommitted_input(&long_claude));
+    assert!(has_input_prompt(&long_claude));
+
+    let long_ascii = format!(
+        "────────────────────────────────────────\n> first line of long draft\n{body20}\n{status_bar}"
+    );
+    assert_eq!(inspect_input_box(&long_ascii), InputBoxState::Draft);
+    assert!(has_uncommitted_input(&long_ascii));
+
+    // When the 20-line draft overflows a 24-row viewport and scrolls `❯` off the top,
+    // missing prompt must NOT be treated as an empty input box.
+    let scrolled_off = format!("{body20}\n{status_bar}");
+    assert_eq!(
+        inspect_input_box(&scrolled_off),
+        InputBoxState::PromptNotFound
+    );
+    assert!(has_uncommitted_input(&scrolled_off));
+    assert!(!has_input_prompt(&scrolled_off));
 }
 
 #[test]

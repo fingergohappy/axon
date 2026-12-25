@@ -766,7 +766,7 @@ fn check_waiting_reply(
     assert!(a.exists("SELECT 1 FROM dispatches WHERE channel_id=? AND dispatch_id LIKE 'reply-%' AND status='queued'",&task.channel));
     local.send(Payload::Input(b"still-waiting\r".to_vec()));
     assert!(!local.expect("still-waiting").contains("DONE: deferred"));
-    local.send(Payload::Input(b"\x1b[2J\x1b[Hidle\r".to_vec()));
+    local.send(Payload::Input(b"\x1b[2J\x1b[H\xe2\x80\xba \r".to_vec()));
     local.expect("DONE: deferred");
     eventually("waiting reply acknowledged", || {
         b.exists(
@@ -922,7 +922,7 @@ fn crash_while_waiting(
     term.send(Payload::Input(b"still-here\r".to_vec()));
     assert!(!term.expect("still-here").contains("[watchdog]"));
     assert!(pending());
-    term.send(Payload::Input(b"\x1b[2J\x1b[Hidle\r".to_vec()));
+    term.send(Payload::Input(b"\x1b[2J\x1b[H\xe2\x80\xba \r".to_vec()));
     term.expect(&format!(
         "BLOCKED: [watchdog] processExited dispatch={}",
         task.id
