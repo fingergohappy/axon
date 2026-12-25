@@ -108,7 +108,7 @@ pub(super) async fn panes(State(m): State<Mesh>) -> Api<Vec<Value>> {
             .lock()
             .unwrap()
             .get(node)
-            .cloned()
+            .map(|cached| cached.view.clone())
             .unwrap_or_else(|| json!({"nodeId":node,"surfaces":[]}));
         view["online"] = json!(false);
         view["snapshotComplete"] = json!(false);
@@ -135,6 +135,9 @@ impl Mesh {
         }))
     }
     async fn fetch_view(&self, node: &str) -> Result<Value> {
+        // Capture local timestamp BEFORE sending the snapshot RPC so it is a
+        // strict lower bound on when the peer generated the snapshot.
+        let fetched_at = Utc::now().timestamp();
         let view: Value =
             timeout(Duration::from_secs(3), self.get(node, "/peer/v1/snapshot")).await??;
         ensure!(
@@ -147,15 +150,21 @@ impl Mesh {
         let mut views = self.views.lock().unwrap();
         if let Some(old) = views.get(node)
             && let Ok(last) =
-                serde_json::from_value::<HostCursor>(old["snapshot"]["cursor"].clone())
+                serde_json::from_value::<HostCursor>(old.view["snapshot"]["cursor"].clone())
             && (last.log_epoch, last.seq) > (cursor.log_epoch, cursor.seq)
         {
-            return Ok(old.clone());
+            return Ok(old.view.clone());
         }
-        views.insert(node.into(), view.clone());
+        views.insert(
+            node.into(),
+            crate::CachedPeerView {
+                view: view.clone(),
+                fetched_at,
+            },
+        );
         Ok(view)
     }
-    async fn heartbeat(&self, node: &str) -> Result<()> {
+    async fn heartbeat(&self, node: &str) -> Result<bool> {
         let start = Instant::now();
         let mut h = match timeout(
             Duration::from_secs(5),
@@ -267,15 +276,26 @@ impl Mesh {
             if let Err(error) = m.prune_dispatches_in_db() {
                 tracing::warn!(%error, "heartbeat dispatch cleanup failed");
             }
-            Ok(())
+            let needs_recheck = if let Some(fetched_at) =
+                m.views.lock().unwrap().get(node).map(|c| c.fetched_at)
+            {
+                DispatchService::new(m.store.clone())
+                    .has_remote_dispatch_at_or_after(node, fetched_at)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            Ok(needs_recheck)
         })
         .await
     }
     pub(super) async fn heartbeats(&self) {
         let mut ticks = tokio::time::interval(Duration::from_secs(15));
+        let mut recheck = false;
         loop {
             tokio::select! {
                 _ = ticks.tick() => {}
+                _ = tokio::time::sleep(Duration::from_millis(1050)), if recheck => {}
                 _ = self.heartbeat_wake.notified() => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
@@ -284,12 +304,17 @@ impl Mesh {
                 .lock()
                 .unwrap()
                 .retain(|_, expiry| *expiry >= Utc::now().timestamp());
-            join_all(self.peers.keys().map(|node| async move {
-                if let Err(e) = self.heartbeat(node).await {
-                    tracing::warn!(node, "heartbeat: {e}");
+            let results = join_all(self.peers.keys().map(|node| async move {
+                match self.heartbeat(node).await {
+                    Ok(needs_recheck) => needs_recheck,
+                    Err(e) => {
+                        tracing::warn!(node, "heartbeat: {e}");
+                        false
+                    }
                 }
             }))
             .await;
+            recheck = results.into_iter().any(|b| b);
         }
     }
 }
@@ -680,13 +705,17 @@ mod tests {
 
         let verify = async {
             let before_hb = gateway.store.cursor()?.seq;
-            gateway.heartbeat("owner").await?;
+            let needs_recheck = gateway.heartbeat("owner").await?;
             let events = gateway.store.events_after(before_hb, 20)?.events;
             assert!(events.iter().any(|e| {
                 e.event_type == "dispatch.status"
                     && e.payload["dispatchId"] == "cross-q1"
                     && e.payload["status"] == "pane_not_found"
             }));
+            if needs_recheck {
+                tokio::time::sleep(Duration::from_millis(1050)).await;
+                assert!(!gateway.heartbeat("owner").await?);
+            }
             assert!(matches!(
                 DispatchService::new(gateway.store.clone()).receipt("cross-q1"),
                 Err(axon_dispatch::Error::NotFound)

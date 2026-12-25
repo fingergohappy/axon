@@ -288,6 +288,7 @@ pub(super) async fn dispatch(
         lock
     };
     let _guard = lock.lock().await;
+    let _in_flight = m.track_in_flight_dispatch(req.dispatch_id.clone());
     let (req, sender, old) = m
         .db(move |m| {
             if let Some(pid) = caller_pid
@@ -1427,6 +1428,38 @@ async fn remote_dispatch_persists_before_first_rpc_and_checks_all_attempts_for_o
     accepted_rx.await.unwrap();
     let in_flight = DispatchService::new(mesh.store.clone()).receipt("d-inflight")?;
     assert_eq!(in_flight.status, Status::Unknown);
+    // #49: Triggering prune_dispatches_in_db while the RPC is hanging must NOT
+    // delete the pre-persisted `unknown` dispatch row or its origin journal,
+    // even when a peer snapshot without the target pane is cached.
+    mesh.views.lock().unwrap().insert(
+        "peer".into(),
+        crate::CachedPeerView {
+            view: json!({
+                "nodeId": "peer",
+                "online": true,
+                "snapshotComplete": true,
+                "snapshot": {
+                    "workspace": { "paneInstances": [] },
+                    "pendingRestorePaneKeys": [],
+                    "pendingReplyDispatchIds": []
+                }
+            }),
+            fetched_at: Utc::now().timestamp() + 10,
+        },
+    );
+    assert_eq!(mesh.prune_dispatches_in_db()?, 0);
+    assert_eq!(
+        DispatchService::new(mesh.store.clone())
+            .receipt("d-inflight")?
+            .status,
+        Status::Unknown
+    );
+    assert!(
+        dir.path()
+            .join(format!("origin-{}.json", sha256_hex("d-inflight")))
+            .exists(),
+        "origin journal must survive prune while RPC is in flight"
+    );
     let _ = release_tx.send(());
     let receipt1 = dispatch_task.await??;
     assert_eq!(receipt1.status, Status::Delivered);

@@ -779,7 +779,11 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
         exited_at: Utc::now(),
     })?;
     // Before observe_target(Exited): watch_closed=0 -> must NOT prune.
-    assert!(svc.prune_closed(&HashMap::new(), now)?.is_empty());
+    let no_in_flight = HashSet::new();
+    assert!(
+        svc.prune_closed(&HashMap::new(), &no_in_flight, now)?
+            .is_empty()
+    );
     // While reply_outbox holds a pending_owner reply for d-closed, observing exit
     // must NOT emit processExited and must NOT prune d-closed.
     assert!(
@@ -797,7 +801,10 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
             )?
             .is_empty()
     );
-    assert!(svc.prune_closed(&HashMap::new(), now + 2)?.is_empty());
+    assert!(
+        svc.prune_closed(&HashMap::new(), &no_in_flight, now + 2)?
+            .is_empty()
+    );
 
     // Once reply_outbox fails permanently, observing exit emits processExited -> still blocked by pending_inbox watchdog_dedup.
     let pending_reply = outbox.due(now, 10)?.pop().unwrap();
@@ -818,7 +825,10 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
             .len(),
         1
     );
-    assert!(svc.prune_closed(&HashMap::new(), now + 3)?.is_empty());
+    assert!(
+        svc.prune_closed(&HashMap::new(), &no_in_flight, now + 3)?
+            .is_empty()
+    );
 
     // Ack watchdog_dedup -> now d-closed AND reply-abc AND watchdog_state/dedup/reply_outbox are pruned!
     let claim_alert = watchdog
@@ -840,7 +850,7 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
         axon_proto::v2::WatchdogAlertKind::ProcessExited,
         now + 4,
     )?;
-    let pruned = svc.prune_closed(&HashMap::new(), now + 5)?;
+    let pruned = svc.prune_closed(&HashMap::new(), &no_in_flight, now + 5)?;
     assert!(pruned.contains(&"d-closed".to_string()));
     assert!(pruned.contains(&"reply-abc".to_string()));
     assert!(matches!(svc.receipt("d-closed"), Err(Error::NotFound)));
@@ -853,7 +863,7 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
     d_pnf.target = "worker:p-closed".parse()?;
     svc.submit(&d_pnf, None)?;
     assert_eq!(svc.receipt("d-pnf")?.status, Status::PaneNotFound);
-    let pruned = svc.prune_closed(&HashMap::new(), now + 6)?;
+    let pruned = svc.prune_closed(&HashMap::new(), &no_in_flight, now + 6)?;
     assert_eq!(pruned, vec!["d-pnf".to_string()]);
 
     // 5. Remote target: offline peer waits for 7-day fallback; online peer with closed pane prunes immediately; online peer with live pane never prunes.
@@ -887,15 +897,16 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
         RemotePeerState {
             live_panes: HashSet::from(["peer:p1".to_string()]),
             pending_dispatches: HashSet::new(),
+            snapshot_fetched_at: old + 60,
         },
     );
     // Before 7d fallback: only d-rem-closed is pruned.
-    let pruned = svc.prune_closed(&remote_peers, old + 60)?;
+    let pruned = svc.prune_closed(&remote_peers, &no_in_flight, old + 60)?;
     assert_eq!(pruned, vec!["d-rem-closed".to_string()]);
     assert!(svc.receipt("d-rem-live").is_ok());
     assert!(svc.receipt("d-rem-offline").is_ok());
     // After 7d fallback: d-rem-offline is pruned, d-rem-live (still live!) is kept!
-    let pruned = svc.prune_closed(&remote_peers, now)?;
+    let pruned = svc.prune_closed(&remote_peers, &no_in_flight, now)?;
     assert_eq!(pruned, vec!["d-rem-offline".to_string()]);
     assert!(svc.receipt("d-rem-live").is_ok());
     Ok(())
@@ -930,24 +941,89 @@ fn prune_closed_holds_remote_dispatch_while_peer_reports_pending_reply() -> Resu
         )?;
         Ok(())
     })?;
+    let no_in_flight = HashSet::new();
     let mut peers = HashMap::new();
     peers.insert(
         "worker".to_string(),
         RemotePeerState {
             live_panes: HashSet::new(),
             pending_dispatches: HashSet::from(["d-pending-reply".to_string()]),
+            snapshot_fetched_at: now + 10,
         },
     );
-    assert!(svc.prune_closed(&peers, now + 10)?.is_empty());
+    assert!(
+        svc.prune_closed(&peers, &no_in_flight, now + 10)?
+            .is_empty()
+    );
     assert!(svc.receipt("d-pending-reply").is_ok());
 
     // Once target confirms no pending reply for d-pending-reply, sender prunes it.
     peers.get_mut("worker").unwrap().pending_dispatches.clear();
     assert_eq!(
-        svc.prune_closed(&peers, now + 11)?,
+        svc.prune_closed(&peers, &no_in_flight, now + 11)?,
         vec!["d-pending-reply".to_string()]
     );
     assert!(svc.receipt("d-pending-reply").is_err());
+    Ok(())
+}
+
+#[test]
+fn prune_closed_protects_in_flight_and_requires_snapshot_newer_than_dispatch() -> Result<()> {
+    let store = Store::open(":memory:", "sender")?;
+    let svc = DispatchService::new(store);
+    let now = 1_800_000_000_i64;
+    let mut req = request("d-pre-rpc");
+    req.sender_node_id = "sender".into();
+    req.sender_pane_key = Some("sender:p-lead".parse()?);
+    req.target = "worker:p-just-created".parse()?;
+    svc.record_remote(
+        &req,
+        &DispatchReceipt {
+            dispatch_id: req.dispatch_id.clone(),
+            status: Status::Unknown,
+            target_gate: None,
+            target_instance_id: None,
+        },
+        now,
+    )?;
+
+    // 1. Stale snapshot (fetched at or before dispatch created_at) must NOT prune.
+    let stale_peers = HashMap::from([(
+        "worker".to_string(),
+        RemotePeerState {
+            live_panes: HashSet::new(),
+            pending_dispatches: HashSet::new(),
+            snapshot_fetched_at: now,
+        },
+    )]);
+    assert!(
+        svc.prune_closed(&stale_peers, &HashSet::new(), now + 5)?
+            .is_empty()
+    );
+    assert!(svc.receipt("d-pre-rpc").is_ok());
+
+    // 2. Fresh snapshot (fetched after created_at) still must NOT prune while in_flight.
+    let fresh_peers = HashMap::from([(
+        "worker".to_string(),
+        RemotePeerState {
+            live_panes: HashSet::new(),
+            pending_dispatches: HashSet::new(),
+            snapshot_fetched_at: now + 1,
+        },
+    )]);
+    let in_flight = HashSet::from(["d-pre-rpc".to_string()]);
+    assert!(
+        svc.prune_closed(&fresh_peers, &in_flight, now + 5)?
+            .is_empty()
+    );
+    assert!(svc.receipt("d-pre-rpc").is_ok());
+
+    // 3. Once no longer in_flight and fresh snapshot confirms absence, prune succeeds.
+    assert_eq!(
+        svc.prune_closed(&fresh_peers, &HashSet::new(), now + 5)?,
+        vec!["d-pre-rpc".to_string()]
+    );
+    assert!(svc.receipt("d-pre-rpc").is_err());
     Ok(())
 }
 

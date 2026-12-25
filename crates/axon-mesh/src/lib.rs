@@ -55,7 +55,7 @@ use axum::{
 use http::StatusCode;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs, io,
     ops::Deref,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
@@ -141,6 +141,27 @@ impl Deref for Mesh {
         &self.0
     }
 }
+#[derive(Clone)]
+pub(crate) struct CachedPeerView {
+    pub(crate) view: Value,
+    pub(crate) fetched_at: i64,
+}
+
+pub(crate) struct InFlightDispatchGuard {
+    mesh: Mesh,
+    dispatch_id: String,
+}
+
+impl Drop for InFlightDispatchGuard {
+    fn drop(&mut self) {
+        self.mesh
+            .in_flight_dispatches
+            .lock()
+            .unwrap()
+            .remove(&self.dispatch_id);
+    }
+}
+
 struct Inner {
     config: NodeConfig,
     peers: HashMap<String, PeerEntry>,
@@ -155,6 +176,7 @@ struct Inner {
     ws_connector: Option<tokio_tungstenite::Connector>,
     nonces: Mutex<HashMap<(String, String), i64>>,
     dispatch_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    in_flight_dispatches: Mutex<HashSet<String>>,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
@@ -163,7 +185,7 @@ struct Inner {
     waiting_fallback_delay_ms: std::sync::atomic::AtomicU64,
     push: Option<push::Queue>,
     bootstraps: Mutex<HashMap<String, rest::bootstrap::CachedBootstrap>>,
-    views: Mutex<HashMap<String, Value>>,
+    views: Mutex<HashMap<String, CachedPeerView>>,
     adapters: Mutex<adapter::Registry>,
     notify: Notify,
     topology_wake: Notify,
@@ -333,6 +355,7 @@ impl Mesh {
                 .build()?,
             nonces: Mutex::default(),
             dispatch_locks: Mutex::default(),
+            in_flight_dispatches: Mutex::default(),
             providers: runtime::Providers::default(),
             topologies: Mutex::default(),
             attachments: Mutex::default(),
@@ -579,12 +602,24 @@ impl Mesh {
         Ok(())
     }
 
+    pub(crate) fn track_in_flight_dispatch(&self, dispatch_id: String) -> InFlightDispatchGuard {
+        self.in_flight_dispatches
+            .lock()
+            .unwrap()
+            .insert(dispatch_id.clone());
+        InFlightDispatchGuard {
+            mesh: self.clone(),
+            dispatch_id,
+        }
+    }
+
     pub(crate) fn remote_peer_states(
         &self,
     ) -> HashMap<String, axon_dispatch::dispatch::RemotePeerState> {
         let views = self.views.lock().unwrap();
         let mut peers = HashMap::new();
-        for (node, view) in views.iter() {
+        for (node, cached) in views.iter() {
+            let view = &cached.view;
             if view["online"] != true || view["snapshotComplete"] != true {
                 continue;
             }
@@ -598,7 +633,10 @@ impl Mesh {
             else {
                 continue;
             };
-            let mut state = axon_dispatch::dispatch::RemotePeerState::default();
+            let mut state = axon_dispatch::dispatch::RemotePeerState {
+                snapshot_fetched_at: cached.fetched_at,
+                ..Default::default()
+            };
             for p in panes {
                 if let Some(key) = p["paneKey"].as_str() {
                     state.live_panes.insert(key.to_owned());
@@ -619,8 +657,12 @@ impl Mesh {
 
     pub(crate) fn prune_dispatches_in_db(&self) -> Result<usize> {
         let remote_peers = self.remote_peer_states();
-        let deleted = DispatchService::new(self.store.clone())
-            .prune_closed(&remote_peers, chrono::Utc::now().timestamp())?;
+        let in_flight = self.in_flight_dispatches.lock().unwrap().clone();
+        let deleted = DispatchService::new(self.store.clone()).prune_closed(
+            &remote_peers,
+            &in_flight,
+            chrono::Utc::now().timestamp(),
+        )?;
         let origins = self.origins();
         for id in &deleted {
             origins.remove(id);

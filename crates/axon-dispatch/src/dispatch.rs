@@ -350,20 +350,45 @@ impl DispatchService {
 pub struct RemotePeerState {
     pub live_panes: HashSet<String>,
     pub pending_dispatches: HashSet<String>,
+    /// Local Unix timestamp recorded immediately BEFORE `/peer/v1/snapshot` was requested.
+    /// Absence from `live_panes` only confirms closure for dispatches created strictly
+    /// earlier (`snapshot_fetched_at > row.created_at`).
+    pub snapshot_fetched_at: i64,
 }
 
 impl DispatchService {
+    /// Returns true if any non-reply dispatch targeting `target_node` has
+    /// `created_at >= since`, meaning a peer snapshot captured at `since` cannot
+    /// yet satisfy `snapshot_fetched_at > created_at` for pruning.
+    pub fn has_remote_dispatch_at_or_after(&self, target_node: &str, since: i64) -> Result<bool> {
+        let prefix = format!("{target_node}:%");
+        self.0.read(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM dispatches
+                    WHERE dispatch_id NOT LIKE 'reply-%'
+                      AND target_pane_key LIKE ?1
+                      AND created_at >= ?2
+                )",
+                params![prefix, since],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+    }
+
     /// Delete dispatches whose target pane is closed (not live and not awaiting
     /// reboot restore), with no pending reply_outbox, no pending watchdog_dedup
-    /// alerts, no delivery_queue reference, and (for remote targets) explicit
-    /// confirmation from the target peer that it has no pending reply or open
-    /// target dispatch for that dispatch ID. Also cleans up associated
-    /// watchdog_state, watchdog_dedup, finished reply_outbox, and reply-* rows.
-    /// Dispatches whose target is not known-live and that have not updated for
-    /// 7 days are pruned as a fallback (still respecting delivery_queue).
+    /// alerts, no delivery_queue reference, not currently in-flight, and (for
+    /// remote targets) explicit confirmation from a post-creation peer snapshot
+    /// that it has no pending reply or open target dispatch for that dispatch ID.
+    /// Also cleans up associated watchdog_state, watchdog_dedup, finished
+    /// reply_outbox, and reply-* rows. Dispatches whose target is not known-live
+    /// and that have not updated for 7 days are pruned as a fallback (still
+    /// respecting delivery_queue and in_flight).
     pub fn prune_closed(
         &self,
         remote_peers: &HashMap<String, RemotePeerState>,
+        in_flight: &HashSet<String>,
         now: i64,
     ) -> Result<Vec<String>> {
         let owner = self.0.owner().to_owned();
@@ -384,11 +409,12 @@ impl DispatchService {
                 status: String,
                 target_pane_key: String,
                 watch_closed: i64,
+                created_at: i64,
                 updated_at: i64,
             }
             let rows: Vec<RowInfo> = {
                 let mut stmt = tx.prepare(
-                    "SELECT dispatch_id, status, target_pane_key, watch_closed, updated_at
+                    "SELECT dispatch_id, status, target_pane_key, watch_closed, created_at, updated_at
                      FROM dispatches
                      WHERE dispatch_id NOT LIKE 'reply-%'",
                 )?;
@@ -398,7 +424,8 @@ impl DispatchService {
                         status: r.get(1)?,
                         target_pane_key: r.get(2)?,
                         watch_closed: r.get(3)?,
-                        updated_at: r.get(4)?,
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -406,6 +433,9 @@ impl DispatchService {
 
             let mut deleted = Vec::new();
             for row in rows {
+                if in_flight.contains(&row.dispatch_id) {
+                    continue;
+                }
                 let queued_ref: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM delivery_queue WHERE dispatch_id=?1)",
                     [&row.dispatch_id],
@@ -435,8 +465,10 @@ impl DispatchService {
                         || peer.pending_dispatches.contains(&row.dispatch_id)
                     {
                         TargetState::Live
-                    } else {
+                    } else if peer.snapshot_fetched_at > row.created_at {
                         TargetState::ConfirmedClosed
+                    } else {
+                        TargetState::UnknownRemote
                     }
                 } else {
                     TargetState::UnknownRemote
