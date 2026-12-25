@@ -1319,4 +1319,128 @@ mod tests {
         }
         Ok(())
     }
+
+    fn is_executable_file(path: &Path) -> bool {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    fn find_axon_binary_from(exe: &Path, cargo_target_dir: Option<&Path>) -> Option<PathBuf> {
+        let bin_name = format!("axon{}", env::consts::EXE_SUFFIX);
+        let mut dir = exe.parent();
+        while let Some(current) = dir {
+            let candidate = current.join(&bin_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+            let at_target_root = current.file_name() == Some(std::ffi::OsStr::new("target"))
+                || cargo_target_dir.is_some_and(|root| root == current)
+                || current.join("CACHEDIR.TAG").is_file();
+            if at_target_root {
+                break;
+            }
+            dir = current.parent();
+        }
+        None
+    }
+
+    /// Locate the compiled `axon` binary across both legacy (`target/debug/deps/...`)
+    /// and Cargo 1.101+ (`target/debug/build/<pkg>/<hash>/...`) test layouts.
+    pub(crate) fn axon_test_binary() -> PathBuf {
+        if let Some(path) = env::var_os("CARGO_BIN_EXE_axon")
+            .map(PathBuf::from)
+            .filter(|p| is_executable_file(p))
+        {
+            return path;
+        }
+        let exe = env::current_exe().expect("resolve current_exe for axon test binary");
+        let target_dir = env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .map(|p| std::path::absolute(&p).unwrap_or(p));
+        find_axon_binary_from(&exe, target_dir.as_deref()).unwrap_or_else(|| {
+            panic!(
+                "missing axon binary near {:?}; build it first with `cargo build -p axon-cli` before running `cargo test -p axon-mesh`",
+                exe
+            )
+        })
+    }
+
+    #[test]
+    fn axon_test_binary_walks_up_across_new_build_layout_and_stops_at_target() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let write_exec = |path: &Path| -> Result<()> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, b"#!/bin/sh\n")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            Ok(())
+        };
+
+        // 1. Legacy layout: <root>/target/debug/deps/axon_mesh-abc -> <root>/target/debug/axon
+        let target = root.path().join("target");
+        let debug_bin = target.join("debug/axon");
+        write_exec(&debug_bin)?;
+        let legacy_exe = target.join("debug/deps/axon_mesh-abc");
+        fs::create_dir_all(legacy_exe.parent().unwrap())?;
+        assert_eq!(
+            find_axon_binary_from(&legacy_exe, None),
+            Some(debug_bin.clone())
+        );
+
+        // 2. Cargo 1.101 layout: <root>/target/debug/build/axon-mesh/<hash>/axon_mesh
+        let new_dir = target.join("debug/build/axon-mesh/5970ef6b412e92b2");
+        let new_exe = new_dir.join("axon_mesh");
+        fs::create_dir_all(&new_dir)?;
+        assert_eq!(
+            find_axon_binary_from(&new_exe, None),
+            Some(debug_bin.clone())
+        );
+
+        // 3. Decoy directory named `axon` in intermediate dir must be ignored.
+        fs::create_dir_all(new_dir.join("axon"))?;
+        assert_eq!(
+            find_axon_binary_from(&new_exe, None),
+            Some(debug_bin.clone())
+        );
+
+        // 4. Decoy non-executable file named `axon` in intermediate dir must be ignored.
+        let non_exec = target.join("debug/build/axon-mesh/axon");
+        fs::write(&non_exec, b"not executable")?;
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644))?;
+        assert_eq!(
+            find_axon_binary_from(&new_exe, None),
+            Some(debug_bin.clone())
+        );
+
+        // 5. Missing binary inside target must stop at `target` and never escape to parent.
+        fs::remove_file(&debug_bin)?;
+        let decoy_above = root.path().join("axon");
+        write_exec(&decoy_above)?;
+        assert_eq!(find_axon_binary_from(&new_exe, None), None);
+
+        // 6. Custom CARGO_TARGET_DIR marked by CACHEDIR.TAG also stops at its root.
+        let custom_root = root.path().join("custom-out");
+        let custom_exe = custom_root.join("debug/build/axon-mesh/deadbeef/axon_mesh");
+        fs::create_dir_all(custom_exe.parent().unwrap())?;
+        fs::write(
+            custom_root.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )?;
+        assert_eq!(find_axon_binary_from(&custom_exe, None), None);
+
+        Ok(())
+    }
 }

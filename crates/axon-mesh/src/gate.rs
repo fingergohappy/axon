@@ -1578,20 +1578,7 @@ mod tests {
         cfg.db_path = crate::expand(&cfg.db_path)?;
         let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
         let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
-        let expected_bin = std::env::current_exe()?
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("axon"));
-        let axon_bin = std::env::var_os("CARGO_BIN_EXE_axon")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| expected_bin.clone().filter(|p| p.is_file()))
-            .unwrap_or_else(|| {
-                panic!(
-                    "missing axon binary at {:?}; build it first with `cargo build -p axon-cli` before running `cargo test -p axon-mesh`",
-                    expected_bin
-                )
-            });
+        let axon_bin = crate::tests::axon_test_binary();
         let mux = axon_mux::NativePtyBackend::new(
             &cfg.node_id,
             dir.path().join("shims"),
