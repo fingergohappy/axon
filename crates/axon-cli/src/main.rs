@@ -1,3 +1,7 @@
+// First, so that its macros reach every module below.
+#[macro_use]
+mod output;
+
 mod agent;
 mod attach;
 mod client;

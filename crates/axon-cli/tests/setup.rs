@@ -3,7 +3,7 @@ use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
 };
 
 fn setup(root: &Path) -> Command {
@@ -335,4 +335,26 @@ fn claude_profile_alias_releases_reference_after_uninstall() {
     run(cmd.arg("--uninstall"));
     assert!(!root.join("state/axon-hook.sh").exists());
     assert!(!root.join("state/axon-hook.sh.axon-profiles.json").exists());
+}
+
+#[test]
+fn closed_stdout_pipe_does_not_cut_the_changes_short() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let wrapper = root.join("state/axon-hook.sh");
+    let unread = |cmd: &mut Command| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = cmd.stdout(writer).stderr(Stdio::piped()).output().unwrap();
+        assert_eq!(result.status.code(), Some(141), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+    };
+    unread(&mut setup(root));
+    assert!(wrapper.exists());
+    let reports = run(&mut setup(root));
+    assert!(reports.iter().all(|r| r["action"] == "unchanged"));
+    unread(setup(root).arg("--uninstall"));
+    assert!(!wrapper.exists());
+    let reports = run(setup(root).arg("--uninstall"));
+    assert!(reports.iter().all(|r| r["action"] != "removed"));
 }

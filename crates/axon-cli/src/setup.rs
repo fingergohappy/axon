@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use axon_providers::{
-    EnvMap, HookInstallContext, ProviderId, default_registry, expand_tilde, get_env, hook_fs,
-    user_home,
+    EnvMap, HookInstallContext, HookInstallReport, ProviderId, default_registry, expand_tilde,
+    get_env, hook_fs, user_home,
 };
 use clap::Args;
 use serde_json::json;
@@ -87,22 +87,34 @@ impl Setup {
             } else {
                 provider.install_hook(&ctx)
             };
-            for r in &reports {
-                println!(
-                    "{}",
-                    json!({"provider":r.provider_id,"action":r.action,"path":r.path,"note":r.note})
-                );
-            }
             configured.extend(reports);
         }
-        if active && managed(&path)? {
-            hook_fs::update_profiles(&ctx, &configured)?;
+        let finished = self.finish(active, &path, &ctx, &configured);
+        // Printed last: a closed stdout ends the process.
+        for r in &configured {
+            println!(
+                "{}",
+                json!({"provider":r.provider_id,"action":r.action,"path":r.path,"note":r.note})
+            );
+        }
+        finished
+    }
+
+    fn finish(
+        &self,
+        active: bool,
+        path: &Path,
+        ctx: &HookInstallContext,
+        configured: &[HookInstallReport],
+    ) -> Result<()> {
+        if active && managed(path)? {
+            hook_fs::update_profiles(ctx, configured)?;
         }
         ensure!(
             !configured.iter().any(|r| r.action == "skipped"),
             "some hook configurations were skipped, see reports"
         );
-        if active && self.uninstall && managed(&path)? && !hook_fs::script_in_use(&ctx) {
+        if active && self.uninstall && managed(path)? && !hook_fs::script_in_use(ctx) {
             fs::remove_file(path)?;
         }
         Ok(())
