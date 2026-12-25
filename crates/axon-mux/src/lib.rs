@@ -9,6 +9,7 @@ use axon_proto::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod draft;
 pub mod layout;
 mod native;
 pub mod proc;
