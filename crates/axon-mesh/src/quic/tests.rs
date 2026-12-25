@@ -1065,6 +1065,35 @@ async fn event_delivery(
     Ok(())
 }
 
+async fn event_focus(m: &Mesh, addrs: [&str; 2], url: &str) -> Result<()> {
+    let step = |session: &str| {
+        m.store.append_event(
+            "timeline.append",
+            Some(session),
+            json!({"item":{"id":"1","type":"steps"}}),
+        )
+    };
+    for addr in addrs {
+        let mut events = connect_events_prefer_quic(addr, url, "token", None, "").await?;
+        events.ping().await?;
+        assert_eq!(events.recv().await?["type"], "pong");
+        step("b")?;
+        assert_eq!(events.recv().await?["type"], "timeline.append");
+        events.send_focus(&["a"]).await?;
+        let ack = events.recv().await?;
+        assert_eq!(ack["type"], "events.focused");
+        assert_eq!(ack["payload"], json!({"sessionIds":["a"]}));
+        for session in ["b", "b", "a"] {
+            step(session)?;
+        }
+        for expected in ["timeline.changed", "timeline.append"] {
+            assert_eq!(events.recv().await?["type"], expected);
+        }
+        events.unsubscribe().await?;
+    }
+    Ok(())
+}
+
 async fn event_transports(m: &Mesh, udp: &str, term_url: &Url) -> Result<()> {
     let url = term_url.join("/v1/ws")?;
     let device = "phone+&=1";
@@ -1103,6 +1132,7 @@ async fn event_transports(m: &Mesh, udp: &str, term_url: &Url) -> Result<()> {
     assert!(blocked.recv_from(&mut [0; 1200])?.0 > 0);
 
     // An older terminal server authenticates but omits the events capability.
+    event_focus(m, [udp, &blocked.local_addr()?.to_string()], url.as_str()).await?;
     let old = Server::bind(&m.config, tls::acceptor(&m.config)?.as_ref())
         .await?
         .unwrap();

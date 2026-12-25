@@ -19,7 +19,7 @@
 - **API 契约成熟**（`internal/api/server.go`）：
   - 公开健康探测：`GET /v1/health`
   - 客户端 REST（34 个端点）：`/v1/bootstrap`、`/v1/events`、`/v1/sessions/**`（timeline / prompt / send-now / queue / approve / answer / models / model / commands / keys / diff / file / attachments）、`/v1/media/{id}`（含 Range）、`/v1/agent/send`、`/v1/agent/session`、`/v1/devices/apns`、`/v1/machines/{machineId}/dirs`、`/v1/machines/{machineId}/tmux/**`
-  - 客户端实时流：`GET /v1/ws`（含 `client.state` 前后台感知、15s/5s ping、`after_seq` 补发、按需终端流）
+  - 客户端实时流：`GET /v1/ws`（含 `client.state` 前后台感知、15s/5s ping、`after_seq` 补发、`events.focus` 只订阅打开的会话、按需终端流）
   - 本机 loopback HMAC 内部入口：`POST /internal/hook`、`POST /internal/send`、`POST /internal/session`
   - 集群通道：`GET /ws/node`（将被 `axon` Peer Mesh 取代）
 - **SQLite WAL 持久化**（`internal/store/sqlite.go`，单连接消除 `SQLITE_BUSY`）：

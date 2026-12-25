@@ -1,6 +1,6 @@
 //! A broadcast is only a wakeup. The WAL is the single ordered queue for
 //! both replay and live delivery, including events imported by this gateway.
-use crate::{ApiError, Mesh, auth, rest};
+use crate::{ApiError, Mesh, auth, focus::Focus, rest};
 use anyhow::Result;
 use axon_dispatch::resync_event;
 use axon_proto::{
@@ -37,6 +37,8 @@ pub(super) struct Params {
     after_seq: Option<i64>,
     limit: Option<usize>,
     device_id: String,
+    /// The sessions that the client has open, separated by commas.
+    focus: Option<String>,
 }
 
 pub(super) async fn page(
@@ -205,6 +207,7 @@ pub(crate) struct Client {
     presence: Presence,
     device: String,
     foreground: bool,
+    pub(crate) focus: Focus,
 }
 impl Presence {
     #[cfg(test)]
@@ -250,6 +253,7 @@ impl Presence {
             presence: self.clone(),
             device,
             foreground: false,
+            focus: Focus::default(),
         };
         client.foreground(true);
         client
@@ -271,6 +275,22 @@ impl Client {
                     .trim()
                     .eq_ignore_ascii_case("background"),
             ),
+            Some("events.focus") => {
+                let open: Vec<String> = serde_json::from_value(msg["sessionIds"].clone())?;
+                let missed = self.focus.set(open.clone())?;
+                // From here on nothing about these is left out. What came
+                // before is in the timeline that the client asks for next.
+                let ack = EventEnvelope {
+                    seq: 0,
+                    ts: Utc::now(),
+                    event_type: "events.focused".into(),
+                    session_id: None,
+                    payload: json!({"sessionIds":open}),
+                };
+                for event in missed.into_iter().chain([ack]) {
+                    out.send(event).await?;
+                }
+            }
             Some("ping") => {
                 let latest = m.db(|m| Ok(m.store.cursor()?.seq)).await?;
                 out.send(EventEnvelope {
@@ -321,7 +341,13 @@ pub(super) async fn upgrade(
         return Err(axon_dispatch::Error::Invalid("negative after_seq").into());
     }
     let device = device_id(&headers, &q.device_id)?;
-    let (live, latest, client) = subscribe(&m, device).await?;
+    let focus = Focus::new(q.focus.map(|ids| {
+        ids.split(',')
+            .filter(|id| !id.is_empty())
+            .map(String::from)
+            .collect()
+    }))?;
+    let (live, latest, client) = subscribe(&m, device, focus).await?;
     Ok(ws
         .max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
@@ -341,10 +367,13 @@ pub(super) async fn upgrade(
 pub(crate) async fn subscribe(
     m: &Mesh,
     device: String,
+    focus: Focus,
 ) -> Result<(broadcast::Receiver<()>, i64, Client)> {
     let live = m.store.subscribe();
     let latest = m.db(|m| Ok(m.store.cursor()?.seq)).await?;
-    Ok((live, latest, m.presence.connect(device)))
+    let mut client = m.presence.connect(device);
+    client.focus = focus;
+    Ok((live, latest, client))
 }
 
 pub(crate) async fn forward(
@@ -352,6 +381,7 @@ pub(crate) async fn forward(
     mut live: broadcast::Receiver<()>,
     mut after: i64,
     mut watermark: i64,
+    focus: Focus,
     out: mpsc::Sender<EventEnvelope>,
 ) -> Result<()> {
     let mut overflow = false;
@@ -374,7 +404,9 @@ pub(crate) async fn forward(
             for event in page.events {
                 if event.seq > after && event.seq <= watermark {
                     after = event.seq;
-                    out.send(event).await?;
+                    if let Some(event) = focus.pass(event) {
+                        out.send(event).await?;
+                    }
                 }
             }
             if after >= watermark || !page.has_more {
@@ -405,6 +437,7 @@ async fn serve(
 ) -> Result<()> {
     let mut stop = m.stop.clone();
     let (out, mut events) = mpsc::channel(32);
+    let focus = client.focus.clone();
     let (mut sink, mut input) = ws.split();
     let (control, mut controls) = mpsc::channel(1);
     let (mut terminals, mut frames) = crate::term::legacy::Subscriptions::new();
@@ -467,7 +500,7 @@ async fn serve(
         _ = stop.wait_for(|s| *s) => {},
         r = writer => return r,
         r = reader => return r,
-        r = forward(&m, live, after, watermark, out.clone()) => return r,
+        r = forward(&m, live, after, watermark, focus, out.clone()) => return r,
     }
     let _ = timeout(Duration::from_millis(500), sink.send(Message::Close(None))).await;
     Ok(())

@@ -160,6 +160,23 @@ control characters and is trimmed. A nonempty ID starts in the foreground.
 Send `{"type":"client.state","state":"background"}` or use
 `"foreground"` on each transition to update push suppression.
 
+A client that says which sessions it has open gets less about the others. Add
+`"focus":["<sessionId>"]` to the subscription (`/v1/ws`: `&focus=<id>,<id>`),
+`[]` when none is open, and send `{"type":"events.focus","sessionIds":["<id>"]}`
+on each change. A client that never does gets every event. For the other
+sessions:
+
+- `timeline.append` comes only for the final answer of a turn and for messages
+  with attachments. Anything else is one `timeline.changed` with the
+  `sessionId`, and no second one until the session was open.
+- `session.upsert` lists only running `backgroundTasks`, without `subtitle`,
+  `logPath` and `detail`. The full one follows when the session is opened.
+
+`{"seq":0,"type":"events.focused","payload":{"sessionIds":[...]}}` confirms a
+change. Read the timeline of the session after it, so that nothing is missed in
+between. An older Axon does not answer and sends everything. Numbers of events
+that were left out are missing from `seq`.
+
 Replay after the cursor and subsequent live events use the same
 `EventEnvelope` as `/v1/ws`. The optional `sessionId` is omitted when absent.
 Send `{"type":"ping"}` for the current cursor in a `pong`.
@@ -208,7 +225,7 @@ with a query-free WSS URL ending in `/v1/ws`. The opaque `EventsStream` offers
 `is_quic()` and `cursors() -> Option<(i64, i64)>`. QUIC returns
 `Some((latest_seq, after_seq))` from the ready frame. WSS returns `None`.
 Both stream types support `recv()` for JSON messages, `send_client_state(bool)`,
-`ping()` and `unsubscribe()`. QUIC `unsubscribe().await` waits up to 5 seconds
+`send_focus(&[&str])`, `ping()` and `unsubscribe()`. QUIC `unsubscribe().await` waits up to 5 seconds
 for the server FIN after finishing the write side. On success the same
 connection can immediately open another events stream.
 

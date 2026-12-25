@@ -10,6 +10,7 @@ mod control;
 mod dialogs;
 mod events;
 mod files;
+mod focus;
 mod headless;
 mod history;
 mod interaction;

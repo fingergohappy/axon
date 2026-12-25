@@ -443,11 +443,6 @@ impl WatchdogService {
                      WHERE dispatch_id=?2",
                     params![now, id],
                 )?;
-                emit(
-                    tx,
-                    "watchdog.activity",
-                    json!({"dispatchId":id,"lastActivityAt":now}),
-                )?;
             }
             let mut alerts = Vec::new();
             for kind in causes {
