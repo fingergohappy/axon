@@ -186,11 +186,11 @@ fn assistant(rec: &Value, ts: &str, out: &mut Vec<ChatEntry>, previous: &str) ->
     lead
 }
 
-pub(super) fn parse(lines: &[String]) -> Vec<ChatEntry> {
+pub(super) fn parse_indexed(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEntry> {
     let mut out = Vec::new();
     let mut previous = String::new();
     for line in lines {
-        let Ok(rec) = serde_json::from_str::<Value>(line) else {
+        let Ok(rec) = serde_json::from_str::<Value>(&line.text) else {
             continue;
         };
         if [
@@ -204,6 +204,7 @@ pub(super) fn parse(lines: &[String]) -> Vec<ChatEntry> {
             continue;
         }
         let ts = field(&rec, "timestamp");
+        let mut line_out: Vec<ChatEntry> = Vec::new();
         if field(&rec, "type") == "attachment" {
             let att = &rec["attachment"];
             if field(att, "type") == "queued_command" {
@@ -212,14 +213,18 @@ pub(super) fn parse(lines: &[String]) -> Vec<ChatEntry> {
                     "prompt" => {
                         previous.clear();
                         if let Some(text) = clean_user(prompt) {
-                            out.push(entry("user", text, ts));
+                            line_out.push(entry("user", text, ts));
                         }
                     }
                     "task-notification" if !prompt.is_empty() => {
-                        out.push(tools::notification(prompt, ts));
+                        line_out.push(tools::notification(prompt, ts));
                     }
                     _ => {}
                 }
+            }
+            for (sub, mut item) in line_out.into_iter().enumerate() {
+                item.source_id = format!("o{}:{sub}", line.offset);
+                out.push(item);
             }
             continue;
         }
@@ -229,13 +234,44 @@ pub(super) fn parse(lines: &[String]) -> Vec<ChatEntry> {
         match field(&rec, "type") {
             "user" => {
                 previous.clear();
-                user(&rec, &rec["message"]["content"], ts, &mut out)
+                user(&rec, &rec["message"]["content"], ts, &mut line_out);
             }
             "assistant" if rec["isMeta"] != true => {
-                previous = assistant(&rec, ts, &mut out, &previous)
+                // Temporarily merge into `out` if lead-in pop is needed, then tag
+                // entries emitted by this line with `o{offset}:{sub}`.
+                let mut popped_lead = None;
+                let msg = &rec["message"];
+                let id = field(msg, "id");
+                if !id.is_empty()
+                    && previous == id
+                    && out.last().is_some_and(|e: &ChatEntry| {
+                        e.role == "assistant" && e.is_final == Some(false)
+                    })
+                {
+                    popped_lead = out.pop();
+                }
+                if let Some(lead) = popped_lead {
+                    line_out.push(lead);
+                    let before_merge = line_out.len();
+                    previous = assistant(&rec, ts, &mut line_out, &previous);
+                    if line_out
+                        .first()
+                        .is_some_and(|e| e.role == "assistant" && e.is_final == Some(false))
+                        && line_out.len() >= before_merge
+                    {
+                        // Lead-in was NOT consumed by a question; put it back in `out`.
+                        out.push(line_out.remove(0));
+                    }
+                } else {
+                    previous = assistant(&rec, ts, &mut line_out, &previous);
+                }
             }
             _ => {}
         }
+        for (sub, entry) in line_out.iter_mut().enumerate() {
+            entry.source_id = format!("o{}:{sub}", line.offset);
+        }
+        out.extend(line_out);
     }
     out
 }

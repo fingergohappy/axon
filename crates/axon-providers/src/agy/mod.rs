@@ -180,12 +180,23 @@ impl AgentProvider for AgyProvider {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<(Vec<ChatEntry>, String)> {
-        let (reference, env) = (reference.clone(), env.clone());
+        let page = self.fetch_history_page(reference, None, limit, env).await?;
+        Ok((page.entries, page.source))
+    }
+
+    async fn fetch_history_page(
+        &self,
+        reference: &TranscriptRef,
+        before: Option<&crate::HistoryCursor>,
+        limit: usize,
+        env: &EnvMap,
+    ) -> anyhow::Result<crate::HistoryPage> {
+        let (reference, before, env) = (reference.clone(), before.cloned(), env.clone());
         tokio::task::spawn_blocking(move || {
             let Some(file) = transcript_path(&reference, &env) else {
                 return Ok(Default::default());
             };
-            history::fetch(&file, limit, &reference.cwd)
+            history::fetch_page(&file, before.as_ref(), limit, &reference.cwd)
         })
         .await?
     }

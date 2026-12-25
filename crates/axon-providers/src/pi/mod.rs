@@ -251,8 +251,24 @@ impl AgentProvider for PiProvider {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<(Vec<ChatEntry>, String)> {
-        let (transcript, env) = (transcript.clone(), env.clone());
-        tokio::task::spawn_blocking(move || history::fetch(&transcript, limit, &env)).await?
+        let page = self
+            .fetch_history_page(transcript, None, limit, env)
+            .await?;
+        Ok((page.entries, page.source))
+    }
+
+    async fn fetch_history_page(
+        &self,
+        transcript: &TranscriptRef,
+        before: Option<&crate::HistoryCursor>,
+        limit: usize,
+        env: &EnvMap,
+    ) -> anyhow::Result<crate::HistoryPage> {
+        let (transcript, before, env) = (transcript.clone(), before.cloned(), env.clone());
+        tokio::task::spawn_blocking(move || {
+            history::fetch_page(&transcript, before.as_ref(), limit, &env)
+        })
+        .await?
     }
 
     async fn resolve_native_session(

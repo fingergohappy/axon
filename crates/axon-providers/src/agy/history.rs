@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::{background, string};
 use crate::{
     ChatEntry, StreamCursor, TranscriptPollResult, clip_line, parse_ask_questions,
-    transcript_io::{MAX_LINE, anchor_until, read_batch_until, read_tail},
+    transcript_io::{MAX_LINE, anchor_until_indexed, paged_history, read_batch_until_indexed},
 };
 
 static EXIT: LazyLock<Regex> =
@@ -50,7 +50,7 @@ pub(super) fn poll(
 ) -> anyhow::Result<TranscriptPollResult> {
     let source = file.to_string_lossy().into_owned();
     let (lines, mut next, check_restart) = if let Some(prev) = cursor {
-        let batch = read_batch_until(file, Some(prev), pending)?;
+        let batch = read_batch_until_indexed(file, Some(prev), pending)?;
         // O_TRUNC can briefly expose an empty file between two snapshots.
         if prev.offset > 0 && batch.file_len == 0 {
             return Ok(TranscriptPollResult {
@@ -69,23 +69,23 @@ pub(super) fn poll(
         let check_restart = batch.complete_from_start && (replaced || batch.file_len < prev.offset);
         (batch.lines, next, check_restart)
     } else {
-        let (lines, next) = anchor_until(file, pending)?;
+        let (lines, next) = anchor_until_indexed(file, pending)?;
         (lines, next, false)
     };
-    let mut records: Vec<Value> = lines
+    let mut records: Vec<(u64, Value)> = lines
         .into_iter()
-        .filter_map(|line| serde_json::from_str(&line).ok())
+        .filter_map(|line| Some((line.offset, serde_json::from_str(&line.text).ok()?)))
         .collect();
     if check_restart && let Some(last) = next.last_step_index {
         let mut steps = records
             .iter()
-            .filter_map(|v| v["step_index"].as_i64())
+            .filter_map(|(_, v)| v["step_index"].as_i64())
             .peekable();
         if steps.peek().is_some_and(|&first| first <= 1) && steps.all(|step| step < last) {
             next.last_step_index = None;
         }
     }
-    records.retain(|record| {
+    records.retain(|(_, record)| {
         if let Some(step) = record["step_index"].as_i64() {
             if next.last_step_index.is_some_and(|prev| step <= prev) {
                 return false;
@@ -96,26 +96,34 @@ pub(super) fn poll(
     });
     Ok(TranscriptPollResult {
         next_cursor: Some(next),
-        entries: parse(records, file),
+        entries: parse_records(records, file),
         source,
     })
 }
 
+#[cfg(test)]
 pub(super) fn fetch(
     file: &Path,
     limit: usize,
     cwd: &str,
-) -> anyhow::Result<(Vec<ChatEntry>, String)> {
-    // Summarize a complete turn within the bounded transcript tail even
-    // when the caller asks for only its final reply.
-    let lines = read_tail(file, 0)?;
-    let records = lines
-        .iter()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let entries = parse(records, file);
-    let entries = crate::turn_diff::history(entries, cwd, limit);
-    Ok((entries, file.to_string_lossy().into_owned()))
+) -> anyhow::Result<(Vec<ChatEntry>, bool)> {
+    let page = fetch_page(file, None, limit, cwd)?;
+    Ok((page.entries, page.has_more))
+}
+
+pub(super) fn fetch_page(
+    file: &Path,
+    before: Option<&crate::HistoryCursor>,
+    limit: usize,
+    cwd: &str,
+) -> anyhow::Result<crate::HistoryPage> {
+    Ok(paged_history(file, before, limit, cwd, |lines| {
+        let records: Vec<(u64, Value)> = lines
+            .iter()
+            .filter_map(|line| Some((line.offset, serde_json::from_str(&line.text).ok()?)))
+            .collect();
+        parse_records(records, file)
+    })?)
 }
 
 fn array(value: &Value) -> &[Value] {
@@ -226,39 +234,42 @@ pub(crate) fn requests(text: &str) -> Vec<&str> {
     }
 }
 
-fn parse(mut records: Vec<Value>, file: &Path) -> Vec<ChatEntry> {
-    restore(&mut records, file);
+fn parse_records(mut records: Vec<(u64, Value)>, file: &Path) -> Vec<ChatEntry> {
+    let mut values: Vec<Value> = records.iter_mut().map(|(_, v)| std::mem::take(v)).collect();
+    restore(&mut values, file);
     let mut out = vec![];
-    for r in records {
+    for ((offset, _), r) in records.into_iter().zip(values) {
+        let step_index = r["step_index"].as_i64();
         let ts = string(&r["created_at"]);
         let text = string(&r["content"]);
+        let mut line_out = vec![];
         match (string(&r["type"]), string(&r["source"])) {
             ("USER_INPUT", "USER_EXPLICIT") | ("SYSTEM_MESSAGE", _) => {
                 let system = r["type"] == "SYSTEM_MESSAGE" || SYSTEM.is_match(text);
                 if r["type"] == "USER_INPUT" {
-                    out.extend(requests(text).into_iter().map(|s| entry("user", s, ts)));
+                    line_out.extend(requests(text).into_iter().map(|s| entry("user", s, ts)));
                 }
                 if system || text.contains("finished with result:") {
                     let events = background::system(text, ts, &EXIT);
                     if !events.is_empty() {
-                        out.push(ChatEntry {
+                        line_out.push(ChatEntry {
                             background_events: events,
                             ..entry("bg_event", "", ts)
                         });
                     }
                 }
             }
-            ("PLANNER_RESPONSE", "MODEL") => planner(&r, text, ts, &mut out),
+            ("PLANNER_RESPONSE", "MODEL") => planner(&r, text, ts, &mut line_out),
             ("GENERIC", "MODEL") if !text.is_empty() => {
                 let events = background::generic(text, ts, file);
                 if let Some((summary, is_error)) = result(text) {
-                    out.push(ChatEntry {
+                    line_out.push(ChatEntry {
                         is_error,
                         background_events: events,
                         ..entry("tool_result", &summary, ts)
                     });
                 } else if !events.is_empty() {
-                    out.push(ChatEntry {
+                    line_out.push(ChatEntry {
                         background_events: events,
                         ..entry("bg_event", "", ts)
                     });
@@ -266,6 +277,13 @@ fn parse(mut records: Vec<Value>, file: &Path) -> Vec<ChatEntry> {
             }
             _ => {}
         }
+        for (sub, item) in line_out.iter_mut().enumerate() {
+            item.source_id = match step_index {
+                Some(step) => format!("s{step}:{sub}"),
+                None => format!("o{offset}:{sub}"),
+            };
+        }
+        out.extend(line_out);
     }
     out
 }

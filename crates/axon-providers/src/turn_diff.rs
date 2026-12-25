@@ -431,14 +431,6 @@ pub fn attach_summaries(entries: &mut [ChatEntry], cwd: &str) {
     }
 }
 
-/// Always collect before slicing. Even limit=1 can include a whole turn's diff.
-pub(crate) fn history(mut entries: Vec<ChatEntry>, cwd: &str, limit: usize) -> Vec<ChatEntry> {
-    attach_summaries(&mut entries, cwd);
-    let keep = if limit == 0 { 20 } else { limit };
-    entries.drain(..entries.len().saturating_sub(keep));
-    entries
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

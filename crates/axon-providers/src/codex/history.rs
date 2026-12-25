@@ -103,10 +103,10 @@ fn record(rec: &Value) -> Option<ChatEntry> {
     (!entry.text.is_empty()).then_some(entry)
 }
 
-pub(super) fn parse(lines: &[String]) -> Vec<ChatEntry> {
+pub(super) fn parse_indexed(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEntry> {
     let mut entries: Vec<ChatEntry> = Vec::new();
     for line in lines {
-        let Ok(rec) = serde_json::from_str::<Value>(line) else {
+        let Ok(rec) = serde_json::from_str::<Value>(&line.text) else {
             continue;
         };
         let Some(mut entry) = record(&rec) else {
@@ -120,6 +120,7 @@ pub(super) fn parse(lines: &[String]) -> Vec<ChatEntry> {
         {
             entry.text = previous.text;
         }
+        entry.source_id = format!("o{}:0", line.offset);
         entries.push(entry);
     }
     entries

@@ -12,6 +12,15 @@ use std::{
 const CHUNK: u64 = 8 << 20;
 pub(crate) const MAX_LINE: u64 = 32 << 20;
 const HISTORY: u64 = 32 << 20;
+const PAGE_INIT_WINDOW: u64 = 2 << 20;
+const PAGE_MAX_STEP: u64 = 16 << 20;
+const MAX_TURN_LOOKBACK: u64 = 64 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawLine {
+    pub offset: u64,
+    pub text: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -90,13 +99,13 @@ pub fn anchor(path: &Path) -> io::Result<StreamCursor> {
 
 // Keep original line starts until the provider has had a chance to hold
 // pending steps. EOF without a newline never advances the cursor.
-fn scan(
+fn scan_indexed(
     file: &mut File,
     mut offset: u64,
     end: u64,
     budget: u64,
     pending: impl Fn(&str, bool) -> bool,
-) -> io::Result<(Vec<String>, u64)> {
+) -> io::Result<(Vec<RawLine>, u64)> {
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new(file.take(end - offset));
     let mut lines = Vec::new();
@@ -121,7 +130,10 @@ fn scan(
                 if pending(&record, true) {
                     return Ok((lines, start));
                 }
-                lines.push(record);
+                lines.push(RawLine {
+                    offset: start,
+                    text: record,
+                });
             }
             previous = Some((offset, line.trim_end_matches('\r').to_owned()));
         }
@@ -148,10 +160,25 @@ fn scan(
         if hold {
             offset = start;
         } else {
-            lines.push(record);
+            lines.push(RawLine {
+                offset: start,
+                text: record,
+            });
         }
     }
     Ok((lines, offset))
+}
+
+#[cfg(test)]
+fn scan(
+    file: &mut File,
+    offset: u64,
+    end: u64,
+    budget: u64,
+    pending: impl Fn(&str, bool) -> bool,
+) -> io::Result<(Vec<String>, u64)> {
+    let (lines, next) = scan_indexed(file, offset, end, budget, pending)?;
+    Ok((lines.into_iter().map(|l| l.text).collect(), next))
 }
 
 pub fn read_incremental(
@@ -178,8 +205,6 @@ pub fn read_incremental_until(
 pub(crate) struct IncrementalBatch {
     pub lines: Vec<String>,
     pub next: StreamCursor,
-    pub file_len: u64,
-    pub complete_from_start: bool,
 }
 
 pub(crate) fn adopt_moved_cursor(
@@ -210,11 +235,18 @@ pub(crate) fn adopt_moved_cursor(
     Ok(Some(next))
 }
 
-pub(crate) fn read_batch_until(
+pub(crate) struct IncrementalBatchIndexed {
+    pub lines: Vec<RawLine>,
+    pub next: StreamCursor,
+    pub file_len: u64,
+    pub complete_from_start: bool,
+}
+
+pub(crate) fn read_batch_until_indexed(
     path: &Path,
     cursor: Option<&StreamCursor>,
     pending: impl Fn(&str, bool) -> bool,
-) -> io::Result<IncrementalBatch> {
+) -> io::Result<IncrementalBatchIndexed> {
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
     let same_file = cursor.filter(|c| {
@@ -227,16 +259,36 @@ pub(crate) fn read_batch_until(
         Some(c) if fingerprint(&mut file, c.offset)? == c.fingerprint => c.offset,
         _ => 0,
     };
-    let (lines, offset) = scan(&mut file, start, meta.len(), CHUNK, pending)?;
+    let (lines, offset) = scan_indexed(&mut file, start, meta.len(), CHUNK, pending)?;
     let mut next = checkpoint(path, &mut file, &meta, offset)?;
     next.last_step_index = same_file.and_then(|c| c.last_step_index);
     let complete_from_start = start == 0
         && (offset == meta.len() || offset >= last_complete_offset(&mut file, meta.len())?);
-    Ok(IncrementalBatch {
+    Ok(IncrementalBatchIndexed {
         lines,
         next,
         file_len: meta.len(),
         complete_from_start,
+    })
+}
+
+pub(crate) fn read_incremental_indexed(
+    path: &Path,
+    cursor: Option<&StreamCursor>,
+) -> io::Result<(Vec<RawLine>, StreamCursor)> {
+    let batch = read_batch_until_indexed(path, cursor, |_, _| false)?;
+    Ok((batch.lines, batch.next))
+}
+
+pub(crate) fn read_batch_until(
+    path: &Path,
+    cursor: Option<&StreamCursor>,
+    pending: impl Fn(&str, bool) -> bool,
+) -> io::Result<IncrementalBatch> {
+    let batch = read_batch_until_indexed(path, cursor, pending)?;
+    Ok(IncrementalBatch {
+        lines: batch.lines.into_iter().map(|l| l.text).collect(),
+        next: batch.next,
     })
 }
 
@@ -250,16 +302,24 @@ fn tail_start(file: &mut File, end: u64, window: u64) -> io::Result<u64> {
     Ok(start + BufReader::new(file.take(window + 1)).skip_until(b'\n')? as u64)
 }
 
-pub fn anchor_until(
+pub(crate) fn anchor_until_indexed(
     path: &Path,
     pending: impl Fn(&str, bool) -> bool,
-) -> io::Result<(Vec<String>, StreamCursor)> {
+) -> io::Result<(Vec<RawLine>, StreamCursor)> {
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
     let end = last_complete_offset(&mut file, meta.len())?;
     let start = tail_start(&mut file, end, 4 << 20)?;
-    let (lines, offset) = scan(&mut file, start, end, end - start, pending)?;
+    let (lines, offset) = scan_indexed(&mut file, start, end, end - start, pending)?;
     Ok((lines, checkpoint(path, &mut file, &meta, offset)?))
+}
+
+pub fn anchor_until(
+    path: &Path,
+    pending: impl Fn(&str, bool) -> bool,
+) -> io::Result<(Vec<String>, StreamCursor)> {
+    let (lines, next) = anchor_until_indexed(path, pending)?;
+    Ok((lines.into_iter().map(|l| l.text).collect(), next))
 }
 
 /// A zero limit returns all complete, nonblank records in the history window.
@@ -267,11 +327,252 @@ pub fn read_tail(path: &Path, limit: usize) -> io::Result<Vec<String>> {
     let mut file = File::open(path)?;
     let end = file.metadata()?.len();
     let start = tail_start(&mut file, end, HISTORY)?;
-    let (mut lines, _) = scan(&mut file, start, end, HISTORY, |_, _| false)?;
+    let (mut lines, _) = scan_indexed(&mut file, start, end, HISTORY, |_, _| false)?;
     if limit > 0 && lines.len() > limit {
         lines.drain(..lines.len() - limit);
     }
-    Ok(lines)
+    Ok(lines.into_iter().map(|l| l.text).collect())
+}
+
+fn read_single_line_at(
+    file: &mut File,
+    offset: u64,
+    file_len: u64,
+) -> io::Result<Option<(RawLine, u64)>> {
+    if offset >= file_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    let n = BufReader::new(file.take((file_len - offset).min(MAX_LINE)))
+        .read_until(b'\n', &mut buf)? as u64;
+    if !buf.ends_with(b"\n") {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&buf[..buf.len() - 1])
+        .trim_end_matches('\r')
+        .to_owned();
+    Ok(Some((RawLine { offset, text }, offset + n)))
+}
+
+fn parse_ts_secs(ts: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn entry_before_cursor(entry: &crate::ChatEntry, cursor: &crate::HistoryCursor) -> bool {
+    use crate::HistoryCursor;
+    match cursor {
+        HistoryCursor::ByteOffset { offset, sub_index } => {
+            match HistoryCursor::parse_source_id(&entry.source_id) {
+                Some(HistoryCursor::ByteOffset {
+                    offset: e_off,
+                    sub_index: e_sub,
+                }) => (e_off, e_sub) < (*offset, *sub_index),
+                _ => false,
+            }
+        }
+        HistoryCursor::StepIndex { step, sub_index } => {
+            match HistoryCursor::parse_source_id(&entry.source_id) {
+                Some(HistoryCursor::StepIndex {
+                    step: e_step,
+                    sub_index: e_sub,
+                }) => (e_step, e_sub) < (*step, *sub_index),
+                _ => false,
+            }
+        }
+        HistoryCursor::Timestamp { ts, .. } => {
+            parse_ts_secs(&entry.ts).is_none_or(|e_ts| e_ts <= *ts)
+        }
+    }
+}
+
+fn is_turn_reset(entry: &crate::ChatEntry) -> bool {
+    entry.role == "user" || (entry.role == "assistant" && entry.is_final != Some(false))
+}
+
+/// Chunked backward JSONL reader that crosses arbitrary file sizes (>32 MiB)
+/// while preserving whole-turn diff summaries across chunk boundaries.
+pub(crate) fn paged_history<F>(
+    path: &Path,
+    before: Option<&crate::HistoryCursor>,
+    limit: usize,
+    cwd: &str,
+    parse: F,
+) -> io::Result<crate::HistoryPage>
+where
+    F: Fn(&[RawLine]) -> Vec<crate::ChatEntry>,
+{
+    use crate::{HistoryCursor, HistoryPage};
+    let source = path.to_string_lossy().into_owned();
+    let want = if limit == 0 { 20 } else { limit };
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let file_len = last_complete_offset(&mut file, meta.len())?;
+    if file_len == 0 {
+        return Ok(HistoryPage {
+            source,
+            ..Default::default()
+        });
+    }
+
+    let mut anchor_ts = None;
+    let mut active_end = file_len;
+    if let Some(HistoryCursor::ByteOffset { offset, sub_index }) = before
+        && *offset < file_len
+        && let Some((line, line_end)) = read_single_line_at(&mut file, *offset, file_len)?
+    {
+        let parsed = parse(&[line]);
+        anchor_ts = parsed
+            .get(*sub_index)
+            .or_else(|| parsed.first())
+            .and_then(|e| parse_ts_secs(&e.ts));
+        active_end = if *sub_index == 0 { *offset } else { line_end };
+    }
+    if active_end == 0 {
+        return Ok(HistoryPage {
+            source,
+            anchor_ts,
+            ..Default::default()
+        });
+    }
+
+    let mut window_start = active_end;
+    let mut step = PAGE_INIT_WINDOW;
+    let mut chunks_rev: Vec<Vec<RawLine>> = Vec::new();
+    let mut parsed_window: Vec<crate::ChatEntry> = Vec::new();
+
+    loop {
+        if window_start == 0 {
+            break;
+        }
+        let target = window_start.saturating_sub(step);
+        let next_start = if target == 0 {
+            0
+        } else {
+            let aligned = tail_start(&mut file, window_start, window_start - target)?;
+            if aligned >= window_start {
+                // Single line larger than `step`: double step and retry.
+                step = step.saturating_mul(2).min(MAX_LINE);
+                if target == 0 {
+                    0
+                } else {
+                    continue;
+                }
+            } else {
+                aligned
+            }
+        };
+        let (chunk_lines, _) = scan_indexed(
+            &mut file,
+            next_start,
+            window_start,
+            window_start - next_start,
+            |_, _| false,
+        )?;
+        window_start = next_start;
+        step = step.saturating_mul(2).min(PAGE_MAX_STEP);
+
+        // For StepIndex cursors, capture anchor_ts if this chunk holds the anchor.
+        if let Some(HistoryCursor::StepIndex {
+            step: target_step,
+            sub_index: target_sub,
+        }) = before
+            && anchor_ts.is_none()
+        {
+            let probe = parse(&chunk_lines);
+            if let Some(found) = probe.iter().find(|e| {
+                HistoryCursor::parse_source_id(&e.source_id)
+                    == Some(HistoryCursor::StepIndex {
+                        step: *target_step,
+                        sub_index: *target_sub,
+                    })
+            }) {
+                anchor_ts = parse_ts_secs(&found.ts);
+            }
+            // If every entry in this chunk is strictly newer than target_step,
+            // discard it so we don't accumulate newer chunks while seeking back.
+            if !probe.is_empty()
+                && probe
+                    .iter()
+                    .all(|e| !entry_before_cursor(e, before.unwrap()))
+            {
+                active_end = window_start;
+                continue;
+            }
+        }
+        if let Some(HistoryCursor::Timestamp { ts, .. }) = before {
+            let probe = parse(&chunk_lines);
+            if !probe.is_empty()
+                && probe
+                    .iter()
+                    .all(|e| parse_ts_secs(&e.ts).is_some_and(|e_ts| e_ts > *ts))
+            {
+                active_end = window_start;
+                continue;
+            }
+        }
+
+        chunks_rev.push(chunk_lines);
+
+        // Flatten chunks in chronological order and parse.
+        let mut flat = Vec::new();
+        for chunk in chunks_rev.iter().rev() {
+            flat.extend(chunk.iter().cloned());
+        }
+        parsed_window = parse(&flat);
+
+        let matching_indices: Vec<usize> = parsed_window
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| before.is_none_or(|c| entry_before_cursor(e, c)))
+            .map(|(i, _)| i)
+            .collect();
+
+        let enough = matching_indices.len() > want;
+        if window_start == 0 {
+            break;
+        }
+        if !enough {
+            continue;
+        }
+
+        // Check whole-turn boundary for the entries we will actually return.
+        let page_indices = &matching_indices[matching_indices.len().saturating_sub(want)..];
+        let first_final = page_indices.iter().copied().find(|&idx| {
+            parsed_window[idx].role == "assistant" && parsed_window[idx].is_final != Some(false)
+        });
+        let turn_complete = match first_final {
+            None => true,
+            Some(final_idx) => parsed_window[..final_idx].iter().any(is_turn_reset),
+        };
+        let needs_lead_in = page_indices.first().is_some_and(|&idx| {
+            idx == 0 && parsed_window[idx].role == "question" && parsed_window[idx].text.is_empty()
+        });
+
+        if (turn_complete && !needs_lead_in)
+            || active_end.saturating_sub(window_start) >= MAX_TURN_LOOKBACK
+        {
+            break;
+        }
+    }
+
+    crate::turn_diff::attach_summaries(&mut parsed_window, cwd);
+    let mut filtered: Vec<crate::ChatEntry> = parsed_window
+        .into_iter()
+        .filter(|e| before.is_none_or(|c| entry_before_cursor(e, c)))
+        .collect();
+    let has_more = filtered.len() > want;
+    if filtered.len() > want {
+        filtered.drain(..filtered.len() - want);
+    }
+    Ok(HistoryPage {
+        entries: filtered,
+        has_more,
+        source,
+        anchor_ts,
+    })
 }
 
 pub(crate) fn save_cursors(path: &Path, doc: &impl Serialize) -> io::Result<()> {
@@ -394,5 +695,249 @@ mod tests {
             ["done", "finished"]
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn poll_and_fetch_page_produce_identical_source_ids_for_all_four_providers() {
+        use crate::{EnvMap, HistoryCursor, ProviderId, TranscriptRef};
+        let home = TempDir::new().unwrap();
+        let env = EnvMap::from([("HOME".into(), home.path().display().to_string())]);
+        let registry = crate::default_registry();
+
+        // 1. Claude (multi-entry assistant line: thinking + text + tool_use)
+        let claude_file = home.path().join("claude.jsonl");
+        fs::write(
+            &claude_file,
+            concat!(
+                r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hello"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"working"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}],"stop_reason":"tool_use"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // 2. Codex
+        let codex_file = home.path().join("codex.jsonl");
+        fs::write(
+            &codex_file,
+            concat!(
+                r#"{"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":"cdx-1","cwd":"/work"}}"#,
+                "\n",
+                r#"{"type":"event_msg","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"user_message","message":"hi codex"}}"#,
+                "\n",
+                r#"{"type":"response_item","timestamp":"2026-01-01T00:00:02Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok codex"}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // 3. Pi
+        let pi_file = home.path().join("pi.jsonl");
+        fs::write(
+            &pi_file,
+            concat!(
+                r#"{"type":"session","id":"pi-1","cwd":"/work"}"#,
+                "\n",
+                r#"{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi pi"}}"#,
+                "\n",
+                r#"{"type":"message","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"ok pi"}],"stopReason":"stop"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // 4. Agy (including atomic rewrite with shifted byte offsets but same step_index)
+        let agy_file = home.path().join("agy.jsonl");
+        let agy_lines = concat!(
+            r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-01T00:00:01Z","content":"hi agy"}"#,
+            "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-01T00:00:02Z","thinking":"think","content":"ok agy","tool_calls":[]}"#,
+            "\n"
+        );
+        fs::write(&agy_file, agy_lines).unwrap();
+
+        for (pid, path) in [
+            (ProviderId::Claude, &claude_file),
+            (ProviderId::Codex, &codex_file),
+            (ProviderId::Pi, &pi_file),
+            (ProviderId::Agy, &agy_file),
+        ] {
+            let provider = registry.get(pid).unwrap();
+            let tref = TranscriptRef {
+                transcript_path: path.display().to_string(),
+                cwd: "/work".into(),
+                ..Default::default()
+            };
+            let zero = StreamCursor {
+                file: path.display().to_string(),
+                ..Default::default()
+            };
+            let polled = provider
+                .poll_transcript(&tref, Some(&zero), &env)
+                .await
+                .unwrap();
+            let fetched = provider
+                .fetch_history_page(&tref, None, 50, &env)
+                .await
+                .unwrap();
+            assert!(!polled.entries.is_empty(), "{pid:?} poll empty");
+            assert_eq!(polled.entries.len(), fetched.entries.len(), "{pid:?} len");
+            let poll_ids: Vec<&str> = polled
+                .entries
+                .iter()
+                .map(|e| e.source_id.as_str())
+                .collect();
+            let fetch_ids: Vec<&str> = fetched
+                .entries
+                .iter()
+                .map(|e| e.source_id.as_str())
+                .collect();
+            assert!(poll_ids.iter().all(|id| !id.is_empty()), "{pid:?} empty id");
+            assert_eq!(poll_ids, fetch_ids, "{pid:?} source_id mismatch");
+            assert!(
+                poll_ids
+                    .iter()
+                    .all(|id| HistoryCursor::parse_source_id(id).is_some()),
+                "{pid:?} unparseable source_id"
+            );
+        }
+
+        // Agy rewrite shifting byte offsets preserves s{step}:{sub} IDs.
+        let agy = registry.get(ProviderId::Agy).unwrap();
+        let agy_ref = TranscriptRef {
+            transcript_path: agy_file.display().to_string(),
+            cwd: "/work".into(),
+            ..Default::default()
+        };
+        let before_ids: Vec<String> = agy
+            .fetch_history_page(&agy_ref, None, 50, &env)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.source_id)
+            .collect();
+        fs::write(&agy_file, format!("          \n{agy_lines}")).unwrap();
+        let after_ids: Vec<String> = agy
+            .fetch_history_page(&agy_ref, None, 50, &env)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.source_id)
+            .collect();
+        assert_eq!(before_ids, after_ids);
+    }
+
+    #[tokio::test]
+    async fn paged_history_crosses_32mb_window_and_preserves_whole_turn_diff_summary() {
+        use crate::{EnvMap, HistoryCursor, ProviderId, TranscriptRef};
+        use std::io::Write;
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("huge-claude.jsonl");
+        let mut f = File::create(&path).unwrap();
+
+        // Turn 0 at byte 0 (will be > 33 MiB before EOF) with an Edit diff.
+        writeln!(
+            f,
+            r#"{{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{{"role":"user","content":"first turn"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"e0","name":"Edit","input":{{"file_path":"/work/early.rs","old_string":"a","new_string":"b"}}}}],"stop_reason":"tool_use"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-01-01T00:00:03Z","message":{{"role":"assistant","content":[{{"type":"text","text":"early done"}}],"stop_reason":"end_turn"}}}}"#
+        )
+        .unwrap();
+
+        // ~33 MiB of middle padding turns (ignored meta records + a few real turns).
+        let pad = "x".repeat(250_000);
+        for i in 0..136 {
+            writeln!(
+                f,
+                r#"{{"type":"user","isMeta":true,"timestamp":"2026-01-01T00:01:00Z","message":{{"role":"user","content":"{i}:{pad}"}}}}"#
+            )
+            .unwrap();
+        }
+
+        // Recent turn whose Edit tool is separated from its final assistant by > 2.5 MiB
+        // (crossing the initial 2 MiB backward chunk boundary).
+        writeln!(
+            f,
+            r#"{{"type":"user","timestamp":"2026-01-01T01:00:01Z","message":{{"role":"user","content":"last turn"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-01-01T01:00:02Z","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"e1","name":"Edit","input":{{"file_path":"/work/late.rs","old_string":"old","new_string":"new"}}}}],"stop_reason":"tool_use"}}}}"#
+        )
+        .unwrap();
+        for i in 0..11 {
+            writeln!(
+                f,
+                r#"{{"type":"user","isMeta":true,"timestamp":"2026-01-01T01:00:03Z","message":{{"role":"user","content":"gap-{i}:{pad}"}}}}"#
+            )
+            .unwrap();
+        }
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-01-01T01:00:04Z","message":{{"role":"assistant","content":[{{"type":"text","text":"late done"}}],"stop_reason":"end_turn"}}}}"#
+        )
+        .unwrap();
+        drop(f);
+        assert!(fs::metadata(&path).unwrap().len() > (34 << 20));
+
+        let claude = crate::default_registry().get(ProviderId::Claude).unwrap();
+        let tref = TranscriptRef {
+            transcript_path: path.display().to_string(),
+            cwd: "/work".into(),
+            ..Default::default()
+        };
+        let env = EnvMap::new();
+
+        // Page 1 (limit=1) must still carry the whole-turn diff_summary from >2.5 MiB earlier!
+        let p1 = claude
+            .fetch_history_page(&tref, None, 1, &env)
+            .await
+            .unwrap();
+        assert_eq!(p1.entries.len(), 1);
+        assert_eq!(p1.entries[0].text, "late done");
+        assert!(p1.has_more);
+        let summary = p1.entries[0]
+            .diff_summary
+            .as_ref()
+            .expect("whole-turn diff summary must survive 2 MiB chunk boundary");
+        assert_eq!(summary.file_count, 1);
+        assert_eq!(summary.files[0].path, "late.rs");
+
+        // Page backwards all the way past the 32 MiB boundary to Turn 0 at byte 0!
+        let mut cursor = HistoryCursor::parse_source_id(&p1.entries[0].source_id).unwrap();
+        let mut all = p1.entries;
+        let mut has_more = p1.has_more;
+        while has_more {
+            let page = claude
+                .fetch_history_page(&tref, Some(&cursor), 2, &env)
+                .await
+                .unwrap();
+            assert!(!page.entries.is_empty());
+            cursor = HistoryCursor::parse_source_id(&page.entries[0].source_id).unwrap();
+            has_more = page.has_more;
+            let mut next = page.entries;
+            next.extend(all);
+            all = next;
+        }
+        assert_eq!(all[0].text, "first turn");
+        let early_done = all.iter().find(|e| e.text == "early done").unwrap();
+        assert_eq!(
+            early_done.diff_summary.as_ref().unwrap().files[0].path,
+            "early.rs"
+        );
     }
 }

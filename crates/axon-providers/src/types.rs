@@ -39,6 +39,31 @@ pub trait AgentProvider: Send + Sync {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<(Vec<ChatEntry>, String)>;
+    /// Paginate normalized entries backwards from an optional cursor, crossing
+    /// arbitrary file sizes while preserving whole-turn diff summaries.
+    async fn fetch_history_page(
+        &self,
+        transcript: &TranscriptRef,
+        before: Option<&HistoryCursor>,
+        limit: usize,
+        env: &EnvMap,
+    ) -> anyhow::Result<HistoryPage> {
+        let _ = before;
+        let want = if limit == 0 { 20 } else { limit };
+        let (mut entries, source) = self
+            .fetch_history(transcript, want.saturating_add(1), env)
+            .await?;
+        let has_more = entries.len() > want;
+        if has_more {
+            entries.drain(..entries.len() - want);
+        }
+        Ok(HistoryPage {
+            entries,
+            has_more,
+            source,
+            anchor_ts: None,
+        })
+    }
     /// Prefer PID evidence. Only a caller explicitly requesting a fallback
     /// may select a transcript by the working directory alone.
     async fn resolve_native_session(
@@ -215,6 +240,48 @@ pub struct ChatEntry {
     pub diff_summary: Option<DiffSummary>,
     pub background_events: Vec<BackgroundTaskEvent>,
     pub ts: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryCursor {
+    /// Byte offset + intra-line sub-index (`o{offset}:{sub}`), for append-only JSONLs.
+    ByteOffset { offset: u64, sub_index: usize },
+    /// Monotonic step index + intra-step sub-index (`s{step}:{sub}`), for Agy.
+    StepIndex { step: i64, sub_index: usize },
+    /// Timestamp anchor (for paging before a DB-only Axon item UUID).
+    Timestamp { ts: i64, before_id: String },
+}
+
+impl HistoryCursor {
+    pub fn parse_source_id(raw: &str) -> Option<Self> {
+        let raw = raw.strip_prefix("tl:").unwrap_or(raw);
+        let (head, sub) = raw.split_once(':')?;
+        let sub_index: usize = sub.parse().ok()?;
+        if let Some(off) = head.strip_prefix('o') {
+            Some(Self::ByteOffset {
+                offset: off.parse().ok()?,
+                sub_index,
+            })
+        } else if let Some(step) = head.strip_prefix('s') {
+            Some(Self::StepIndex {
+                step: step.parse().ok()?,
+                sub_index,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HistoryPage {
+    pub entries: Vec<ChatEntry>,
+    pub has_more: bool,
+    pub source: String,
+    /// Timestamp (Unix seconds) of the cursor anchor entry when found in JSONL.
+    pub anchor_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

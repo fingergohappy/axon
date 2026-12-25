@@ -30,26 +30,31 @@ pub(super) fn poll(
     let (lines, next) = if cursor.is_none() {
         (vec![], transcript_io::anchor(&path)?)
     } else {
-        transcript_io::read_incremental(&path, cursor)?
+        transcript_io::read_incremental_indexed(&path, cursor)?
     };
     Ok(TranscriptPollResult {
         next_cursor: Some(next),
-        entries: parse(lines),
+        entries: parse_indexed(&lines),
         source: path.display().to_string(),
     })
 }
 
-pub(super) fn fetch(
+pub(super) fn fetch_page(
     t: &TranscriptRef,
+    before: Option<&crate::HistoryCursor>,
     limit: usize,
     env: &EnvMap,
-) -> anyhow::Result<(Vec<ChatEntry>, String)> {
+) -> anyhow::Result<crate::HistoryPage> {
     let Some(path) = sessions::transcript(t, env, true) else {
         return Ok(Default::default());
     };
-    let entries = parse(transcript_io::read_tail(&path, 0)?);
-    let entries = crate::turn_diff::history(entries, &t.cwd, limit);
-    Ok((entries, path.display().to_string()))
+    Ok(transcript_io::paged_history(
+        &path,
+        before,
+        limit,
+        &t.cwd,
+        parse_indexed,
+    )?)
 }
 
 fn blocks(v: &Value) -> &[Value] {
@@ -93,10 +98,10 @@ fn entry(role: &str, text: String, ts: &str) -> ChatEntry {
     }
 }
 
-fn parse(lines: Vec<String>) -> Vec<ChatEntry> {
+fn parse_indexed(lines: &[transcript_io::RawLine]) -> Vec<ChatEntry> {
     let mut out = Vec::new();
     for line in lines {
-        let Ok(rec) = serde_json::from_str::<Value>(&line) else {
+        let Ok(rec) = serde_json::from_str::<Value>(&line.text) else {
             continue;
         };
         if rec["type"] != "message" {
@@ -112,18 +117,19 @@ fn parse(lines: Vec<String>) -> Vec<ChatEntry> {
                 .unwrap_or_default(),
             s => s.to_owned(),
         };
+        let mut line_out = Vec::new();
         match string(&msg["role"]) {
             "user" => {
                 let text = text(&msg["content"], true);
                 if !text.is_empty() {
-                    out.push(entry("user", text, &ts))
+                    line_out.push(entry("user", text, &ts))
                 }
             }
-            "assistant" => assistant(msg, &ts, &mut out),
+            "assistant" => assistant(msg, &ts, &mut line_out),
             "bashExecution" => {
                 let cmd = string(&msg["command"]);
                 if !cmd.is_empty() {
-                    out.push(entry("user", format!("! {cmd}"), &ts))
+                    line_out.push(entry("user", format!("! {cmd}"), &ts))
                 }
                 let output = string(&msg["output"]).lines().next().unwrap_or_default();
                 let exit = msg["exitCode"].as_i64();
@@ -136,7 +142,7 @@ fn parse(lines: Vec<String>) -> Vec<ChatEntry> {
                         None if cancelled => "已取消".into(),
                         None => output.into(),
                     };
-                    out.push(ChatEntry {
+                    line_out.push(ChatEntry {
                         is_error,
                         ..entry("tool_result", clip_line(&detail, 100), &ts)
                     })
@@ -177,10 +183,14 @@ fn parse(lines: Vec<String>) -> Vec<ChatEntry> {
                         ..Default::default()
                     });
                 }
-                out.push(result);
+                line_out.push(result);
             }
             _ => {}
         }
+        for (sub, item) in line_out.iter_mut().enumerate() {
+            item.source_id = format!("o{}:{sub}", line.offset);
+        }
+        out.extend(line_out);
     }
     out
 }

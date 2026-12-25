@@ -184,11 +184,11 @@ impl AgentProvider for CodexProvider {
             };
             let (lines, next) = match cursor {
                 None => (Vec::new(), transcript_io::anchor(&path)?),
-                Some(c) => transcript_io::read_incremental(&path, Some(&c))?,
+                Some(c) => transcript_io::read_incremental_indexed(&path, Some(&c))?,
             };
             Ok(TranscriptPollResult {
                 next_cursor: Some(next),
-                entries: history::parse(&lines),
+                entries: history::parse_indexed(&lines),
                 source: path.display().to_string(),
             })
         })
@@ -201,14 +201,31 @@ impl AgentProvider for CodexProvider {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<(Vec<ChatEntry>, String)> {
-        let (transcript, env) = (transcript.clone(), env.clone());
+        let page = self
+            .fetch_history_page(transcript, None, limit, env)
+            .await?;
+        Ok((page.entries, page.source))
+    }
+
+    async fn fetch_history_page(
+        &self,
+        transcript: &TranscriptRef,
+        before: Option<&crate::HistoryCursor>,
+        limit: usize,
+        env: &EnvMap,
+    ) -> anyhow::Result<crate::HistoryPage> {
+        let (transcript, before, env) = (transcript.clone(), before.cloned(), env.clone());
         tokio::task::spawn_blocking(move || {
             let Some(path) = session::resolve(&transcript, &env, false) else {
                 return Ok(Default::default());
             };
-            let entries = history::parse(&transcript_io::read_tail(&path, 0)?);
-            let entries = crate::turn_diff::history(entries, &transcript.cwd, limit);
-            Ok((entries, path.display().to_string()))
+            Ok(transcript_io::paged_history(
+                &path,
+                before.as_ref(),
+                limit,
+                &transcript.cwd,
+                history::parse_indexed,
+            )?)
         })
         .await?
     }
