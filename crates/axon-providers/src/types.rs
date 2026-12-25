@@ -97,7 +97,7 @@ pub trait AgentProvider: Send + Sync {
     /// Whether an agent that was just started, and in which nothing was sent
     /// yet, shows its input box. Only for agents that report nothing before
     /// the first prompt, and only as far as it was measured.
-    fn is_ready_at_start(&self, _cursor_shown: Option<bool>) -> bool {
+    fn is_ready_at_start(&self, _cursor_shown: bool) -> bool {
         false
     }
     /// Whether Esc can bring the prompt of a turn back into the input box.

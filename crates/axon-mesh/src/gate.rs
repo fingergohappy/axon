@@ -238,7 +238,7 @@ impl Mesh {
             // An agent that is ready for input reads single keys.
             let root = processes.first();
             let starting = root.and_then(|r| r.tty_raw) == Some(false);
-            let cursor_shown = root.and_then(|r| r.cursor_shown);
+            let modes = root.and_then(|r| r.modes);
             Some((
                 GateObservation {
                     state: GateState::Unknown,
@@ -248,11 +248,11 @@ impl Mesh {
                     ..physical
                 },
                 busy,
-                (starting, cursor_shown),
+                (starting, modes),
                 Some(last_output_changed),
             ))
         };
-        let (mut gate, mut busy, (starting, cursor_shown), last_output_changed) =
+        let (mut gate, mut busy, (starting, modes), last_output_changed) =
             match timeout(Duration::from_secs(3), sample).await {
                 Ok(Some(tuple)) => tuple,
                 Ok(None) => {
@@ -326,12 +326,23 @@ impl Mesh {
                             .is_none_or(|p| p.returns_an_interrupted_prompt());
                 // Agents without a report at the start would never get their
                 // first message.
+                // It may still be starting, or already work on a prompt from
+                // its command line. Between the two checks of a delivery, the
+                // text of the message appears.
+                let quiet = draft_policy == DraftPolicy::Ignore
+                    || last_output_changed
+                        .is_some_and(|at| at.elapsed() >= crate::runtime::screen::STOPPED_QUIET);
+                let run = gate.run_id.as_ref().or(busy.as_ref().map(|b| &b.run_id));
                 meta.unused = !record.state_known
                     && record.session.status == SessionStatus::Idle
-                    && self.is_unused(record, instance)
-                    && provider
-                        .as_ref()
-                        .is_some_and(|p| p.is_ready_at_start(cursor_shown));
+                    && quiet
+                    && modes.is_some_and(|m| {
+                        m.bracketed_paste
+                            && provider
+                                .as_ref()
+                                .is_some_and(|p| p.is_ready_at_start(m.cursor_shown))
+                    })
+                    && run.is_some_and(|run| self.is_unused(record, instance, run));
                 meta.state_known = record.state_known || meta.unused;
                 meta.takes_input = provider.is_some_and(|p| p.accepts_input_while_running())
                     // Without hooks nobody knows whether a dialog is open.
@@ -374,12 +385,30 @@ impl Mesh {
         dialogs.is_open(instance) || dialogs.is_closing(instance)
     }
 
-    /// Nobody has sent anything to this agent since it was started.
-    fn is_unused(&self, record: &SessionRecord, instance: &InstanceId) -> bool {
+    /// Nobody has sent anything to this agent since it was started. What was
+    /// sent before this daemon was started is not known.
+    fn is_unused(&self, record: &SessionRecord, instance: &InstanceId, run: &str) -> bool {
+        let started = run
+            .rsplit_once('-')
+            .and_then(|(_, pid)| axon_mux::proc::started_at(pid.parse().ok()?))
+            .map(chrono::DateTime::<Utc>::from);
+        // The start time can be off by a second.
+        let second = chrono::Duration::seconds(1);
+        let Some(started) = started.filter(|at| *at > self.started - second) else {
+            return false;
+        };
+        // The command that started it ends with Enter as well. No agent takes
+        // input that soon.
+        let first = started + second;
         record.native_session_id.is_empty()
             && record.transcript_path.is_empty()
             && !self.has_reported(instance)
-            && !self.used.lock().unwrap().contains(instance)
+            && self
+                .last_sent
+                .lock()
+                .unwrap()
+                .get(instance)
+                .is_none_or(|sent| *sent < first)
     }
 
     /// Whether the agent will report that Esc has stopped its turn.
@@ -627,7 +656,8 @@ impl Mesh {
             }
         };
         if outcome != WriteOutcome::ZeroWritten {
-            self.used.lock().unwrap().insert(instance.clone());
+            let now = Utc::now();
+            self.last_sent.lock().unwrap().insert(instance.clone(), now);
         }
         outcome
     }
@@ -821,7 +851,7 @@ mod tests {
             argv: Vec::new(),
             holds_tty: None,
             tty_raw: None,
-            cursor_shown: None,
+            modes: None,
         }
     }
     #[test]

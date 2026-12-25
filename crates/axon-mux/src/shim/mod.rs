@@ -506,13 +506,13 @@ impl Pane {
                 let pid = self.hello.child_pid;
                 let tty = self.tty.clone();
                 let raw = proc::is_pty_raw(self.fd.get_ref().as_raw_fd());
-                let cursor_shown = self.term.borrow().cursor_shown();
+                let modes = self.term.borrow().modes();
                 let mut rows = spawn_blocking(move || proc::inspect_pane_processes(pid, &tty))
                     .await
                     .map_err(|e| MuxError::Rejected(e.to_string()))??;
                 if let Some(root) = rows.first_mut() {
                     root.tty_raw = raw;
-                    root.cursor_shown = Some(cursor_shown);
+                    root.modes = Some(modes);
                 }
                 send(&mut s, &rows).await
             }

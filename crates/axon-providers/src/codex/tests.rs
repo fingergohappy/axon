@@ -219,7 +219,7 @@ fn commands_detection_and_input() {
         argv: Vec::new(),
         holds_tty: None,
         tty_raw: None,
-        cursor_shown: None,
+        modes: None,
     };
     let context = DetectContext {
         pane_tty: "/dev/pts/1".into(),

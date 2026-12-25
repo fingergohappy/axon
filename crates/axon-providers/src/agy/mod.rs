@@ -141,8 +141,8 @@ impl AgentProvider for AgyProvider {
     }
 
     // The question whether to trust the folder hides the cursor.
-    fn is_ready_at_start(&self, cursor_shown: Option<bool>) -> bool {
-        cursor_shown == Some(true)
+    fn is_ready_at_start(&self, cursor_shown: bool) -> bool {
+        cursor_shown
     }
 
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {

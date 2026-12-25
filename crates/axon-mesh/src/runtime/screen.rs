@@ -27,7 +27,7 @@ use crate::{
 const MIN_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// Silence after Esc that proves a turn stopped. Agents redraw a running
 /// clock at least once a second.
-const STOPPED_QUIET: Duration = Duration::from_secs(3);
+pub(crate) const STOPPED_QUIET: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct ScanCadence {

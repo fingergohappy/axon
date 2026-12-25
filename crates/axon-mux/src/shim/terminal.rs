@@ -350,8 +350,12 @@ impl Terminal {
         self.vt.screen_mut().set_size(rows, cols);
     }
 
-    pub(super) fn cursor_shown(&self) -> bool {
-        !self.vt.screen().hide_cursor()
+    pub(super) fn modes(&self) -> crate::proc::TermModes {
+        let screen = self.vt.screen();
+        crate::proc::TermModes {
+            bracketed_paste: screen.bracketed_paste(),
+            cursor_shown: !screen.hide_cursor(),
+        }
     }
 
     pub(super) fn snapshot(&self, stream_id: u32) -> TermFrame {

@@ -244,8 +244,9 @@ struct Inner {
         Mutex<HashMap<(String, workers::gate::DeferBlockKind), axon_proto::address::PaneKey>>,
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
     pane_output_activity: Mutex<HashMap<axon_proto::address::InstanceId, OutputActivity>>,
-    /// Agents that something was sent to since they were started.
-    used: Mutex<std::collections::HashSet<axon_proto::address::InstanceId>>,
+    /// When something was last sent in a pane, by the user or the daemon.
+    last_sent: Mutex<HashMap<axon_proto::address::InstanceId, chrono::DateTime<chrono::Utc>>>,
+    started: chrono::DateTime<chrono::Utc>,
     /// When the daemon last began to write a message to this agent.
     last_writes: Mutex<HashMap<axon_proto::address::InstanceId, chrono::DateTime<chrono::Utc>>>,
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
@@ -494,7 +495,8 @@ impl Mesh {
             ),
             pane_output_activity: Mutex::default(),
             last_writes: Mutex::default(),
-            used: Mutex::default(),
+            last_sent: Mutex::default(),
+            started: chrono::Utc::now(),
             drafts: Mutex::default(),
             hook_reports: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),
@@ -585,7 +587,7 @@ impl Mesh {
         absent.extend(self.statuses.lock().unwrap().keys().cloned());
         absent.extend(self.histories_read.lock().unwrap().keys().cloned());
         absent.extend(self.last_writes.lock().unwrap().keys().cloned());
-        absent.extend(self.used.lock().unwrap().iter().cloned());
+        absent.extend(self.last_sent.lock().unwrap().keys().cloned());
         absent.retain(|id| !live.contains_key(id));
         if absent.is_empty() {
             return Ok(());
@@ -608,7 +610,7 @@ impl Mesh {
         self.statuses.lock().unwrap().retain(|id, _| kept(id));
         self.histories_read.lock().unwrap().retain(|id, _| kept(id));
         self.last_writes.lock().unwrap().retain(|id, _| kept(id));
-        self.used.lock().unwrap().retain(kept);
+        self.last_sent.lock().unwrap().retain(|id, _| kept(id));
         Ok(())
     }
 
@@ -733,7 +735,6 @@ impl Mesh {
         self.hook_reports.lock().unwrap().remove(instance);
         self.dialogs.lock().unwrap().clear(instance);
         self.histories_read.lock().unwrap().remove(instance);
-        self.used.lock().unwrap().remove(instance);
         self.settle_input(instance, |d| {
             d.dialog = Default::default();
             d.tracker.prompted();
@@ -974,11 +975,16 @@ impl Mesh {
                 let running = status == Some(SessionStatus::Running);
                 state.tracker.during_turn(running);
                 // Text and Enter can come in one piece.
-                if status.is_some()
-                    && bytes.contains(&b'\r')
-                    && (!state.tracker.is_clean() || menu_keys(bytes).is_none())
-                {
-                    self.used.lock().unwrap().insert(instance.clone());
+                // Not Enter alone, which answers a question. In a shell, an
+                // agent may have started that was not noticed yet.
+                let keys = menu_keys(bytes);
+                let enter = match &keys {
+                    Some(keys) => keys.contains(&MenuKey::Enter),
+                    None => bytes.contains(&b'\r'),
+                };
+                if enter && (status.is_none() || keys.is_none() || !state.tracker.is_clean()) {
+                    let now = chrono::Utc::now();
+                    self.last_sent.lock().unwrap().insert(instance.clone(), now);
                 }
                 state.tracker.feed(bytes);
                 // A shell command, which may start an agent with an empty box.

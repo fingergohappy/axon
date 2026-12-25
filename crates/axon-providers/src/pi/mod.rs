@@ -235,7 +235,7 @@ impl AgentProvider for PiProvider {
     }
 
     // It asks nothing before it shows the box, and never shows the cursor.
-    fn is_ready_at_start(&self, _cursor_shown: Option<bool>) -> bool {
+    fn is_ready_at_start(&self, _cursor_shown: bool) -> bool {
         true
     }
 

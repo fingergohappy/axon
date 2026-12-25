@@ -258,9 +258,17 @@ pub struct ProcessInfo {
     pub holds_tty: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tty_raw: Option<bool>,
-    /// Only for the root process, from a shim that knows it.
+    /// Only for the root process, from a shim that reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor_shown: Option<bool>,
+    pub modes: Option<TermModes>,
+}
+
+/// What a program has set up its terminal for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermModes {
+    /// It takes pasted text in one piece.
+    pub bracketed_paste: bool,
+    pub cursor_shown: bool,
 }
 
 #[derive(Debug, Default)]
@@ -640,7 +648,7 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
                 argv,
                 holds_tty: None,
                 tty_raw: None,
-                cursor_shown: None,
+                modes: None,
             };
             if snapshot.by_pid.insert(info.pbi_pid, row).is_none() {
                 snapshot
@@ -661,7 +669,7 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
                 argv: Vec::new(),
                 holds_tty: None,
                 tty_raw: None,
-                cursor_shown: None,
+                modes: None,
             };
             if snapshot.by_pid.insert(pid, row).is_none() {
                 snapshot.children.entry(id.ppid).or_default().push(pid);
@@ -772,7 +780,7 @@ impl ProcessSnapshot {
                 argv: Vec::new(),
                 holds_tty: None,
                 tty_raw: None,
-                cursor_shown: None,
+                modes: None,
             };
             if info.tty.is_empty() || snapshot.by_pid.insert(pid, info).is_some() {
                 return Err(invalid());

@@ -491,7 +491,7 @@ fn hook_caller_accepts_foreground_child_and_rejects_nested_or_sibling_agents() {
         pgid,
         tty: "pts/1".into(),
         tty_raw: None,
-        cursor_shown: None,
+        modes: None,
         stat: stat.into(),
         comm: comm.into(),
         args: args.into(),

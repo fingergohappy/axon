@@ -1067,40 +1067,77 @@ async fn status_of_an_agent_without_hooks_comes_from_its_session_file() -> Resul
 async fn an_agent_that_was_just_started_gets_its_first_message() -> Result<()> {
     let f = crate::agent_fixture::AgentFixture::of("agy").await?;
     f.mesh.sample_screen(f.pane.clone()).await?;
-    let send = async |name: &str| -> Result<bool> {
-        f.mesh
-            .submit(&f.dispatch(name, DispatchDeliveryMode::Safe)?)
-            .await?;
-        f.mesh.deliver_pane(&f.pane.pane_key, &[]).await
+    let try_for = async |time: Duration| -> Result<bool> {
+        let start = Instant::now();
+        while start.elapsed() < time {
+            if f.mesh.deliver_pane(&f.pane.pane_key, &[]).await? {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(false)
     };
+    let quiet = crate::runtime::screen::STOPPED_QUIET;
+    let submit = async |name: &str| -> Result<()> {
+        let request = f.dispatch(name, DispatchDeliveryMode::Safe)?;
+        f.mesh.submit(&request).await?;
+        Ok(())
+    };
+    submit("first").await?;
+    // The terminal shows its cursor until the agent hides it.
+    let second = Duration::from_secs(1);
+    assert!(!try_for(quiet + second).await?);
     // It asks whether to trust the folder.
-    f.draw("\x1b[?25lYes\nNo\n").await?;
-    assert!(!send("first").await?);
+    f.draw("\x1b[?2004h\x1b[?25l\nYes\nNo\n").await?;
+    assert!(!try_for(quiet + second).await?);
     f.keys("\x1b[B").await?;
     f.keys("\r").await?;
-    assert_eq!(f.received().await?, "");
     f.draw("\x1b[?25h\nready\n").await?;
-    assert!(f.mesh.deliver_pane(&f.pane.pane_key, &[]).await?);
+    assert!(!try_for(second).await?, "it may still draw");
+    assert_eq!(f.received().await?, "");
+    assert!(try_for(Duration::from_secs(10)).await?);
     let first = f.received().await?;
     assert!(first.contains("first"));
     // From then on, it has to say when it is done.
-    assert!(!send("second").await?);
+    submit("second").await?;
+    assert!(!try_for(quiet + second).await?);
     assert_eq!(f.received().await?, first);
     f.close().await;
+    Ok(())
+}
 
-    // The user was faster.
-    for keys in [&["go", "\r"][..], &["go\r"]] {
-        let f = crate::agent_fixture::AgentFixture::of("agy").await?;
-        f.mesh.sample_screen(f.pane.clone()).await?;
+#[tokio::test]
+async fn an_agent_that_the_user_has_used_is_not_taken_for_a_new_one() -> Result<()> {
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    f.draw("\x1b[?2004h\x1b[?25h\nready\n").await?;
+    let id = &f.pane.instance_id;
+    let used = || f.mesh.last_sent.lock().unwrap().remove(id).is_some();
+    // Nobody has noticed the agent yet.
+    f.keys("go").await?;
+    f.keys("\r").await?;
+    assert!(used());
+    f.mesh.sample_screen(f.pane.clone()).await?;
+    f.mesh.forget_status(id);
+    for (keys, sends) in [
+        (&["\r"][..], false),
+        (&["\x1b[B", "\x1b[13u"], false),
+        (&["go", "\r"], true),
+        (&["go\r"], true),
+        (&["go", "\x1b[13u"], true),
+        (&["go", "\x1b[57414u"], true),
+    ] {
         for key in keys {
             f.keys(key).await?;
         }
-        f.mesh
-            .submit(&f.dispatch("late", DispatchDeliveryMode::Safe)?)
-            .await?;
-        assert!(!f.mesh.deliver_pane(&f.pane.pane_key, &[]).await?);
-        f.close().await;
+        assert_eq!(used(), sends, "{keys:?}");
     }
+    tokio::time::sleep(crate::runtime::screen::STOPPED_QUIET).await;
+    let gate = async || f.mesh.gate(&f.pane.pane_key, id).await.state;
+    gate().await;
+    assert_eq!(gate().await, axon_proto::v2::GateState::Idle);
+    f.keys("go\r").await?;
+    assert_eq!(gate().await, axon_proto::v2::GateState::Unknown);
+    f.close().await;
     Ok(())
 }
 

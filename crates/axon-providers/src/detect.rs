@@ -627,7 +627,7 @@ mod tests {
             argv: Vec::new(),
             holds_tty: None,
             tty_raw: None,
-            cursor_shown: None,
+            modes: None,
         }
     }
     fn context(tree: Vec<ProcNode>) -> DetectContext {
@@ -834,7 +834,7 @@ mod tests {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             holds_tty: None,
             tty_raw: None,
-            cursor_shown: None,
+            modes: None,
         };
 
         // Prompts mentioning flags or subcommand words must remain interactive.

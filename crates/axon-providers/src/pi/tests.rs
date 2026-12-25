@@ -43,7 +43,7 @@ fn interactive_only_and_command_precedence() {
             argv: Vec::new(),
             holds_tty: None,
             tty_raw: None,
-            cursor_shown: None,
+            modes: None,
         }],
         ..Default::default()
     };

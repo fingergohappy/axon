@@ -1,7 +1,7 @@
 //! Native provider state. Process samples, private hooks and transcript batches
 //! revalidate the launch inside Mesh::db before merging into its current run.
 mod hook;
-mod screen;
+pub(crate) mod screen;
 pub(crate) mod transcript;
 
 pub(crate) use hook::hook;

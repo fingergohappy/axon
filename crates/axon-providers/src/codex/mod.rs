@@ -94,8 +94,8 @@ impl AgentProvider for CodexProvider {
     }
 
     // The dialogs before the input box hide the cursor.
-    fn is_ready_at_start(&self, cursor_shown: Option<bool>) -> bool {
-        cursor_shown == Some(true)
+    fn is_ready_at_start(&self, cursor_shown: bool) -> bool {
+        cursor_shown
     }
 
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
