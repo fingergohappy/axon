@@ -207,6 +207,12 @@ unix_socket = "{}/axon.sock"
         let command = format!("printf '› \\n'; exec ./{name}");
         let key: PaneKey = self.cli(None, &["new", "--cmd", &command]).parse().unwrap();
         assert_eq!(key.node_id(), self.id);
+        self.started(&key, name);
+        key
+    }
+
+    /// Wait for the agent, and let it report its start.
+    fn started(&self, key: &PaneKey, name: &str) {
         let url = format!("http://{}/v1/panes/{key}/processes", self.addr);
         eventually("agent foreground", || {
             self.http
@@ -221,8 +227,7 @@ unix_socket = "{}/axon.sock"
                         .is_some_and(|rows| rows.iter().any(|p| p["comm"] == name))
                 })
         });
-        self.hook(&key, name, json!({"hook_event_name": "SessionStart"}));
-        key
+        self.hook(key, name, json!({"hook_event_name": "SessionStart"}));
     }
 
     /// The agent in this pane reports something, as its installed hook would.
@@ -610,6 +615,15 @@ fn check_adapter(a: &Node) {
     });
 }
 
+/// The agent waits for the user to allow a command.
+fn asks() -> Value {
+    json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "shell",
+        "tool_input": {"command": "ls"},
+    })
+}
+
 struct Task {
     id: String,
     channel: String,
@@ -792,8 +806,7 @@ fn check_waiting_reply(
     local: &mut Terminal,
 ) {
     let task = Task::dispatch(a, b, sender, target, "approval");
-    local.send(Payload::Input(b"Waiting for approval\r".to_vec()));
-    local.expect("Waiting for approval");
+    a.hook(sender, "codex", asks());
     assert_eq!(
         task.reply(b, target, sender, "DONE: deferred"),
         DispatchStatus::PendingOwner
@@ -806,7 +819,7 @@ fn check_waiting_reply(
     assert!(a.exists("SELECT 1 FROM dispatches WHERE channel_id=? AND dispatch_id LIKE 'reply-%' AND status='queued'",&task.channel));
     local.send(Payload::Input(b"still-waiting\r".to_vec()));
     assert!(!local.expect("still-waiting").contains("DONE: deferred"));
-    local.send(Payload::Input(b"\x1b[2J\x1b[H\xe2\x80\xba \r".to_vec()));
+    a.hook(sender, "codex", json!({"hook_event_name": "Stop"}));
     local.expect("DONE: deferred");
     eventually("waiting reply acknowledged", || {
         b.exists(
@@ -858,10 +871,10 @@ fn check_back_to_shell(a: &Node, b: &Node, sender: &PaneKey, local: &mut Termina
         )
         .parse()
         .unwrap();
+    b.started(&target, "codex");
     let (mut term, _) = Terminal::open(a, &target);
     let task = Task::dispatch(a, b, sender, &target, "shell");
-    term.send(Payload::Input(b"Allow this action? [y/n]\r".to_vec()));
-    term.expect("Allow this action? [y/n]");
+    b.hook(&target, "codex", asks());
     eventually("approval gate before EOF", || {
         b.exists(
             "SELECT 1 FROM watchdog_state WHERE dispatch_id=?
@@ -909,8 +922,7 @@ fn crash_while_waiting(
             .unwrap()
     };
     let before = dispatch_count();
-    term.send(Payload::Input(b"Waiting for approval\r".to_vec()));
-    term.expect("Waiting for approval");
+    a.hook(sender, "codex", asks());
 
     let (_, pid, stamp, _) = b.pane(target);
     assert_eq!(read_start_time(pid), Some(stamp));
@@ -955,14 +967,14 @@ fn crash_while_waiting(
         "push must precede the 15s heartbeat"
     );
 
-    // Hold the gate across multiple delivery scans and fence earlier PTY output
-    // with a distinct echo. Pending on first receipt alone would also pass if
-    // the next worker tick immediately injected into the approval prompt.
+    // Hold the gate across multiple delivery scans. Pending on first receipt
+    // alone would also pass if the next worker tick immediately injected into
+    // the approval prompt. The echo still holds messages of earlier scenarios.
     sleep(Duration::from_millis(750));
     term.send(Payload::Input(b"still-here\r".to_vec()));
-    assert!(!term.expect("still-here").contains("[watchdog]"));
+    assert!(!term.expect("still-here").contains(&task.id));
     assert!(pending());
-    term.send(Payload::Input(b"\x1b[2J\x1b[H\xe2\x80\xba \r".to_vec()));
+    a.hook(sender, "codex", json!({"hook_event_name": "Stop"}));
     term.expect(&format!(
         "BLOCKED: [watchdog] processExited dispatch={}",
         task.id

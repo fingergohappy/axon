@@ -39,6 +39,29 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or_default()
 }
 
+async fn page(
+    transcript: &TranscriptRef,
+    before: Option<&crate::HistoryCursor>,
+    limit: usize,
+    env: &EnvMap,
+    parse: fn(&[transcript_io::RawLine]) -> Vec<ChatEntry>,
+) -> anyhow::Result<crate::HistoryPage> {
+    let (transcript, before, env) = (transcript.clone(), before.cloned(), env.clone());
+    tokio::task::spawn_blocking(move || {
+        let Some(path) = session::resolve(&transcript, &env, false) else {
+            return Ok(Default::default());
+        };
+        Ok(transcript_io::paged_history(
+            &path,
+            before.as_ref(),
+            limit,
+            &transcript.cwd,
+            parse,
+        )?)
+    })
+    .await?
+}
+
 #[async_trait]
 impl AgentProvider for ClaudeProvider {
     fn id(&self) -> ProviderId {
@@ -208,20 +231,15 @@ impl AgentProvider for ClaudeProvider {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<crate::HistoryPage> {
-        let (transcript, before, env) = (transcript.clone(), before.cloned(), env.clone());
-        tokio::task::spawn_blocking(move || {
-            let Some(path) = session::resolve(&transcript, &env, false) else {
-                return Ok(Default::default());
-            };
-            Ok(transcript_io::paged_history(
-                &path,
-                before.as_ref(),
-                limit,
-                &transcript.cwd,
-                history::parse_indexed,
-            )?)
-        })
-        .await?
+        page(transcript, before, limit, env, history::parse_indexed).await
+    }
+
+    async fn recent_entries(
+        &self,
+        transcript: &TranscriptRef,
+        env: &EnvMap,
+    ) -> anyhow::Result<crate::HistoryPage> {
+        page(transcript, None, 50, env, history::parse_live).await
     }
 
     async fn resolve_native_session(

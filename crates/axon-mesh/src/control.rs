@@ -583,10 +583,14 @@ async fn interrupt(
     }
     let _guard = m.lifecycle.lock().await;
     m.checked_pid(&key).await?;
-    let kind = match req.kind {
-        InterruptKind::Esc => axon_mux::InterruptKind::Esc,
-        InterruptKind::CtrlC => axon_mux::InterruptKind::CtrlC,
+    let (kind, bytes) = match req.kind {
+        InterruptKind::Esc => (axon_mux::InterruptKind::Esc, b"\x1b"),
+        InterruptKind::CtrlC => (axon_mux::InterruptKind::CtrlC, b"\x03"),
     };
+    let instance = m.live_pane(&key).await?.instance_id;
+    if let Err(error) = m.note_input(&instance, bytes).await {
+        tracing::warn!(%error, "cannot track the input box");
+    }
     m.mux.send_interrupt(key.pane_id(), kind).await?;
     Ok(Json(json!({"ok":true})))
 }

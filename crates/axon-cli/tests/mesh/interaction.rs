@@ -301,9 +301,9 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     eventually("cancel dismissed", || {
         fs::read(&input).unwrap().ends_with(b"\r\x1b")
     });
-    terminal.send(Payload::Input(b"still-owner".to_vec()));
+    terminal.send(Payload::Input(b"still-owner\r".to_vec()));
     eventually("original lease still writes", || {
-        fs::read(&input).unwrap().ends_with(b"still-owner")
+        fs::read(&input).unwrap().ends_with(b"still-owner\r")
     });
     terminal.send(Payload::Pause);
     let mut paused = terminal.read();
@@ -386,8 +386,9 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     show_screen("", "");
     check_bootstrap();
     eventually("partial answer not retried", || {
-        fs::read(&input).unwrap().ends_with(b"still-owner\x1b[B")
+        fs::read(&input).unwrap().ends_with(b"still-owner\r\x1b[B")
     });
+    hook(json!({"hook_event_name":"Stop"}));
     let switched = ok(post("model", json!({"effort":"high"})));
     assert_eq!(switched["catalog"]["currentEffort"], "high");
     eventually("model effort command", || {
@@ -847,12 +848,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_b, "decision": "allow"}),
     );
     assert_eq!(post_esc.0, StatusCode::CONFLICT, "{post_esc:?}");
-    // The background scan may see the idle screen first and expire the approval.
-    let code = post_esc.1["error"]["code"].as_str();
-    assert!(
-        matches!(code, Some("prompt_not_waiting" | "conflict")),
-        "{post_esc:?}"
-    );
+    assert_eq!(post_esc.1["error"]["code"], "prompt_not_waiting");
     assert!(fs::read(&input).unwrap().is_empty());
 
     // Matching short command screen `Bash(ls -la)` -> approving B succeeds and writes `\r`.

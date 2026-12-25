@@ -297,6 +297,18 @@ impl Mesh {
                         }
                     }
                 }
+                // Wait until the transcript is being followed: what is written
+                // from then on arrives by itself.
+                if !record.state_known
+                    && !record.transcript_path.is_empty()
+                    && before
+                        .as_ref()
+                        .is_some_and(|b| b.transcript_path == record.transcript_path)
+                    && let Some(status) = self.status_from_history(&record, agent.pid).await
+                {
+                    record.session.status = status;
+                    record.state_known = true;
+                }
                 record
             }
         };
@@ -322,6 +334,28 @@ impl Mesh {
             record.session.status = SessionStatus::Idle;
         }
         self.save_sample(pane, before, record, Some(screen)).await
+    }
+
+    /// The status of an agent that was running before anything was reported,
+    /// from the end of its session file.
+    async fn status_from_history(&self, record: &SessionRecord, pid: u32) -> Option<SessionStatus> {
+        let target = super::transcript::target(record);
+        let provider = self.providers.registry.get(target.provider_id)?;
+        let page = provider
+            .recent_entries(&target.transcript, &self.providers.env)
+            .await
+            .ok()?;
+        let status = super::transcript::status_after(&page.entries)?;
+        // An earlier process may have died in the middle of a turn.
+        let written = tokio::fs::metadata(&page.source)
+            .await
+            .ok()?
+            .modified()
+            .ok()?;
+        if axon_mux::proc::started_at(pid).is_some_and(|start| written < start) {
+            return Some(SessionStatus::Idle);
+        }
+        Some(status)
     }
 
     pub(super) async fn save_sample(

@@ -109,8 +109,7 @@ fn dispatch_retention_and_reboot_restore_lifecycle() {
     // -------------------------------------------------------------------------
     let worker2 = b.agent();
     let t2 = Task::dispatch(&a, &b, &sender, &worker2, "close-without-reply");
-    local.send(Payload::Input(b"Waiting for approval\r".to_vec()));
-    local.expect("Waiting for approval");
+    a.hook(&sender, "codex", asks());
 
     b.cli(None, &["kill", &worker2.to_string()]);
     eventually("a receives processExited in pending_inbox", || {
@@ -128,7 +127,7 @@ fn dispatch_retention_and_reboot_restore_lifecycle() {
     });
 
     // Return sender to idle -> receives processExited alert -> a prunes t2.
-    local.send(Payload::Input(b"\x1b[2J\x1b[H\xe2\x80\xba \r".to_vec()));
+    a.hook(&sender, "codex", json!({"hook_event_name": "Stop"}));
     local.expect(&format!(
         "BLOCKED: [watchdog] processExited dispatch={}",
         t2.id
@@ -602,8 +601,7 @@ fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
     // --- Case 4: Local-to-local (a -> a) reply while sender waiting + immediate close ---
     let local_worker = a.agent();
     let t4 = Task::dispatch(&a, &a, &sender, &local_worker, "local-reply-close");
-    local.send(Payload::Input(b"Waiting for approval\r".to_vec()));
-    local.expect("Waiting for approval");
+    a.hook(&sender, "codex", asks());
 
     assert_eq!(
         t4.reply(&a, &local_worker, &sender, "DONE: local close"),
@@ -626,7 +624,7 @@ fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
     );
     assert!(a.exists("SELECT 1 FROM dispatches WHERE dispatch_id=?", &t4.id));
 
-    local.send(Payload::Input(b"\x1b[2J\x1b[H\xe2\x80\xba \r".to_vec()));
+    a.hook(&sender, "codex", json!({"hook_event_name": "Stop"}));
     let out = local.expect("DONE: local close");
     assert!(!out.contains("processExited"), "{out}");
     eventually("a prunes local t4 after DONE delivery", || {

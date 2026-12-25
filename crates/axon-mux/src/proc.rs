@@ -91,6 +91,28 @@ pub fn read_start_time(pid: u32) -> Option<u64> {
     identity(pid).map(|info| info.start)
 }
 
+/// When the process was started, by the wall clock.
+pub fn started_at(pid: u32) -> Option<std::time::SystemTime> {
+    let start = read_start_time(pid)?;
+    #[cfg(target_os = "linux")]
+    let since_epoch = {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let boot: u64 = stat
+            .lines()
+            .find_map(|l| l.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()?;
+        // SAFETY: sysconf only reads a constant.
+        let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        std::time::Duration::from_secs(boot)
+            + std::time::Duration::from_millis(start * 1000 / ticks.max(1))
+    };
+    #[cfg(target_os = "macos")]
+    let since_epoch = std::time::Duration::from_micros(start);
+    Some(std::time::UNIX_EPOCH + since_epoch)
+}
+
 pub(crate) fn identity(pid: u32) -> Option<Identity> {
     if !(2..=i32::MAX as u32).contains(&pid) {
         return None;

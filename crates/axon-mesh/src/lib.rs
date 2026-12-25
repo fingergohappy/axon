@@ -65,6 +65,7 @@ impl DraftState {
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 use axon_mux::{Mux, NativePtyBackend};
+use axon_proto::v1::SessionStatus;
 use axon_proto::{
     address::ChannelId,
     config::{NodeConfig, PeerEntry, PeersConfig},
@@ -393,6 +394,13 @@ async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
         latest_seq: m.db(|m| Ok(m.store.cursor()?.seq)).await?,
     }))
 }
+/// Keys that choose something in a menu at once. While an agent waits for an
+/// answer they go to its menu, not into its input box.
+fn is_menu_key(bytes: &[u8]) -> bool {
+    matches!(bytes, [b'0'..=b'9' | b'y' | b'n' | b' ' | b'\t'])
+        || matches!(bytes, [0x1b, b'[' | b'O', b'A'..=b'D'] | b"\x1b[Z")
+}
+
 impl Mesh {
     fn new(
         config: NodeConfig,
@@ -539,11 +547,28 @@ impl Mesh {
 
     /// Call before the keys are written, so that no message can slip in
     /// behind text that is on its way.
+    async fn reports(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        status: SessionStatus,
+    ) -> Result<bool> {
+        let id = instance.clone();
+        self.db(move |m| {
+            Ok(SessionService::new(m.store.clone())
+                .by_instance(id.as_str())?
+                .is_some_and(|r| r.active && r.session.status == status))
+        })
+        .await
+    }
+
     pub(crate) async fn note_input(
         &self,
         instance: &axon_proto::address::InstanceId,
         bytes: &[u8],
     ) -> Result<()> {
+        if is_menu_key(bytes) && self.reports(instance, SessionStatus::Waiting).await? {
+            return Ok(());
+        }
         let before = self.input_draft(instance).await?;
         let esc = {
             let mut drafts = self.drafts.lock().unwrap();
@@ -554,16 +579,7 @@ impl Mesh {
         };
         // Esc in an idle agent leaves the box as it is.
         if esc {
-            let id = instance.clone();
-            let running = self
-                .db(move |m| {
-                    Ok(SessionService::new(m.store.clone())
-                        .by_instance(id.as_str())?
-                        .is_some_and(|r| {
-                            r.active && r.session.status == axon_proto::v1::SessionStatus::Running
-                        }))
-                })
-                .await?;
+            let running = self.reports(instance, SessionStatus::Running).await?;
             if running && let Some(state) = self.drafts.lock().unwrap().get_mut(instance) {
                 state.interrupted = state.tracker.escaped();
             }

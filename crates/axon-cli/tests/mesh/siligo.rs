@@ -139,6 +139,10 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
     let s = &created["session"];
     assert_eq!(s["title"], "original");
     let id = s["id"].as_str().unwrap();
+    let key: PaneKey = format!("{}:{}", b.id, s["paneId"].as_str().unwrap())
+        .parse()
+        .unwrap();
+    b.started(&key, "codex");
     eventually("initial prompt passed the foreground gate", || {
         b.exists(
             "SELECT 1 FROM timeline_items WHERE session_id=? AND item_json ->> 'text'='first'",
@@ -159,9 +163,6 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
         "header"
     );
     let path = format!("sessions/{id}");
-    let key: PaneKey = format!("{}:{}", b.id, s["paneId"].as_str().unwrap())
-        .parse()
-        .unwrap();
     let patched = rpc(
         a,
         Method::PATCH,

@@ -64,6 +64,14 @@ pub trait AgentProvider: Send + Sync {
             anchor_ts: None,
         })
     }
+    /// The newest entries as `poll_transcript` reports them, with INTERRUPT.
+    async fn recent_entries(
+        &self,
+        transcript: &TranscriptRef,
+        env: &EnvMap,
+    ) -> anyhow::Result<HistoryPage> {
+        self.fetch_history_page(transcript, None, 50, env).await
+    }
     /// Prefer PID evidence. Only a caller explicitly requesting a fallback
     /// may select a transcript by the working directory alone.
     async fn resolve_native_session(

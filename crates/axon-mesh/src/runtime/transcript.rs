@@ -266,7 +266,7 @@ impl Mesh {
             // Pending prompts can overlay older buffered user/assistant text.
             if session.status != SessionStatus::Waiting {
                 match entry.role.as_str() {
-                    "user" => {
+                    "user" if starts_turn(&entry) => {
                         saw_activity_or_bg_finish = true;
                         completed = false;
                         session.status = SessionStatus::Running;
@@ -310,6 +310,24 @@ impl Mesh {
         }
         Ok(())
     }
+}
+
+/// A shell command typed into the agent (`! ls`) is a user entry, but nothing
+/// reports the end of a turn after it.
+fn starts_turn(entry: &ChatEntry) -> bool {
+    entry.role == "user" && !entry.text.starts_with("! ")
+}
+
+/// The status after these entries. None if they do not tell.
+pub(super) fn status_after(entries: &[ChatEntry]) -> Option<SessionStatus> {
+    entries.iter().rev().find_map(|e| match e.role.as_str() {
+        axon_providers::INTERRUPT => Some(SessionStatus::Idle),
+        "assistant" if e.is_final == Some(true) => Some(SessionStatus::Idle),
+        "assistant" | "tool" | "thinking" | "tool_result" | "question" => {
+            Some(SessionStatus::Running)
+        }
+        _ => starts_turn(e).then_some(SessionStatus::Running),
+    })
 }
 
 /// Deterministic 12-hex-char fingerprint identifying a single native

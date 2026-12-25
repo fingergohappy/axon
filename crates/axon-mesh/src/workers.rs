@@ -911,6 +911,82 @@ async fn quiet_running_agent_is_reported_to_the_sender_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn status_of_an_agent_without_hooks_comes_from_its_session_file() -> Result<()> {
+    use axon_dispatch::SessionService;
+    use axon_proto::v1::SessionStatus::{self, *};
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let sessions = SessionService::new(f.mesh.store.clone());
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("session.jsonl");
+    let user = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
+    let done = r#"{"type":"assistant","message":{"id":"m","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}}"#;
+    let stop = r#"{"type":"user","interruptedMessageId":"m","message":{"role":"user","content":"[Request interrupted by user]"}}"#;
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    f.report(Idle)?;
+    let shell =
+        r#"{"type":"user","message":{"role":"user","content":"<bash-input>ls</bash-input>"}}"#;
+    let cases: [(&str, &[&str], bool, Option<SessionStatus>); 6] = [
+        ("a shell command", &[user, done, shell], false, Some(Idle)),
+        ("busy", &[user], false, Some(Running)),
+        ("done", &[user, done], false, Some(Idle)),
+        ("stopped", &[user, stop], false, Some(Idle)),
+        ("left by an earlier process", &[user], true, Some(Idle)),
+        ("empty", &[], false, None),
+    ];
+    for (name, lines, old, expected) in cases {
+        std::fs::write(
+            &file,
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        )?;
+        if old {
+            std::fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(hour_ago)?;
+        }
+        let mut record = sessions
+            .by_instance(f.pane.instance_id.as_str())?
+            .expect("a session");
+        record.transcript_path = file.to_string_lossy().into_owned();
+        record.state_known = false;
+        sessions.upsert(&record)?;
+        f.mesh.sample_screen(f.pane.clone()).await?;
+        let record = sessions
+            .by_instance(f.pane.instance_id.as_str())?
+            .expect("a session");
+        let status = record.state_known.then_some(record.session.status);
+        assert_eq!(status, expected, "{name}");
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_menu_choice_is_not_unsent_text() -> Result<()> {
+    use axon_proto::v1::SessionStatus;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let has_text = || async {
+        let draft = f.mesh.input_draft(&f.pane.instance_id).await?;
+        Ok::<_, anyhow::Error>(draft.has_text)
+    };
+    f.report(SessionStatus::Waiting)?;
+    for key in ["\x1b[B", "\x1bOA", "\t", "2"] {
+        f.keys(key).await?;
+        assert!(!has_text().await?, "{key:?}");
+    }
+    // Typed ahead, while the allowed command still runs.
+    f.keys("t").await?;
+    f.keys("2").await?;
+    assert!(has_text().await?);
+    f.keys("\r").await?;
+    f.report(SessionStatus::Idle)?;
+    f.keys("2").await?;
+    assert!(has_text().await?);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn silence_after_esc_ends_a_turn_that_nothing_reported() -> Result<()> {
     use axon_proto::v1::SessionStatus;
     let f = crate::agent_fixture::AgentFixture::new().await?;
