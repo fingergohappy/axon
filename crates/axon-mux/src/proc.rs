@@ -947,6 +947,9 @@ fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
 /// when the process is gone or cannot be inspected.
 #[cfg(target_os = "macos")]
 pub fn open_file_paths(pid: u32) -> Option<Vec<std::path::PathBuf>> {
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return None;
+    }
     let mut paths = Vec::new();
     let result = any_open_file(pid, |path| {
         paths.push(path.to_owned());
@@ -989,7 +992,11 @@ fn any_open_file(pid: u32, mut found: impl FnMut(&std::path::Path) -> bool) -> i
             )
         };
         if rc != raw_size {
-            let err = io::Error::last_os_error();
+            let err = if rc > 0 {
+                io::Error::other("short descriptor info")
+            } else {
+                io::Error::last_os_error()
+            };
             match err.raw_os_error() {
                 Some(libc::ESRCH) => return Err(err),
                 Some(libc::EBADF) => {} // Closed since it was listed.
@@ -1017,12 +1024,18 @@ fn open_fds(pid: u32) -> io::Result<Vec<libc::proc_fdinfo>> {
             fds.as_mut_ptr().cast()
         };
         // SAFETY: fds has room for the given number of bytes. Without a
-        // buffer the call returns the size it needs.
+        // buffer the call returns the size it needs. It returns 0 for an error
+        // and for no descriptors, and sets errno only for an error.
         let got = unsafe {
+            *libc::__error() = 0;
             libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDLISTFDS, 0, buffer, bytes)
         };
         if got <= 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(0) => Ok(0),
+                _ => Err(err),
+            };
         }
         Ok(got as usize / size_of::<libc::proc_fdinfo>())
     };

@@ -94,6 +94,7 @@ mod tests {
             assert!(files.contains(&path), "{files:?}");
             assert!(files.is_sorted());
         }
+        assert_eq!(open_files(u32::MAX, &env).await, None);
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(open_files(child.id(), &env).await, None);
