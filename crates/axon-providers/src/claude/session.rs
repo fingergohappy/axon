@@ -308,9 +308,15 @@ pub(super) async fn native(
     let path = tokio::task::spawn_blocking(move || newest(&env, &cwd))
         .await
         .ok()??;
+    let session_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|stem| valid_id(stem))
+        .unwrap_or_default()
+        .to_owned();
     Some(NativeSession {
+        session_id,
         transcript_path: path.to_string_lossy().into_owned(),
-        ..Default::default()
     })
 }
 
