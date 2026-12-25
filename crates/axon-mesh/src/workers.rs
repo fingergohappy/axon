@@ -104,6 +104,14 @@ impl Mesh {
                     continue;
                 }
             };
+            let active_panes: std::collections::HashSet<PaneKey> = work
+                .keys()
+                .filter_map(|dest| match dest {
+                    Destination::Pane(key) => Some(key.clone()),
+                    Destination::Push(_) => None,
+                })
+                .collect();
+            self.prune_defer_tracking_to_panes(&active_panes);
             retry.retain(|_, until| *until > Instant::now());
             for (dest, alerts) in work {
                 if !retry.contains_key(&dest) && !busy.contains_key(&dest) {
@@ -186,11 +194,38 @@ impl Mesh {
         Ok(())
     }
 
+    fn clear_defer_timers_for_pane(&self, key: &PaneKey) {
+        self.defer_blocked_since
+            .lock()
+            .unwrap()
+            .retain(|_, (pane, _, _)| pane != key);
+    }
+
+    fn clear_defer_tracking_for_pane(&self, key: &PaneKey) {
+        self.clear_defer_timers_for_pane(key);
+        self.defer_notified
+            .lock()
+            .unwrap()
+            .retain(|_, pane| pane != key);
+    }
+
+    fn prune_defer_tracking_to_panes(&self, active_panes: &std::collections::HashSet<PaneKey>) {
+        self.defer_blocked_since
+            .lock()
+            .unwrap()
+            .retain(|_, (pane, _, _)| active_panes.contains(pane));
+        self.defer_notified
+            .lock()
+            .unwrap()
+            .retain(|_, pane| active_panes.contains(pane));
+    }
+
     async fn deliver_pane(&self, key: &PaneKey, alerts: &[AlertDelivery]) -> Result<bool> {
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
             return Ok(false);
         }
         let Ok(physical) = self.mux.observe_gate(key.pane_id()).await else {
+            self.clear_defer_tracking_for_pane(key);
             return Ok(false);
         };
         let pane = key.clone();
@@ -216,40 +251,66 @@ impl Mesh {
         if quarantined {
             return Ok(false);
         }
-        let (gate, draft_blocked) = self.gate_with_meta(key, &physical.instance_id).await;
-        if matches!(gate.state, GateState::Unknown | GateState::Waiting) {
-            if gate.state == GateState::Unknown && draft_blocked {
-                let pane = key.clone();
-                let queued = self
-                    .db(move |m| Ok(DispatchService::new(m.store.clone()).pending(&pane)?))
-                    .await?;
-                let now = Utc::now().timestamp();
-                let threshold =
-                    self.draft_defer_notify_secs
-                        .load(std::sync::atomic::Ordering::Relaxed) as i64;
-                let mut to_notify = Vec::new();
-                {
-                    let mut since = self.draft_blocked_since.lock().unwrap();
-                    let mut notified = self.draft_notified.lock().unwrap();
-                    for item in queued {
-                        let Delivery::Dispatch(req) = item.delivery else {
-                            continue;
-                        };
-                        if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
-                            continue;
+        let (gate, block_kind) = self.gate_with_meta(key, &physical.instance_id).await;
+        if let Some(kind) = block_kind {
+            let pane = key.clone();
+            let queued = self
+                .db(move |m| Ok(DispatchService::new(m.store.clone()).pending(&pane)?))
+                .await?;
+            let queued_ids: std::collections::HashSet<String> = queued
+                .iter()
+                .filter_map(|item| match &item.delivery {
+                    Delivery::Dispatch(req)
+                        if !axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) =>
+                    {
+                        Some(req.dispatch_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let now = std::time::Instant::now();
+            let threshold = Duration::from_secs(
+                self.draft_defer_notify_secs
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+            let mut to_notify = Vec::new();
+            {
+                let mut since = self.defer_blocked_since.lock().unwrap();
+                let mut notified = self.defer_notified.lock().unwrap();
+                since.retain(|id, (pane, _, _)| pane != key || queued_ids.contains(id));
+                notified.retain(|(id, _), pane| pane != key || queued_ids.contains(id));
+                for item in queued {
+                    let Delivery::Dispatch(req) = item.delivery else {
+                        continue;
+                    };
+                    if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
+                        continue;
+                    }
+                    let first = match since.get_mut(&req.dispatch_id) {
+                        Some((_, prev_kind, ts)) if *prev_kind == kind => *ts,
+                        _ => {
+                            since.insert(req.dispatch_id.clone(), (key.clone(), kind, now));
+                            now
                         }
-                        let first = *since.entry(req.dispatch_id.clone()).or_insert(now);
-                        if now.saturating_sub(first) >= threshold
-                            && notified.insert(req.dispatch_id.clone())
-                        {
-                            to_notify.push(*req);
-                        }
+                    };
+                    if now.saturating_duration_since(first) >= threshold
+                        && notified
+                            .insert((req.dispatch_id.clone(), kind), key.clone())
+                            .is_none()
+                    {
+                        to_notify.push(*req);
                     }
                 }
-                for req in to_notify {
-                    self.notify_draft_deferred_sender(&req).await;
-                }
             }
+            for req in to_notify {
+                self.notify_draft_deferred_sender(&req, kind).await;
+            }
+            return Ok(false);
+        }
+        // Block cleared (draft removed / prompt recognized / normal Running, Waiting, or Idle):
+        // immediately reset deferral timers for this pane (#67).
+        self.clear_defer_timers_for_pane(key);
+        if matches!(gate.state, GateState::Unknown | GateState::Waiting) {
             return Ok(false);
         }
         // A stale sender launch must not block the current launch.
@@ -336,8 +397,11 @@ impl Mesh {
             })
             .await?;
             if let Some(id) = delivered_id {
-                self.draft_blocked_since.lock().unwrap().remove(&id);
-                self.draft_notified.lock().unwrap().remove(&id);
+                self.defer_blocked_since.lock().unwrap().remove(&id);
+                self.defer_notified
+                    .lock()
+                    .unwrap()
+                    .retain(|(did, _), _| did != &id);
             }
             if let Some(req) = unknown_dispatch {
                 self.notify_unknown_sender(&req).await;
@@ -806,7 +870,7 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
     let receipt = mesh.submit(&req).await?;
     assert_eq!(receipt.status, axon_proto::v2::DispatchStatus::Queued);
 
-    // First deliver_pane records draft_blocked_since; threshold not elapsed yet.
+    // First deliver_pane records defer_blocked_since; threshold (1s) not elapsed yet.
     assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
     let notice_id = format!(
         "reply-{}",
@@ -818,8 +882,54 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
             .is_err()
     );
 
-    // After threshold (1s), deliver_pane notifies sender WITHOUT force-delivering.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // #67: Draft clears while agent is busy (normal Running screen) -> timer MUST reset!
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    write_screen("✶ Working on task (esc to interrupt)\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n")?;
+    for _ in 0..40 {
+        if mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("Working on task")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    assert!(
+        mesh.defer_blocked_since.lock().unwrap().is_empty(),
+        "clearing draft must reset defer_blocked_since timer"
+    );
+
+    // A new draft appears -> 0.4s later (>1.0s since first draft, <1.0s since new draft!)
+    // MUST NOT notify yet!
+    write_screen("────────────────────────────────────────\n❯ second draft text\n────────────────────────────────────────\n")?;
+    for _ in 0..40 {
+        if mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("second draft text")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    assert!(
+        DispatchService::new(mesh.store.clone())
+            .receipt(&notice_id)
+            .is_err(),
+        "new draft must not inherit old draft's elapsed time"
+    );
+
+    // After threshold (1s) of continuous new draft, deliver_pane notifies sender WITHOUT force-delivering.
+    tokio::time::sleep(Duration::from_millis(800)).await;
     assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
     assert_eq!(
         DispatchService::new(mesh.store.clone())
@@ -847,7 +957,52 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
         notice_item.headline
     );
 
-    // Clear the draft -> next deliver_pane delivers d-draft-55 normally.
+    // #66: Switch to an unrecognized UI screen (PromptNotFound) -> notifies with distinct wording
+    // after threshold without force-delivering.
+    write_screen("Unrecognized upgraded TUI modal without any prompt symbol\n")?;
+    for _ in 0..40 {
+        if mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("Unrecognized upgraded TUI modal")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    assert!(
+        std::fs::read(&out_file)?.is_empty(),
+        "PromptNotFound dispatch must NOT force-deliver"
+    );
+    let prompt_notice_id = format!(
+        "reply-{}",
+        &axon_proto::auth::sha256_hex("prompt-unrecognized:d-draft-55")[..48]
+    );
+    let sender_items = DispatchService::new(mesh.store.clone()).pending(&sender.pane_key)?;
+    let prompt_notice = sender_items
+        .iter()
+        .find_map(|i| match &i.delivery {
+            Delivery::Dispatch(r) if r.dispatch_id == prompt_notice_id => Some(r),
+            _ => None,
+        })
+        .expect("sender pane must have queued unrecognized-prompt notice");
+    assert!(
+        prompt_notice.headline.contains("认不出对方的输入框"),
+        "unexpected prompt notice: {}",
+        prompt_notice.headline
+    );
+
+    // #67: Pruning against empty active panes clears all defer tracking maps.
+    mesh.prune_defer_tracking_to_panes(&std::collections::HashSet::new());
+    assert!(mesh.defer_blocked_since.lock().unwrap().is_empty());
+    assert!(mesh.defer_notified.lock().unwrap().is_empty());
+
+    // Clear the draft / restore idle prompt -> next deliver_pane delivers d-draft-55 normally.
     write_screen(
         "────────────────────────────────────────\n❯ \n────────────────────────────────────────\n",
     )?;
@@ -857,7 +1012,7 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
             .peek_capture("p-target", 40, true)
             .await
             .unwrap_or_default()
-            .contains("user draft not sent")
+            .contains("Unrecognized upgraded TUI modal")
         {
             break;
         }

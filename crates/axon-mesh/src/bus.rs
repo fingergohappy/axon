@@ -648,7 +648,11 @@ impl Mesh {
         }
     }
 
-    pub(crate) async fn notify_draft_deferred_sender(&self, req: &DispatchRequest) {
+    pub(crate) async fn notify_draft_deferred_sender(
+        &self,
+        req: &DispatchRequest,
+        kind: crate::workers::gate::DeferBlockKind,
+    ) {
         if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
             return;
         }
@@ -658,11 +662,23 @@ impl Mesh {
         if sender == req.target {
             return;
         }
-        let digest = sha256_hex(format!("draft-deferred:{}", req.dispatch_id));
-        let headline = format!(
-            "WAIT: [dispatch] draft_deferred dispatch={} target={} | 对方输入框里有没发出的内容，已暂缓投递（不会自动强投）",
-            req.dispatch_id, req.target
-        );
+        let (digest_seed, headline) = match kind {
+            crate::workers::gate::DeferBlockKind::Draft => (
+                format!("draft-deferred:{}", req.dispatch_id),
+                format!(
+                    "WAIT: [dispatch] draft_deferred dispatch={} target={} | 对方输入框里有没发出的内容，已暂缓投递（不会自动强投）",
+                    req.dispatch_id, req.target
+                ),
+            ),
+            crate::workers::gate::DeferBlockKind::PromptNotFound => (
+                format!("prompt-unrecognized:{}", req.dispatch_id),
+                format!(
+                    "WAIT: [dispatch] prompt_unrecognized dispatch={} target={} | 认不出对方的输入框，已暂缓投递（不会自动强投）",
+                    req.dispatch_id, req.target
+                ),
+            ),
+        };
+        let digest = sha256_hex(digest_seed);
         if sender.node_id() == self.store.owner() {
             let notice = DispatchRequest {
                 dispatch_id: format!("reply-{}", &digest[..48]),

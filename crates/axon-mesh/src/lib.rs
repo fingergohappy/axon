@@ -177,8 +177,18 @@ struct Inner {
     nonces: Mutex<HashMap<(String, String), i64>>,
     dispatch_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     in_flight_dispatches: Mutex<HashSet<String>>,
-    draft_blocked_since: Mutex<HashMap<String, i64>>,
-    draft_notified: Mutex<HashSet<String>>,
+    defer_blocked_since: Mutex<
+        HashMap<
+            String,
+            (
+                axon_proto::address::PaneKey,
+                workers::gate::DeferBlockKind,
+                std::time::Instant,
+            ),
+        >,
+    >,
+    defer_notified:
+        Mutex<HashMap<(String, workers::gate::DeferBlockKind), axon_proto::address::PaneKey>>,
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
@@ -386,8 +396,8 @@ impl Mesh {
             nonces: Mutex::default(),
             dispatch_locks: Mutex::default(),
             in_flight_dispatches: Mutex::default(),
-            draft_blocked_since: Mutex::default(),
-            draft_notified: Mutex::default(),
+            defer_blocked_since: Mutex::default(),
+            defer_notified: Mutex::default(),
             draft_defer_notify_secs: std::sync::atomic::AtomicU64::new(
                 std::env::var("AXON_DRAFT_DEFER_NOTIFY_SECS")
                     .ok()

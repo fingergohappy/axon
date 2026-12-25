@@ -122,6 +122,12 @@ enum DraftPolicy {
     Ignore,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DeferBlockKind {
+    Draft,
+    PromptNotFound,
+}
+
 impl Mesh {
     pub(crate) async fn gate(&self, key: &PaneKey, instance: &InstanceId) -> GateObservation {
         self.gate_with_meta(key, instance).await.0
@@ -131,11 +137,24 @@ impl Mesh {
         &self,
         key: &PaneKey,
         instance: &InstanceId,
-    ) -> (GateObservation, bool) {
+    ) -> (GateObservation, Option<DeferBlockKind>) {
         let (gate, _busy, meta) = self
             .sample_gate(key, instance, DraftPolicy::BlockPaste)
             .await;
-        (gate, meta.has_draft)
+        let block_kind = if gate.state == GateState::Unknown && gate.run_id.is_some() {
+            if meta.has_draft {
+                Some(DeferBlockKind::Draft)
+            } else if meta.activity != ScreenActivity::Waiting
+                && meta.input_box == InputBoxState::PromptNotFound
+            {
+                Some(DeferBlockKind::PromptNotFound)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (gate, block_kind)
     }
 
     pub(crate) async fn gate_settled(
@@ -614,12 +633,25 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct ScreenMeta {
     activity: ScreenActivity,
+    input_box: InputBoxState,
     has_prompt: bool,
     has_draft: bool,
     non_empty: bool,
+}
+
+impl Default for ScreenMeta {
+    fn default() -> Self {
+        Self {
+            activity: ScreenActivity::default(),
+            input_box: InputBoxState::Empty,
+            has_prompt: false,
+            has_draft: false,
+            non_empty: false,
+        }
+    }
 }
 
 impl ScreenMeta {
@@ -628,6 +660,7 @@ impl ScreenMeta {
         let box_state = inspect_input_box(screen, provider);
         Self {
             activity: raw,
+            input_box: box_state,
             has_prompt: has_input_prompt(screen, provider),
             has_draft: raw != ScreenActivity::Waiting && box_state == InputBoxState::Draft,
             non_empty: !axon_providers::usage::strip_ansi(screen).trim().is_empty(),
