@@ -25,8 +25,12 @@ pub(crate) struct AgentFixture {
 
 impl AgentFixture {
     pub async fn new() -> Result<Self> {
+        Self::of("claude").await
+    }
+
+    pub async fn of(program: &str) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let agent = dir.path().join("claude");
+        let agent = dir.path().join(program);
         crate::tests::copy_cat(&agent)?;
         let root = dir.path().display();
         let mut cfg: crate::NodeConfig = format!(

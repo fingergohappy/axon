@@ -1064,6 +1064,47 @@ async fn status_of_an_agent_without_hooks_comes_from_its_session_file() -> Resul
 }
 
 #[tokio::test]
+async fn an_agent_that_was_just_started_gets_its_first_message() -> Result<()> {
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    f.mesh.sample_screen(f.pane.clone()).await?;
+    let send = async |name: &str| -> Result<bool> {
+        f.mesh
+            .submit(&f.dispatch(name, DispatchDeliveryMode::Safe)?)
+            .await?;
+        f.mesh.deliver_pane(&f.pane.pane_key, &[]).await
+    };
+    // It asks whether to trust the folder.
+    f.draw("\x1b[?25lYes\nNo\n").await?;
+    assert!(!send("first").await?);
+    f.keys("\x1b[B").await?;
+    f.keys("\r").await?;
+    assert_eq!(f.received().await?, "");
+    f.draw("\x1b[?25h\nready\n").await?;
+    assert!(f.mesh.deliver_pane(&f.pane.pane_key, &[]).await?);
+    let first = f.received().await?;
+    assert!(first.contains("first"));
+    // From then on, it has to say when it is done.
+    assert!(!send("second").await?);
+    assert_eq!(f.received().await?, first);
+    f.close().await;
+
+    // The user was faster.
+    for keys in [&["go", "\r"][..], &["go\r"]] {
+        let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+        f.mesh.sample_screen(f.pane.clone()).await?;
+        for key in keys {
+            f.keys(key).await?;
+        }
+        f.mesh
+            .submit(&f.dispatch("late", DispatchDeliveryMode::Safe)?)
+            .await?;
+        assert!(!f.mesh.deliver_pane(&f.pane.pane_key, &[]).await?);
+        f.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_menu_choice_is_not_unsent_text() -> Result<()> {
     use axon_proto::v1::SessionStatus;
     let f = crate::agent_fixture::AgentFixture::new().await?;

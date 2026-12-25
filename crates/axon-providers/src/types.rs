@@ -94,6 +94,12 @@ pub trait AgentProvider: Send + Sync {
     fn accepts_input_while_running(&self) -> bool {
         false
     }
+    /// Whether an agent that was just started, and in which nothing was sent
+    /// yet, shows its input box. Only for agents that report nothing before
+    /// the first prompt, and only as far as it was measured.
+    fn is_ready_at_start(&self, _cursor_shown: Option<bool>) -> bool {
+        false
+    }
     /// Whether Esc can bring the prompt of a turn back into the input box.
     fn returns_an_interrupted_prompt(&self) -> bool {
         true

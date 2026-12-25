@@ -216,7 +216,7 @@ impl Mesh {
             }
             if let Some(observer) = &self.observer {
                 let observed = observer.observe(key, instance).await;
-                return Some((observed, None, false, None));
+                return Some((observed, None, (false, None), None));
             }
             let mut processes = self.mux.inspect_pane_processes(key.pane_id()).await.ok()?;
             if needs_tty_fd_fill(&processes) {
@@ -236,7 +236,9 @@ impl Mesh {
             let (_, last_output_changed) = self.record_pane_output(instance, output_offset);
             let (source, run_id, busy) = classify(&processes);
             // An agent that is ready for input reads single keys.
-            let starting = processes.first().and_then(|r| r.tty_raw) == Some(false);
+            let root = processes.first();
+            let starting = root.and_then(|r| r.tty_raw) == Some(false);
+            let cursor_shown = root.and_then(|r| r.cursor_shown);
             Some((
                 GateObservation {
                     state: GateState::Unknown,
@@ -246,11 +248,11 @@ impl Mesh {
                     ..physical
                 },
                 busy,
-                starting,
+                (starting, cursor_shown),
                 Some(last_output_changed),
             ))
         };
-        let (mut gate, mut busy, starting, last_output_changed) =
+        let (mut gate, mut busy, (starting, cursor_shown), last_output_changed) =
             match timeout(Duration::from_secs(3), sample).await {
                 Ok(Some(tuple)) => tuple,
                 Ok(None) => {
@@ -322,7 +324,15 @@ impl Mesh {
                         && provider
                             .as_ref()
                             .is_none_or(|p| p.returns_an_interrupted_prompt());
-                meta.state_known = record.state_known;
+                // Agents without a report at the start would never get their
+                // first message.
+                meta.unused = !record.state_known
+                    && record.session.status == SessionStatus::Idle
+                    && self.is_unused(record, instance)
+                    && provider
+                        .as_ref()
+                        .is_some_and(|p| p.is_ready_at_start(cursor_shown));
+                meta.state_known = record.state_known || meta.unused;
                 meta.takes_input = provider.is_some_and(|p| p.accepts_input_while_running())
                     // Without hooks nobody knows whether a dialog is open.
                     && self.has_reported(instance)
@@ -362,6 +372,14 @@ impl Mesh {
     fn has_dialog(&self, instance: &InstanceId) -> bool {
         let dialogs = self.dialogs.lock().unwrap();
         dialogs.is_open(instance) || dialogs.is_closing(instance)
+    }
+
+    /// Nobody has sent anything to this agent since it was started.
+    fn is_unused(&self, record: &SessionRecord, instance: &InstanceId) -> bool {
+        record.native_session_id.is_empty()
+            && record.transcript_path.is_empty()
+            && !self.has_reported(instance)
+            && !self.used.lock().unwrap().contains(instance)
     }
 
     /// Whether the agent will report that Esc has stopped its turn.
@@ -544,7 +562,7 @@ impl Mesh {
                 .await
             }
         };
-        match self
+        let outcome = match self
             .mux
             .inject_dispatch(
                 key.pane_id(),
@@ -607,7 +625,11 @@ impl Mesh {
                 );
                 WriteOutcome::UnknownPartialWrite
             }
+        };
+        if outcome != WriteOutcome::ZeroWritten {
+            self.used.lock().unwrap().insert(instance.clone());
         }
+        outcome
     }
 }
 
@@ -729,6 +751,8 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
 struct GateMeta {
     has_draft: bool,
     state_known: bool,
+    /// Just started, shows its input box, and nothing was sent to it yet.
+    unused: bool,
     takes_input: bool,
     dialog_open: bool,
     /// It was answered, but may still be there.
@@ -744,7 +768,7 @@ fn agent_state(
     draft_policy: DraftPolicy,
 ) -> GateState {
     let reported = match record {
-        Some(r) if r.state_known => match r.session.status {
+        Some(r) if r.state_known || meta.unused => match r.session.status {
             SessionStatus::Waiting => return GateState::Waiting,
             _ if starting && draft_policy == DraftPolicy::DeferToRunning => GateState::Running,
             _ if starting => GateState::Unknown,
@@ -797,6 +821,7 @@ mod tests {
             argv: Vec::new(),
             holds_tty: None,
             tty_raw: None,
+            cursor_shown: None,
         }
     }
     #[test]

@@ -93,6 +93,11 @@ impl AgentProvider for CodexProvider {
         commands::discover(cwd, transcript, env)
     }
 
+    // The dialogs before the input box hide the cursor.
+    fn is_ready_at_start(&self, cursor_shown: Option<bool>) -> bool {
+        cursor_shown == Some(true)
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         let mut questions = Vec::new();
         let tool = field(raw, "tool_name");

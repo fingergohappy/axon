@@ -234,6 +234,11 @@ impl AgentProvider for PiProvider {
         false
     }
 
+    // It asks nothing before it shows the box, and never shows the cursor.
+    fn is_ready_at_start(&self, _cursor_shown: Option<bool>) -> bool {
+        true
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         hooks::normalize(raw)
     }

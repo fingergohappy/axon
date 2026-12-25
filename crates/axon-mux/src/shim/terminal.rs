@@ -350,6 +350,10 @@ impl Terminal {
         self.vt.screen_mut().set_size(rows, cols);
     }
 
+    pub(super) fn cursor_shown(&self) -> bool {
+        !self.vt.screen().hide_cursor()
+    }
+
     pub(super) fn snapshot(&self, stream_id: u32) -> TermFrame {
         let screen = self.vt.screen();
         let (rows, cols) = screen.size();
