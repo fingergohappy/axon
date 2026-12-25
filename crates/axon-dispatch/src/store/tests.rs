@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 8),
+            ("user_version", 9),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -344,7 +344,7 @@ fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
     store.read(|tx| {
         assert_eq!(
             tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            8
+            9
         );
         for table in [
             "persisted_agents",
@@ -367,6 +367,47 @@ fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
     })?;
     store.append_event("pane.read", None, json!({}))?;
     assert_eq!(store.cursor()?.seq, 2);
+    Ok(())
+}
+
+#[test]
+fn migrate_v8_to_v9_preserves_legacy_persisted_agents_with_empty_launch_defaults() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy-v8.db");
+    {
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        for (idx, migration) in MIGRATIONS[..8].iter().enumerate() {
+            for sql in *migration {
+                conn.execute_batch(sql)?;
+            }
+            conn.pragma_update(None, "user_version", idx + 1)?;
+        }
+        conn.execute(
+            "INSERT INTO meta(singleton,owner_node_id,log_epoch,latest_seq) VALUES(1,'node',7,0)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO persisted_agents(
+                pane_key, instance_id, boot_id, session_id, session_name,
+                window_id, window_name, window_index, split_tree_json,
+                display_name, pinned, provider, native_session_id, cwd,
+                pending_restore, updated_at, restored_at, restore_failed
+             ) VALUES('node:p-old','i-old','boot-0','s1','work','w1','claude',0,
+                      '{\"root\":{\"kind\":\"leaf\",\"paneId\":\"p-old\"},\"focusedPaneId\":\"p-old\"}',
+                      'Lead',1,'claude','sess-legacy','/tmp',1,100,0,0)",
+            [],
+        )?;
+    }
+
+    let store = Store::open(&path, "node")?;
+    let rows = crate::PersistService::new(store).list()?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pane_key.to_string(), "node:p-old");
+    assert_eq!(rows[0].native_session_id, "sess-legacy");
+    assert!(rows[0].launch_env.is_empty());
+    assert!(rows[0].launch_args.is_empty());
+    assert!(rows[0].restore_error.is_empty());
     Ok(())
 }
 

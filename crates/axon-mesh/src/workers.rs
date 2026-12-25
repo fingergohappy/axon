@@ -896,6 +896,7 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
                     out_file.display()
                 ),
             ],
+            env: Default::default(),
             cwd: Some(dir.path().to_path_buf()),
             cols: 80,
             rows: 24,
@@ -1208,6 +1209,7 @@ async fn stale_spinner_recovers_after_quiet_and_quiet_running_notifies_once() ->
                     out_file.display()
                 ),
             ],
+            env: Default::default(),
             cwd: Some(dir.path().to_path_buf()),
             cols: 80,
             rows: 24,

@@ -1,7 +1,12 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
-use axon_dispatch::{SessionRecord, SessionService, WorkspaceTreeService, tree::PaneInstance};
+use axon_dispatch::{
+    PersistService, SessionRecord, SessionService, WorkspaceTreeService, tree::PaneInstance,
+};
 use axon_mux::{Mux, ProcessInfo, ProcessSnapshot, boot_id, read_start_time};
 use axon_proto::{
     v1::SessionStatus,
@@ -112,23 +117,38 @@ impl Mesh {
     }
 
     async fn scan_once(&self) -> Result<Option<SessionStatus>> {
-        let (panes, mut sessions) = self
+        let (panes, mut sessions, persisted_keys) = self
             .db(|m| {
                 let mut panes = WorkspaceTreeService::new(m.store.clone())
                     .snapshot()?
                     .pane_instances;
                 panes.retain(|p| p.lifecycle_state == PaneLifecycleState::Live);
                 let mut sessions = HashMap::new();
+                let mut persisted_keys = HashSet::new();
                 if !panes.is_empty() {
                     for record in SessionService::new(m.store.clone()).list()? {
                         sessions.insert(record.instance_id.clone(), record);
                     }
+                    for row in PersistService::new(m.store.clone()).list()? {
+                        if !row.pending_restore && !row.restore_failed {
+                            persisted_keys.insert(row.pane_key);
+                        }
+                    }
                 }
-                Ok((panes, sessions))
+                Ok((panes, sessions, persisted_keys))
             })
             .await?;
         if panes.is_empty() {
+            self.providers.persisted_launch_pid.lock().unwrap().clear();
             return Ok(None);
+        }
+        {
+            let live_ids: HashSet<&str> = panes.iter().map(|p| p.instance_id.as_str()).collect();
+            self.providers
+                .persisted_launch_pid
+                .lock()
+                .unwrap()
+                .retain(|id, _| live_ids.contains(id.as_str()));
         }
         let status = panes
             .iter()
@@ -154,8 +174,12 @@ impl Mesh {
         stream::iter(samples)
             .for_each_concurrent(4, |(pane, processes)| {
                 let before = sessions.remove(pane.instance_id.as_str());
+                let is_persisted = persisted_keys.contains(&pane.pane_key);
                 async move {
-                    if let Err(error) = self.sample_pane(pane, before, processes).await {
+                    if let Err(error) = self
+                        .sample_pane(pane, before, processes, is_persisted)
+                        .await
+                    {
                         tracing::debug!(%error, "pane sample unavailable");
                     }
                 }
@@ -166,14 +190,19 @@ impl Mesh {
 
     pub(crate) async fn sample_screen(&self, pane: PaneInstance) -> Result<()> {
         let id = pane.instance_id.clone();
-        let before = self
+        let key = pane.pane_key.clone();
+        let (before, is_persisted) = self
             .db(move |m| {
-                Ok(SessionService::new(m.store.clone())
+                let before = SessionService::new(m.store.clone())
                     .by_instance(id.as_str())?
-                    .filter(|r| r.active))
+                    .filter(|r| r.active);
+                let persisted = PersistService::new(m.store.clone())
+                    .get(&key)?
+                    .is_some_and(|r| !r.pending_restore && !r.restore_failed);
+                Ok((before, persisted))
             })
             .await?;
-        self.sample_pane(pane, before, None).await
+        self.sample_pane(pane, before, None, is_persisted).await
     }
 
     async fn sample_pane(
@@ -181,6 +210,7 @@ impl Mesh {
         pane: PaneInstance,
         before: Option<SessionRecord>,
         processes: Option<Vec<ProcessInfo>>,
+        is_persisted: bool,
     ) -> Result<()> {
         let name = pane.pane_key.pane_id();
         ensure!(
@@ -235,6 +265,41 @@ impl Mesh {
                     .await
                 {
                     apply_native_session(&mut record, native);
+                }
+                if is_persisted {
+                    let already_synced = self
+                        .providers
+                        .persisted_launch_pid
+                        .lock()
+                        .unwrap()
+                        .get(pane.instance_id.as_str())
+                        .copied()
+                        == Some((agent.provider_id, agent.pid));
+                    if !already_synced {
+                        let agent_proc = processes.iter().find(|p| p.pid == agent.pid);
+                        if let Some(spec) = self
+                            .inspect_live_launch(agent.provider_id, agent.pid, agent_proc)
+                            .await
+                        {
+                            let key = pane.pane_key.clone();
+                            let inst = pane.instance_id.as_str().to_owned();
+                            let prov = agent.provider_id;
+                            let updated = self
+                                .db(move |m| {
+                                    Ok(PersistService::new(m.store.clone()).update_launch_config(
+                                        &key, &inst, prov, &spec.env, &spec.args,
+                                    )?)
+                                })
+                                .await
+                                .unwrap_or(false);
+                            if updated {
+                                self.providers.persisted_launch_pid.lock().unwrap().insert(
+                                    pane.instance_id.as_str().to_owned(),
+                                    (agent.provider_id, agent.pid),
+                                );
+                            }
+                        }
+                    }
                 }
                 record
             }

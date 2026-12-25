@@ -319,8 +319,13 @@ async fn patch_pane(
         .map(str::to_owned);
     let _guard = m.lifecycle.lock().await;
     // If enabling persistence on a freshly opened Agent that hasn't emitted
-    // a session record yet, inspect the live foreground process outside the DB lock.
-    let mut detected_agent: Option<(axon_proto::v1::ProviderId, String)> = None;
+    // a session record yet (or to capture live whitelisted launch config),
+    // inspect the live foreground process outside the DB lock.
+    let mut detected_agent: Option<(
+        axon_proto::v1::ProviderId,
+        String,
+        Option<axon_providers::LaunchSpec>,
+    )> = None;
     if req.persisted == Some(true)
         && let Ok(processes) = m.mux.inspect_pane_processes(key.pane_id()).await
         && let crate::workers::gate::Foreground::Agent(agent)
@@ -328,12 +333,16 @@ async fn patch_pane(
             crate::workers::gate::foreground(&processes)
     {
         let pid = agent.pid;
+        let agent_proc = processes.iter().find(|p| p.pid == pid);
+        let launch_spec = m
+            .inspect_live_launch(agent.provider_id, pid, agent_proc)
+            .await;
         let cwd = tokio::task::spawn_blocking(move || crate::runtime::process_cwd(pid))
             .await
             .ok()
             .flatten()
             .unwrap_or_default();
-        detected_agent = Some((agent.provider_id, cwd));
+        detected_agent = Some((agent.provider_id, cwd, launch_spec));
     }
     let result = m
         .db(move |m| {
@@ -351,13 +360,18 @@ async fn patch_pane(
                 .filter(|r| r.active);
             let persist_target = if req.persisted == Some(true) {
                 if let Some(record) = active_session {
+                    let live_spec = detected_agent
+                        .as_ref()
+                        .filter(|(prov, _, _)| *prov == record.session.provider)
+                        .and_then(|(_, _, spec)| spec.clone());
                     Some((
                         record.session.provider,
                         record.native_session_id,
                         record.session.cwd,
+                        live_spec,
                     ))
-                } else if let Some((provider, cwd)) = detected_agent {
-                    Some((provider, String::new(), cwd))
+                } else if let Some((provider, cwd, live_spec)) = detected_agent {
+                    Some((provider, String::new(), cwd, live_spec))
                 } else {
                     return Err(Error::Conflict("only agent panes can be persisted").into());
                 }
@@ -386,8 +400,16 @@ async fn patch_pane(
                 .map(|name| (window.summary.window_id.as_str(), window.revision, name));
             let (updated, window_name) = metadata.patch_and_describe(&key, patch, rename)?;
             let persist = PersistService::new(m.store.clone());
-            if let Some((provider, native_session_id, cwd)) = persist_target {
+            if let Some((provider, native_session_id, cwd, live_spec)) = persist_target {
                 let latest_window = m.window(&key)?;
+                let existing = persist.get(&key)?;
+                let (launch_env, launch_args) = match live_spec {
+                    Some(spec) => (spec.env, spec.args),
+                    None => existing
+                        .filter(|row| row.provider == provider)
+                        .map(|row| (row.launch_env, row.launch_args))
+                        .unwrap_or_default(),
+                };
                 persist.upsert(&PersistedAgentRow {
                     pane_key: key.clone(),
                     instance_id: pane.instance_id.as_str().to_owned(),
@@ -407,6 +429,9 @@ async fn patch_pane(
                     updated_at: 0,
                     restored_at: 0,
                     restore_failed: false,
+                    launch_env,
+                    launch_args,
+                    restore_error: String::new(),
                 })?;
             } else if req.persisted == Some(false) {
                 persist.clear_for_pane(&key)?;

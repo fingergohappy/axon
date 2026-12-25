@@ -116,7 +116,17 @@ async fn startup(mut child: Child, config: &[u8]) -> Result<ShimHandshake> {
     if BufReader::new(output).read_line(&mut line).await? == 0 {
         return reject("shim failed before startup handshake");
     }
-    Ok(serde_json::from_str(&line)?)
+    match serde_json::from_str::<ShimHandshake>(&line) {
+        Ok(hello) => Ok(hello),
+        Err(err) => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+                && let Some(msg) = val.get("shimError").and_then(serde_json::Value::as_str)
+            {
+                return reject(msg);
+            }
+            Err(err.into())
+        }
+    }
 }
 
 #[cfg(test)]

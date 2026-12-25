@@ -70,6 +70,7 @@ pub(crate) struct Providers {
     bindings: tokio::sync::Mutex<Option<transcript::Bindings>>,
     trackers: Mutex<HashMap<String, BackgroundTaskTracker>>,
     echoed_prompts: Mutex<HashMap<String, HashSet<String>>>,
+    persisted_launch_pid: Mutex<HashMap<String, (ProviderId, u32)>>,
 }
 
 impl Default for Providers {
@@ -83,6 +84,7 @@ impl Default for Providers {
             bindings: Default::default(),
             trackers: Default::default(),
             echoed_prompts: Default::default(),
+            persisted_launch_pid: Default::default(),
         }
     }
 }
@@ -250,6 +252,46 @@ impl Providers {
 }
 
 impl Mesh {
+    /// Inspects ONLY whitelisted config-dir env vars and skip-permission CLI
+    /// flags from a live running agent process. Returns `None` if neither
+    /// process environment nor process argv could be read.
+    pub(crate) async fn inspect_live_launch(
+        &self,
+        provider: ProviderId,
+        pid: u32,
+        proc_info: Option<&axon_mux::ProcessInfo>,
+    ) -> Option<axon_providers::LaunchSpec> {
+        let mut keys: Vec<&'static str> = axon_providers::config_dir_env_keys(provider).to_vec();
+        keys.push("HOME");
+        let proc_root = self
+            .providers
+            .env
+            .get("AXON_PROC_ROOT")
+            .map(std::path::PathBuf::from);
+        let raw_env = tokio::task::spawn_blocking(move || {
+            axon_mux::read_process_env_keys_from_root(pid, &keys, proc_root.as_deref())
+        })
+        .await
+        .ok()
+        .flatten();
+        if raw_env.is_none()
+            && (proc_info.is_none() || !axon_providers::config_dir_env_keys(provider).is_empty())
+        {
+            return None;
+        }
+        let raw_env = raw_env.unwrap_or_default();
+        let argv = proc_info.map(|p| p.argv.as_slice()).unwrap_or(&[]);
+        let args = proc_info.map(|p| p.args.as_str()).unwrap_or("");
+        let fallback_home = axon_providers::user_home(&self.providers.env);
+        Some(axon_providers::extract_launch_spec(
+            provider,
+            argv,
+            args,
+            &raw_env,
+            fallback_home,
+        ))
+    }
+
     /// Returns (done revision, committed session or prompt event sequence).
     pub(crate) fn publish_session(
         &self,
@@ -326,6 +368,7 @@ fn fixture() -> SessionRecord {
         bindings: Default::default(),
         trackers: Default::default(),
         echoed_prompts: Default::default(),
+        persisted_launch_pid: Default::default(),
         ready: Default::default(),
     };
     providers

@@ -131,11 +131,26 @@ async fn run(cfg: ShimConfig) -> Result<()> {
             cmd.env_remove(k);
         }
     }
+    for (k, v) in &req.env {
+        cmd.env(k, v);
+    }
     cmd.env("AXON_PANE_ID", &req.pane_id);
     cmd.env("AXON_PANE_KEY", key.to_string());
     cmd.env("AXON_INSTANCE_ID", req.instance_id.as_str());
     cmd.env("AXON_SOCK", &cfg.axon_sock);
-    let mut child = pty.slave.spawn_command(cmd)?;
+    let mut child = match pty.slave.spawn_command(cmd) {
+        Ok(child) => child,
+        Err(err) => {
+            let mut stdout = io::stdout().lock();
+            let _ = writeln!(
+                stdout,
+                "{}",
+                serde_json::json!({ "shimError": format!("spawn failed: {err}") })
+            );
+            let _ = stdout.flush();
+            return Err(err.into());
+        }
+    };
     drop(pty.slave);
     let pid = child.process_id().expect("Unix child pid");
     let Some(stamp) = proc::read_start_time(pid) else {

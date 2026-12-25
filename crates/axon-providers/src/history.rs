@@ -2,6 +2,7 @@
 //! No session cache, cursor or index is read or written.
 use std::{
     cmp::Reverse,
+    collections::BTreeMap,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -14,7 +15,10 @@ use chrono::DateTime;
 use regex::bytes::{Regex, RegexBuilder};
 use serde_json::Value;
 
-use crate::{EnvMap, ProviderId, agy, claude, codex, pi};
+use crate::{
+    EnvMap, LaunchSpec, ProviderId, agy, claude, codex, format_resume_command, get_env, pi,
+    user_home, valid_history_resume_command, valid_native_session_id,
+};
 
 const HEAD: usize = 16 << 10;
 const TAIL: usize = 192 << 10;
@@ -24,35 +28,35 @@ const SCAN_TIME: Duration = Duration::from_millis(1500);
 const PREVIEW: usize = 240;
 
 pub fn resume_command(provider: ProviderId, id: &str) -> Option<String> {
-    if !(1..=128).contains(&id.len())
-        || !id.as_bytes()[0].is_ascii_alphanumeric()
-        || id.contains("..")
-        || id.ends_with(".jsonl")
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
+    if !valid_native_session_id(id) {
         return None;
     }
-    let command = match provider {
-        ProviderId::Claude => "claude --resume",
-        ProviderId::Codex => "codex resume",
-        ProviderId::Agy => "agy --resume",
-        ProviderId::Pi => "pi --session",
-        ProviderId::OpenCode => "opencode --session",
-    };
-    Some(format!("{command} {id}"))
+    format_resume_command(provider, id, &LaunchSpec::default())
 }
 
 pub fn valid_resume_command(session: &HistorySession) -> bool {
-    resume_command(session.provider, &session.native_session_id).as_deref()
-        == Some(&session.resume_command)
+    valid_history_resume_command(
+        session.provider,
+        &session.native_session_id,
+        &session.resume_command,
+    )
 }
 
 struct Candidate {
     provider: ProviderId,
     path: PathBuf,
     modified: SystemTime,
+    config_env: BTreeMap<String, String>,
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 fn discover(
@@ -60,6 +64,7 @@ fn discover(
     provider: ProviderId,
     depth: u8,
     deadline: Instant,
+    config_env: &BTreeMap<String, String>,
     files: &mut Vec<Candidate>,
 ) {
     if Instant::now() >= deadline || !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -78,7 +83,7 @@ fn discover(
         let mut path = entry.path();
         if depth != 0 {
             if kind.is_dir() {
-                discover(&path, provider, depth - 1, deadline, files);
+                discover(&path, provider, depth - 1, deadline, config_env, files);
             }
             continue;
         }
@@ -110,6 +115,7 @@ fn discover(
                 provider,
                 path,
                 modified,
+                config_env: config_env.clone(),
             });
             // Keep one extra candidate to distinguish a full result from a
             // truncated one. read_dir order says nothing about recency.
@@ -155,25 +161,86 @@ pub fn scan(
     };
     let mut files = vec![];
     let wanted = |p| provider.is_none_or(|filter| filter == p);
+    let home = user_home(env);
+    let home_path = (!home.is_empty()).then(|| Path::new(home));
     if wanted(Claude) {
+        let default_claude = home_path.map(|h| h.join(".claude"));
         for dir in claude::resolve_config_dirs(env) {
-            discover(&dir.join("projects"), Claude, 1, deadline, &mut files);
+            let mut config_env = BTreeMap::new();
+            if default_claude
+                .as_deref()
+                .is_none_or(|def| !same_dir(&dir, def))
+                && let Some(val) = dir.to_str()
+            {
+                config_env.insert("CLAUDE_CONFIG_DIR".into(), val.to_owned());
+            }
+            discover(
+                &dir.join("projects"),
+                Claude,
+                1,
+                deadline,
+                &config_env,
+                &mut files,
+            );
         }
     }
     if wanted(Codex)
         && let Some(dir) = codex::home_dir(env)
     {
-        discover(&dir.join("sessions"), Codex, 3, deadline, &mut files);
+        let default_codex = home_path.map(|h| h.join(".codex"));
+        let mut config_env = BTreeMap::new();
+        if default_codex
+            .as_deref()
+            .is_none_or(|def| !same_dir(&dir, def))
+            && let Some(val) = dir.to_str()
+        {
+            config_env.insert("CODEX_HOME".into(), val.to_owned());
+        }
+        discover(
+            &dir.join("sessions"),
+            Codex,
+            3,
+            deadline,
+            &config_env,
+            &mut files,
+        );
     }
     if wanted(Agy)
         && let Some(dir) = agy::brain_dir(env)
     {
-        discover(&dir, Agy, 0, deadline, &mut files);
+        discover(&dir, Agy, 0, deadline, &BTreeMap::new(), &mut files);
     }
     if wanted(Pi)
         && let Some(dir) = pi::session_root(env)
     {
-        discover(&dir, Pi, 1, deadline, &mut files);
+        let default_agent = home_path.map(|h| h.join(".pi/agent"));
+        let resolved_agent = pi::agent_dir("", env);
+        let mut config_env = BTreeMap::new();
+        if let Some(agent) = resolved_agent.as_deref()
+            && default_agent
+                .as_deref()
+                .is_none_or(|def| !same_dir(agent, def))
+            && let Some(val) = agent.to_str()
+        {
+            config_env.insert("PI_CODING_AGENT_DIR".into(), val.to_owned());
+        }
+        if !get_env(env, "PI_CODING_AGENT_SESSION_DIR")
+            .trim()
+            .is_empty()
+        {
+            let expected_sessions = resolved_agent
+                .as_deref()
+                .or(default_agent.as_deref())
+                .map(|a| a.join("sessions"));
+            if expected_sessions
+                .as_deref()
+                .is_none_or(|def| !same_dir(&dir, def))
+                && let Some(val) = dir.to_str()
+            {
+                config_env.insert("PI_CODING_AGENT_SESSION_DIR".into(), val.to_owned());
+            }
+        }
+        discover(&dir, Pi, 1, deadline, &config_env, &mut files);
     }
     if Instant::now() >= deadline {
         return (vec![], true);
@@ -541,7 +608,14 @@ impl Candidate {
             }
             OpenCode => return None,
         };
-        let resume_command = resume_command(self.provider, &id)?;
+        let resume_command = format_resume_command(
+            self.provider,
+            &id,
+            &LaunchSpec {
+                env: self.config_env.clone(),
+                args: Vec::new(),
+            },
+        )?;
         let mut head = vec![];
         reader.take(HEAD as u64).read_to_end(&mut head).ok()?;
         let mut readable = false;

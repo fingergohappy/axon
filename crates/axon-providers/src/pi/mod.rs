@@ -59,7 +59,7 @@ fn config_dir(path: &str, env: &EnvMap) -> Option<PathBuf> {
     std::path::absolute(expand_tilde(path, user_home(env))).ok()
 }
 
-fn agent_dir(transcript: &str, env: &EnvMap) -> Option<PathBuf> {
+pub(crate) fn agent_dir(transcript: &str, env: &EnvMap) -> Option<PathBuf> {
     if let Some(sessions) = Path::new(transcript)
         .ancestors()
         .skip(1)

@@ -13,11 +13,11 @@ use axon_proto::{
     layout::{SplitAxis, SplitNode, SplitTree},
     topology::{
         PersistedAgentRecord, PersistedAgentState, PersistedAgentsResponse, RestoreAgentsRequest,
-        RestoreAgentsResponse,
+        RestoreAgentsResponse, RestoreFailure,
     },
     v2::PaneLifecycleState,
 };
-use axon_providers::history::resume_command;
+use axon_providers::{LaunchSpec, format_resume_command, resume_argv};
 use axum::{
     Extension, Json,
     extract::{Path as AxumPath, State},
@@ -34,6 +34,7 @@ use crate::{
 };
 
 type Peer = Option<Extension<Sender>>;
+type RestoreItem = (PersistedAgentRow, Vec<String>, BTreeMap<String, String>);
 
 pub(crate) async fn list(State(m): State<Mesh>, peer: Peer) -> Api<PersistedAgentsResponse> {
     let mut agents = m.local_persisted().await?;
@@ -123,6 +124,7 @@ pub(crate) async fn restore(
             response.restored.extend(part.restored);
             response.skipped += part.skipped;
             response.failed += part.failed;
+            response.failures.extend(part.failures);
         }
     }
     Ok(Json(response))
@@ -183,26 +185,40 @@ impl Mesh {
             .await?;
         Ok(rows
             .into_iter()
-            .map(|row| PersistedAgentRecord {
-                resume_command: resume_command(row.provider, &row.native_session_id)
+            .map(|row| {
+                let spec = LaunchSpec {
+                    env: row.launch_env,
+                    args: row.launch_args,
+                };
+                PersistedAgentRecord {
+                    resume_command: format_resume_command(
+                        row.provider,
+                        &row.native_session_id,
+                        &spec,
+                    )
                     .unwrap_or_default(),
-                state: if row.pending_restore || row.restore_failed {
-                    PersistedAgentState::PendingRestore
-                } else {
-                    PersistedAgentState::Live
-                },
-                updated_at: DateTime::from_timestamp(row.updated_at, 0).unwrap_or_else(Utc::now),
-                pane_key: row.pane_key,
-                host_id: host_id.clone(),
-                session_name: row.session_name,
-                window_id: row.window_id,
-                window_name: row.window_name,
-                window_index: row.window_index,
-                display_name: row.display_name,
-                pinned: row.pinned,
-                provider: row.provider,
-                native_session_id: row.native_session_id,
-                cwd: row.cwd,
+                    state: if row.restore_failed {
+                        PersistedAgentState::RestoreFailed
+                    } else if row.pending_restore {
+                        PersistedAgentState::PendingRestore
+                    } else {
+                        PersistedAgentState::Live
+                    },
+                    restore_error: row.restore_error,
+                    updated_at: DateTime::from_timestamp(row.updated_at, 0)
+                        .unwrap_or_else(Utc::now),
+                    pane_key: row.pane_key,
+                    host_id: host_id.clone(),
+                    session_name: row.session_name,
+                    window_id: row.window_id,
+                    window_name: row.window_name,
+                    window_index: row.window_index,
+                    display_name: row.display_name,
+                    pinned: row.pinned,
+                    provider: row.provider,
+                    native_session_id: row.native_session_id,
+                    cwd: row.cwd,
+                }
             })
             .collect())
     }
@@ -224,17 +240,43 @@ impl Mesh {
             return Ok(RestoreAgentsResponse::default());
         }
 
+        let current_boot = axon_mux::boot_id();
         let mut response = RestoreAgentsResponse::default();
-        let mut groups: BTreeMap<(String, u32, String), Vec<(PersistedAgentRow, String)>> =
-            BTreeMap::new();
+        let mut groups: BTreeMap<(String, u32, String), Vec<RestoreItem>> = BTreeMap::new();
         for row in pending {
-            let Some(cmd) = resume_command(row.provider, &row.native_session_id) else {
+            if row.native_session_id.trim().is_empty() {
                 let key = row.pane_key.clone();
                 let _ = self
                     .db(move |m| Ok(PersistService::new(m.store.clone()).delete_by_key(&key)?))
                     .await;
                 response.skipped += 1;
                 continue;
+            }
+            let spec = LaunchSpec {
+                env: row.launch_env.clone(),
+                args: row.launch_args.clone(),
+            };
+            let argv = match resume_argv(row.provider, &row.native_session_id, &spec) {
+                Ok(argv) => argv,
+                Err(reason) => {
+                    tracing::warn!(
+                        pane = %row.pane_key,
+                        %reason,
+                        "persisted agent failed launch validation during restore"
+                    );
+                    self.handle_restore_spawn_failure(
+                        vec![row.pane_key.clone()],
+                        &current_boot,
+                        &reason,
+                    )
+                    .await;
+                    response.failed += 1;
+                    response.failures.push(RestoreFailure {
+                        pane_key: row.pane_key,
+                        reason,
+                    });
+                    continue;
+                }
             };
             groups
                 .entry((
@@ -243,10 +285,9 @@ impl Mesh {
                     row.window_id.clone(),
                 ))
                 .or_default()
-                .push((row, cmd));
+                .push((row, argv, spec.env));
         }
 
-        let current_boot = axon_mux::boot_id();
         for ((session_name, _win_idx, old_window_id), items) in groups {
             {
                 let _guard = self.lifecycle.lock().await;
@@ -263,15 +304,15 @@ impl Mesh {
                 }
             }
 
-            let rows: Vec<PersistedAgentRow> = items.iter().map(|(r, _)| r.clone()).collect();
+            let rows: Vec<PersistedAgentRow> = items.iter().map(|(r, _, _)| r.clone()).collect();
             let pruned_root = build_pruned_root(&rows);
-            let by_old_pane: HashMap<String, (PersistedAgentRow, String)> = items
+            let by_old_pane: HashMap<String, RestoreItem> = items
                 .into_iter()
-                .map(|(r, cmd)| (r.pane_key.pane_id().to_owned(), (r, cmd)))
+                .map(|(r, argv, env)| (r.pane_key.pane_id().to_owned(), (r, argv, env)))
                 .collect();
 
             let root_leaf_id = first_leaf_id(&pruned_root).to_owned();
-            let Some((root_row, root_cmd)) = by_old_pane.get(&root_leaf_id) else {
+            let Some((root_row, root_argv, root_env)) = by_old_pane.get(&root_leaf_id) else {
                 continue;
             };
 
@@ -281,7 +322,13 @@ impl Mesh {
             };
 
             let root_key = match self
-                .spawn_restored_leaf(root_row, root_cmd, destination, Some(&root_row.window_name))
+                .spawn_restored_leaf(
+                    root_row,
+                    root_argv,
+                    root_env,
+                    destination,
+                    Some(&root_row.window_name),
+                )
                 .await
             {
                 Ok(key) => {
@@ -289,6 +336,7 @@ impl Mesh {
                     key
                 }
                 Err(error) => {
+                    let reason = error.to_string();
                     tracing::warn!(
                         pane = %root_row.pane_key,
                         session = %session_name,
@@ -297,15 +345,17 @@ impl Mesh {
                     );
                     let failed_keys: Vec<PaneKey> = by_old_pane
                         .values()
-                        .map(|(r, _)| r.pane_key.clone())
+                        .map(|(r, _, _)| r.pane_key.clone())
                         .collect();
-                    self.handle_restore_spawn_failure(
-                        failed_keys,
-                        &current_boot,
-                        &error.to_string(),
-                    )
-                    .await;
-                    response.failed += by_old_pane.len();
+                    self.handle_restore_spawn_failure(failed_keys.clone(), &current_boot, &reason)
+                        .await;
+                    response.failed += failed_keys.len();
+                    for pane_key in failed_keys {
+                        response.failures.push(RestoreFailure {
+                            pane_key,
+                            reason: reason.clone(),
+                        });
+                    }
                     continue;
                 }
             };
@@ -330,6 +380,7 @@ impl Mesh {
         reason: &str,
     ) {
         let boot = current_boot.to_owned();
+        let reason_db = reason.to_owned();
         let queued_dispatches = self
             .db(move |m| {
                 let persist = PersistService::new(m.store.clone());
@@ -345,7 +396,7 @@ impl Mesh {
                             }
                         }
                     }
-                    let _ = persist.mark_restore_failed(key, &boot);
+                    let _ = persist.mark_restore_failed(key, &boot, &reason_db);
                 }
                 let _ = dispatch.retire_exited_instances_for_boot(&boot, Utc::now().timestamp());
                 Ok(waiting)
@@ -385,7 +436,7 @@ impl Mesh {
         &'a self,
         node: &'a SplitNode<String>,
         anchor_key: &'a PaneKey,
-        by_old_pane: &'a HashMap<String, (PersistedAgentRow, String)>,
+        by_old_pane: &'a HashMap<String, RestoreItem>,
         current_boot: &'a str,
         response: &'a mut RestoreAgentsResponse,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
@@ -400,13 +451,15 @@ impl Mesh {
                 return;
             };
             let second_leaf_id = first_leaf_id(second);
-            let Some((second_row, second_cmd)) = by_old_pane.get(second_leaf_id) else {
+            let Some((second_row, second_argv, second_env)) = by_old_pane.get(second_leaf_id)
+            else {
                 return;
             };
             let second_key = match self
                 .spawn_restored_leaf(
                     second_row,
-                    second_cmd,
+                    second_argv,
+                    second_env,
                     Destination::Split(anchor_key.clone(), *axis),
                     None,
                 )
@@ -417,6 +470,7 @@ impl Mesh {
                     key
                 }
                 Err(error) => {
+                    let reason = error.to_string();
                     tracing::warn!(
                         pane = %second_row.pane_key,
                         %error,
@@ -425,10 +479,14 @@ impl Mesh {
                     self.handle_restore_spawn_failure(
                         vec![second_row.pane_key.clone()],
                         current_boot,
-                        &error.to_string(),
+                        &reason,
                     )
                     .await;
                     response.failed += 1;
+                    response.failures.push(RestoreFailure {
+                        pane_key: second_row.pane_key.clone(),
+                        reason,
+                    });
                     return;
                 }
             };
@@ -442,17 +500,18 @@ impl Mesh {
     async fn spawn_restored_leaf(
         &self,
         old_row: &PersistedAgentRow,
-        resume_cmd: &str,
+        resume_argv: &[String],
+        resume_env: &BTreeMap<String, String>,
         destination: Destination,
         window_name: Option<&str>,
     ) -> Result<PaneKey> {
         let cwd = (!old_row.cwd.trim().is_empty() && Path::new(&old_row.cwd).is_dir())
             .then(|| old_row.cwd.clone());
-        let create = Create::window(
+        let create = Create::restored(
             window_name.map(str::to_owned),
-            Some(resume_cmd.to_owned()),
+            resume_argv.to_vec(),
+            resume_env.clone(),
             cwd,
-            None,
         );
         let spawned = self
             .spawn_with_pane_id(
@@ -489,6 +548,7 @@ impl Mesh {
         new_row.pending_restore = false;
         new_row.restored_at = Utc::now().timestamp();
         new_row.restore_failed = false;
+        new_row.restore_error.clear();
 
         self.db(move |m| {
             let window = m.window(&new_row.pane_key)?;
@@ -702,6 +762,9 @@ mod tests {
             updated_at: 0,
             restored_at: 0,
             restore_failed: false,
+            launch_env: BTreeMap::new(),
+            launch_args: Vec::new(),
+            restore_error: String::new(),
         };
         let pruned_two = build_pruned_root(&[make_row("p1"), make_row("p3")]);
         assert!(matches!(
@@ -813,6 +876,9 @@ mod tests {
             updated_at: 1,
             restored_at: 0,
             restore_failed: false,
+            launch_env: BTreeMap::new(),
+            launch_args: Vec::new(),
+            restore_error: String::new(),
         })?;
 
         let svc = DispatchService::new(store.clone());
@@ -849,14 +915,23 @@ mod tests {
         assert_eq!(rep.pending_restore, 1);
 
         // Auto-restore fails at spawn -> marks restore_failed=1, pending_restore=0,
-        // retires queued dispatch to PaneNotFound, and notifies sender pane.
+        // records explicit restore_error, retires queued dispatch to PaneNotFound,
+        // and notifies sender pane.
         let res = mesh.restore_persisted_agents(false).await?;
         assert_eq!(res.failed, 1);
+        assert_eq!(res.failures.len(), 1);
+        assert_eq!(res.failures[0].pane_key, target.pane_key);
+        assert!(!res.failures[0].reason.is_empty());
         assert!(persist.pending_restore()?.is_empty());
         let failed_rows = persist.pending_restore_filtered(true)?;
         assert_eq!(failed_rows.len(), 1);
         assert!(failed_rows[0].restore_failed);
         assert!(!failed_rows[0].pending_restore);
+        assert!(!failed_rows[0].restore_error.is_empty());
+        let listed = mesh.local_persisted().await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, PersistedAgentState::RestoreFailed);
+        assert!(!listed[0].restore_error.is_empty());
         assert_eq!(
             svc.receipt("d-restore-fail")?.status,
             DispatchStatus::PaneNotFound
@@ -881,6 +956,56 @@ mod tests {
         // Subsequent same-boot daemon restart must NOT loop retrying restore_failed=1.
         let rep_again = persist.reconcile_startup(&current_boot, &[], &[], &[])?;
         assert_eq!(rep_again.pending_restore, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_resume_id_marks_restore_failed_instead_of_silently_deleting() -> Result<()> {
+        let (_dir, mesh) = search_fixture()?;
+        let persist = PersistService::new(mesh.store.clone());
+        let key: PaneKey = "a:p-bad".parse()?;
+        persist.upsert(&PersistedAgentRow {
+            pane_key: key.clone(),
+            instance_id: "i-bad".into(),
+            boot_id: "boot-old".into(),
+            session_id: "s-1".into(),
+            session_name: "work".into(),
+            window_id: "w-1".into(),
+            window_name: "claude".into(),
+            window_index: 0,
+            split_tree_json: r#"{"root":{"kind":"leaf","paneId":"p-bad"},"focusedPaneId":"p-bad"}"#
+                .into(),
+            display_name: "broken".into(),
+            pinned: false,
+            provider: ProviderId::Claude,
+            native_session_id: "--bad-flag-id".into(),
+            cwd: "/tmp".into(),
+            pending_restore: true,
+            updated_at: 1,
+            restored_at: 0,
+            restore_failed: false,
+            launch_env: BTreeMap::new(),
+            launch_args: Vec::new(),
+            restore_error: String::new(),
+        })?;
+
+        let res = mesh.restore_persisted_agents(false).await?;
+        assert_eq!(res.failed, 1);
+        assert_eq!(res.skipped, 0);
+        assert_eq!(res.failures.len(), 1);
+        assert_eq!(res.failures[0].pane_key, key);
+        assert!(res.failures[0].reason.contains("invalid native session id"));
+
+        // Must NOT silently disappear from persisted_agents; must be visible in GET /v1/persisted.
+        let listed = mesh.local_persisted().await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pane_key, key);
+        assert_eq!(listed[0].state, PersistedAgentState::RestoreFailed);
+        assert!(
+            listed[0]
+                .restore_error
+                .contains("invalid native session id")
+        );
         Ok(())
     }
 }

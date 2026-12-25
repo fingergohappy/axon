@@ -1,5 +1,5 @@
 //! Opt-in Agent persistence snapshots and reboot reconciliation.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use axon_proto::{
     address::PaneKey,
@@ -47,6 +47,12 @@ ALTER TABLE persisted_agents ADD COLUMN restored_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE persisted_agents ADD COLUMN restore_failed INTEGER NOT NULL DEFAULT 0;
 ";
 
+pub(crate) const LAUNCH_CONFIG_MIGRATION: &str = "
+ALTER TABLE persisted_agents ADD COLUMN launch_env_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE persisted_agents ADD COLUMN launch_args_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE persisted_agents ADD COLUMN restore_error TEXT NOT NULL DEFAULT '';
+";
+
 /// Window after reboot restore during which a non-zero exit is treated as a
 /// fast restore failure (e.g. missing binary, unmounted dir, logged out) so
 /// `persisted_agents` is preserved without infinite retry.
@@ -79,6 +85,9 @@ pub struct PersistedAgentRow {
     pub updated_at: i64,
     pub restored_at: i64,
     pub restore_failed: bool,
+    pub launch_env: BTreeMap<String, String>,
+    pub launch_args: Vec<String>,
+    pub restore_error: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -116,7 +125,8 @@ impl PersistService {
                 "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                         window_id, window_name, window_index, split_tree_json,
                         display_name, pinned, provider, native_session_id, cwd,
-                        pending_restore, updated_at, restored_at, restore_failed
+                        pending_restore, updated_at, restored_at, restore_failed,
+                        launch_env_json, launch_args_json, restore_error
                  FROM persisted_agents
                  ORDER BY pending_restore ASC, session_name ASC, window_index ASC, pane_key ASC",
             )?;
@@ -134,7 +144,8 @@ impl PersistService {
                 "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                         window_id, window_name, window_index, split_tree_json,
                         display_name, pinned, provider, native_session_id, cwd,
-                        pending_restore, updated_at, restored_at, restore_failed
+                        pending_restore, updated_at, restored_at, restore_failed,
+                        launch_env_json, launch_args_json, restore_error
                  FROM persisted_agents
                  WHERE pending_restore = 1 OR restore_failed = 1
                  ORDER BY session_name ASC, window_index ASC, pane_key ASC"
@@ -142,13 +153,66 @@ impl PersistService {
                 "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                         window_id, window_name, window_index, split_tree_json,
                         display_name, pinned, provider, native_session_id, cwd,
-                        pending_restore, updated_at, restored_at, restore_failed
+                        pending_restore, updated_at, restored_at, restore_failed,
+                        launch_env_json, launch_args_json, restore_error
                  FROM persisted_agents
                  WHERE pending_restore = 1
                  ORDER BY session_name ASC, window_index ASC, pane_key ASC"
             };
             let mut stmt = tx.prepare(sql)?;
             stmt.query([])?.and_then(decode_row).collect()
+        })
+    }
+
+    pub fn get(&self, key: &PaneKey) -> Result<Option<PersistedAgentRow>> {
+        self.check(key)?;
+        self.0.read(|tx| {
+            tx.query_row(
+                "SELECT pane_key, instance_id, boot_id, session_id, session_name,
+                        window_id, window_name, window_index, split_tree_json,
+                        display_name, pinned, provider, native_session_id, cwd,
+                        pending_restore, updated_at, restored_at, restore_failed,
+                        launch_env_json, launch_args_json, restore_error
+                 FROM persisted_agents
+                 WHERE pane_key = ?1",
+                [key.to_string()],
+                |r| decode_row(r).map_err(|_| rusqlite::Error::InvalidQuery),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn update_launch_config(
+        &self,
+        key: &PaneKey,
+        instance_id: &str,
+        provider: ProviderId,
+        launch_env: &BTreeMap<String, String>,
+        launch_args: &[String],
+    ) -> Result<bool> {
+        self.check(key)?;
+        let env_json = serde_json::to_string(launch_env)?;
+        let args_json = serde_json::to_string(launch_args)?;
+        self.0.write(|tx| {
+            let changed = tx.execute(
+                "UPDATE persisted_agents
+                 SET launch_env_json = ?4,
+                     launch_args_json = ?5,
+                     updated_at = unixepoch()
+                 WHERE pane_key = ?1
+                   AND instance_id = ?2
+                   AND provider = ?3
+                   AND pending_restore = 0",
+                params![
+                    key.to_string(),
+                    instance_id,
+                    provider_str(provider),
+                    env_json,
+                    args_json
+                ],
+            )?;
+            Ok(changed > 0)
         })
     }
 
@@ -162,17 +226,24 @@ impl PersistService {
     /// and `pending_restore = 0` on `current_boot_id` so subsequent same-boot
     /// daemon restarts do not loop forever while manual retry or a future reboot
     /// remains possible.
-    pub fn mark_restore_failed(&self, key: &PaneKey, current_boot_id: &str) -> Result<()> {
+    pub fn mark_restore_failed(
+        &self,
+        key: &PaneKey,
+        current_boot_id: &str,
+        reason: &str,
+    ) -> Result<()> {
         self.check(key)?;
+        let err = reason.trim();
         self.0.write(|tx| {
             tx.execute(
                 "UPDATE persisted_agents
                  SET restore_failed = 1,
                      pending_restore = 0,
+                     restore_error = ?3,
                      boot_id = CASE WHEN ?2 <> '' THEN ?2 ELSE boot_id END,
                      updated_at = unixepoch()
                  WHERE pane_key = ?1",
-                params![key.to_string(), current_boot_id],
+                params![key.to_string(), current_boot_id, err],
             )?;
             Ok(())
         })
@@ -207,7 +278,8 @@ impl PersistService {
                     "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                             window_id, window_name, window_index, split_tree_json,
                             display_name, pinned, provider, native_session_id, cwd,
-                            pending_restore, updated_at, restored_at, restore_failed
+                            pending_restore, updated_at, restored_at, restore_failed,
+                            launch_env_json, launch_args_json, restore_error
                      FROM persisted_agents
                      WHERE instance_id=?1 AND pending_restore=0",
                     [exit.instance_id.as_str()],
@@ -218,11 +290,12 @@ impl PersistService {
                 return Ok(ExitPersistOutcome::NotPersisted);
             };
             if is_fast_restore_failure(&row, exit) {
+                let reason = fast_restore_exit_reason(exit);
                 tx.execute(
                     "UPDATE persisted_agents
-                     SET restore_failed=1, pending_restore=0, updated_at=unixepoch()
+                     SET restore_failed=1, pending_restore=0, restore_error=?2, updated_at=unixepoch()
                      WHERE pane_key=?1",
-                    [row.pane_key.to_string()],
+                    params![row.pane_key.to_string(), reason],
                 )?;
                 return Ok(ExitPersistOutcome::PreservedFailedRestore);
             }
@@ -272,7 +345,8 @@ impl PersistService {
                     "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                             window_id, window_name, window_index, split_tree_json,
                             display_name, pinned, provider, native_session_id, cwd,
-                            pending_restore, updated_at, restored_at, restore_failed
+                            pending_restore, updated_at, restored_at, restore_failed,
+                            launch_env_json, launch_args_json, restore_error
                      FROM persisted_agents",
                 )?;
                 stmt.query([])?
@@ -285,7 +359,7 @@ impl PersistService {
                     if live_ids.contains(row.instance_id.as_str()) {
                         tx.execute(
                             "UPDATE persisted_agents
-                             SET pending_restore=0, restore_failed=0, updated_at=unixepoch()
+                             SET pending_restore=0, restore_failed=0, restore_error='', updated_at=unixepoch()
                              WHERE pane_key=?1",
                             [row.pane_key.to_string()],
                         )?;
@@ -343,6 +417,7 @@ impl PersistService {
                             new_row.pending_restore = false;
                             new_row.restored_at = chrono::Utc::now().timestamp();
                             new_row.restore_failed = false;
+                            new_row.restore_error.clear();
                             complete_restore_in_tx(tx, &row.pane_key, &new_row)?;
                             report.adopted_restores.push((
                                 row.pane_key.clone(),
@@ -372,7 +447,7 @@ impl PersistService {
                     {
                         tx.execute(
                             "UPDATE persisted_agents
-                             SET restore_failed=0, pending_restore=1, updated_at=unixepoch()
+                             SET restore_failed=0, pending_restore=1, restore_error='', updated_at=unixepoch()
                              WHERE pane_key=?1",
                             [row.pane_key.to_string()],
                         )?;
@@ -401,11 +476,12 @@ impl PersistService {
                 };
                 if let Some(exit) = same_boot_exit {
                     if is_fast_restore_failure(&row, exit) {
+                        let reason = fast_restore_exit_reason(exit);
                         tx.execute(
                             "UPDATE persisted_agents
-                             SET restore_failed=1, pending_restore=0, updated_at=unixepoch()
+                             SET restore_failed=1, pending_restore=0, restore_error=?2, updated_at=unixepoch()
                              WHERE pane_key=?1",
-                            [row.pane_key.to_string()],
+                            params![row.pane_key.to_string(), reason],
                         )?;
                     } else {
                         clear_for_pane_in_tx(tx, &row.pane_key)?;
@@ -501,6 +577,7 @@ fn complete_restore_in_tx(
         restored_row.restored_at = chrono::Utc::now().timestamp();
     }
     restored_row.restore_failed = false;
+    restored_row.restore_error.clear();
     upsert_in_tx(tx, &restored_row)?;
     migrate_restored_pane_in_tx(
         tx,
@@ -679,13 +756,16 @@ fn migrate_restored_pane_in_tx(
 }
 
 pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Result<()> {
+    let launch_env_json = serde_json::to_string(&row.launch_env)?;
+    let launch_args_json = serde_json::to_string(&row.launch_args)?;
     tx.execute(
         "INSERT INTO persisted_agents(
             pane_key, instance_id, boot_id, session_id, session_name,
             window_id, window_name, window_index, split_tree_json,
             display_name, pinned, provider, native_session_id, cwd,
-            pending_restore, updated_at, restored_at, restore_failed
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,unixepoch(),?16,?17)
+            pending_restore, updated_at, restored_at, restore_failed,
+            launch_env_json, launch_args_json, restore_error
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,unixepoch(),?16,?17,?18,?19,?20)
          ON CONFLICT(pane_key) DO UPDATE SET
             instance_id=excluded.instance_id,
             boot_id=excluded.boot_id,
@@ -709,7 +789,10 @@ pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Res
             pending_restore=excluded.pending_restore,
             updated_at=excluded.updated_at,
             restored_at=excluded.restored_at,
-            restore_failed=excluded.restore_failed",
+            restore_failed=excluded.restore_failed,
+            launch_env_json=excluded.launch_env_json,
+            launch_args_json=excluded.launch_args_json,
+            restore_error=excluded.restore_error",
         params![
             row.pane_key.to_string(),
             row.instance_id,
@@ -728,6 +811,9 @@ pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Res
             row.pending_restore,
             row.restored_at,
             row.restore_failed,
+            launch_env_json,
+            launch_args_json,
+            row.restore_error,
         ],
     )?;
     Ok(())
@@ -738,6 +824,31 @@ fn is_fast_restore_failure(row: &PersistedAgentRow, exit: &ShimExitRecord) -> bo
         && exit.exit_code != Some(0)
         && exit.exited_at.timestamp().saturating_sub(row.restored_at)
             <= FAST_RESTORE_FAIL_WINDOW_SECS
+}
+
+fn fast_restore_exit_reason(exit: &ShimExitRecord) -> String {
+    match exit.exit_code {
+        Some(code) => {
+            if exit.exit_reason.is_empty() || exit.exit_reason == "exited" {
+                format!(
+                    "exited with code {code} within {FAST_RESTORE_FAIL_WINDOW_SECS}s of restore"
+                )
+            } else {
+                format!(
+                    "exited with code {code} ({}) within {FAST_RESTORE_FAIL_WINDOW_SECS}s of restore",
+                    exit.exit_reason
+                )
+            }
+        }
+        None => {
+            let reason = if exit.exit_reason.is_empty() {
+                "unknown"
+            } else {
+                exit.exit_reason.as_str()
+            };
+            format!("terminated ({reason}) within {FAST_RESTORE_FAIL_WINDOW_SECS}s of restore")
+        }
+    }
 }
 
 pub(crate) fn clear_for_pane_in_tx(tx: &Transaction<'_>, key: &PaneKey) -> Result<bool> {
@@ -870,6 +981,10 @@ fn parse_provider(s: &str) -> Result<ProviderId> {
 fn decode_row(r: &Row<'_>) -> Result<PersistedAgentRow> {
     let key_str: String = r.get(0)?;
     let provider_raw: String = r.get(11)?;
+    let launch_env_raw: String = r.get(18)?;
+    let launch_args_raw: String = r.get(19)?;
+    let launch_env = serde_json::from_str(&launch_env_raw).unwrap_or_default();
+    let launch_args = serde_json::from_str(&launch_args_raw).unwrap_or_default();
     Ok(PersistedAgentRow {
         pane_key: key_str.parse()?,
         instance_id: r.get(1)?,
@@ -889,6 +1004,9 @@ fn decode_row(r: &Row<'_>) -> Result<PersistedAgentRow> {
         updated_at: r.get(15)?,
         restored_at: r.get(16)?,
         restore_failed: r.get(17)?,
+        launch_env,
+        launch_args,
+        restore_error: r.get(20)?,
     })
 }
 
@@ -929,6 +1047,9 @@ mod tests {
             updated_at: 0,
             restored_at: 0,
             restore_failed: false,
+            launch_env: BTreeMap::new(),
+            launch_args: Vec::new(),
+            restore_error: String::new(),
         }
     }
 
@@ -1208,6 +1329,11 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].restore_failed);
         assert!(!rows[0].pending_restore);
+        assert!(
+            rows[0].restore_error.contains("code 127"),
+            "expected exit code in restore_error, got: {:?}",
+            rows[0].restore_error
+        );
         // Auto-restore (include_failed=false) must NOT pick it up (no infinite retry).
         assert!(persist.pending_restore()?.is_empty());
         // Manual restore (include_failed=true) DOES pick it up.
@@ -1218,10 +1344,12 @@ mod tests {
         assert_eq!(rep_same.pending_restore, 0);
         assert!(persist.pending_restore()?.is_empty());
 
-        // Next machine reboot (boot-2) resets restore_failed=0, pending_restore=1.
+        // Next machine reboot (boot-2) resets restore_failed=0, pending_restore=1 and clears restore_error.
         let rep_reboot = persist.reconcile_startup("boot-2", &[], &[], &[])?;
         assert_eq!(rep_reboot.pending_restore, 1);
-        assert_eq!(persist.pending_restore()?.len(), 1);
+        let after_reboot = persist.pending_restore()?;
+        assert_eq!(after_reboot.len(), 1);
+        assert!(after_reboot[0].restore_error.is_empty());
 
         // 2. Freshly restored pane exiting cleanly (exit_code=0) within 2s -> deleted.
         let mut r_clean = sample_row("ffl:p-clean", "i-clean", "boot-1", "sess-clean");

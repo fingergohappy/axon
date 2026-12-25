@@ -1,5 +1,5 @@
 //! Physical Unix PTY host. A shim owns one child and survives loss of its controller.
-use std::{io, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
 
 use async_trait::async_trait;
 use axon_proto::{
@@ -16,7 +16,10 @@ pub mod reap;
 pub mod shim;
 mod wire;
 pub use native::{ForceCloseOutcome, NativePtyBackend, StreamFrame, StreamWriter, Subscription};
-pub use proc::{ProcessInfo, ProcessSnapshot, boot_id, process_ancestors, read_start_time};
+pub use proc::{
+    ProcessInfo, ProcessSnapshot, boot_id, process_ancestors, read_process_env_keys,
+    read_process_env_keys_from_root, read_start_time,
+};
 pub use reap::ReapReport;
 pub use shim::run_shim;
 
@@ -51,6 +54,8 @@ pub struct SpawnRequest {
     /// Preallocate with InstanceId::fresh() before persisting the spawn intent.
     pub instance_id: InstanceId,
     pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
     pub cols: u16,
     pub rows: u16,
@@ -61,6 +66,7 @@ impl SpawnRequest {
             pane_id: pane_id.into(),
             instance_id: InstanceId::fresh(),
             argv,
+            env: BTreeMap::new(),
             cwd: None,
             cols: 80,
             rows: 24,

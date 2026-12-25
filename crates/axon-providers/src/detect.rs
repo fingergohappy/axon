@@ -31,7 +31,7 @@ fn basename_lower(token: &str) -> String {
 
 /// Quote-aware fallback tokenizer used only when exact OS `argv` is unavailable
 /// (e.g. flattened `ps` command lines or unit tests that only set `args`).
-fn split_args_fallback(raw: &str) -> Vec<String> {
+pub(crate) fn split_args_fallback(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -99,7 +99,7 @@ fn wrapper_option_takes_value(base: &str, flag: &str) -> bool {
 
 /// Find the index of the provider entrypoint token in `tokens`, skipping
 /// `env` prefixes, `KEY=VALUE` assignments, and runtime wrapper executables + flags.
-fn provider_command_index(tokens: &[String]) -> Option<usize> {
+pub(crate) fn provider_command_index(tokens: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -149,7 +149,7 @@ fn provider_command_index(tokens: &[String]) -> Option<usize> {
     None
 }
 
-fn flag_takes_value(provider: ProviderId, flag: &str) -> bool {
+pub(crate) fn flag_takes_value(provider: ProviderId, flag: &str) -> bool {
     match provider {
         ProviderId::Claude => matches!(
             flag,
@@ -247,6 +247,13 @@ fn flag_takes_value(provider: ProviderId, flag: &str) -> bool {
                 | "--session-id"
                 | "--workspace"
                 | "--mode"
+                | "--settings"
+                | "--prompt-interactive"
+                | "--conversation"
+                | "--agent"
+                | "--effort"
+                | "--project"
+                | "--add-dir"
         ),
         ProviderId::OpenCode => matches!(
             flag,

@@ -342,7 +342,14 @@ fn refuses_leaf_replaced_by_symlink_after_discovery() {
     let path = write(&home, &format!("{CLAUDE}/valid.jsonl"), "initial", 1);
     let mut candidates = vec![];
     let deadline = Instant::now() + SCAN_TIME;
-    discover(path.parent().unwrap(), Claude, 0, deadline, &mut candidates);
+    discover(
+        path.parent().unwrap(),
+        Claude,
+        0,
+        deadline,
+        &BTreeMap::new(),
+        &mut candidates,
+    );
     let target = write(
         &home,
         "real.jsonl",
@@ -412,4 +419,104 @@ fn codex_subagents_are_skipped_without_consuming_max_files_budget() {
     assert!(!truncated);
     assert_eq!(hits.len(), 1, "only the main Codex session should appear");
     assert_eq!(hits[0].0.title, "update demo");
+}
+
+#[test]
+fn non_default_config_dirs_are_preserved_in_history_resume_command() {
+    let (home, mut env) = home();
+    let claude_log = include_str!("../claude/transcript.jsonl");
+    // 1. Default ~/.claude produces plain `claude --resume`.
+    write(&home, &format!("{CLAUDE}/def-1.jsonl"), claude_log, 10);
+    // 2. Discovered ~/.claude-work (with settings.json) includes CLAUDE_CONFIG_DIR.
+    write(&home, ".claude-work/settings.json", "{}", 11);
+    write(
+        &home,
+        ".claude-work/projects/-demo/work-1.jsonl",
+        claude_log,
+        20,
+    );
+    // 3. Explicit CLAUDE_CONFIG_DIR with spaces is POSIX single-quoted.
+    let spaced = home.path().join("my claude");
+    env.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        spaced.to_string_lossy().into_owned(),
+    );
+    write(
+        &home,
+        "my claude/projects/-demo/space-1.jsonl",
+        claude_log,
+        30,
+    );
+
+    let (hits, truncated) = scan(&env, "test", Some(Claude), "", 10, 0);
+    assert!(!truncated);
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().all(|(s, _)| valid_resume_command(s)));
+    assert_eq!(
+        hits[0].0.resume_command,
+        format!(
+            "CLAUDE_CONFIG_DIR='{}' claude --resume space-1",
+            spaced.display()
+        )
+    );
+    assert_eq!(
+        hits[1].0.resume_command,
+        format!(
+            "CLAUDE_CONFIG_DIR={} claude --resume work-1",
+            home.path().join(".claude-work").display()
+        )
+    );
+    assert_eq!(hits[2].0.resume_command, "claude --resume def-1");
+
+    // 4. Custom CODEX_HOME includes CODEX_HOME prefix.
+    let codex_alt = home.path().join("codex-alt");
+    env.insert(
+        "CODEX_HOME".into(),
+        codex_alt.to_string_lossy().into_owned(),
+    );
+    write(
+        &home,
+        "codex-alt/sessions/2026/02/02/sample.jsonl",
+        include_str!("../codex/rollout.jsonl"),
+        40,
+    );
+    let (codex_hits, _) = scan(&env, "test", Some(Codex), "", 10, 0);
+    assert_eq!(codex_hits.len(), 1);
+    assert!(valid_resume_command(&codex_hits[0].0));
+    assert_eq!(
+        codex_hits[0].0.resume_command,
+        format!(
+            "CODEX_HOME={} codex resume 11111111-2222-4333-8444-555555555555",
+            codex_alt.display()
+        )
+    );
+
+    // 5. Custom PI_CODING_AGENT_DIR + PI_CODING_AGENT_SESSION_DIR.
+    let pi_agent = home.path().join("pi-agent");
+    let pi_sess = home.path().join("pi sessions");
+    env.insert(
+        "PI_CODING_AGENT_DIR".into(),
+        pi_agent.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PI_CODING_AGENT_SESSION_DIR".into(),
+        pi_sess.to_string_lossy().into_owned(),
+    );
+    write(
+        &home,
+        "pi sessions/demo/sample.jsonl",
+        include_str!("../pi/transcript.jsonl"),
+        50,
+    );
+    let (pi_hits, _) = scan(&env, "test", Some(Pi), "", 10, 0);
+    assert_eq!(pi_hits.len(), 1);
+    assert!(valid_resume_command(&pi_hits[0].0));
+    assert_eq!(
+        pi_hits[0].0.resume_command,
+        format!(
+            "PI_CODING_AGENT_DIR={} PI_CODING_AGENT_SESSION_DIR='{}' pi --session redacted-id",
+            pi_agent.display(),
+            pi_sess.display()
+        )
+    );
 }

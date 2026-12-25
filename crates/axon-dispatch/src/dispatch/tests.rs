@@ -719,6 +719,9 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
         updated_at: now,
         restored_at: 0,
         restore_failed: false,
+        launch_env: std::collections::BTreeMap::new(),
+        launch_args: Vec::new(),
+        restore_error: String::new(),
     })?;
 
     // 3. Closed pane with pending reply_outbox & watchdog_dedup & matching reply-* dispatch.
@@ -1165,6 +1168,9 @@ fn clean_shutdown_prior_boot_preserves_persisted_agent_queue_while_same_boot_ret
             updated_at: 1,
             restored_at: 0,
             restore_failed: false,
+            launch_env: std::collections::BTreeMap::new(),
+            launch_args: Vec::new(),
+            restore_error: String::new(),
         })?;
 
         let svc = DispatchService::new(store.clone());
@@ -1326,6 +1332,9 @@ fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()
         updated_at: 1,
         restored_at: 0,
         restore_failed: false,
+        launch_env: std::collections::BTreeMap::new(),
+        launch_args: Vec::new(),
+        restore_error: String::new(),
     };
     persist.upsert(&persisted_row)?;
     tree.reconcile_startup_for_boot("boot-2", &[], &[])?;

@@ -1622,6 +1622,7 @@ mod tests {
                         out_file.display()
                     ),
                 ],
+                env: Default::default(),
                 cwd: Some(dir.path().to_path_buf()),
                 cols: 80,
                 rows: 24,

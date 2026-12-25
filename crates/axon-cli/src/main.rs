@@ -736,6 +736,10 @@ async fn run(cli: Cli) -> Result<()> {
                                 "{:<10} {:<16} {:<20} {:<16} {:<8} {:<24} {}",
                                 host_id, st, sw, name, prov, sid, cwd
                             );
+                            if let Some(err) = a["restoreError"].as_str().filter(|s| !s.is_empty())
+                            {
+                                println!("  error: {err}");
+                            }
                         }
                     }
                 }
@@ -758,6 +762,15 @@ async fn run(cli: Cli) -> Result<()> {
                         for k in keys {
                             if let Some(s) = k.as_str() {
                                 println!("  {s}");
+                            }
+                        }
+                    }
+                    if let Some(failures) = data["failures"].as_array() {
+                        for f in failures {
+                            let pane = field(f, "paneKey");
+                            let reason = field(f, "reason");
+                            if !pane.is_empty() || !reason.is_empty() {
+                                println!("  FAILED {pane}: {reason}");
                             }
                         }
                     }

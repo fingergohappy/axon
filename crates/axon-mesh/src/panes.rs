@@ -19,7 +19,7 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 use uuid::Uuid;
 
 /// Distinguishes pane creation failures that definitely happened before the
@@ -74,6 +74,8 @@ pub(super) struct Create {
     #[serde(alias = "cmd")]
     command: Option<String>,
     argv: Option<Vec<String>>,
+    #[serde(skip)]
+    env: BTreeMap<String, String>,
     parent_pane_key: Option<PaneKey>,
 }
 
@@ -106,6 +108,21 @@ impl Create {
             command,
             cwd,
             parent_pane_key,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn restored(
+        window: Option<String>,
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+        cwd: Option<String>,
+    ) -> Self {
+        Self {
+            window,
+            argv: Some(argv),
+            env,
+            cwd,
             ..Self::default()
         }
     }
@@ -249,6 +266,7 @@ impl Mesh {
                     _ => fallback_pane_id,
                 };
                 let mut launch = SpawnRequest::new(pane_id, argv);
+                launch.env = req.env;
                 if let Some(cwd) = req.cwd {
                     let path = std::path::PathBuf::from(crate::expand(&cwd)?);
                     ensure!(path.is_dir(), "invalid working directory");

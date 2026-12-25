@@ -64,6 +64,7 @@ const MIGRATIONS: &[&[&str]] = &[
     &[read_state::PARENT_PANE_MIGRATION],
     &[crate::persist::RESTORE_FAILURE_MIGRATION],
     &[crate::session::DEFERRED_DONE_MIGRATION],
+    &[crate::persist::LAUNCH_CONFIG_MIGRATION],
 ];
 
 const PRUNED_TARGET_MAX_ENTRIES: usize = 512;

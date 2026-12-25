@@ -884,6 +884,9 @@ mod tests {
             updated_at: 1,
             restored_at: 0,
             restore_failed: false,
+            launch_env: std::collections::BTreeMap::new(),
+            launch_args: Vec::new(),
+            restore_error: String::new(),
         };
         persist.upsert(&old_persisted)?;
 

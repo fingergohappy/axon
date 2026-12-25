@@ -280,6 +280,140 @@ fn parse_procargs2_argv(raw: &[u8]) -> Option<Vec<String>> {
     (!parts.is_empty()).then_some(parts)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs2_env(raw: &[u8], keys: &[&str]) -> Option<BTreeMap<String, String>> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(raw[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let argc = argc as usize;
+    let body = &raw[4..];
+    if argc > body.len() {
+        return None;
+    }
+    let mut pos = body.iter().position(|&b| b == 0)?;
+    if pos == 0 {
+        return None;
+    }
+    while pos < body.len() && body[pos] == 0 {
+        pos += 1;
+    }
+    for _ in 0..argc {
+        if pos >= body.len() {
+            return None;
+        }
+        let off = body[pos..].iter().position(|&b| b == 0)?;
+        pos += off + 1;
+    }
+    while pos < body.len() && body[pos] == 0 {
+        pos += 1;
+    }
+    let mut env = BTreeMap::new();
+    while pos < body.len() {
+        if body[pos] == 0 {
+            break;
+        }
+        let off = body[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(body.len() - pos);
+        if let Ok(entry) = std::str::from_utf8(&body[pos..pos + off])
+            && let Some((k, v)) = entry.split_once('=')
+            && keys.contains(&k)
+        {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+        pos += off + 1;
+    }
+    Some(env)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proc_env_keys(pid: u32, keys: &[&str]) -> Option<BTreeMap<String, String>> {
+    let cap = macos_argmax();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    thread_local! {
+        static ENV_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    ENV_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() != cap {
+            buf.resize(cap, 0);
+        }
+        let mut len = buf.len();
+        // SAFETY: mib has 3 elements and buf is writable for len bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len < 4 || len > buf.len() {
+            return None;
+        }
+        parse_procargs2_env(&buf[..len], keys)
+    })
+}
+
+fn read_proc_environ_file(
+    pid: u32,
+    keys: &[&str],
+    proc_root: &std::path::Path,
+) -> Option<BTreeMap<String, String>> {
+    let raw = std::fs::read(proc_root.join(pid.to_string()).join("environ")).ok()?;
+    let mut env = BTreeMap::new();
+    for item in raw.split(|&b| b == 0) {
+        if let Ok(entry) = std::str::from_utf8(item)
+            && let Some((k, v)) = entry.split_once('=')
+            && keys.contains(&k)
+        {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    Some(env)
+}
+
+/// Reads ONLY the requested environment variable keys from a live process.
+/// Returns `None` if the process cannot be inspected; non-requested variables
+/// (such as API keys or tokens) are never materialized in memory.
+pub fn read_process_env_keys(pid: u32, keys: &[&str]) -> Option<BTreeMap<String, String>> {
+    read_process_env_keys_from_root(pid, keys, None)
+}
+
+/// Same as `read_process_env_keys`, with an optional procfs root override for tests.
+pub fn read_process_env_keys_from_root(
+    pid: u32,
+    keys: &[&str],
+    proc_root: Option<&std::path::Path>,
+) -> Option<BTreeMap<String, String>> {
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return None;
+    }
+    if let Some(root) = proc_root {
+        return read_proc_environ_file(pid, keys, root);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_proc_env_keys(pid, keys)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        read_proc_environ_file(pid, keys, std::path::Path::new("/proc"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = keys;
+        None
+    }
+}
+
 #[cfg(test)]
 fn parse_procargs2(raw: &[u8]) -> Option<String> {
     parse_procargs2_argv(raw).map(|parts| parts.join(" "))
@@ -1307,5 +1441,45 @@ mod tests {
         ProcessSnapshot::invalidate_cache();
         let c = ProcessSnapshot::capture_cached(Duration::from_secs(10)).unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn read_process_env_keys_filters_strictly_on_procfs_and_procargs2() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path().join("4242");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::write(
+            proc_dir.join("environ"),
+            b"HOME=/home/u\0CLAUDE_CONFIG_DIR=/home/u/.claude-work\0ANTHROPIC_API_KEY=secret\0",
+        )
+        .unwrap();
+        let got =
+            read_process_env_keys_from_root(4242, &["CLAUDE_CONFIG_DIR", "HOME"], Some(dir.path()))
+                .unwrap();
+        assert_eq!(
+            got,
+            BTreeMap::from([
+                ("CLAUDE_CONFIG_DIR".into(), "/home/u/.claude-work".into()),
+                ("HOME".into(), "/home/u".into()),
+            ])
+        );
+        assert!(!got.contains_key("ANTHROPIC_API_KEY"));
+        assert!(read_process_env_keys_from_root(1, &["HOME"], Some(dir.path())).is_none());
+        assert!(read_process_env_keys_from_root(9999, &["HOME"], Some(dir.path())).is_none());
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2i32.to_ne_bytes());
+        raw.extend_from_slice(b"/usr/local/bin/claude\0\0\0");
+        raw.extend_from_slice(b"claude\0--resume\0\0");
+        raw.extend_from_slice(b"HOME=/Users/u\0CLAUDE_CONFIG_DIR=/Users/u/my claude\0SECRET=nope\0\0executable_path=/usr/local/bin/claude\0");
+        let parsed = parse_procargs2_env(&raw, &["CLAUDE_CONFIG_DIR", "HOME"]).unwrap();
+        assert_eq!(
+            parsed,
+            BTreeMap::from([
+                ("CLAUDE_CONFIG_DIR".into(), "/Users/u/my claude".into()),
+                ("HOME".into(), "/Users/u".into()),
+            ])
+        );
+        assert!(!parsed.contains_key("SECRET"));
     }
 }

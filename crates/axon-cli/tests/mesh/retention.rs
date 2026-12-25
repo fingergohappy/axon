@@ -942,3 +942,310 @@ fn idle_pi_receives_queued_dispatch() {
     a.cli(None, &["kill", &sender.to_string()]);
     a.stop(false);
 }
+
+#[test]
+fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_failure_reasons() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let addr = free_addr();
+    let mut node = Node::configure(root.path(), "a", addr, "");
+
+    let stub_bin = root.path().join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let capture_dir = root.path().join("captures");
+    fs::create_dir_all(&capture_dir).unwrap();
+    let custom_claude_dir = root.path().join("claude-custom-profile");
+    fs::create_dir_all(&custom_claude_dir).unwrap();
+    let exit_flag = root.path().join("exit-claude-clean");
+    let fail_flag = root.path().join("fail-agy-fast");
+
+    // Stub `claude`: records argv, CLAUDE_CONFIG_DIR, and SECRET_TOKEN on each launch;
+    // stays alive until `exit_flag` appears, then exits cleanly with code 0.
+    let stub_claude = stub_bin.join("claude");
+    fs::write(
+        &stub_claude,
+        format!(
+            "#!/bin/sh\n\
+             mode=initial\n\
+             for a in \"$@\"; do [ \"$a\" = \"--resume\" ] && mode=restored; done\n\
+             {{ printf 'ARGV=%s\\n' \"$*\"; printf 'CLAUDE_CONFIG_DIR=%s\\n' \"${{CLAUDE_CONFIG_DIR:-}}\"; printf 'SECRET_TOKEN=%s\\n' \"${{SECRET_TOKEN:-}}\"; }} > '{}/claude-'\"$mode\"'.txt'\n\
+             while [ ! -f '{}' ]; do sleep 0.05; done\n\
+             exit 0\n",
+            capture_dir.display(),
+            exit_flag.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Stub `agy`: records exact argv into `agy-<id>.txt`; if `fail_flag` exists on restore
+    // for `agy-fail-id`, immediately exits with code 42 to exercise fast-restore failure visibility.
+    let stub_agy = stub_bin.join("agy");
+    fs::write(
+        &stub_agy,
+        format!(
+            "#!/bin/sh\n\
+             mode=initial\n\
+             sid=''\n\
+             prev=''\n\
+             for a in \"$@\"; do\n\
+               [ \"$a\" = \"--resume\" ] && mode=restored\n\
+               [ \"$prev\" = \"--resume\" ] && sid=\"$a\"\n\
+               prev=\"$a\"\n\
+             done\n\
+             if [ \"$mode\" = \"restored\" ]; then\n\
+               printf 'ARGV=%s\\n' \"$*\" > '{}/agy-restored-'\"$sid\"'.txt'\n\
+               if [ \"$sid\" = \"agy-fail-id\" ] && [ -f '{}' ]; then exit 42; fi\n\
+             fi\n\
+             while true; do sleep 0.1; done\n",
+            capture_dir.display(),
+            fail_flag.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_with_stub = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    node.daemon = Some(
+        node.command()
+            .env("PATH", &path_with_stub)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("SECRET_TOKEN")
+            .args(["daemon", "--config", "config.toml"])
+            .spawn()
+            .unwrap(),
+    );
+    eventually("daemon healthy", || {
+        node.http
+            .get(format!("http://{}/v1/health", node.addr))
+            .send()
+            .is_ok_and(|r| r.status().is_success())
+    });
+
+    // 1. Spawn Claude with non-default CLAUDE_CONFIG_DIR + non-whitelisted SECRET_TOKEN.
+    let claude_cmd = format!(
+        "CLAUDE_CONFIG_DIR='{}' SECRET_TOKEN='must-not-be-saved' exec '{}'",
+        custom_claude_dir.display(),
+        stub_claude.display()
+    );
+    let claude_pane: PaneKey = node
+        .cli(
+            None,
+            &["new", "--window", "claude-custom", "--cmd", &claude_cmd],
+        )
+        .trim()
+        .parse()
+        .unwrap();
+
+    // 2. Spawn Agy WITH --dangerously-skip-permissions.
+    let agy_skip_cmd = format!(
+        "exec '{}' --dangerously-skip-permissions",
+        stub_agy.display()
+    );
+    let agy_skip_pane: PaneKey = node
+        .cli(
+            None,
+            &["new", "--window", "agy-skip", "--cmd", &agy_skip_cmd],
+        )
+        .trim()
+        .parse()
+        .unwrap();
+
+    // 3. Spawn Agy WITHOUT --dangerously-skip-permissions (must NOT have flag added on restore).
+    let agy_plain_cmd = format!("exec '{}'", stub_agy.display());
+    let agy_plain_pane: PaneKey = node
+        .cli(
+            None,
+            &["new", "--window", "agy-plain", "--cmd", &agy_plain_cmd],
+        )
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Wait until stub claude started so its process env is live.
+    eventually("initial stub claude started", || {
+        capture_dir.join("claude-initial.txt").is_file()
+    });
+
+    // Persist all 3 panes via real `axon persist` CLI.
+    node.cli(None, &["persist", &claude_pane.to_string()]);
+    node.cli(None, &["persist", &agy_skip_pane.to_string()]);
+    node.cli(None, &["persist", &agy_plain_pane.to_string()]);
+
+    // Populate native session IDs (simulating hook/transcript binding) and add a 4th persisted
+    // row that will fail fast with exit code 42 on restore.
+    {
+        let conn = db_rw(&node);
+        for (pane, sid) in [
+            (&claude_pane, "claude-sess-81"),
+            (&agy_skip_pane, "agy-skip-id"),
+            (&agy_plain_pane, "agy-plain-id"),
+        ] {
+            conn.execute(
+                "UPDATE persisted_agents SET native_session_id=?1 WHERE pane_key=?2",
+                rusqlite::params![sid, pane.to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    // Verify `axon restore --list --json` already reflects captured launch env & flags.
+    let listed_raw = node.cli(None, &["restore", "--list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed_raw).unwrap();
+    let agents = listed["agents"].as_array().unwrap();
+    let claude_rec = agents
+        .iter()
+        .find(|a| a["paneKey"] == claude_pane.to_string())
+        .unwrap();
+    assert_eq!(
+        claude_rec["resumeCommand"].as_str().unwrap(),
+        format!(
+            "CLAUDE_CONFIG_DIR={} claude --resume claude-sess-81",
+            custom_claude_dir.display()
+        )
+    );
+    let agy_skip_rec = agents
+        .iter()
+        .find(|a| a["paneKey"] == agy_skip_pane.to_string())
+        .unwrap();
+    assert_eq!(
+        agy_skip_rec["resumeCommand"].as_str().unwrap(),
+        "agy --dangerously-skip-permissions --resume agy-skip-id"
+    );
+    let agy_plain_rec = agents
+        .iter()
+        .find(|a| a["paneKey"] == agy_plain_pane.to_string())
+        .unwrap();
+    assert_eq!(
+        agy_plain_rec["resumeCommand"].as_str().unwrap(),
+        "agy --resume agy-plain-id"
+    );
+
+    // Record old PIDs & shims, then kill daemon + shims and rewrite boot_id to simulate reboot.
+    let mut old_pids = Vec::new();
+    let mut old_insts = Vec::new();
+    for pane in [&claude_pane, &agy_skip_pane, &agy_plain_pane] {
+        let (inst, pid, _, _) = node.pane(pane);
+        let shim_pid = axon_mux::ProcessSnapshot::capture()
+            .unwrap()
+            .get(pid)
+            .unwrap()
+            .ppid;
+        old_pids.push((pid, shim_pid));
+        old_insts.push((pane.clone(), inst));
+    }
+    node.stop(true);
+    for (pid, shim_pid) in old_pids {
+        let _ = unsafe { libc::kill(shim_pid as i32, libc::SIGKILL) };
+        let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    {
+        let conn = db_rw(&node);
+        conn.execute(
+            "UPDATE pane_instances SET boot_id='simulated-prev-boot'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE persisted_agents SET boot_id='simulated-prev-boot'",
+            [],
+        )
+        .unwrap();
+        // Insert an extra previous-boot persisted agy row that will exit 42 quickly on restore.
+        conn.execute(
+            "INSERT INTO persisted_agents(
+                pane_key, instance_id, boot_id, session_id, session_name,
+                window_id, window_name, window_index, split_tree_json,
+                display_name, pinned, provider, native_session_id, cwd,
+                pending_restore, updated_at
+             ) VALUES('a:p-failfast','i-old-ff','simulated-prev-boot','s-ff','work','w-ff','agy-fail',9,
+                      '{\"root\":{\"kind\":\"leaf\",\"paneId\":\"p-failfast\"},\"focusedPaneId\":\"p-failfast\"}',
+                      'FailFast',0,'agy','agy-fail-id',?1,0,unixepoch())",
+            [root.path().to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    }
+    fs::write(&fail_flag, "1").unwrap();
+
+    // Restart daemon with clean env (NO CLAUDE_CONFIG_DIR, NO SECRET_TOKEN).
+    node.daemon = Some(
+        node.command()
+            .env("PATH", &path_with_stub)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("SECRET_TOKEN")
+            .args(["daemon", "--config", "config.toml"])
+            .spawn()
+            .unwrap(),
+    );
+
+    // Verify all 3 live agents restored with exact config dir and flags!
+    let claude_cap = capture_dir.join("claude-restored.txt");
+    let agy_skip_cap = capture_dir.join("agy-restored-agy-skip-id.txt");
+    let agy_plain_cap = capture_dir.join("agy-restored-agy-plain-id.txt");
+    eventually("all 3 persisted agents restored", || {
+        claude_cap.is_file() && agy_skip_cap.is_file() && agy_plain_cap.is_file()
+    });
+
+    let claude_out = fs::read_to_string(&claude_cap).unwrap();
+    assert!(
+        claude_out.contains(&format!(
+            "CLAUDE_CONFIG_DIR={}\n",
+            custom_claude_dir.display()
+        )),
+        "restored claude lost CLAUDE_CONFIG_DIR: {claude_out}"
+    );
+    assert!(
+        claude_out.contains("ARGV=--resume claude-sess-81\n"),
+        "unexpected restored claude argv: {claude_out}"
+    );
+    assert!(
+        claude_out.contains("SECRET_TOKEN=\n"),
+        "non-whitelisted SECRET_TOKEN must NOT be saved/restored: {claude_out}"
+    );
+
+    let agy_skip_out = fs::read_to_string(&agy_skip_cap).unwrap();
+    assert_eq!(
+        agy_skip_out.trim(),
+        "ARGV=--dangerously-skip-permissions --resume agy-skip-id"
+    );
+
+    let agy_plain_out = fs::read_to_string(&agy_plain_cap).unwrap();
+    assert_eq!(agy_plain_out.trim(), "ARGV=--resume agy-plain-id");
+
+    // Verify fast-failing restore is visible in `axon restore --list` with state + error reason.
+    eventually("fail-fast restore recorded in persisted_agents", || {
+        node.db()
+            .query_row(
+                "SELECT restore_failed FROM persisted_agents WHERE pane_key='a:p-failfast'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    });
+    let list_table = node.cli(None, &["restore", "--list"]);
+    assert!(
+        list_table.contains("restore_failed") && list_table.contains("code 42"),
+        "axon restore --list must show failure state and reason:\n{list_table}"
+    );
+
+    // Verify clean exit of restored Claude leaves NO empty pane behind and clears persisted_agents.
+    fs::write(&exit_flag, "1").unwrap();
+    eventually("restored claude exits cleanly with no empty pane", || {
+        !node.exists(
+            "SELECT 1 FROM pane_instances WHERE pane_key=? AND lifecycle_state<>'exited'",
+            &claude_pane.to_string(),
+        ) && !node.exists(
+            "SELECT 1 FROM persisted_agents WHERE pane_key=?",
+            &claude_pane.to_string(),
+        )
+    });
+
+    node.cli(None, &["kill", &agy_skip_pane.to_string()]);
+    node.cli(None, &["kill", &agy_plain_pane.to_string()]);
+    node.stop(false);
+}

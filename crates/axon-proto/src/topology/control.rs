@@ -400,6 +400,7 @@ pub struct DesktopPresenceStatus {
 pub enum PersistedAgentState {
     Live,
     PendingRestore,
+    RestoreFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +420,8 @@ pub struct PersistedAgentRecord {
     pub cwd: String,
     pub resume_command: String,
     pub state: PersistedAgentState,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub restore_error: String,
     #[serde(with = "crate::rfc3339_secs")]
     pub updated_at: DateTime<Utc>,
 }
@@ -436,12 +439,21 @@ pub struct RestoreAgentsRequest {
     pub host: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreFailure {
+    pub pane_key: PaneKey,
+    pub reason: String,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreAgentsResponse {
     pub restored: Vec<PaneKey>,
     pub skipped: usize,
     pub failed: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<RestoreFailure>,
 }
 
 #[cfg(test)]
@@ -602,6 +614,31 @@ mod tests {
         snapshot::<DesktopPresenceStatus>(json!({
             "desktopActive":false,
             "activeClients":0
+        }));
+        snapshot::<PersistedAgentsResponse>(json!({
+            "agents":[{
+                "paneKey":"ffl:p-1",
+                "hostId":"ffl",
+                "sessionName":"work",
+                "windowId":"w-1",
+                "windowName":"claude",
+                "windowIndex":0,
+                "displayName":"Lead",
+                "pinned":true,
+                "provider":"claude",
+                "nativeSessionId":"sid-1",
+                "cwd":"/tmp",
+                "resumeCommand":"CLAUDE_CONFIG_DIR=/tmp/c claude --resume sid-1",
+                "state":"restore_failed",
+                "restoreError":"exited with code 1 within 15s of restore",
+                "updatedAt":"2026-12-25T00:00:00Z"
+            }]
+        }));
+        snapshot::<RestoreAgentsResponse>(json!({
+            "restored":["ffl:p-2"],
+            "skipped":0,
+            "failed":1,
+            "failures":[{"paneKey":"ffl:p-1","reason":"spawn failed"}]
         }));
     }
 }
