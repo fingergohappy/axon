@@ -719,7 +719,7 @@ fn direct_jsonl_timeline_survives_restart_and_prunes_legacy_rows() {
     let mut a = Node::configure(root.path(), "a", addr, &peers);
     a.start();
 
-    let pane = a.agent();
+    let pane = a.agent_named("claude");
     let instance = a.pane(&pane).0;
     let transcript = a.dir.join("session-history.jsonl");
     fs::write(

@@ -192,13 +192,20 @@ unix_socket = "{}/axon.sock"
     }
 
     fn agent(&self) -> PaneKey {
-        let key: PaneKey = self
-            .cli(None, &["new", "--cmd", "printf '› \\n'; exec ./codex"])
-            .parse()
-            .unwrap();
+        self.agent_named("codex")
+    }
+
+    /// The program must have the name of the provider that its hooks report.
+    /// Otherwise the daemon starts another session for it after a restart.
+    fn agent_named(&self, name: &str) -> PaneKey {
+        if name != "codex" {
+            copy_cat(&self.dir.join(name));
+        }
+        let command = format!("printf '› \\n'; exec ./{name}");
+        let key: PaneKey = self.cli(None, &["new", "--cmd", &command]).parse().unwrap();
         assert_eq!(key.node_id(), self.id);
         let url = format!("http://{}/v1/panes/{key}/processes", self.addr);
-        eventually("codex foreground", || {
+        eventually("agent foreground", || {
             self.http
                 .get(&url)
                 .bearer_auth(TOKEN)
@@ -208,7 +215,7 @@ unix_socket = "{}/axon.sock"
                 .is_some_and(|v| {
                     v["processes"]
                         .as_array()
-                        .is_some_and(|rows| rows.iter().any(|p| p["comm"] == "codex"))
+                        .is_some_and(|rows| rows.iter().any(|p| p["comm"] == name))
                 })
         });
         key
