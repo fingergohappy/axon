@@ -1275,6 +1275,9 @@ fn move_pane_between_windows_across_nodes() {
     let now = layout();
     assert_eq!(now.iter().find(|w| w.0 == "two").unwrap().1, [two, moves]);
     assert_eq!(now.len(), 3);
+    for pane in topology(&b).panes {
+        a.cli(&["kill", &pane.key.to_string()]);
+    }
 }
 
 #[test]
