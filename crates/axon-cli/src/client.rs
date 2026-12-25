@@ -168,6 +168,22 @@ impl fmt::Display for NotFound {
     }
 }
 
+/// Explicit non-2xx HTTP rejection returned by the daemon (request was
+/// received and rejected without creating a pane).
+#[derive(Debug)]
+pub(crate) struct HttpError {
+    pub status: StatusCode,
+    pub body: String,
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for HttpError {}
+
 pub(crate) struct ApiClient {
     http: Client,
     endpoint: Endpoint,
@@ -307,7 +323,9 @@ impl ApiClient {
         if status == StatusCode::NOT_FOUND {
             bail!(NotFound(body));
         }
-        ensure!(status.is_success(), "{status} {body}");
+        if !status.is_success() {
+            bail!(HttpError { status, body });
+        }
         Ok(serde_json::from_str(&body)?)
     }
 

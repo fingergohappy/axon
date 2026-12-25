@@ -2,7 +2,7 @@
 use crate::{
     Create,
     attach::{self, AttachEnd},
-    client::{ApiClient, NamePatchFailed, NotFound, target_host},
+    client::{ApiClient, HttpError, NamePatchFailed, NotFound, target_host},
 };
 use anyhow::{Result, ensure};
 use axon_proto::{
@@ -317,23 +317,33 @@ impl Wrap {
     }
 
     async fn launch_with_probe(
-        mut self,
+        &self,
         api: &ApiClient,
         node: &str,
         pane: Option<&str>,
         probe: Option<Tmux>,
     ) -> Result<PaneKey> {
-        if self.create.parent.is_none() {
-            self.create.standalone = true;
+        let mut create = self.create.clone();
+        if create.parent.is_none() {
+            create.standalone = true;
         }
         // Do not forward a local directory name or shell path to another machine.
-        let host = target_host(node, self.create.host.as_deref())?;
+        let host = target_host(node, create.host.as_deref())?;
         let local = !api.is_remote() && host == node;
         let cwd = self.naming_cwd(local);
         let candidate = pane.filter(|_| self.auto_split(probe.as_ref()));
-        self.infer_names(probe.as_ref(), cwd.as_deref());
+        let mut naming = Wrap {
+            create,
+            no_name: self.no_name,
+            detach_key: self.detach_key.clone(),
+            force: self.force,
+            fallback: self.fallback,
+            cmd: self.cmd.clone(),
+        };
+        naming.infer_names(probe.as_ref(), cwd.as_deref());
+        let create = naming.create;
         let argv = if !self.cmd.is_empty() {
-            Some(self.cmd)
+            Some(self.cmd.clone())
         } else if local {
             env::var("SHELL")
                 .ok()
@@ -346,7 +356,7 @@ impl Wrap {
             Some(id) => split_targets(id, &host).await,
             None => Vec::new(),
         };
-        Self::split_or_create(api, node, self.create, argv, splits).await
+        Self::split_or_create(api, node, create, argv, splits).await
     }
 
     async fn split_or_create(
@@ -405,12 +415,33 @@ impl Wrap {
         cmd
     }
 
+    fn build_recovery_shell_command(&self) -> std::process::Command {
+        let shell = env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into());
+        let mut cmd = std::process::Command::new(shell);
+        if let Some(cwd) = &self.create.cwd {
+            let expanded = axon_mesh::expand(cwd).unwrap_or_else(|_| cwd.clone());
+            cmd.current_dir(expanded);
+        }
+        cmd
+    }
+
     pub(crate) fn exec_fallback(&self, err: &anyhow::Error) -> anyhow::Error {
         let _ = writeln!(
             io::stderr(),
             "axon wrap fallback ({err}); starting shell directly"
         );
         self.build_fallback_command().exec().into()
+    }
+
+    pub(crate) fn exec_recovery_shell(&self, err: &anyhow::Error) -> anyhow::Error {
+        let _ = writeln!(
+            io::stderr(),
+            "axon wrap: create status uncertain ({err}); NOT re-running command (check 'axon tree'); starting recovery shell"
+        );
+        self.build_recovery_shell_command().exec().into()
     }
 
     pub(crate) async fn run_with_client(self, api: &ApiClient) -> Result<()> {
@@ -447,14 +478,21 @@ impl Wrap {
         } else {
             preflight.await?
         };
-        // Phase 2: once create/split is sent, never fall back to local exec
-        // because the daemon may still finish spawning the pane asynchronously.
+        // Phase 2: if the daemon explicitly rejected create/split (pane was
+        // definitely not created), fall back to the user's command. If the
+        // outcome is uncertain (timeout/disconnect), never re-run the user's
+        // command, but keep the tmux window alive with a recovery shell.
         let (node, key, patch_error) = match self.launch_with_probe(api, &node, pane, probe).await {
             Ok(key) => (node, key, None),
             Err(err) => {
                 if let Some(NamePatchFailed(key)) = err.downcast_ref() {
                     let node = key.node_id().to_owned();
                     (node, key.clone(), Some(err))
+                } else if can_fallback {
+                    match classify_phase2_failure(&err) {
+                        Phase2Action::FallbackUserCmd => return Err(self.exec_fallback(&err)),
+                        Phase2Action::RecoveryShell => return Err(self.exec_recovery_shell(&err)),
+                    }
                 } else {
                     return Err(err);
                 }
@@ -512,6 +550,20 @@ impl Wrap {
             );
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase2Action {
+    FallbackUserCmd,
+    RecoveryShell,
+}
+
+fn classify_phase2_failure(err: &anyhow::Error) -> Phase2Action {
+    if !err.is::<NamePatchFailed>() && (err.is::<HttpError>() || err.is::<NotFound>()) {
+        Phase2Action::FallbackUserCmd
+    } else {
+        Phase2Action::RecoveryShell
     }
 }
 
@@ -919,6 +971,27 @@ mod tests {
 
         let no_fallback = wrap(&["--cwd", "/tmp", "echo", "hi"]);
         assert!(!no_fallback.allows_local_fallback(false));
+
+        // #46: definite HTTP error -> FallbackUserCmd; uncertain transport error -> RecoveryShell
+        // without re-running user command.
+        let http_err: anyhow::Error = HttpError {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            body: "boom".into(),
+        }
+        .into();
+        assert_eq!(
+            classify_phase2_failure(&http_err),
+            Phase2Action::FallbackUserCmd
+        );
+        let transport_err = anyhow::anyhow!("connection reset by peer");
+        assert_eq!(
+            classify_phase2_failure(&transport_err),
+            Phase2Action::RecoveryShell
+        );
+        let recovery = local.build_recovery_shell_command();
+        assert_eq!(recovery.get_current_dir(), Some(Path::new("/tmp")));
+        assert_ne!(recovery.get_program(), OsStr::new("echo"));
+        assert_eq!(recovery.get_args().count(), 0);
     }
 
     #[tokio::test]

@@ -1743,3 +1743,160 @@ fn nested_wrap_with_fallback_execs_local_command_instead_of_erroring() {
         "nested-fallback-ok"
     );
 }
+
+#[test]
+fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    let user_marker = root.join("user-cmd-ran");
+    let user_cmd = root.join("user-cmd.sh");
+    fs::write(
+        &user_cmd,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nprintf 'USER_CMD_RAN\\n'\nsleep 0.3\n",
+            user_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&user_cmd, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let recovery_shell = root.join("recovery-shell.sh");
+    fs::write(
+        &recovery_shell,
+        "#!/bin/sh\nprintf 'RECOVERY_SHELL_ALIVE\\n'\nsleep 0.3\n",
+    )
+    .unwrap();
+    fs::set_permissions(&recovery_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spawn_mock = |sock_path: std::path::PathBuf, reject_with_500: bool| {
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let saw_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_create_bg = Arc::clone(&saw_create);
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            listener.set_nonblocking(true).unwrap();
+            while Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /internal/node ") {
+                    let body = "\"node\"";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req.starts_with("POST /v1/panes ") {
+                    saw_create_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if reject_with_500 {
+                        let body = r#"{"error":"spawn failed"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        drop(stream);
+                    }
+                    break;
+                }
+            }
+        });
+        (handle, saw_create)
+    };
+
+    let run_in_pty = |sock: &Path| -> (String, String) {
+        let (mut master, slave) = open_pty();
+        let mut child = Command::new(AXON)
+            .env("AXON_SOCK", sock)
+            .env("SHELL", &recovery_shell)
+            .env_remove("AXON_PANE_ID")
+            .env_remove("AXON_CONFIG")
+            .env_remove("AXON_URL")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["wrap", "--fallback", "--", user_cmd.to_str().unwrap()])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "status={status:?} stderr={stderr}");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut p = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut p, 1, 50) } <= 0 || (p.revents & libc::POLLIN) == 0 {
+                break;
+            }
+            match master.read(&mut buf) {
+                Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        (String::from_utf8_lossy(&out).into_owned(), stderr)
+    };
+
+    // Case 1: Definite 500 rejection -> falls back to running user command directly.
+    let sock1 = root.join("mock-500.sock");
+    let (srv1, saw1) = spawn_mock(sock1.clone(), true);
+    let (out1, err1) = run_in_pty(&sock1);
+    srv1.join().unwrap();
+    assert!(
+        saw1.load(std::sync::atomic::Ordering::SeqCst),
+        "must have reached POST /v1/panes; stderr={err1}"
+    );
+    assert!(out1.contains("USER_CMD_RAN"), "out={out1:?} err={err1:?}");
+    assert!(
+        user_marker.exists(),
+        "definite 500 rejection must fall back to user cmd"
+    );
+    fs::remove_file(&user_marker).unwrap();
+
+    // Case 2: Uncertain disconnect -> must NOT re-run user command, must open recovery shell.
+    let sock2 = root.join("mock-drop.sock");
+    let (srv2, saw2) = spawn_mock(sock2.clone(), false);
+    let (out2, err2) = run_in_pty(&sock2);
+    srv2.join().unwrap();
+    assert!(
+        saw2.load(std::sync::atomic::Ordering::SeqCst),
+        "must have reached POST /v1/panes; stderr={err2}"
+    );
+    assert!(
+        err2.contains("create status uncertain"),
+        "expected warning in stderr: {err2:?}"
+    );
+    assert!(
+        out2.contains("RECOVERY_SHELL_ALIVE"),
+        "out={out2:?} err={err2:?}"
+    );
+    assert!(
+        !user_marker.exists(),
+        "uncertain create failure must NOT re-run user command"
+    );
+}

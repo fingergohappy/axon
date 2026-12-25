@@ -44,7 +44,7 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub(crate) struct Create {
     /// Target host node ID (defaults to the connected daemon).
     #[arg(long)]
