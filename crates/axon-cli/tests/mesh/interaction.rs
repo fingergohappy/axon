@@ -727,42 +727,90 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         .unwrap()
         .to_owned();
 
-    // Two consecutive approvals A (`cargo test -p foo`) and B (`cargo test -p bar`):
-    // ingesting B expires A automatically, AND even if A is still pending on screen B,
-    // approving A must return 409 Conflict with 0 bytes written.
+    let latest_pending_perm_id = || -> String {
+        let tl = ok(request(
+            gateway,
+            Method::GET,
+            &format!("sessions/{id}/timeline"),
+            Value::Null,
+        ));
+        tl["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|item| {
+                let a = item.get("approval")?;
+                (a["status"] == "pending")
+                    .then(|| a["permId"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+            .expect("expected a pending approval in timeline")
+    };
+
+    // 1. Real Claude `PermissionRequest` payloads (no fake fields):
+    //    Two consecutive approvals A (`cargo test -p foo`) and B (`cargo test -p bar`):
+    //    approving A while screen shows B must return 409 Conflict with 0 bytes written;
+    //    ingesting B expires A automatically.
     show_screen(
         "Do you want to proceed?\nBash(cargo test -p bar)\n1. Yes\n2. No\n",
         "cargo test -p bar",
     );
     hook(json!({
-        "hook_event_name": "Notification",
-        "notification_type": "permission_prompt",
-        "permId": "perm-seq-a",
-        "message": "Bash: cargo test -p foo",
+        "hook_event_name": "PermissionRequest",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "Bash",
         "tool_input": {"command": "cargo test -p foo"}
     }));
-    // Stale approval A while screen shows B -> 409 Conflict, 0 bytes written.
+    let perm_a = latest_pending_perm_id();
     let stale = request(
         gateway,
         Method::POST,
         &format!("sessions/{id}/approve"),
-        json!({"permId": "perm-seq-a", "decision": "allow"}),
+        json!({"permId": perm_a, "decision": "allow"}),
     );
     assert_eq!(stale.0, StatusCode::CONFLICT, "{stale:?}");
     assert!(fs::read(&input).unwrap().is_empty());
 
-    // Ingesting approval B expires A.
+    // Ingesting approval B (`ls -la`, short command with no >=3-char distinctive tokens)
+    // expires A, AND a trailing bare Claude `Notification(permission_prompt)` must NOT
+    // overwrite the richer `PermissionRequest` card.
     hook(json!({
-        "hook_event_name": "Notification",
-        "notification_type": "permission_prompt",
-        "permId": "perm-seq-b",
-        "message": "Bash: cargo test -p bar",
-        "tool_input": {"command": "cargo test -p bar"}
+        "hook_event_name": "PermissionRequest",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls -la"}
     }));
+    let perm_b = latest_pending_perm_id();
+    assert_ne!(perm_a, perm_b);
     assert!(owner.exists(
         "SELECT 1 FROM approvals WHERE permission_id=? AND status='expired'",
-        "perm-seq-a"
+        &perm_a
     ));
+    let trailing: Value = uds
+        .post("http://localhost/internal/hook")
+        .json(&json!({
+            "provider": "claude",
+            "paneId": key.pane_id(),
+            "instanceId": owner.pane(&key).0,
+            "payload": {
+                "hook_event_name": "Notification",
+                "session_id": "claude-sess-62",
+                "cwd": owner.dir,
+                "notification_type": "permission_prompt",
+                "message": "Claude needs your permission to use Bash"
+            }
+        }))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(trailing["accepted"], false);
+    assert_eq!(latest_pending_perm_id(), perm_b);
 
     // Post-Esc idle prompt with draft -> approving B must return 409 Conflict, 0 bytes written.
     show_screen(
@@ -773,24 +821,63 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         gateway,
         Method::POST,
         &format!("sessions/{id}/approve"),
-        json!({"permId": "perm-seq-b", "decision": "allow"}),
+        json!({"permId": perm_b, "decision": "allow"}),
     );
     assert_eq!(post_esc.0, StatusCode::CONFLICT, "{post_esc:?}");
     assert!(fs::read(&input).unwrap().is_empty());
 
-    // Restoring matching screen B -> approving B succeeds and writes exactly `\r`.
+    // Matching short command screen `Bash(ls -la)` -> approving B succeeds and writes `\r`.
     show_screen(
-        "Do you want to proceed?\nBash(cargo test -p bar)\n1. Yes\n2. No\n",
-        "cargo test -p bar",
+        "Do you want to proceed?\nBash(ls -la)\n1. Yes\n2. No\n",
+        "ls -la",
     );
     let matched = ok(request(
         gateway,
         Method::POST,
         &format!("sessions/{id}/approve"),
-        json!({"permId": "perm-seq-b", "decision": "allow"}),
+        json!({"permId": perm_b, "decision": "allow"}),
     ));
     assert_eq!(matched["approval"]["status"], "approved");
-    eventually("matching approval wrote CR", || {
+    eventually("matching PermissionRequest approval wrote CR", || {
+        fs::read(&input).unwrap() == b"\r"
+    });
+
+    // 2. Real Claude `Notification(permission_prompt)` payload ALONE (no permId, no tool_input):
+    //    mismatched tool screen (`Edit`) rejects with 409; matching `Bash` screen succeeds.
+    fs::write(&input, b"").unwrap();
+    hook(json!({
+        "hook_event_name": "Notification",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "notification_type": "permission_prompt",
+        "message": "Claude needs your permission to use Bash"
+    }));
+    let perm_notif = latest_pending_perm_id();
+    show_screen(
+        "Do you want to proceed?\nEdit(src/main.rs)\n1. Yes\n2. No\n",
+        "Edit(src/main.rs)",
+    );
+    let wrong_tool = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_notif, "decision": "allow"}),
+    );
+    assert_eq!(wrong_tool.0, StatusCode::CONFLICT, "{wrong_tool:?}");
+    assert!(fs::read(&input).unwrap().is_empty());
+
+    show_screen(
+        "Do you want to proceed?\nBash(ls -la)\n1. Yes\n2. No\n",
+        "Bash(ls -la)",
+    );
+    let ok_notif = ok(request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_notif, "decision": "allow"}),
+    ));
+    assert_eq!(ok_notif["approval"]["status"], "approved");
+    eventually("matching Notification approval wrote CR", || {
         fs::read(&input).unwrap() == b"\r"
     });
     owner.cli(None, &["kill", &key.to_string()]);

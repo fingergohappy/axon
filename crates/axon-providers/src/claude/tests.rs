@@ -170,6 +170,26 @@ fn hook_questions_permissions_errors_and_session_end() {
     let err=p.normalize_hook(&json!({"hook_event_name":"StopFailure","error":"sample","error_details":"failed\nhidden"})).unwrap();
     assert_eq!(err.event_type, Event::Error);
     assert_eq!(err.summary, "API 失败（sample）：failed");
+
+    let bash_perm = p
+        .normalize_hook(&json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls -la"}
+        }))
+        .unwrap();
+    assert_eq!(bash_perm.event_type, Event::Permission);
+    assert_eq!(bash_perm.summary, "Bash: ls -la");
+
+    let edit_perm = p
+        .normalize_hook(&json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/main.rs"}
+        }))
+        .unwrap();
+    assert_eq!(edit_perm.event_type, Event::Permission);
+    assert_eq!(edit_perm.summary, "Edit: src/main.rs");
 }
 
 #[tokio::test]

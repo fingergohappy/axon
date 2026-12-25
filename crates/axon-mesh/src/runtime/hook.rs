@@ -197,12 +197,24 @@ impl Mesh {
         }
         let mut request_id = None;
         if matches!(event.event_type, Event::Permission | Event::Question) {
-            let id = prompt_id(&payload).map_or_else(fresh_id, str::to_owned);
+            let explicit_id = prompt_id(&payload);
+            let session = &record.session.id;
+            let run = &record.run_id;
+            // Claude fires a richer `PermissionRequest` (with tool_name & tool_input)
+            // followed closely by a bare `Notification(permission_prompt)` lacking
+            // tool_input/permId. Keep the richer pending approval card intact (#62).
+            if event.event_type == Event::Permission
+                && payload["hook_event_name"].as_str() == Some("Notification")
+                && explicit_id.is_none()
+                && payload.get("tool_input").is_none()
+                && ApprovalService::new(self.store.clone()).has_recent_pending(session, run, 10)?
+            {
+                return Ok(false);
+            }
+            let id = explicit_id.map_or_else(fresh_id, str::to_owned);
             // An old request can be redelivered after the user has responded.
             // Do not move its session back to waiting even if SQLite correctly
             // ignores a second insert of the same request.
-            let session = &record.session.id;
-            let run = &record.run_id;
             let known = if event.event_type == Event::Permission {
                 ApprovalService::new(self.store.clone())
                     .get(session, run, &id)?
@@ -250,13 +262,16 @@ impl Mesh {
             ..Default::default()
         };
         if event.event_type == Event::Permission {
+            let command = ["command", "file_path", "path"]
+                .iter()
+                .filter_map(|k| raw["tool_input"][k].as_str().map(str::trim))
+                .find(|v| !v.is_empty())
+                .unwrap_or(&event.summary)
+                .to_owned();
             let approval = PendingApproval {
                 perm_id: id,
                 session_id: session_id.clone(),
-                command: raw["tool_input"]["command"]
-                    .as_str()
-                    .unwrap_or(&event.summary)
-                    .to_owned(),
+                command,
                 summary: event.summary,
                 created_at: now,
                 ..Default::default()

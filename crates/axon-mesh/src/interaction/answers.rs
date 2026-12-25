@@ -72,15 +72,95 @@ fn normalize_ws(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn contains_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        let after_idx = abs + needle.len();
+        let after_ok = haystack[after_idx..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_word_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn extract_notification_tool(text: &str) -> Option<String> {
+    let lower = normalize_ws(text);
+    for marker in ["permission to use ", "permission to run "] {
+        if let Some(rest) = lower.split(marker).nth(1) {
+            let tool = rest
+                .split(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ':' | '!' | '?' | '(' | ')'))
+                .find(|s| !s.is_empty())?;
+            if tool.chars().count() >= 2 {
+                return Some(tool.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
+    const GENERIC_EXACT: &[&str] = &[
+        "等待授权",
+        "等待输入",
+        "permission",
+        "approval",
+        "approve",
+        "allow",
+        "proceed",
+        "confirm",
+        "continue",
+        "waiting",
+        "required",
+        "needed",
+        "requested",
+        "tool",
+        "command",
+    ];
     let screen_lower = clean.to_ascii_lowercase();
-    let cmd_norm = normalize_ws(&approval.command);
-    if cmd_norm.chars().count() >= 4
-        && !distinctive_tokens(&approval.command).is_empty()
-        && normalize_ws(clean).contains(&cmd_norm)
+    let screen_norm = normalize_ws(clean);
+
+    // 1. Direct bounded command match (handles short commands like `ls -la`, `pwd`, `id`
+    //    that have no >=3-char distinctive tokens, while still rejecting substring collisions).
+    let raw_cmd = approval.command.trim();
+    let stripped_cmd = raw_cmd
+        .split_once(": ")
+        .filter(|(prefix, _)| !prefix.is_empty() && prefix.chars().all(|c| is_word_char(c) || c == '-'))
+        .map_or(raw_cmd, |(_, rest)| rest.trim());
+    let cmd_norm = normalize_ws(stripped_cmd);
+    if cmd_norm.chars().count() >= 2
+        && !GENERIC_EXACT.contains(&cmd_norm.as_str())
+        && contains_bounded(&screen_norm, &cmd_norm)
     {
         return true;
     }
+
+    // 2. Real Claude `Notification(permission_prompt)` carries no `tool_input`, only a
+    //    message like `"Claude needs your permission to use Bash"`. Verify the named tool
+    //    actually appears on the waiting screen (and reject mismatched tools / generic text).
+    if let Some(tool) = extract_notification_tool(&approval.command)
+        .or_else(|| extract_notification_tool(&approval.summary))
+    {
+        return contains_bounded(&screen_lower, &tool);
+    }
+
+    // 3. Distinctive token match for longer commands / summaries.
     let mut tokens = distinctive_tokens(&approval.command);
     if tokens.is_empty() {
         tokens = distinctive_tokens(&approval.summary);
@@ -644,6 +724,44 @@ mod tests {
             detect_screen_activity(esc_draft, "claude"),
             ScreenActivity::Waiting
         );
+
+        // #62: Short commands like `ls -la`, `pwd`, `id` must match bounded on screen
+        // and still reject mismatched screens / substring collisions.
+        let short_ls = PendingApproval {
+            perm_id: "ls".into(),
+            session_id: "node:s".into(),
+            command: "ls -la".into(),
+            summary: "Bash: ls -la".into(),
+            ..Default::default()
+        };
+        let screen_ls = "Do you want to proceed?\nBash(ls -la)\n1. Yes\n2. No\n";
+        assert!(approval_matches_screen(screen_ls, &short_ls));
+        assert!(!approval_matches_screen(screen_b, &short_ls));
+
+        let short_id = PendingApproval {
+            perm_id: "id".into(),
+            session_id: "node:s".into(),
+            command: "id".into(),
+            summary: "Bash: id".into(),
+            ..Default::default()
+        };
+        assert!(!approval_matches_screen(screen_ls, &short_id));
+        assert!(approval_matches_screen(
+            "Do you want to proceed?\nBash(id)\n1. Yes\n2. No\n",
+            &short_id
+        ));
+
+        // #62: Real Claude `Notification(permission_prompt)` without tool_input.
+        let claude_notif_bash = PendingApproval {
+            perm_id: "n-bash".into(),
+            session_id: "node:s".into(),
+            command: "Claude needs your permission to use Bash".into(),
+            summary: "Claude needs your permission to use Bash".into(),
+            ..Default::default()
+        };
+        let screen_edit = "Do you want to proceed?\nEdit(src/main.rs)\n1. Yes\n2. No\n";
+        assert!(approval_matches_screen(screen_ls, &claude_notif_bash));
+        assert!(!approval_matches_screen(screen_edit, &claude_notif_bash));
     }
 
     #[tokio::test]

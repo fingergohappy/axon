@@ -72,6 +72,20 @@ impl AgentProvider for ClaudeProvider {
                 summary = tool.into();
                 Event::Question
             }
+            "PermissionRequest" => {
+                let detail = ["command", "file_path", "path"]
+                    .iter()
+                    .map(|key| field(&raw["tool_input"], key))
+                    .find(|v| !v.is_empty())
+                    .unwrap_or_default();
+                summary = match (tool.is_empty(), detail.is_empty()) {
+                    (false, false) => first_line(&format!("{tool}: {detail}"), 120),
+                    (false, true) => first_line(tool, 120),
+                    (true, false) => first_line(detail, 120),
+                    (true, true) => "等待授权".into(),
+                };
+                Event::Permission
+            }
             "PostToolUse" | "PostToolUseFailure" => {
                 summary = tool.into();
                 Event::ToolUse

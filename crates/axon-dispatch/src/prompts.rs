@@ -261,6 +261,31 @@ impl ApprovalService {
     ) -> Result<Option<(PromptState, PendingApproval)>> {
         self.0.read(|tx| get(tx, [session, run, permission]))
     }
+    pub fn has_recent_pending(
+        &self,
+        session: &str,
+        run: &str,
+        max_age_secs: i64,
+    ) -> Result<bool> {
+        let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs);
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT data_json FROM approvals
+                 WHERE session_id=?1 AND run_id=?2 AND status='pending'",
+            )?;
+            let rows = stmt
+                .query_map([session, run], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for raw in rows {
+                if let Ok(item) = serde_json::from_str::<PendingApproval>(&raw)
+                    && item.created_at.timestamp() >= cutoff
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
     pub fn claim(&self, session: &str, run: &str, permission: &str) -> Result<PendingApproval> {
         claim(&self.0, [session, run, permission])
     }
