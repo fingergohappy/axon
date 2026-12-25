@@ -935,50 +935,45 @@ fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
+    let is_tty = |path: &std::path::Path| path == expected || path == "/dev/tty";
+    match any_open_file(pid, is_tty) {
+        Ok(found) => Some(found),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Paths of the files, directories and devices that `pid` has open. `None`
+/// when the process is gone or cannot be inspected.
+#[cfg(target_os = "macos")]
+pub fn open_file_paths(pid: u32) -> Option<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    let result = any_open_file(pid, |path| {
+        paths.push(path.to_owned());
+        false
+    });
+    // One unreadable descriptor does not hide the others.
+    match result {
+        Err(err) if paths.is_empty() || err.raw_os_error() == Some(libc::ESRCH) => None,
+        _ => Some(paths),
+    }
+}
+
+/// Whether `found` accepts the path of any open vnode of `pid`. Without a
+/// match, the error of a descriptor that could not be read is returned.
+#[cfg(target_os = "macos")]
+fn any_open_file(pid: u32, mut found: impl FnMut(&std::path::Path) -> bool) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt as _;
+
     const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
     const VIP_PATH_OFFSET: usize = 176;
 
     #[repr(C, align(8))]
     struct RawVnodeFdInfoWithPath([u8; 1200]);
 
-    // SAFETY: probing required buffer size for PROC_PIDLISTFDS with null buffer.
-    let needed = unsafe {
-        libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDLISTFDS,
-            0,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if needed <= 0 {
-        return (io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(false);
-    }
-    let fd_size = size_of::<libc::proc_fdinfo>();
-    let cap = (needed as usize / fd_size).saturating_add(16);
-    // SAFETY: proc_fdinfo is a plain C struct of integers.
-    let mut fds = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; cap];
-    let buf_bytes = i32::try_from(fds.len().checked_mul(fd_size)?).ok()?;
-    // SAFETY: fds has space for buf_bytes bytes.
-    let got = unsafe {
-        libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDLISTFDS,
-            0,
-            fds.as_mut_ptr().cast(),
-            buf_bytes,
-        )
-    };
-    if got <= 0 {
-        return (io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(false);
-    }
-    let count = (got as usize) / fd_size;
-    if count >= fds.len() {
-        // Buffer may have truncated concurrently opened FDs; fail closed.
-        return None;
-    }
     let raw_size = size_of::<RawVnodeFdInfoWithPath>() as libc::c_int;
-    for fd in &fds[..count] {
+    let mut failure = None;
+    for fd in open_fds(pid)? {
         if fd.proc_fdtype as libc::c_int != libc::PROX_FDTYPE_VNODE {
             continue;
         }
@@ -993,23 +988,56 @@ fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
                 raw_size,
             )
         };
-        if rc == raw_size {
-            let tail = &raw.0[VIP_PATH_OFFSET..];
-            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-            if let Ok(path) = std::str::from_utf8(&tail[..end])
-                && (path == expected || path == "/dev/tty")
-            {
-                return Some(true);
+        if rc != raw_size {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ESRCH) => return Err(err),
+                Some(libc::EBADF) => {} // Closed since it was listed.
+                _ => failure = failure.or(Some(err)),
             }
-        } else {
-            match io::Error::last_os_error().raw_os_error() {
-                Some(libc::ESRCH) => return Some(false),
-                Some(libc::EBADF) => continue,
-                _ => return None,
-            }
+            continue;
+        }
+        let tail = &raw.0[VIP_PATH_OFFSET..];
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        // Deleted files can have no path.
+        if end > 0 && found(std::ffi::OsStr::from_bytes(&tail[..end]).as_ref()) {
+            return Ok(true);
         }
     }
-    Some(false)
+    failure.map_or(Ok(false), Err)
+}
+
+#[cfg(target_os = "macos")]
+fn open_fds(pid: u32) -> io::Result<Vec<libc::proc_fdinfo>> {
+    let list = |fds: &mut [libc::proc_fdinfo]| {
+        let bytes = i32::try_from(size_of_val(fds)).map_err(io::Error::other)?;
+        let buffer = if bytes == 0 {
+            std::ptr::null_mut()
+        } else {
+            fds.as_mut_ptr().cast()
+        };
+        // SAFETY: fds has room for the given number of bytes. Without a
+        // buffer the call returns the size it needs.
+        let got = unsafe {
+            libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDLISTFDS, 0, buffer, bytes)
+        };
+        if got <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(got as usize / size_of::<libc::proc_fdinfo>())
+    };
+    for _ in 0..3 {
+        let capacity = list(&mut [])?.saturating_add(16);
+        // SAFETY: proc_fdinfo is a plain C struct of integers.
+        let mut fds = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; capacity];
+        let count = list(&mut fds)?;
+        // A full buffer may lack descriptors opened in the meantime.
+        if count < capacity {
+            fds.truncate(count);
+            return Ok(fds);
+        }
+    }
+    Err(io::Error::other("descriptors keep changing"))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

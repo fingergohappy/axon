@@ -33,19 +33,13 @@ pub(crate) async fn open_files(pid: u32, env: &EnvMap) -> Option<Vec<PathBuf>> {
     }
     #[cfg(target_os = "macos")]
     if !env.contains_key("AXON_PROC_ROOT") {
-        let output = tokio::time::timeout(
-            std::time::Duration::from_millis(2500),
-            tokio::process::Command::new("/usr/sbin/lsof")
-                .env_clear()
-                .envs(env)
-                .args(["-n", "-P", "-Fn", "-p", &pid.to_string()])
-                .kill_on_drop(true)
-                .output(),
-        )
+        return tokio::task::spawn_blocking(move || {
+            let mut targets = axon_mux::proc::open_file_paths(pid)?;
+            targets.sort();
+            Some(targets)
+        })
         .await
-        .ok()?
         .ok()?;
-        return Some(lsof_paths(&output.stdout));
     }
     let root = env.get("AXON_PROC_ROOT").map_or("/proc", String::as_str);
     let fd_dir = Path::new(root).join(pid.to_string()).join("fd");
@@ -62,23 +56,12 @@ pub(crate) async fn open_files(pid: u32, env: &EnvMap) -> Option<Vec<PathBuf>> {
     .ok()?
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn lsof_paths(stdout: &[u8]) -> Vec<PathBuf> {
-    let mut targets: Vec<_> = String::from_utf8_lossy(stdout)
-        .lines()
-        .filter_map(|s| s.strip_prefix('n').map(PathBuf::from))
-        .filter(|p| p.is_absolute())
-        .collect();
-    targets.sort();
-    targets
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn proc_and_lsof_return_sorted_file_paths() {
+    async fn injected_proc_root_returns_sorted_file_paths() {
         let root = tempfile::tempdir().unwrap();
         let env = EnvMap::from([
             ("HOME".into(), root.path().display().to_string()),
@@ -90,14 +73,32 @@ mod tests {
         let second = root.path().join("second");
         std::os::unix::fs::symlink(&second, fds.join("1")).unwrap();
         std::os::unix::fs::symlink(&first, fds.join("2")).unwrap();
-        let stdout = format!(
-            "p42\nn{}\nn127.0.0.1:443\nn{}\n",
-            second.display(),
-            first.display()
-        );
         let expected = vec![first, second];
         assert_eq!(open_files(42, &env).await.unwrap(), expected);
-        assert_eq!(lsof_paths(stdout.as_bytes()), expected);
         assert!(open_files(43, &env).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn open_files_of_a_real_process() {
+        let env = EnvMap::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("会话 1.jsonl");
+        let file = fs::File::create(&path).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(file.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        for pid in [std::process::id(), child.id()] {
+            let files = open_files(pid, &env).await.unwrap();
+            assert!(files.contains(&path), "{files:?}");
+            assert!(files.is_sorted());
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(open_files(child.id(), &env).await, None);
+        let many: Vec<_> = (0..100).map(|_| file.try_clone().unwrap()).collect();
+        let files = open_files(std::process::id(), &env).await.unwrap();
+        assert!(files.iter().filter(|p| **p == path).count() > many.len());
     }
 }
