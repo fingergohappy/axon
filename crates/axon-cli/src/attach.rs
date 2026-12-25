@@ -24,6 +24,8 @@ use tokio::{
 const STREAM: u32 = 1;
 const RECONNECT_INITIAL_MS: u64 = 150;
 const RECONNECT_MAX_MS: u64 = 2000;
+const ESC_SEQUENCE_TIMEOUT: Duration = Duration::from_millis(20);
+const MAX_CSI_DETACH_LEN: usize = 64;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum AttachEndpoint {
@@ -58,7 +60,271 @@ impl fmt::Debug for AttachEndpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DetachKey {
     pub(crate) byte: u8,
+    pub(crate) key: char,
     pub(crate) label: String,
+}
+
+impl DetachKey {
+    fn matches_csi(&self, seq: &[u8]) -> bool {
+        if seq.len() < 4 || !seq.starts_with(b"\x1b[") {
+            return false;
+        }
+        let final_byte = *seq.last().unwrap();
+        let Ok(inner) = std::str::from_utf8(&seq[2..seq.len() - 1]) else {
+            return false;
+        };
+        match final_byte {
+            b'u' => {
+                let mut parts = inner.split(';');
+                let Some(key_field) = parts.next() else {
+                    return false;
+                };
+                let Some(mod_field) = parts.next() else {
+                    return false;
+                };
+                let _text_field = parts.next();
+                if parts.next().is_some() {
+                    return false;
+                }
+                let Some((key, shifted, base)) = parse_kitty_key_field(key_field) else {
+                    return false;
+                };
+                let Some((mod_bits, event)) = parse_mods_and_event(mod_field) else {
+                    return false;
+                };
+                if !matches!(event, 1 | 2) {
+                    return false;
+                }
+                self.matches_codepoint_and_mods(key, shifted, base, mod_bits)
+            }
+            b'~' => {
+                let mut parts = inner.split(';');
+                let (Some(p0), Some(p1), Some(p2), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return false;
+                };
+                if p0 != "27" {
+                    return false;
+                }
+                let Some((mod_bits, event)) = parse_mods_and_event(p1) else {
+                    return false;
+                };
+                if !matches!(event, 1 | 2) {
+                    return false;
+                }
+                let Ok(key) = p2.parse::<u32>() else {
+                    return false;
+                };
+                self.matches_codepoint_and_mods(key, None, None, mod_bits)
+            }
+            _ => false,
+        }
+    }
+
+    fn matches_codepoint_and_mods(
+        &self,
+        key: u32,
+        shifted: Option<u32>,
+        base: Option<u32>,
+        mod_bits: u32,
+    ) -> bool {
+        const SHIFT: u32 = 1;
+        const CTRL: u32 = 4;
+        const CAPS_LOCK: u32 = 64;
+        const NUM_LOCK: u32 = 128;
+
+        let eff_mods = mod_bits & !(CAPS_LOCK | NUM_LOCK);
+        let has_capslock = (mod_bits & CAPS_LOCK) != 0;
+        let target = self.key as u32;
+        match self.key {
+            'a'..='z' => {
+                eff_mods == CTRL
+                    && (key == target
+                        || (has_capslock && key == self.key.to_ascii_uppercase() as u32)
+                        || base == Some(target))
+            }
+            '[' | '\\' | ']' => {
+                (eff_mods == CTRL && (key == target || base == Some(target)))
+                    || (eff_mods == (CTRL | SHIFT) && shifted == Some(target))
+            }
+            '@' | '^' | '_' => {
+                (eff_mods == CTRL && (key == target || base == Some(target)))
+                    || (eff_mods == (CTRL | SHIFT)
+                        && (key == target || shifted == Some(target) || base == Some(target)))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn parse_kitty_key_field(field: &str) -> Option<(u32, Option<u32>, Option<u32>)> {
+    let mut parts = field.split(':');
+    let key = parts.next()?.parse::<u32>().ok()?;
+    let shifted = match parts.next() {
+        None | Some("") => None,
+        Some(s) => Some(s.parse::<u32>().ok()?),
+    };
+    let base = match parts.next() {
+        None | Some("") => None,
+        Some(s) => Some(s.parse::<u32>().ok()?),
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((key, shifted, base))
+}
+
+fn parse_mods_and_event(field: &str) -> Option<(u32, u32)> {
+    let mut parts = field.split(':');
+    let mods = parts.next()?.parse::<u32>().ok()?;
+    if mods == 0 {
+        return None;
+    }
+    let event = match parts.next() {
+        None | Some("") => 1,
+        Some(s) => s.parse::<u32>().ok()?,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((mods - 1, event))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParseOutput {
+    pub(crate) forward: Vec<u8>,
+    pub(crate) detached: bool,
+}
+
+pub(crate) struct DetachParser {
+    key: Option<DetachKey>,
+    pending: Vec<u8>,
+    pending_since: Option<tokio::time::Instant>,
+}
+
+impl DetachParser {
+    pub(crate) fn new(key: Option<DetachKey>) -> Self {
+        Self {
+            key,
+            pending: Vec::new(),
+            pending_since: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.pending.clear();
+        self.pending_since = None;
+    }
+
+    pub(crate) fn flush_deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending_since.map(|t| t + ESC_SEQUENCE_TIMEOUT)
+    }
+
+    pub(crate) fn feed(&mut self, input: &[u8], now: tokio::time::Instant) -> ParseOutput {
+        let Some(key) = self.key.clone() else {
+            return ParseOutput {
+                forward: input.to_vec(),
+                detached: false,
+            };
+        };
+        let mut out = ParseOutput::default();
+        for &b in input {
+            if self.pending.is_empty() {
+                if b == 0x1b {
+                    self.pending.push(b);
+                    self.pending_since = Some(now);
+                    continue;
+                }
+                if b == key.byte {
+                    out.detached = true;
+                    return out;
+                }
+                out.forward.push(b);
+                continue;
+            }
+
+            if self.pending.len() == 1 {
+                if b == b'[' {
+                    self.pending.push(b);
+                    continue;
+                }
+                self.pending.clear();
+                self.pending_since = None;
+                if key.byte == 0x1b {
+                    out.detached = true;
+                    return out;
+                }
+                out.forward.push(0x1b);
+                if b == 0x1b {
+                    self.pending.push(b);
+                    self.pending_since = Some(now);
+                } else if b == key.byte {
+                    out.detached = true;
+                    return out;
+                } else {
+                    out.forward.push(b);
+                }
+                continue;
+            }
+
+            if matches!(b, b'0'..=b'9' | b';' | b':') && self.pending.len() + 1 < MAX_CSI_DETACH_LEN
+            {
+                self.pending.push(b);
+                continue;
+            }
+
+            if matches!(b, b'u' | b'~') {
+                self.pending.push(b);
+                let matched = key.matches_csi(&self.pending);
+                if matched {
+                    self.pending.clear();
+                    self.pending_since = None;
+                    out.detached = true;
+                    return out;
+                }
+                out.forward.extend_from_slice(&self.pending);
+                self.pending.clear();
+                self.pending_since = None;
+                continue;
+            }
+
+            out.forward.extend_from_slice(&self.pending);
+            self.pending.clear();
+            self.pending_since = None;
+            if b == 0x1b {
+                self.pending.push(b);
+                self.pending_since = Some(now);
+            } else if b == key.byte {
+                out.detached = true;
+                return out;
+            } else {
+                out.forward.push(b);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn flush_timeout(&mut self) -> ParseOutput {
+        let mut out = ParseOutput::default();
+        if self.pending.is_empty() {
+            return out;
+        }
+        let Some(key) = &self.key else {
+            out.forward.append(&mut self.pending);
+            self.pending_since = None;
+            return out;
+        };
+        if self.pending.as_slice() == [0x1b] && key.byte == 0x1b {
+            self.pending.clear();
+            self.pending_since = None;
+            out.detached = true;
+            return out;
+        }
+        out.forward.append(&mut self.pending);
+        self.pending_since = None;
+        out
+    }
 }
 
 pub(crate) fn parse_detach_key(spec: &str) -> Result<Option<DetachKey>> {
@@ -95,6 +361,7 @@ pub(crate) fn parse_detach_key(spec: &str) -> Result<Option<DetachKey>> {
     };
     Ok(Some(DetachKey {
         byte,
+        key: ch,
         label: format!("Ctrl+{display}"),
     }))
 }
@@ -420,10 +687,33 @@ async fn subscribe_once(
     }
 }
 
+async fn finish_detach(transport: &mut Transport) {
+    // Pause is ordered after preceding input. Give the owner
+    // a chance to acknowledge it before dropping the socket.
+    let _ = timeout(Duration::from_secs(1), async {
+        if transport.send(Payload::Pause).await.is_err() {
+            return;
+        }
+        loop {
+            match transport.recv().await {
+                Ok(Payload::StreamState(s))
+                    if s.state == StreamStatus::Exited || s.lease_granted != Some(true) =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    let _ = transport.send(Payload::Unsubscribe).await;
+}
+
 async fn drain_keys_until<F, T>(
     stdin: &AsyncFd<OwnedFd>,
     resize: &mut Signal,
-    detach_byte: Option<u8>,
+    parser: &mut DetachParser,
     detaching: &mut bool,
     buf: &mut [u8],
     fut: F,
@@ -433,10 +723,21 @@ where
 {
     tokio::pin!(fut);
     loop {
+        let deadline = parser.flush_deadline();
         tokio::select! {
             out = &mut fut => return Ok(DrainOutcome::Done(out)),
             _ = resize.recv() => {
                 // Fresh outer dimensions will be sent once reconnected.
+            }
+            _ = async {
+                if let Some(at) = deadline {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if deadline.is_some() => {
+                if parser.flush_timeout().detached {
+                    *detaching = true;
+                    return Ok(DrainOutcome::Detached);
+                }
             }
             count = read_keys(stdin, buf) => {
                 if matches!(count, Ok(0))
@@ -445,9 +746,7 @@ where
                     return Ok(DrainOutcome::HostClosed);
                 }
                 let bytes = &buf[..count?];
-                if let Some(b) = detach_byte
-                    && bytes.contains(&b)
-                {
+                if parser.feed(bytes, tokio::time::Instant::now()).detached {
                     *detaching = true;
                     return Ok(DrainOutcome::Detached);
                 }
@@ -471,8 +770,8 @@ pub(crate) async fn session(
     let stdin = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)? };
     let (cols, rows) = dimensions()?;
     let mut expected_instance: Option<InstanceId> = None;
-    let detach_byte = detach_key.as_ref().map(|d| d.byte);
     let detach_hint = format_detach_hint(&detach_key);
+    let mut parser = DetachParser::new(detach_key);
     let mode = if read_only { "read-only, " } else { "" };
     let mut buf = [0; 8192];
     let mut printed_attached = false;
@@ -507,6 +806,7 @@ pub(crate) async fn session(
     loop {
         if let Some(mut transport) = active_transport.take() {
             loop {
+                let deadline = parser.flush_deadline();
                 tokio::select! {
                     frame = transport.recv() => {
                         match frame {
@@ -537,6 +837,27 @@ pub(crate) async fn session(
                             break;
                         }
                     }
+                    _ = async {
+                        if let Some(at) = deadline {
+                            tokio::time::sleep_until(at).await;
+                        }
+                    }, if deadline.is_some() => {
+                        let parsed = parser.flush_timeout();
+                        *detaching = parsed.detached;
+                        if !read_only
+                            && !parsed.forward.is_empty()
+                            && transport.send(Payload::Input(parsed.forward)).await.is_err()
+                        {
+                            if *detaching {
+                                return Ok(AttachEnd::Detached);
+                            }
+                            break;
+                        }
+                        if *detaching {
+                            finish_detach(&mut transport).await;
+                            return Ok(AttachEnd::Detached);
+                        }
+                    }
                     count = read_keys(&stdin, &mut buf) => {
                         if matches!(count, Ok(0)) || count.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EIO)) {
                             let _ = timeout(Duration::from_millis(200), async {
@@ -546,39 +867,19 @@ pub(crate) async fn session(
                             return Ok(AttachEnd::HostClosed);
                         }
                         let bytes = &buf[..count?];
-                        let end = match detach_byte {
-                            Some(b) => bytes.iter().position(|&c| c == b).unwrap_or(bytes.len()),
-                            None => bytes.len(),
-                        };
-                        *detaching = end < bytes.len();
-                        if !read_only && end != 0 && transport.send(Payload::Input(bytes[..end].to_vec())).await.is_err() {
+                        let parsed = parser.feed(bytes, tokio::time::Instant::now());
+                        *detaching = parsed.detached;
+                        if !read_only
+                            && !parsed.forward.is_empty()
+                            && transport.send(Payload::Input(parsed.forward)).await.is_err()
+                        {
                             if *detaching {
                                 return Ok(AttachEnd::Detached);
                             }
                             break;
                         }
                         if *detaching {
-                            // Pause is ordered after preceding input. Give the owner
-                            // a chance to acknowledge it before dropping the socket.
-                            let _ = timeout(Duration::from_secs(1), async {
-                                if transport.send(Payload::Pause).await.is_err() {
-                                    return;
-                                }
-                                loop {
-                                    match transport.recv().await {
-                                        Ok(Payload::StreamState(s))
-                                            if s.state == StreamStatus::Exited
-                                                || s.lease_granted != Some(true) =>
-                                        {
-                                            break;
-                                        }
-                                        Ok(_) => {}
-                                        Err(_) => break,
-                                    }
-                                }
-                            })
-                            .await;
-                            let _ = transport.send(Payload::Unsubscribe).await;
+                            finish_detach(&mut transport).await;
                             return Ok(AttachEnd::Detached);
                         }
                     }
@@ -596,7 +897,7 @@ pub(crate) async fn session(
             match drain_keys_until(
                 &stdin,
                 &mut resize,
-                detach_byte,
+                &mut parser,
                 detaching,
                 &mut buf,
                 sleep(Duration::from_millis(backoff_ms)),
@@ -611,7 +912,7 @@ pub(crate) async fn session(
             let attempt = drain_keys_until(
                 &stdin,
                 &mut resize,
-                detach_byte,
+                &mut parser,
                 detaching,
                 &mut buf,
                 subscribe_once(
@@ -640,6 +941,7 @@ pub(crate) async fn session(
                             continue;
                         }
                     }
+                    parser.reset();
                     if !printed_attached {
                         write_stderr_notice(
                             read_only,
@@ -848,6 +1150,200 @@ mod tests {
     }
 
     #[test]
+    fn detach_parser_handles_legacy_csi_u_xterm_events_locks_splits_and_paste() {
+        let now = tokio::time::Instant::now();
+        let feed_once = |spec: &str, bytes: &[u8]| -> ParseOutput {
+            let mut p = DetachParser::new(parse_detach_key(spec).unwrap());
+            p.feed(bytes, now)
+        };
+
+        // 1. Default ctrl-] matches legacy 0x1d, CSI u, and xterm modifyOtherKeys.
+        for seq in [
+            b"\x1d".as_slice(),
+            b"\x1b[93;5u",
+            b"\x1b[93;5:1u",
+            b"\x1b[93;5:2u",
+            b"\x1b[93;5:1;29u",
+            b"\x1b[93;69u",      // Ctrl + CapsLock
+            b"\x1b[93;133u",     // Ctrl + NumLock
+            b"\x1b[93;197u",     // Ctrl + CapsLock + NumLock
+            b"\x1b[1098::93;5u", // Kitty base-layout alternate key
+            b"\x1b[27;5;93~",
+            b"\x1b[27;69;93~",
+            b"\x1b[27;133;93~",
+        ] {
+            let out = feed_once("ctrl-]", seq);
+            assert!(out.detached, "expected detach for {seq:?}");
+            assert!(out.forward.is_empty(), "expected no forward for {seq:?}");
+        }
+
+        // 2. Kitty key release (:3) and wrong modifiers (Shift/Alt/Super) MUST forward, not detach.
+        for seq in [
+            b"\x1b[93;5:3u".as_slice(), // release
+            b"\x1b[93;69:3u",           // release + CapsLock
+            b"\x1b[93;6u",              // Ctrl+Shift+]
+            b"\x1b[93:125;6u",          // Ctrl+Shift+] with shifted '}'
+            b"\x1b[93;7u",              // Ctrl+Alt+]
+            b"\x1b[93;13u",             // Ctrl+Super+]
+            b"\x1b[27;6;93~",           // xterm Ctrl+Shift+]
+            b"\x1b[27;7;93~",           // xterm Ctrl+Alt+]
+            b"\x1b[113;5u",             // Ctrl+Q != Ctrl+]
+        ] {
+            let out = feed_once("ctrl-]", seq);
+            assert!(!out.detached, "must NOT detach for {seq:?}");
+            assert_eq!(out.forward, seq, "must forward {seq:?} verbatim");
+        }
+
+        // 3. Custom --detach-key specs (letters + shifted/unshifted punctuation + none).
+        for (spec, seqs) in [
+            (
+                "ctrl-q",
+                vec![
+                    b"\x11".as_slice(),
+                    b"\x1b[113;5u",
+                    b"\x1b[113;69u",
+                    b"\x1b[81;69u", // CapsLock uppercase Q without Shift
+                    b"\x1b[27;5;113~",
+                ],
+            ),
+            (
+                "ctrl-\\",
+                vec![b"\x1c".as_slice(), b"\x1b[92;5u", b"\x1b[27;5;92~"],
+            ),
+            (
+                "ctrl-@",
+                vec![
+                    b"\x00".as_slice(),
+                    b"\x1b[64;5u",
+                    b"\x1b[64;6u",
+                    b"\x1b[50:64;6u",
+                    b"\x1b[27;5;64~",
+                    b"\x1b[27;6;64~",
+                ],
+            ),
+            (
+                "ctrl-^",
+                vec![
+                    b"\x1e".as_slice(),
+                    b"\x1b[94;5u",
+                    b"\x1b[54:94;6u",
+                    b"\x1b[27;5;94~",
+                ],
+            ),
+            (
+                "ctrl-_",
+                vec![
+                    b"\x1f".as_slice(),
+                    b"\x1b[95;5u",
+                    b"\x1b[45:95;6u",
+                    b"\x1b[27;5;95~",
+                ],
+            ),
+            ("ctrl-[", vec![b"\x1b[91;5u".as_slice(), b"\x1b[27;5;91~"]),
+        ] {
+            for seq in seqs {
+                let out = feed_once(spec, seq);
+                assert!(out.detached, "spec={spec} must detach on {seq:?}");
+                assert!(out.forward.is_empty());
+            }
+        }
+        // Ctrl+Shift+Q must NOT detach ctrl-q; Ctrl+[ must forward arrow keys and release.
+        assert!(!feed_once("ctrl-q", b"\x1b[81;6u").detached);
+        assert!(!feed_once("ctrl-q", b"\x1b[93;5u").detached);
+        assert_eq!(
+            feed_once("ctrl-[", b"\x1b[A"),
+            ParseOutput {
+                forward: b"\x1b[A".to_vec(),
+                detached: false
+            }
+        );
+        assert_eq!(
+            feed_once("ctrl-[", b"\x1b[91;5:3u"),
+            ParseOutput {
+                forward: b"\x1b[91;5:3u".to_vec(),
+                detached: false
+            }
+        );
+        // Bare 0x1b timeout detaches ctrl-[, but forwards for ctrl-].
+        let mut p_bracket = DetachParser::new(parse_detach_key("ctrl-[").unwrap());
+        assert_eq!(p_bracket.feed(b"\x1b", now), ParseOutput::default());
+        assert!(p_bracket.flush_timeout().detached);
+        let mut p_none = DetachParser::new(parse_detach_key("none").unwrap());
+        assert_eq!(
+            p_none.feed(b"\x1d\x1b[93;5u\x1b[27;5;93~", now),
+            ParseOutput {
+                forward: b"\x1d\x1b[93;5u\x1b[27;5;93~".to_vec(),
+                detached: false
+            }
+        );
+
+        // 4. Split reads across arbitrary byte boundaries.
+        for (p1, p2) in [
+            (b"abc\x1b".as_slice(), b"[93;5udef".as_slice()),
+            (b"abc\x1b[93".as_slice(), b";5udef".as_slice()),
+            (b"abc\x1b[27;5".as_slice(), b";93~def".as_slice()),
+        ] {
+            let mut p = DetachParser::new(parse_detach_key("ctrl-]").unwrap());
+            let o1 = p.feed(p1, now);
+            assert!(!o1.detached);
+            assert_eq!(o1.forward, b"abc");
+            assert!(p.flush_deadline().is_some());
+            let o2 = p.feed(p2, now);
+            assert!(o2.detached);
+            assert!(o2.forward.is_empty());
+            assert!(p.flush_deadline().is_none());
+        }
+
+        // 5. Standalone Esc flushes on timeout without detaching; Esc+key flushes immediately.
+        let mut p = DetachParser::new(parse_detach_key("ctrl-]").unwrap());
+        assert_eq!(p.feed(b"\x1b", now), ParseOutput::default());
+        assert_eq!(p.flush_deadline(), Some(now + ESC_SEQUENCE_TIMEOUT));
+        assert_eq!(
+            p.flush_timeout(),
+            ParseOutput {
+                forward: b"\x1b".to_vec(),
+                detached: false
+            }
+        );
+        assert_eq!(
+            p.feed(b"\x1bj", now),
+            ParseOutput {
+                forward: b"\x1bj".to_vec(),
+                detached: false
+            }
+        );
+        assert_eq!(
+            p.feed(b"\x1b[A", now),
+            ParseOutput {
+                forward: b"\x1b[A".to_vec(),
+                detached: false
+            }
+        );
+
+        // 6. Bracketed paste: normal paste passes through untouched; detach bytes inside
+        //    paste preserve existing behavior (forward prefix before detach and detach).
+        assert_eq!(
+            feed_once("ctrl-]", b"\x1b[200~hello world\x1b[201~"),
+            ParseOutput {
+                forward: b"\x1b[200~hello world\x1b[201~".to_vec(),
+                detached: false
+            }
+        );
+        for pasted in [
+            b"\x1b[200~hello\x1dworld\x1b[201~".as_slice(),
+            b"\x1b[200~hello\x1b[93;5uworld\x1b[201~",
+        ] {
+            assert_eq!(
+                feed_once("ctrl-]", pasted),
+                ParseOutput {
+                    forward: b"\x1b[200~hello".to_vec(),
+                    detached: true
+                }
+            );
+        }
+    }
+
+    #[test]
     fn ws_url_and_endpoint_debug_redacts_token() {
         assert_eq!(
             ws_term_url("https://node.ts.net:7420/").unwrap(),
@@ -1035,6 +1531,232 @@ mod tests {
                 .unwrap();
             assert!(matches!(end, AttachEnd::Exited));
             server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn extended_keys_detach_during_active_and_reconnect_sessions() {
+        use axon_proto::term_frame::StreamState;
+        use tokio::net::UnixListener;
+
+        const CHILD: &str = "AXON_TEST_EXTENDED_DETACH_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "attach::tests::extended_keys_detach_during_active_and_reconnect_sessions",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        let (mut master, slave) = open_pty();
+        let slave = slave.as_raw_fd();
+        // SAFETY: the child owns stdin and holds both PTY ends open.
+        unsafe {
+            assert_eq!(libc::dup2(slave, libc::STDIN_FILENO), libc::STDIN_FILENO);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Case 1: Active session — standalone Esc forwards quickly (<100ms), then
+            // split CSI u (`\x1b[` + `93;5u`) detaches cleanly without forwarding detach bytes.
+            let sock1 = dir.path().join("active.sock");
+            let listener1 = UnixListener::bind(&sock1).unwrap();
+            let key: PaneKey = "a:p-22222222".parse().unwrap();
+            let server_key = key.clone();
+            let server1 = tokio::spawn(async move {
+                let (mut stream, _) = listener1.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(stream.read_u8().await.unwrap());
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: axon-term\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut hdr = [0u8; HEADER_LEN];
+                stream.read_exact(&mut hdr).await.unwrap();
+                let h = TermFrame::decode_header(&hdr).unwrap();
+                let mut body = vec![0u8; h.payload_len as usize];
+                stream.read_exact(&mut body).await.unwrap();
+                let ack = TermFrame {
+                    stream_id: STREAM,
+                    flags: 0,
+                    payload: Payload::StreamState(StreamState {
+                        state: StreamStatus::Connected,
+                        pane_key: Some(server_key.clone()),
+                        instance_id: Some(InstanceId::new("inst-ext-1").unwrap()),
+                        lease_granted: Some(true),
+                        lease_gen: Some(1),
+                        reason: None,
+                    }),
+                };
+                stream.write_all(&ack.encode().unwrap()).await.unwrap();
+
+                let mut received = Vec::new();
+                loop {
+                    let mut hdr = [0u8; HEADER_LEN];
+                    if stream.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let h = TermFrame::decode_header(&hdr).unwrap();
+                    let mut body = vec![0u8; h.payload_len as usize];
+                    stream.read_exact(&mut body).await.unwrap();
+                    let mut full = hdr.to_vec();
+                    full.extend_from_slice(&body);
+                    let frame = TermFrame::decode(&full).unwrap();
+                    match frame.payload {
+                        Payload::Input(bytes) => received.extend_from_slice(&bytes),
+                        Payload::Pause => {
+                            let paused = TermFrame {
+                                stream_id: STREAM,
+                                flags: 0,
+                                payload: Payload::StreamState(StreamState {
+                                    state: StreamStatus::Connected,
+                                    pane_key: Some(server_key.clone()),
+                                    instance_id: Some(InstanceId::new("inst-ext-1").unwrap()),
+                                    lease_granted: Some(false),
+                                    lease_gen: None,
+                                    reason: None,
+                                }),
+                            };
+                            let _ = stream.write_all(&paused.encode().unwrap()).await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                received
+            });
+
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                // Standalone Esc must be forwarded without perceptible delay.
+                master.write_all(b"\x1b").unwrap();
+                master.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(80));
+                // Split CSI u Ctrl+]: `\x1b[` then `93;5u`.
+                master.write_all(b"hi\x1b[").unwrap();
+                master.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+                master.write_all(b"93;5u").unwrap();
+                master.flush().unwrap();
+                master
+            });
+
+            let ep1 = AttachEndpoint::Unix {
+                socket: sock1.to_str().unwrap().to_owned(),
+            };
+            let mut detaching = false;
+            let end1 = timeout(
+                Duration::from_secs(2),
+                session(
+                    &ep1,
+                    key.clone(),
+                    parse_detach_key("ctrl-]").unwrap(),
+                    false,
+                    &mut detaching,
+                ),
+            )
+            .await
+            .expect("split CSI u Ctrl+] must detach active session promptly")
+            .unwrap();
+            assert!(matches!(end1, AttachEnd::Detached));
+            let received = server1.await.unwrap();
+            assert_eq!(
+                received, b"\x1bhi",
+                "only standalone Esc and prefix before detach sequence may be forwarded"
+            );
+            let mut master = writer.join().unwrap();
+
+            // Case 2: Reconnect waiting — split CSI u and xterm modifyOtherKeys detach cleanly.
+            for (label, part1, part2) in [
+                ("csi-u", b"\x1b[93" as &[u8], b";5u" as &[u8]),
+                ("xterm", b"\x1b[27;5" as &[u8], b";93~" as &[u8]),
+            ] {
+                let sock = dir.path().join(format!("rec-{label}.sock"));
+                let listener = UnixListener::bind(&sock).unwrap();
+                let server_key = key.clone();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        req.push(stream.read_u8().await.unwrap());
+                    }
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: axon-term\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    let mut hdr = [0u8; HEADER_LEN];
+                    stream.read_exact(&mut hdr).await.unwrap();
+                    let h = TermFrame::decode_header(&hdr).unwrap();
+                    let mut body = vec![0u8; h.payload_len as usize];
+                    stream.read_exact(&mut body).await.unwrap();
+                    let rec = TermFrame {
+                        stream_id: STREAM,
+                        flags: 0,
+                        payload: Payload::StreamState(StreamState {
+                            state: StreamStatus::Reconnecting,
+                            pane_key: Some(server_key),
+                            instance_id: None,
+                            lease_granted: Some(false),
+                            lease_gen: None,
+                            reason: None,
+                        }),
+                    };
+                    stream.write_all(&rec.encode().unwrap()).await.unwrap();
+                    drop(stream);
+                    drop(listener);
+                });
+
+                let p1 = part1.to_vec();
+                let p2 = part2.to_vec();
+                let writer = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    master.write_all(&p1).unwrap();
+                    master.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                    master.write_all(&p2).unwrap();
+                    master.flush().unwrap();
+                    master
+                });
+                let ep = AttachEndpoint::Unix {
+                    socket: sock.to_str().unwrap().to_owned(),
+                };
+                let mut detaching = false;
+                let end = timeout(
+                    Duration::from_secs(2),
+                    session(
+                        &ep,
+                        key.clone(),
+                        parse_detach_key("ctrl-]").unwrap(),
+                        false,
+                        &mut detaching,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{label} must detach during reconnect wait"))
+                .unwrap();
+                assert!(matches!(end, AttachEnd::Detached), "{label}");
+                server.await.unwrap();
+                master = writer.join().unwrap();
+            }
         });
     }
 }
