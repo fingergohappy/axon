@@ -34,6 +34,8 @@ pub(super) struct Terminal {
     saved_cursor: Option<Vec<u8>>,
     margins: bool,
     origin_mode: bool,
+    /// Saved and restored together with the cursor.
+    saved_origin_mode: bool,
     // DECAWM, which vt100 0.16 ignores.
     no_wrap: bool,
 }
@@ -49,6 +51,7 @@ impl Terminal {
             saved_cursor: None,
             margins: false,
             origin_mode: false,
+            saved_origin_mode: false,
             no_wrap: false,
         }
     }
@@ -191,34 +194,49 @@ impl Terminal {
             return;
         }
         if self.pending.len() <= MAX_CONTROL {
-            self.track_state();
-            let replies = &mut parsed.replies;
             match self.pending.as_slice() {
-                b"\x1b[?u" => parsed.queried = true,
-                b"\x1b[c" | b"\x1b[0c" => replies.extend_from_slice(b"\x1b[?1;2c"),
-                b"\x1b[5n" => replies.extend_from_slice(b"\x1b[0n"),
-                b"\x1b[6n" | b"\x1b[?6n" => {
-                    let prefix = if self.pending[2] == b'?' { "?" } else { "" };
-                    let (y, x) = self.vt.screen().cursor_position();
-                    let col = (x + 1).min(self.vt.screen().size().1);
-                    write!(replies, "\x1b[{prefix}{};{col}R", y + 1).unwrap();
+                // One at a time: a mode can switch the grid for the next one.
+                [0x1b, b'[', b'?', modes @ .., op @ (b'h' | b'l')] if modes.contains(&b';') => {
+                    let (modes, op) = (modes.to_vec(), *op);
+                    for mode in modes.split(|b| *b == b';') {
+                        self.pending = [b"\x1b[?", mode, &[op]].concat();
+                        self.control(parsed);
+                    }
                 }
-                [0x1b, b'[', args @ .., b'b'] if args.iter().all(u8::is_ascii_digit) => {
-                    let count = args.iter().fold(0u16, |n, b| {
-                        n.saturating_mul(10).saturating_add(u16::from(b - b'0'))
-                    });
-                    self.repeat(count);
-                }
-                b"\x1b[3J" => self.clear_history(),
-                b"\x1b[?1047h" => self.vt.process(b"\x1b[?47h"),
-                b"\x1b[?1047l" => self.vt.process(b"\x1b[?47l"),
-                _ => {
-                    clamp_count(&mut self.pending, self.vt.screen().size());
-                    self.vt.process(&self.pending);
-                }
+                _ => self.control(parsed),
             }
         }
         self.pending.clear();
+    }
+
+    /// Runs the complete sequence in `pending`.
+    fn control(&mut self, parsed: &mut Parsed) {
+        self.track_state();
+        let replies = &mut parsed.replies;
+        match self.pending.as_slice() {
+            b"\x1b[?u" => parsed.queried = true,
+            b"\x1b[c" | b"\x1b[0c" => replies.extend_from_slice(b"\x1b[?1;2c"),
+            b"\x1b[5n" => replies.extend_from_slice(b"\x1b[0n"),
+            b"\x1b[6n" | b"\x1b[?6n" => {
+                let prefix = if self.pending[2] == b'?' { "?" } else { "" };
+                let (y, x) = self.vt.screen().cursor_position();
+                let col = (x + 1).min(self.vt.screen().size().1);
+                write!(replies, "\x1b[{prefix}{};{col}R", y + 1).unwrap();
+            }
+            [0x1b, b'[', args @ .., b'b'] if args.iter().all(u8::is_ascii_digit) => {
+                let count = args.iter().fold(0u16, |n, b| {
+                    n.saturating_mul(10).saturating_add(u16::from(b - b'0'))
+                });
+                self.repeat(count);
+            }
+            b"\x1b[3J" => self.clear_history(),
+            b"\x1b[?1047h" => self.vt.process(b"\x1b[?47h"),
+            b"\x1b[?1047l" => self.vt.process(b"\x1b[?47l"),
+            _ => {
+                clamp_count(&mut self.pending, self.vt.screen().size());
+                self.vt.process(&self.pending);
+            }
+        }
     }
 
     /// Remembers what a complete sequence changes in the state that vt100
@@ -234,11 +252,18 @@ impl Terminal {
             Some(saved)
         };
         match self.pending.as_slice() {
-            b"\x1b7" if main => self.saved_cursor = save_cursor(),
+            b"\x1b7" if main => {
+                self.saved_cursor = save_cursor();
+                self.saved_origin_mode = self.origin_mode;
+            }
+            b"\x1b8" if main => self.origin_mode = self.saved_origin_mode,
             b"\x1bc" => {
                 self.saved_cursor = None;
-                (self.margins, self.origin_mode, self.no_wrap) = (false, false, false);
+                (self.margins, self.no_wrap) = (false, false);
+                (self.origin_mode, self.saved_origin_mode) = (false, false);
             }
+            // vt100 ignores the soft reset, clients do not.
+            b"\x1b[!p" => self.no_wrap = false,
             [0x1b, b'[', args @ .., b'r']
                 if main && args.iter().all(|b| b.is_ascii_digit() || *b == b';') =>
             {
@@ -253,21 +278,21 @@ impl Terminal {
                 let bottom = args.next().flatten().unwrap_or(rows).min(rows);
                 self.margins = top < bottom && (top, bottom) != (1, rows);
             }
-            [0x1b, b'[', b'?', modes @ .., op @ (b'h' | b'l')] => {
+            [0x1b, b'[', b'?', mode @ .., op @ (b'h' | b'l')] => {
                 let on = *op == b'h';
-                for mode in modes.split(|b| *b == b';') {
-                    match mode {
-                        b"6" if main => self.origin_mode = on,
-                        b"7" => self.no_wrap = !on,
-                        b"1049" if on => {
-                            self.alt_saved_cursor = true;
-                            if main {
-                                self.saved_cursor = save_cursor();
-                            }
+                match mode {
+                    b"6" if main => self.origin_mode = on,
+                    b"7" => self.no_wrap = !on,
+                    b"1049" if on => {
+                        self.alt_saved_cursor = true;
+                        if main {
+                            self.saved_cursor = save_cursor();
+                            self.saved_origin_mode = self.origin_mode;
                         }
-                        b"47" | b"1047" if on => self.alt_saved_cursor = false,
-                        _ => {}
                     }
+                    b"1049" => self.origin_mode = self.saved_origin_mode,
+                    b"47" | b"1047" if on => self.alt_saved_cursor = false,
+                    _ => {}
                 }
             }
             _ => {}
@@ -279,7 +304,8 @@ impl Terminal {
     fn clear_history(&mut self) {
         let screen = self.vt.screen();
         // Margins cannot be read back. Better keep the history than lose them.
-        if screen.alternate_screen() || self.margins || self.origin_mode {
+        let origin_mode = self.origin_mode || self.saved_origin_mode;
+        if screen.alternate_screen() || self.margins || origin_mode {
             return;
         }
         let (rows, cols) = screen.size();
@@ -313,6 +339,9 @@ impl Terminal {
                 if !erase.is_empty() {
                     write!(erase, "\x1b[{};{}H", y + 1, x + 1).unwrap();
                     self.vt.process(b"\x1b[?6l");
+                    if !self.vt.screen().alternate_screen() {
+                        self.origin_mode = false;
+                    }
                     self.vt.process(&erase);
                 }
                 switch_grid(&mut self.vt);
@@ -1069,6 +1098,37 @@ mod tests {
     }
 
     #[test]
+    fn clearing_the_history_keeps_the_origin_mode() {
+        // Does ED 3 drop the four rows above the screen?
+        let clears = |modes: &[u8]| {
+            let mut term = Terminal::new(12, 4);
+            term.process(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8");
+            term.process(modes);
+            term.process(b"\x1b[3J");
+            term.vt.screen_mut().set_scrollback(usize::MAX);
+            term.vt.screen().scrollback() == 0
+        };
+        for on in [
+            b"\x1b[?6h".as_slice(),
+            b"\x1b[?25;6h",
+            b"\x1b[?6h\x1b7\x1b[?6l\x1b8",
+            b"\x1b[?6h\x1b7\x1b[?6l",
+            b"\x1b[?6;1049h\x1b[?6l\x1b[?1049l",
+        ] {
+            assert!(!clears(on), "{}", on.escape_ascii());
+        }
+        for off in [
+            b"".as_slice(),
+            b"\x1b7\x1b[?6h\x1b8",
+            b"\x1b[?1049;6h\x1b[?1049l",
+            b"\x1b[?6h\x1b[?47h\x1b[?47;6l",
+            b"\x1b[?6h\x1bc1\r\n2\r\n3\r\n4\r\n5\r\n6",
+        ] {
+            assert!(clears(off), "{}", off.escape_ascii());
+        }
+    }
+
+    #[test]
     fn snapshot_restores_disabled_wrapping_after_the_history() {
         let mut term = Terminal::new(12, 3);
         term.process(b"a line that wraps\r\n1\r\n2\r\n3\x1b[?7l");
@@ -1076,7 +1136,7 @@ mod tests {
         assert!(raw.ends_with(b"\x1b[?7l\x1b[?2026l"));
         let (head, ..) = split_history(&raw).unwrap();
         assert!(head.windows(5).any(|w| w == b"\x1b[?7h"));
-        term.process(b"\x1b[?7h");
+        term.process(b"\x1b[!p");
         assert!(!term.restore().ends_with(b"\x1b[?7l\x1b[?2026l"));
     }
 
