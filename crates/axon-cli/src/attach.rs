@@ -1106,8 +1106,35 @@ mod tests {
         }
     }
 
+    fn run_in_isolated_child(test_name: &str) -> bool {
+        const CHILD: &str = "AXON_TEST_TERMINAL_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", home.path())
+                .env(CHILD, "1")
+                .args(["--exact", test_name, "--test-threads=1"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return false;
+        }
+        true
+    }
+
     #[test]
     fn pty_readability_is_not_a_hangup() {
+        // Isolate from sibling tests that call Command::new(current_exe()): a
+        // concurrent fork() in the parent runner can briefly inherit `master`
+        // before execve applies FD_CLOEXEC, delaying POLLHUP after drop(master).
+        if !run_in_isolated_child("attach::tests::pty_readability_is_not_a_hangup") {
+            return;
+        }
         let (mut master, slave) = open_pty();
         let fd = slave.as_raw_fd();
         assert!(!fd_hung_up(fd));
@@ -1368,24 +1395,7 @@ mod tests {
     #[test]
     fn panic_restores_terminal_before_drop() {
         // Keep the process-wide panic hook and stdin changes private to this test.
-        const CHILD: &str = "AXON_TEST_TERMINAL_CHILD";
-        if env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let output = Command::new(env::current_exe().unwrap())
-                .env_clear()
-                .env("HOME", home.path())
-                .env(CHILD, "1")
-                .args([
-                    "--exact",
-                    "attach::tests::panic_restores_terminal_before_drop",
-                ])
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "{output:?}"
-            );
+        if !run_in_isolated_child("attach::tests::panic_restores_terminal_before_drop") {
             return;
         }
 
