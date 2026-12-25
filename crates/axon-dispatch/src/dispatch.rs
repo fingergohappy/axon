@@ -370,6 +370,50 @@ impl DispatchService {
             Ok(())
         })
     }
+
+    /// Migrate a remote dispatch's recorded `target_instance_id` after the
+    /// target peer authenticatedly restored a persisted pane onto a new
+    /// instance at the same `pane_key`.
+    pub fn migrate_remote_target_instance(
+        &self,
+        dispatch_id: &str,
+        old_instance: &InstanceId,
+        new_instance: &InstanceId,
+        now: i64,
+    ) -> Result<bool> {
+        if old_instance == new_instance {
+            return Ok(false);
+        }
+        self.0.write(|tx| {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT receipt_json FROM dispatches
+                     WHERE dispatch_id=?1 AND target_instance_id=?2
+                       AND status IN ('queued','delivered') AND watch_closed=0",
+                    params![dispatch_id, old_instance.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(false);
+            };
+            let mut receipt: DispatchReceipt = serde_json::from_str(&raw)?;
+            receipt.target_instance_id = Some(new_instance.clone());
+            tx.execute(
+                "UPDATE dispatches
+                 SET target_instance_id=?2, receipt_json=?3, updated_at=?4
+                 WHERE dispatch_id=?1 AND target_instance_id=?5",
+                params![
+                    dispatch_id,
+                    new_instance.as_str(),
+                    serde_json::to_string(&receipt)?,
+                    now,
+                    old_instance.as_str(),
+                ],
+            )?;
+            Ok(true)
+        })
+    }
 }
 
 /// Authoritative target-side liveness and pending-reply state from a peer's

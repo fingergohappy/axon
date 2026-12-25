@@ -241,8 +241,85 @@ pub(super) async fn push(
     Extension(Sender(node)): Extension<Sender>,
     Json(push): Json<WatchdogPushEvent>,
 ) -> Api<Value> {
-    m.db(move |m| m.origins().receive_push(&node, &push))
-        .await?;
+    let node_first = node.clone();
+    let push_first = push.clone();
+    let first = m
+        .db(move |m| m.origins().receive_push(&node_first, &push_first))
+        .await;
+    if let Err(err) = first {
+        // If the target peer restored a persisted pane onto a new instance_id
+        // before the next heartbeat, verify the new instance against the peer's
+        // own authenticated snapshot/receipt before migrating (#61).
+        let mismatch = err
+            .downcast_ref::<axon_dispatch::Error>()
+            .is_some_and(|e| matches!(e, axon_dispatch::Error::Conflict(_)));
+        if mismatch {
+            let dispatch_id = push.alert.dispatch_id.clone();
+            let pane_key = push.alert.pane_key.clone();
+            let new_inst = push.instance_id.clone();
+            let node_check = node.clone();
+            let stored_old = m
+                .db(move |m| {
+                    let svc = DispatchService::new(m.store.clone());
+                    let Ok(rec) = svc.receipt(&dispatch_id) else {
+                        return Ok(None);
+                    };
+                    if rec
+                        .target_instance_id
+                        .as_ref()
+                        .is_some_and(|old| old != &new_inst)
+                        && pane_key.node_id() == node_check
+                        && matches!(rec.status, Status::Queued | Status::Delivered)
+                    {
+                        Ok(rec.target_instance_id)
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .await?;
+            if let Some(old_inst) = stored_old {
+                let mut verified = false;
+                if let Ok(view) = m.fetch_view(&node).await
+                    && let Some(panes) = view["snapshot"]["workspace"]["paneInstances"].as_array()
+                {
+                    let pane_str = push.alert.pane_key.to_string();
+                    verified = panes.iter().any(|p| {
+                        p["lifecycleState"].as_str() != Some("exited")
+                            && p["paneKey"].as_str() == Some(pane_str.as_str())
+                            && p["instanceId"].as_str() == Some(push.instance_id.as_str())
+                    });
+                }
+                if !verified {
+                    let path = format!("/peer/v1/receipts?ids={}", push.alert.dispatch_id);
+                    if let Ok(list) = m.get::<Vec<(DispatchRequest, DispatchReceipt)>>(&node, &path).await {
+                        verified = list.iter().any(|(req, rec)| {
+                            req.dispatch_id == push.alert.dispatch_id
+                                && req.target == push.alert.pane_key
+                                && rec.target_instance_id.as_ref() == Some(&push.instance_id)
+                        });
+                    }
+                }
+                if verified {
+                    let node_retry = node.clone();
+                    let push_retry = push.clone();
+                    m.db(move |m| {
+                        let _ = DispatchService::new(m.store.clone())
+                            .migrate_remote_target_instance(
+                                &push_retry.alert.dispatch_id,
+                                &old_inst,
+                                &push_retry.instance_id,
+                                Utc::now().timestamp(),
+                            )?;
+                        m.origins().receive_push(&node_retry, &push_retry)
+                    })
+                    .await?;
+                    m.notify.notify_one();
+                    return Ok(Json(json!({"ok":true})));
+                }
+            }
+        }
+        return Err(err.into());
+    }
     m.notify.notify_one();
     Ok(Json(json!({"ok":true})))
 }

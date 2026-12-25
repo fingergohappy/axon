@@ -134,7 +134,7 @@ impl Mesh {
             }
         }))
     }
-    async fn fetch_view(&self, node: &str) -> Result<Value> {
+    pub(crate) async fn fetch_view(&self, node: &str) -> Result<Value> {
         // Capture local timestamp BEFORE sending the snapshot RPC so it is a
         // strict lower bound on when the peer generated the snapshot.
         let fetched_at = Utc::now().timestamp();
@@ -196,6 +196,74 @@ impl Mesh {
         if h.online {
             view = self.fetch_view(node).await.ok();
             crate::rest::devices::repair(self, node).await?;
+            // Before reconciling receipts, migrate target_instance_id for any
+            // remote dispatches whose target pane was restored onto a new
+            // instance at the same pane_key (#61).
+            if let Some(v) = &view
+                && let Some(panes) = v["snapshot"]["workspace"]["paneInstances"].as_array()
+            {
+                let mut live_by_pane: std::collections::HashMap<
+                    String,
+                    axon_proto::address::InstanceId,
+                > = std::collections::HashMap::new();
+                let mut all_live_instances: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for p in panes {
+                    if p["lifecycleState"].as_str() == Some("exited") {
+                        continue;
+                    }
+                    if let Some(inst_str) = p["instanceId"].as_str() {
+                        all_live_instances.insert(inst_str.to_owned());
+                        if let Some(pane_key) = p["paneKey"].as_str()
+                            && let Ok(inst_id) = inst_str.parse()
+                        {
+                            live_by_pane.insert(pane_key.to_owned(), inst_id);
+                        }
+                    }
+                }
+                if !live_by_pane.is_empty() {
+                    let target_node = node.to_owned();
+                    let _ = self
+                        .db(move |m| {
+                            let svc = DispatchService::new(m.store.clone());
+                            let wd = WatchdogService::new(m.store.clone());
+                            let now = Utc::now().timestamp();
+                            for (req, rec) in svc.queued_remote_for_node(&target_node)? {
+                                if let Some(old_inst) = &rec.target_instance_id
+                                    && !all_live_instances.contains(old_inst.as_str())
+                                    && let Some(new_inst) = live_by_pane.get(&req.target.to_string())
+                                {
+                                    let _ = svc.migrate_remote_target_instance(
+                                        &req.dispatch_id,
+                                        old_inst,
+                                        new_inst,
+                                        now,
+                                    );
+                                }
+                            }
+                            for (task, old_inst) in wd.active_dispatches()? {
+                                if task.target.node_id() != target_node
+                                    || task.sender_node_id != m.store.owner()
+                                {
+                                    continue;
+                                }
+                                if !all_live_instances.contains(old_inst.as_str())
+                                    && let Some(new_inst) =
+                                        live_by_pane.get(&task.target.to_string())
+                                {
+                                    let _ = svc.migrate_remote_target_instance(
+                                        &task.dispatch_id,
+                                        &old_inst,
+                                        new_inst,
+                                        now,
+                                    );
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+            }
             if let Err(e) = self.refresh_receipts(node).await {
                 tracing::warn!(node, "receipt reconciliation: {e}");
             }
@@ -228,17 +296,43 @@ impl Mesh {
             }
             let watchdog = WatchdogService::new(m.store.clone());
             let now = Utc::now().timestamp();
+            let pending_restore: std::collections::HashSet<&str> = view
+                .as_ref()
+                .and_then(|v| v["snapshot"]["pendingRestorePaneKeys"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|k| k.as_str())
+                .collect();
+            let pending_replies: std::collections::HashSet<&str> = view
+                .as_ref()
+                .and_then(|v| v["snapshot"]["pendingReplyDispatchIds"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|k| k.as_str())
+                .collect();
+            let live_panes: Option<Vec<&serde_json::Value>> = view
+                .as_ref()
+                .and_then(|v| v["snapshot"]["workspace"]["paneInstances"].as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|p| p["lifecycleState"].as_str() != Some("exited"))
+                        .collect()
+                });
             for (task, id) in watchdog.active_dispatches()? {
                 if task.target.node_id() != node || task.sender_node_id != m.store.owner() {
                     continue;
                 }
-                let evidence = match view
-                    .as_ref()
-                    .and_then(|v| v["snapshot"]["workspace"]["paneInstances"].as_array())
-                {
+                let target_str = task.target.to_string();
+                let evidence = match &live_panes {
                     None => Reconciliation::Pending,
                     Some(panes) if panes.iter().any(|p| p["instanceId"] == id.as_str()) => {
                         Reconciliation::InstanceLive
+                    }
+                    Some(_)
+                        if pending_restore.contains(target_str.as_str())
+                            || pending_replies.contains(task.dispatch_id.as_str()) =>
+                    {
+                        Reconciliation::Pending
                     }
                     Some(_) => Reconciliation::InstanceMissing,
                 };
@@ -250,26 +344,34 @@ impl Mesh {
                     }
                 }
             }
-            if let Some(panes) = view
-                .as_ref()
-                .and_then(|v| v["snapshot"]["workspace"]["paneInstances"].as_array())
-            {
+            if let Some(panes) = &live_panes {
                 let service = DispatchService::new(m.store.clone());
                 for (req, old_receipt) in pre_queued {
-                    let missing = old_receipt
+                    let target_str = req.target.to_string();
+                    if pending_restore.contains(target_str.as_str())
+                        || pending_replies.contains(req.dispatch_id.as_str())
+                        || panes.iter().any(|p| p["paneKey"] == target_str.as_str())
+                    {
+                        continue;
+                    }
+                    let Ok(mut current) = service.receipt(&req.dispatch_id) else {
+                        continue;
+                    };
+                    if current.status != DispatchStatus::Queued {
+                        continue;
+                    }
+                    let check_id = current
                         .target_instance_id
                         .as_ref()
+                        .or(old_receipt.target_instance_id.as_ref());
+                    let missing = check_id
                         .is_some_and(|id| !panes.iter().any(|p| p["instanceId"] == id.as_str()));
                     if !missing {
                         continue;
                     }
-                    if let Ok(mut current) = service.receipt(&req.dispatch_id)
-                        && current.status == DispatchStatus::Queued
-                    {
-                        current.status = DispatchStatus::PaneNotFound;
-                        if let Err(error) = m.origins().record(&req, &current, None) {
-                            tracing::warn!(%error, dispatch = %req.dispatch_id, "failed retiring remote queued dispatch");
-                        }
+                    current.status = DispatchStatus::PaneNotFound;
+                    if let Err(error) = m.origins().record(&req, &current, None) {
+                        tracing::warn!(%error, dispatch = %req.dispatch_id, "failed retiring remote queued dispatch");
                     }
                 }
             }
@@ -336,6 +438,7 @@ mod tests {
         let config = NodeConfig {
             node_id: id.into(),
             cluster_secret: "test-secret".into(),
+            unix_socket: dir.path().join("socket").to_string_lossy().into(),
             ..Default::default()
         };
         let store = Store::open(":memory:", &config.node_id)?;
@@ -720,6 +823,205 @@ mod tests {
                 DispatchService::new(gateway.store.clone()).receipt("cross-q1"),
                 Err(axon_dispatch::Error::NotFound)
             ));
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            _ = axum::serve(listener, owner.routes(false)) => anyhow::bail!("server stopped early"),
+            result = verify => result,
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_preserves_dispatch_during_peer_restore_and_migrates_instance_for_receipts_and_push()
+    -> Result<()> {
+        use crate::origins::Origin;
+        use axon_dispatch::{PersistService, PersistedAgentRow, WorkspaceTreeService};
+        use axon_proto::v1::ProviderId;
+        use axon_proto::v2::{
+            DispatchRequest, DispatchStatus, GateObservation, GateState,
+            SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake, WatchdogAlert,
+            WatchdogAlertKind, WatchdogPushEvent,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (_owner_dir, owner, _stop_o) = fixture()?;
+        let (_gw_dir, gateway, _stop_g) = node("gateway", "owner", format!("http://{addr}"))?;
+
+        // 1. Owner has a live persisted pane on boot-1 with a queued dispatch from gateway.
+        let tree = WorkspaceTreeService::new(owner.store.clone());
+        let old_pane = tree.create_initial_window(
+            "s-1",
+            Some("work"),
+            "w-1",
+            "agent",
+            "p-restore",
+            (80, 24),
+        )?;
+        tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+            boot_id: "boot-1".into(),
+            pane_id: "p-restore".into(),
+            instance_id: old_pane.instance_id.clone(),
+            child_pid: 1001,
+            child_start_time: 10,
+            control_gen: 1,
+            output_offset: 0,
+        })?;
+        let persist = PersistService::new(owner.store.clone());
+        let old_persisted = PersistedAgentRow {
+            pane_key: old_pane.pane_key.clone(),
+            instance_id: old_pane.instance_id.as_str().into(),
+            boot_id: "boot-1".into(),
+            session_id: "s-1".into(),
+            session_name: "work".into(),
+            window_id: "w-1".into(),
+            window_name: "agent".into(),
+            window_index: 0,
+            split_tree_json: r#"{"type":"leaf","paneId":"p-restore"}"#.into(),
+            display_name: "agent".into(),
+            pinned: false,
+            provider: ProviderId::Claude,
+            native_session_id: "sess-61".into(),
+            cwd: "/tmp".into(),
+            pending_restore: false,
+            updated_at: 1,
+            restored_at: 0,
+            restore_failed: false,
+        };
+        persist.upsert(&old_persisted)?;
+
+        let req: DispatchRequest = serde_json::from_value(json!({
+            "dispatchId": "cross-restore-61",
+            "target": old_pane.pane_key,
+            "channelId": "gateway/ch-61",
+            "headline": "task across restore",
+            "deliveryMode": "queue",
+            "senderNodeId": "gateway",
+            "senderPaneKey": "gateway:s1"
+        }))?;
+        let old_gate = GateObservation {
+            instance_id: old_pane.instance_id.clone(),
+            run_id: Some("Claude-1001".into()),
+            state: GateState::Running,
+            source: "process".into(),
+            observed_at: Utc::now(),
+        };
+        let receipt = DispatchService::new(owner.store.clone()).submit(&req, Some(&old_gate))?;
+        assert_eq!(receipt.status, DispatchStatus::Queued);
+        gateway.origins().record(
+            &req,
+            &receipt,
+            Some(Origin {
+                sender: Some("sender-inst".parse()?),
+                boot_id: "boot-1".into(),
+            }),
+        )?;
+
+        // 2. Owner reboots: old instance exits and pending_restore=1 is set.
+        tree.reconcile_startup_for_boot("boot-2", &[], &[])?;
+        persist.reconcile_startup("boot-2", &[], &[], &[])?;
+
+        let verify = async {
+            // While owner has pendingRestorePaneKeys=[owner:p-restore], gateway heartbeat
+            // MUST truly connect to owner, fetch pendingRestorePaneKeys, and keep dispatch Queued.
+            gateway.heartbeat("owner").await?;
+            assert!(
+                gateway
+                    .store
+                    .peers()?
+                    .iter()
+                    .any(|p| p.id == "owner" && p.online),
+                "owner must be online during phase 2 heartbeat"
+            );
+            assert!(
+                gateway.views.lock().unwrap()["owner"].view["snapshot"]["pendingRestorePaneKeys"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|k| k == "owner:p-restore")),
+                "gateway must have fetched owner pendingRestorePaneKeys"
+            );
+            assert_eq!(
+                DispatchService::new(gateway.store.clone())
+                    .receipt("cross-restore-61")?
+                    .status,
+                DispatchStatus::Queued
+            );
+
+            // 3. Owner finishes restore onto a new instance at the SAME pane_key and delivers.
+            let new_pane = tree.create_window("s-1", "w-2", "agent", "p-restore")?;
+            tree.mark_live(&ShimHandshake {
+                min_protocol_version: SHIM_PROTOCOL_VERSION,
+                max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+                boot_id: "boot-2".into(),
+                pane_id: "p-restore".into(),
+                instance_id: new_pane.instance_id.clone(),
+                child_pid: 2002,
+                child_start_time: 20,
+                control_gen: 1,
+                output_offset: 0,
+            })?;
+            let mut restored_row = old_persisted;
+            restored_row.instance_id = new_pane.instance_id.as_str().into();
+            restored_row.boot_id = "boot-2".into();
+            restored_row.window_id = "w-2".into();
+            restored_row.pending_restore = false;
+            persist.complete_restore(&old_pane.pane_key, &restored_row)?;
+
+            let new_idle = GateObservation {
+                instance_id: new_pane.instance_id.clone(),
+                run_id: Some("Claude-2002".into()),
+                state: GateState::Idle,
+                source: "process".into(),
+                observed_at: Utc::now(),
+            };
+            let owner_svc = DispatchService::new(owner.store.clone());
+            let claim = owner_svc.claim(&new_pane.pane_key, &new_idle)?.unwrap();
+            owner_svc.finish(
+                &claim,
+                axon_dispatch::dispatch::WriteOutcome::Delivered,
+                Utc::now().timestamp(),
+            )?;
+
+            // 4. Even BEFORE the next heartbeat, bus::push authenticates the restored
+            //    instance against owner's live snapshot/receipt, migrates target_instance_id,
+            //    and accepts the post-restore WatchdogPushEvent (while still rejecting spoofed IDs).
+            let good_push = WatchdogPushEvent {
+                alert: WatchdogAlert {
+                    dispatch_id: "cross-restore-61".into(),
+                    pane_key: new_pane.pane_key.clone(),
+                    kind: WatchdogAlertKind::Stalled,
+                    tail_lines: vec![],
+                    timestamp: Utc::now(),
+                },
+                instance_id: new_pane.instance_id.clone(),
+                round: None,
+                seq: 1,
+            };
+            let mut bad_push = good_push.clone();
+            bad_push.instance_id = "wrong".parse()?;
+            assert!(
+                crate::bus::push(
+                    State(gateway.clone()),
+                    axum::Extension(crate::auth::Sender("owner".into())),
+                    Json(bad_push),
+                )
+                .await
+                .is_err()
+            );
+            let _ = crate::bus::push(
+                State(gateway.clone()),
+                axum::Extension(crate::auth::Sender("owner".into())),
+                Json(good_push),
+            )
+            .await
+            .map_err(|e| e.0)?;
+
+            // 5. Gateway heartbeat + refresh_receipts sees Delivered on the migrated instance.
+            gateway.heartbeat("owner").await?;
+            let gw_rec = DispatchService::new(gateway.store.clone()).receipt("cross-restore-61")?;
+            assert_eq!(gw_rec.status, DispatchStatus::Delivered);
+            assert_eq!(gw_rec.target_instance_id, Some(new_pane.instance_id.clone()));
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
