@@ -49,6 +49,7 @@ struct DraftState {
     /// What was typed into a dialog, which is not in the box. It counts if the
     /// dialog is gone: maybe it was gone already when the user typed.
     dialog: axon_mux::draft::DraftTracker,
+    last_key: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// What the hooks of an agent have reported since the daemon started.
@@ -64,6 +65,7 @@ impl DraftState {
             tracker: axon_mux::draft::DraftTracker::restored(stored.has_text, stored.interrupted),
             interrupted: stored.interrupted,
             dialog: Default::default(),
+            last_key: None,
         }
     }
 
@@ -241,6 +243,8 @@ struct Inner {
         Mutex<HashMap<(String, workers::gate::DeferBlockKind), axon_proto::address::PaneKey>>,
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
     pane_output_activity: Mutex<HashMap<axon_proto::address::InstanceId, OutputActivity>>,
+    /// When the daemon last began to write a message to this agent.
+    last_writes: Mutex<HashMap<axon_proto::address::InstanceId, chrono::DateTime<chrono::Utc>>>,
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
     /// Prompts that agents reported since the last message was sent to them.
     /// Has an entry only for launches whose hooks are known to work.
@@ -482,6 +486,7 @@ impl Mesh {
                     .unwrap_or(60),
             ),
             pane_output_activity: Mutex::default(),
+            last_writes: Mutex::default(),
             drafts: Mutex::default(),
             hook_reports: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),
@@ -556,26 +561,44 @@ impl Mesh {
                 }
             }
         }
-        self.drafts
-            .lock()
-            .unwrap()
-            .retain(|id, _| live.contains_key(id));
-        self.hook_reports
-            .lock()
-            .unwrap()
-            .retain(|id, _| live.contains_key(id));
-        self.dialogs
-            .lock()
-            .unwrap()
-            .retain(|id| live.contains_key(id));
-        self.statuses
-            .lock()
-            .unwrap()
-            .retain(|id, _| live.contains_key(id));
-        self.histories_read
-            .lock()
-            .unwrap()
-            .retain(|id, _| live.contains_key(id));
+    }
+
+    /// Drop what is known about agents that have exited. A shim that cannot be
+    /// reached for a moment has not: its dialog is still open.
+    pub(crate) async fn forget_exited(
+        &self,
+        live: &HashMap<axon_proto::address::InstanceId, u64>,
+    ) -> Result<()> {
+        let mut absent: std::collections::HashSet<_> = std::collections::HashSet::new();
+        absent.extend(self.drafts.lock().unwrap().keys().cloned());
+        absent.extend(self.hook_reports.lock().unwrap().keys().cloned());
+        absent.extend(self.dialogs.lock().unwrap().instances().cloned());
+        absent.extend(self.statuses.lock().unwrap().keys().cloned());
+        absent.extend(self.histories_read.lock().unwrap().keys().cloned());
+        absent.extend(self.last_writes.lock().unwrap().keys().cloned());
+        absent.retain(|id| !live.contains_key(id));
+        if absent.is_empty() {
+            return Ok(());
+        }
+        let exited = self
+            .db(move |m| {
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                absent.retain(|id| {
+                    tree.instance(id).is_ok_and(|p| {
+                        p.lifecycle_state == axon_proto::v2::PaneLifecycleState::Exited
+                    })
+                });
+                Ok(absent)
+            })
+            .await?;
+        let kept = |id: &axon_proto::address::InstanceId| !exited.contains(id);
+        self.drafts.lock().unwrap().retain(|id, _| kept(id));
+        self.hook_reports.lock().unwrap().retain(|id, _| kept(id));
+        self.dialogs.lock().unwrap().retain(kept);
+        self.statuses.lock().unwrap().retain(|id, _| kept(id));
+        self.histories_read.lock().unwrap().retain(|id, _| kept(id));
+        self.last_writes.lock().unwrap().retain(|id, _| kept(id));
+        Ok(())
     }
 
     /// Whether the input box of this launch holds unsent text.
@@ -701,6 +724,7 @@ impl Mesh {
         self.histories_read.lock().unwrap().remove(instance);
         self.settle_input(instance, |d| {
             d.dialog = Default::default();
+            d.tracker.prompted();
             d.not_interrupted();
         })
     }
@@ -744,15 +768,20 @@ impl Mesh {
     }
 
     /// The same, from the session file of an agent that does not report its
-    /// prompts. `since`: when that prompt was submitted.
+    /// prompts. `sent`: when that prompt was submitted. It counts only after
+    /// the last attempt to write, which is the one that remained unknown.
     fn confirm_from_history(
         &self,
         pane: &axon_proto::address::PaneKey,
         instance: &axon_proto::address::InstanceId,
         text: &str,
-        since: chrono::DateTime<chrono::Utc>,
+        sent: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
         use axon_dispatch::dispatch::{Delivery, WriteOutcome};
+        let last = self.last_writes.lock().unwrap().get(instance).copied();
+        if last.is_none_or(|last| sent < last) {
+            return Ok(());
+        }
         let service = DispatchService::new(self.store.clone());
         let text = without_space(text);
         for claim in service.unknown(pane)? {
@@ -760,10 +789,7 @@ impl Mesh {
             let Delivery::Prompt(prompt) = &item.delivery else {
                 continue;
             };
-            if item.instance_id == *instance
-                && item.created_at <= since.timestamp()
-                && is_prompt(&text, &prompt.text)
-            {
+            if item.instance_id == *instance && is_prompt(&text, &prompt.text) {
                 let now = chrono::Utc::now().timestamp();
                 service.reconcile_unknown(&claim, WriteOutcome::Delivered, now)?;
                 self.forget_status(instance);
@@ -834,15 +860,12 @@ impl Mesh {
     /// the prompts that it gets.
     fn expect_prompt_report(&self, instance: &axon_proto::address::InstanceId) -> bool {
         let mut reports = self.hook_reports.lock().unwrap();
-        // The others were not seen to report prompts sent during a turn.
-        let Some(reports) = reports
-            .get_mut(instance)
-            .filter(|r| r.provider == ProviderId::Claude)
-        else {
+        let Some(reports) = reports.get_mut(instance) else {
             return false;
         };
         reports.prompts.clear();
-        true
+        // The others were not seen to report prompts sent during a turn.
+        reports.provider == ProviderId::Claude
     }
 
     async fn prompt_was_reported(
@@ -902,29 +925,6 @@ impl Mesh {
 
     /// Call before the keys are written, so that no message can slip in
     /// behind text that is on its way.
-    /// Keys that did not come from a terminal. Whoever stops an agent from the
-    /// phone does not go on typing in its input box. Claude reports whether
-    /// the prompt has returned to it; the others would never be heard of again.
-    pub(crate) async fn note_remote_input(
-        &self,
-        instance: &axon_proto::address::InstanceId,
-        bytes: &[u8],
-    ) -> Result<()> {
-        self.note_input(instance, bytes).await?;
-        if bytes != b"\x1b" {
-            return Ok(());
-        }
-        let id = instance.clone();
-        self.db(move |m| {
-            let session = SessionService::new(m.store.clone()).by_instance(id.as_str())?;
-            if session.is_some_and(|r| r.session.provider != ProviderId::Claude) {
-                m.settle_input(&id, DraftState::not_interrupted)?;
-            }
-            Ok(())
-        })
-        .await
-    }
-
     pub(crate) async fn note_input(
         &self,
         instance: &axon_proto::address::InstanceId,
@@ -938,6 +938,7 @@ impl Mesh {
         let changed = {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
+            state.last_key = Some(chrono::Utc::now());
             let before = state.summary();
             if status == Some(SessionStatus::Waiting) {
                 // These keys go to the dialog, not into the input box.

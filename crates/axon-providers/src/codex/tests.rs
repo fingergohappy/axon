@@ -532,3 +532,25 @@ async fn item_completed_file_change_and_subagent_activity_track_diffs_and_tasks(
     assert_eq!(t2.title, "workers");
     assert_eq!(t2.status, BackgroundTaskStatus::Error);
 }
+
+#[test]
+fn a_stopped_turn_is_reported_but_not_shown() {
+    let lines: Vec<_> = [
+        r#"{"timestamp":"2026-12-25T18:39:00.756Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"go"}]}}}"#,
+        r#"{"timestamp":"2026-12-25T18:39:02.812Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#,
+        r#"{"timestamp":"2026-12-25T18:39:03.000Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"replaced"}}"#,
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, text)| crate::transcript_io::RawLine {
+        offset: i as u64,
+        text: (*text).into(),
+    })
+    .collect();
+    let roles = |entries: Vec<ChatEntry>| entries.into_iter().map(|e| e.role).collect::<Vec<_>>();
+    assert_eq!(
+        roles(super::history::parse_live(&lines)),
+        ["user", crate::INTERRUPT]
+    );
+    assert_eq!(roles(super::history::parse_indexed(&lines)), ["user"]);
+}

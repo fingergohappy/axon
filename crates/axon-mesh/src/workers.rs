@@ -616,6 +616,7 @@ impl Mesh {
             }
         }
         self.prune_pane_output_activity(&live);
+        self.forget_exited(&live).await?;
         // Under self.lifecycle, no spawn_with_pane_id is in progress. Retire
         // stale `creating` panes (spawn timeout > 15s) or already-`closing`
         // panes whose shim is confirmed absent so they never pin snapshot_complete=false.
@@ -1473,6 +1474,51 @@ async fn nothing_is_written_while_an_answered_dialog_may_be_open() -> Result<()>
 }
 
 #[tokio::test]
+async fn a_dialog_outlives_a_moment_without_its_shim() -> Result<()> {
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let id = &f.pane.instance_id;
+    let open = || f.mesh.dialogs.lock().unwrap().is_open(id);
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    f.hook(json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}))?;
+    f.mesh.forget_exited(&HashMap::new()).await?;
+    assert!(open() && f.mesh.has_reported(id));
+    WorkspaceTreeService::new(f.mesh.store.clone()).record_exit(
+        &axon_proto::v2::ShimExitRecord {
+            pane_id: f.pane.pane_key.pane_id().to_owned(),
+            instance_id: id.clone(),
+            exit_code: None,
+            exit_reason: "exited".into(),
+            final_offset: 0,
+            exited_at: Utc::now(),
+        },
+    )?;
+    f.mesh.forget_exited(&HashMap::new()).await?;
+    assert!(!open() && !f.mesh.has_reported(id));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupt_waits_for_a_dialog_that_nobody_reports_closed() -> Result<()> {
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    f.hook(json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "agent_id": "a"}))?;
+    f.keys("1").await?;
+    f.hook(json!({"hook_event_name": "Stop"}))?;
+    f.mesh
+        .submit(&f.dispatch("stop", DispatchDeliveryMode::Interrupt)?)
+        .await?;
+    assert!(!f.deliver().await?);
+    assert_eq!(f.received().await?, "", "not even Esc");
+    f.hook(json!({"hook_event_name": "SubagentStop", "agent_id": "a"}))?;
+    assert!(f.deliver().await?);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn text_typed_right_after_an_answer_is_in_the_box() -> Result<()> {
     use serde_json::json;
     let f = crate::agent_fixture::AgentFixture::new().await?;
@@ -1528,22 +1574,34 @@ async fn a_new_prompt_or_agent_starts_with_a_free_box() -> Result<()> {
     f.hook(json!({"hook_event_name": "SessionEnd"}))?;
     assert!(!blocked().await?);
 
-    // Claude may give the prompt back, also if the phone has stopped it.
-    f.hook(json!({"hook_event_name": "SessionStart"}))?;
-    f.report(Running)?;
-    f.mesh
-        .note_remote_input(&f.pane.instance_id, b"\x1b")
-        .await?;
-    assert!(blocked().await?);
+    // The others have no such hook. Their session file tells.
     let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
     let mut record = sessions
         .by_instance(f.pane.instance_id.as_str())?
         .expect("a session");
     record.session.provider = axon_providers::ProviderId::Codex;
+    record.session.status = Running;
     sessions.upsert(&record)?;
+    f.mesh.note_status(&record)?;
+    f.keys("\x1b").await?;
+    assert!(blocked().await?);
+    let entry = |role: &str, at: chrono::DateTime<Utc>| axon_providers::ChatEntry {
+        role: role.into(),
+        text: "go".into(),
+        ts: at.to_rfc3339(),
+        ..Default::default()
+    };
     f.mesh
-        .note_remote_input(&f.pane.instance_id, b"\x1b")
-        .await?;
+        .ingest_for_test(&record, entry(axon_providers::INTERRUPT, Utc::now()))?;
+    assert!(!blocked().await?);
+    assert_eq!(f.status()?, Idle);
+
+    f.keys("\x0f").await?;
+    let old = Utc::now() - chrono::Duration::hours(1);
+    f.mesh.ingest_for_test(&record, entry("user", old))?;
+    assert!(blocked().await?, "it was sent before the key was pressed");
+    f.mesh.ingest_for_test(&record, entry("user", Utc::now()))?;
     assert!(!blocked().await?);
     f.close().await;
     Ok(())
@@ -1577,11 +1635,24 @@ async fn a_prompt_that_was_not_confirmed_is_settled_when_the_agent_got_it() -> R
         let claim = service.claim(key, &gate)?.expect("a prompt");
         service.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
         assert_eq!(service.unknown(key)?.len(), 1);
+        let id = f.pane.instance_id.clone();
+        f.mesh.last_writes.lock().unwrap().insert(id, Utc::now());
         Ok(())
     };
-    let record = axon_dispatch::SessionService::new(f.mesh.store.clone())
+    // A short one may be a part of anything.
+    stuck("ok")?;
+    f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "looks ok"}))?;
+    assert_eq!(service.unknown(key)?.len(), 1);
+    f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "ok"}))?;
+    assert!(service.unknown(key)?.is_empty());
+
+    // Without a hook, the session file tells.
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    let mut record = sessions
         .by_instance(f.pane.instance_id.as_str())?
         .expect("a session");
+    record.session.provider = axon_providers::ProviderId::Codex;
+    sessions.upsert(&record)?;
     let entry = |text: &str, at: chrono::DateTime<Utc>| axon_providers::ChatEntry {
         role: "user".into(),
         text: text.into(),
@@ -1601,13 +1672,6 @@ async fn a_prompt_that_was_not_confirmed_is_settled_when_the_agent_got_it() -> R
     // The user has added a line and sent both.
     let sent = entry("make the input box higher\nand wider", Utc::now());
     f.mesh.ingest_for_test(&record, sent)?;
-    assert!(service.unknown(key)?.is_empty());
-
-    // A short one may be a part of anything.
-    stuck("ok")?;
-    f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "looks ok"}))?;
-    assert_eq!(service.unknown(key)?.len(), 1);
-    f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "ok"}))?;
     assert!(service.unknown(key)?.is_empty());
     f.close().await;
     Ok(())

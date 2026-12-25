@@ -190,6 +190,10 @@ impl Dialogs {
         self.0.remove(instance);
     }
 
+    pub fn instances(&self) -> impl Iterator<Item = &InstanceId> {
+        self.0.keys()
+    }
+
     pub fn retain(&mut self, live: impl Fn(&InstanceId) -> bool) {
         self.0.retain(|id, _| live(id));
     }

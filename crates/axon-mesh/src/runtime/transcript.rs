@@ -228,10 +228,15 @@ impl Mesh {
             return Ok(());
         };
         // This changes the stored session.
-        for entry in update.entries.iter().filter(|e| e.role == "user") {
-            if let Ok(at) = chrono::DateTime::parse_from_rfc3339(&entry.ts) {
-                let instance = record.instance_id.parse()?;
-                self.confirm_from_history(&key, &instance, &entry.text, at.to_utc())?;
+        let instance = record.instance_id.parse()?;
+        let claude = record.session.provider == axon_proto::v1::ProviderId::Claude;
+        // Claude writes down when it began to handle a prompt, not when it got
+        // it. Its hooks know better.
+        if !(claude && self.has_reported(&instance)) {
+            for entry in update.entries.iter().filter(|e| e.role == "user") {
+                if let Some(at) = written(entry) {
+                    self.confirm_from_history(&key, &instance, &entry.text, at)?;
+                }
             }
         }
         let Some(mut record) = current()? else {
@@ -297,7 +302,19 @@ impl Mesh {
             {
                 match entry.role.as_str() {
                     "user" if starts_turn(&entry) => {
-                        self.settle_input(&pane.instance_id, |d| d.tracker.reported())?;
+                        let at = written(&entry).map(|t| t.timestamp());
+                        self.settle_input(&pane.instance_id, |d| {
+                            // Nothing was pressed since this prompt, which so
+                            // came from the box. Claude can also wake itself,
+                            // whatever covers its box.
+                            let last = d.last_key.map(|t| t.timestamp());
+                            if !claude && at.is_some() && at >= last {
+                                d.tracker.prompted();
+                                d.not_interrupted();
+                            } else {
+                                d.tracker.reported();
+                            }
+                        })?;
                         saw_activity_or_bg_finish = true;
                         completed = false;
                         session.status = SessionStatus::Running;
@@ -347,6 +364,11 @@ impl Mesh {
         }
         Ok(())
     }
+}
+
+fn written(entry: &ChatEntry) -> Option<chrono::DateTime<Utc>> {
+    let at = chrono::DateTime::parse_from_rfc3339(&entry.ts).ok()?;
+    Some(at.to_utc())
 }
 
 /// A shell command typed into the agent (`! ls`) is a user entry, but nothing

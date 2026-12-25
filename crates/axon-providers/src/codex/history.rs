@@ -1,5 +1,5 @@
 use super::{field, first, tools};
-use crate::{ChatEntry, clip_line};
+use crate::{ChatEntry, INTERRUPT, clip_line};
 use serde_json::Value;
 
 fn images(mut text: String, n: usize) -> String {
@@ -57,6 +57,13 @@ fn record(rec: &Value) -> Option<ChatEntry> {
         ts: ts.into(),
         ..Default::default()
     };
+    if field(rec, "type") == "event_msg"
+        && field(p, "type") == "turn_aborted"
+        && field(p, "reason") == "interrupted"
+    {
+        entry.role = INTERRUPT.into();
+        return Some(entry);
+    }
     // event_msg is the user-visible input. The response_item copy can also
     // contain synthetic instructions and embedded image data.
     let (role, text) = match (field(rec, "type"), field(p, "type")) {
@@ -104,6 +111,14 @@ fn record(rec: &Value) -> Option<ChatEntry> {
 }
 
 pub(super) fn parse_indexed(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEntry> {
+    let mut entries = parse_live(lines);
+    entries.retain(|e| e.role != INTERRUPT);
+    entries
+}
+
+/// Like `parse_indexed`, plus an `INTERRUPT` entry where the user stopped the
+/// turn. Codex writes nothing at all if it puts the prompt back into the box.
+pub(super) fn parse_live(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEntry> {
     let mut entries: Vec<ChatEntry> = Vec::new();
     for line in lines {
         let Ok(rec) = serde_json::from_str::<Value>(&line.text) else {

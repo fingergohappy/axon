@@ -37,7 +37,6 @@ pub struct QueueItem {
     pub instance_id: InstanceId,
     pub delivery: Delivery,
     pub context: Option<Box<PromptContext>>,
-    pub created_at: i64,
     attempt: Option<String>,
 }
 
@@ -425,7 +424,7 @@ fn load_items(
     id: Option<i64>,
 ) -> Result<Vec<QueueItem>> {
     let mut stmt = tx.prepare(
-        "SELECT q.id,q.instance_id,d.request_json,q.prompt_json,q.claim_token,q.created_at FROM delivery_queue q
+        "SELECT q.id,q.instance_id,d.request_json,q.prompt_json,q.claim_token FROM delivery_queue q
         LEFT JOIN dispatches d USING(dispatch_id) WHERE q.pane_key=?1 AND q.status=?2
         AND (?4 IS NULL OR q.id=?4) ORDER BY q.position,q.id LIMIT ?3",
     )?;
@@ -450,7 +449,6 @@ fn load_items(
                 delivery,
                 context,
                 attempt: row.get(4)?,
-                created_at: row.get(5)?,
             })
         })
         .collect()

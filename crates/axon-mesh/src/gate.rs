@@ -364,6 +364,16 @@ impl Mesh {
         dialogs.is_open(instance) || dialogs.is_closing(instance)
     }
 
+    /// Whether the agent will report that Esc has stopped its turn.
+    fn reports_interrupt(&self, instance: &InstanceId) -> bool {
+        let claude = {
+            let reports = self.hook_reports.lock().unwrap();
+            let claude = axon_proto::v1::ProviderId::Claude;
+            reports.get(instance).is_some_and(|r| r.provider == claude)
+        };
+        claude && !self.dialogs.lock().unwrap().turn_is_over(instance)
+    }
+
     async fn observe_for_inject(
         &self,
         key: &PaneKey,
@@ -455,6 +465,11 @@ impl Mesh {
         let instance = &initial.instance_id;
         let mut interrupted = false;
         if mode == Interrupt && initial.state == GateState::Running {
+            // Esc may go into a dialog, and only an agent that reports what
+            // became of it can say when the box is free again.
+            if self.has_dialog(instance) && !self.reports_interrupt(instance) {
+                return WriteOutcome::ZeroWritten;
+            }
             // send_interrupt addresses a pane by name only. Fence replacement
             // and recheck the launch under the same lock as spawn/reconnect.
             let _guard = self.lifecycle.lock().await;
@@ -481,11 +496,19 @@ impl Mesh {
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
+                    if self.has_dialog(instance) {
+                        return WriteOutcome::ZeroWritten;
+                    }
                 }
                 GateState::Unknown | GateState::Waiting => return WriteOutcome::ZeroWritten,
                 _ => {}
             }
         }
+        let now = Utc::now();
+        self.last_writes
+            .lock()
+            .unwrap()
+            .insert(instance.clone(), now);
         let mut barrier_index = 0usize;
         let mut observe = || {
             let (grace, draft_policy) = if barrier_index == 0 {

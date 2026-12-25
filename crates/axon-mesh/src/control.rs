@@ -588,7 +588,7 @@ async fn interrupt(
         InterruptKind::CtrlC => (axon_mux::InterruptKind::CtrlC, b"\x03"),
     };
     let instance = m.live_pane(&key).await?.instance_id;
-    if let Err(error) = m.note_remote_input(&instance, bytes).await {
+    if let Err(error) = m.note_input(&instance, bytes).await {
         tracing::warn!(%error, "cannot track the input box");
     }
     m.mux.send_interrupt(key.pane_id(), kind).await?;

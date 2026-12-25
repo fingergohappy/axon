@@ -191,7 +191,7 @@ impl AgentProvider for CodexProvider {
             };
             Ok(TranscriptPollResult {
                 next_cursor: Some(next),
-                entries: history::parse_indexed(&lines),
+                entries: history::parse_live(&lines),
                 source: path.display().to_string(),
             })
         })
@@ -217,20 +217,15 @@ impl AgentProvider for CodexProvider {
         limit: usize,
         env: &EnvMap,
     ) -> anyhow::Result<crate::HistoryPage> {
-        let (transcript, before, env) = (transcript.clone(), before.cloned(), env.clone());
-        tokio::task::spawn_blocking(move || {
-            let Some(path) = session::resolve(&transcript, &env, false) else {
-                return Ok(Default::default());
-            };
-            Ok(transcript_io::paged_history(
-                &path,
-                before.as_ref(),
-                limit,
-                &transcript.cwd,
-                history::parse_indexed,
-            )?)
-        })
-        .await?
+        page(transcript, before, limit, env, history::parse_indexed).await
+    }
+
+    async fn recent_entries(
+        &self,
+        transcript: &TranscriptRef,
+        env: &EnvMap,
+    ) -> anyhow::Result<crate::HistoryPage> {
+        page(transcript, None, 50, env, history::parse_live).await
     }
 
     async fn resolve_native_session(
@@ -289,4 +284,27 @@ impl AgentProvider for CodexProvider {
             .map(|e| format!("/model --reasoning={e}"))
             .unwrap_or_default()
     }
+}
+
+async fn page(
+    transcript: &TranscriptRef,
+    before: Option<&crate::HistoryCursor>,
+    limit: usize,
+    env: &EnvMap,
+    parse: fn(&[transcript_io::RawLine]) -> Vec<ChatEntry>,
+) -> anyhow::Result<crate::HistoryPage> {
+    let (transcript, before, env) = (transcript.clone(), before.cloned(), env.clone());
+    tokio::task::spawn_blocking(move || {
+        let Some(path) = session::resolve(&transcript, &env, false) else {
+            return Ok(Default::default());
+        };
+        Ok(transcript_io::paged_history(
+            &path,
+            before.as_ref(),
+            limit,
+            &transcript.cwd,
+            parse,
+        )?)
+    })
+    .await?
 }
