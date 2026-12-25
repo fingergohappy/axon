@@ -261,7 +261,11 @@ impl Mesh {
             if entry.role == axon_providers::INTERRUPT {
                 // Only a turn that had begun to answer leaves this entry. Its
                 // prompt does not return to the input box.
-                self.settle_input(&pane.instance_id, |d| d.interrupted = false)?;
+                self.settle_input(&pane.instance_id, |d| {
+                    d.interrupted = false;
+                    d.answered = false;
+                })?;
+                self.dialogs.lock().unwrap().clear(&pane.instance_id);
                 // Also ends a question or an approval that was still open.
                 completed |= session.status != SessionStatus::Idle;
                 session.status = SessionStatus::Idle;

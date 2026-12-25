@@ -265,7 +265,15 @@ impl Mesh {
         let kind = event.event_type;
         record.state_known = true;
         self.note_prompt_report(&instance_id, req.provider, kind, &payload)?;
+        let open = self
+            .dialogs
+            .lock()
+            .unwrap()
+            .report(&instance_id, kind, &payload);
         let done = apply_hook(&mut record, &event);
+        if open && kind == Event::ToolUse {
+            record.session.status = SessionStatus::Waiting;
+        }
         let prompt = request_id
             .map(|id| Self::request_input(&record, event, &payload, id, popup_snapshot))
             .transpose()?;

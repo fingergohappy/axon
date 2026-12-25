@@ -650,7 +650,9 @@ fn model_and_effort(owner: &Node, gateway: &Node, uds: &Client) {
         owner,
         &key,
         Boundary::AfterSubmit(&|| {
-            hook(json!({"hook_event_name":"Notification","notification_type":"idle_prompt"}));
+            hook(
+                json!({"hook_event_name":"Notification","notification_type":"elicitation_dialog"}),
+            );
         }),
         || switch("opus"),
     );

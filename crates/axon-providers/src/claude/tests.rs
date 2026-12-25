@@ -158,7 +158,7 @@ fn hook_questions_permissions_errors_and_session_end() {
     );
     for (kind, event) in [
         ("permission_prompt", Event::Permission),
-        ("idle_prompt", Event::Waiting),
+        ("elicitation_dialog", Event::Waiting),
     ] {
         assert_eq!(
             p.normalize_hook(&json!({"hook_event_name":"Notification","notification_type":kind}))

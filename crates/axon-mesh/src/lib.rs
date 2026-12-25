@@ -7,6 +7,7 @@ mod auth;
 mod bus;
 mod compat;
 mod control;
+mod dialogs;
 mod events;
 mod files;
 mod history;
@@ -45,6 +46,9 @@ struct DraftState {
     /// The user stopped a running turn and has sent nothing since. The agent
     /// may have put the stopped prompt back into the box.
     interrupted: bool,
+    /// The user chose something in a dialog, and the agent has not reported
+    /// anything since. The key may not have closed it.
+    answered: bool,
 }
 
 impl DraftState {
@@ -52,12 +56,13 @@ impl DraftState {
         Self {
             tracker: axon_mux::draft::DraftTracker::restored(stored.has_text, stored.interrupted),
             interrupted: stored.interrupted,
+            answered: false,
         }
     }
 
     fn summary(&self) -> InputDraft {
         InputDraft {
-            has_text: self.tracker.has_text(),
+            has_text: self.tracker.has_text() || self.answered,
             interrupted: self.interrupted,
         }
     }
@@ -229,6 +234,7 @@ struct Inner {
     /// Has an entry only for launches whose hooks are known to work.
     prompt_reports: Mutex<HashMap<axon_proto::address::InstanceId, Vec<String>>>,
     prompt_reported: tokio::sync::Notify,
+    dialogs: Mutex<dialogs::Dialogs>,
     prompt_report_ms: std::sync::atomic::AtomicU64,
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
@@ -399,6 +405,15 @@ async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
         latest_seq: m.db(|m| Ok(m.store.cursor()?.seq)).await?,
     }))
 }
+fn is_enter(bytes: &[u8]) -> bool {
+    matches!(bytes, b"\r" | b"\x1b[13u" | b"\x1b[13;1u")
+}
+
+/// Keys that take one of the usual choices of a dialog.
+fn is_choice(bytes: &[u8]) -> bool {
+    is_enter(bytes) || matches!(bytes, [b'1'..=b'3'])
+}
+
 fn without_space(text: &str) -> String {
     text.split_whitespace().collect()
 }
@@ -461,6 +476,7 @@ impl Mesh {
             drafts: Mutex::default(),
             prompt_reports: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),
+            dialogs: Mutex::default(),
             prompt_report_ms: std::sync::atomic::AtomicU64::new(8000),
             running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
@@ -537,6 +553,10 @@ impl Mesh {
             .lock()
             .unwrap()
             .retain(|id, _| live.contains_key(id));
+        self.dialogs
+            .lock()
+            .unwrap()
+            .retain(|id| live.contains_key(id));
     }
 
     /// Whether the input box of this launch holds unsent text.
@@ -586,6 +606,28 @@ impl Mesh {
         Ok(())
     }
 
+    /// Agents do not report that a command was allowed, only that it ended,
+    /// which can take long.
+    async fn note_choice(&self, instance: &axon_proto::address::InstanceId) -> Result<()> {
+        if !self.dialogs.lock().unwrap().answered(instance) {
+            return Ok(());
+        }
+        let id = instance.clone();
+        self.db(move |m| {
+            m.settle_input(&id, |d| d.answered = true)?;
+            let sessions = SessionService::new(m.store.clone());
+            let Some(mut record) = sessions.by_instance(id.as_str())?.filter(|r| r.active) else {
+                return Ok(());
+            };
+            sessions.expire_prompts(&record.session.id, &record.run_id)?;
+            record.session.status = SessionStatus::Running;
+            record.session.unread_count = 0;
+            m.publish_session(&mut record, false, &[])?;
+            Ok(())
+        })
+        .await
+    }
+
     fn note_prompt_report(
         &self,
         instance: &axon_proto::address::InstanceId,
@@ -599,6 +641,9 @@ impl Mesh {
         let by_itself = prompt.trim_start().starts_with("<task-notification");
         if matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| d.tracker.reported())?;
+        }
+        if kind != axon_providers::NormalizedHookEventType::Permission {
+            self.settle_input(instance, |d| d.answered = false)?;
         }
         // The others were not seen to report prompts sent during a turn.
         if provider == ProviderId::Claude {
@@ -669,7 +714,12 @@ impl Mesh {
         instance: &axon_proto::address::InstanceId,
         bytes: &[u8],
     ) -> Result<()> {
-        if is_menu_key(bytes) && self.reports(instance, SessionStatus::Waiting).await? {
+        if (is_menu_key(bytes) || is_enter(bytes))
+            && self.reports(instance, SessionStatus::Waiting).await?
+        {
+            if is_choice(bytes) {
+                self.note_choice(instance).await?;
+            }
             return Ok(());
         }
         let before = self.input_draft(instance).await?;

@@ -140,7 +140,9 @@ impl AgentProvider for ClaudeProvider {
                     "permission_prompt" | "worker_permission_prompt" | "computer_use_approval" => {
                         true
                     }
-                    "idle_prompt" | "elicitation_dialog" | "agent_needs_input" => false,
+                    // It has been idle for a while. That is not a dialog.
+                    "idle_prompt" => return None,
+                    "elicitation_dialog" | "agent_needs_input" => false,
                     "" => {
                         let msg = summary.to_ascii_lowercase();
                         ["permission", "approve", "allow", "授权", "权限"]

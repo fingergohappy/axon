@@ -657,6 +657,7 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
             return Err(err);
         }
         a.resolve(&r.session.id, &r.run_id, &id, decision)?;
+        let _ = m.dialogs.lock().unwrap().answered(&r.instance_id.parse()?);
         let (_, approval) = a
             .get(&r.session.id, &r.run_id, &id)?
             .ok_or(axon_dispatch::Error::NotFound)?;
