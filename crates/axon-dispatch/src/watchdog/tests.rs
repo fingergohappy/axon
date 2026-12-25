@@ -980,3 +980,23 @@ fn a_stored_report_settles_alerts_that_were_not_sent() -> Result<()> {
     assert!(svc.receive_push("edge", &exited)?);
     Ok(())
 }
+
+#[test]
+fn an_alert_reaches_a_busy_sender_only_if_it_takes_input() -> Result<()> {
+    let target = target()?;
+    tick(&target, 1, Exited, false)?;
+    let push = target.begin_push("d1", Kind::ProcessExited)?.unwrap();
+    let svc = origin()?;
+    svc.watch_sender("d1", &"sender".parse()?)?;
+    assert!(svc.receive_push("edge", &push)?);
+    let claim = |state, takes_input| {
+        let gate = gate("sender", state);
+        let now = Utc::now().timestamp();
+        svc.claim_inbox_if("d1", Kind::ProcessExited, Some(&gate), now, takes_input)
+    };
+    assert!(claim(Running, false)?.is_none());
+    assert!(claim(Waiting, true)?.is_none());
+    assert!(claim(Unknown, true)?.is_none());
+    assert!(claim(Running, true)?.is_some());
+    Ok(())
+}

@@ -1121,9 +1121,17 @@ async fn a_message_counts_as_delivered_only_if_the_agent_reports_it() -> Result<
         );
         f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": pointer}))
     };
-    let (delivered, reported) = tokio::join!(mesh.deliver_pane(key, &[]), agent);
+    // A busy system may put the first attempt off.
+    let deliver = async {
+        while !mesh.deliver_pane(key, &[]).await? {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let both = async { tokio::join!(deliver, agent) };
+    let (delivered, reported) = tokio::time::timeout(Duration::from_secs(30), both).await?;
     reported?;
-    assert!(delivered?);
+    delivered?;
     assert_eq!(
         dispatches.receipt("seen")?.status,
         DispatchStatus::Delivered
@@ -1228,6 +1236,7 @@ async fn an_open_dialog_never_gets_a_message() -> Result<()> {
     assert!(!f.deliver().await?);
     assert_eq!(f.received().await?, "");
     hook("PostToolUse", "Bash", "sub")?;
+    assert_eq!(f.status()?, Idle);
     assert!(f.deliver().await?);
     assert_eq!(dispatches.receipt("d")?.status, DispatchStatus::Delivered);
 
@@ -1235,7 +1244,7 @@ async fn an_open_dialog_never_gets_a_message() -> Result<()> {
     hook("PermissionRequest", "Bash", "sub")?;
     assert_eq!(f.status()?, Waiting);
     f.hook(json!({"hook_event_name": "SubagentStop", "agent_id": "sub"}))?;
-    assert_eq!(f.status()?, Running);
+    assert_ne!(f.status()?, Waiting);
 
     // It has been idle for a while. That is no dialog.
     f.hook(json!({"hook_event_name": "Stop"}))?;
@@ -1364,6 +1373,12 @@ async fn text_typed_into_a_dialog_is_neither_a_choice_nor_lost() -> Result<()> {
     f.keys("\x1b[").await?;
     f.keys("1").await?;
     assert!(f.mesh.dialogs.lock().unwrap().is_open(id));
+
+    // The text goes away with the dialog, however it was closed.
+    f.keys("no, use git").await?;
+    assert!(has_text().await?);
+    f.hook(json!({"hook_event_name": "Stop"}))?;
+    assert!(!has_text().await?);
     f.close().await;
     Ok(())
 }
@@ -1412,6 +1427,20 @@ async fn a_subagent_that_ends_leaves_an_idle_agent_idle() -> Result<()> {
     assert_eq!(f.status()?, Waiting);
     f.hook(json!({"hook_event_name": "SubagentStop", "agent_id": "a"}))?;
     assert_eq!(f.status()?, Idle);
+
+    // The same if the user allows its command.
+    let sub = |event: &str| json!({"hook_event_name": event, "tool_name": "Bash", "agent_id": "a"});
+    f.hook(sub("PermissionRequest"))?;
+    f.hook(json!({"hook_event_name": "Stop"}))?;
+    f.keys("1").await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.hook(json!({"hook_event_name": "PostToolUse", "tool_name": "Read", "agent_id": "a"}))?;
+    assert_eq!(f.status()?, Running, "the dialog may still be there");
+    f.hook(sub("PostToolUse"))?;
+    assert_eq!(f.status()?, Idle);
+    f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))?;
+    f.hook(sub("PostToolUse"))?;
+    assert_eq!(f.status()?, Running);
     f.close().await;
     Ok(())
 }

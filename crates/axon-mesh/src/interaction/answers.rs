@@ -657,7 +657,13 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
             return Err(err);
         }
         a.resolve(&r.session.id, &r.run_id, &id, decision)?;
-        let _ = m.dialogs.lock().unwrap().answered(&r.instance_id.parse()?);
+        let instance = r.instance_id.parse()?;
+        if allow {
+            m.dialogs.lock().unwrap().answered(&instance);
+        } else {
+            m.dialogs.lock().unwrap().denied(&instance);
+        }
+        m.dialog_closed(&instance)?;
         let (_, approval) = a
             .get(&r.session.id, &r.run_id, &id)?
             .ok_or(axon_dispatch::Error::NotFound)?;
@@ -743,10 +749,9 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         let (_, question) = q
             .get(&r.session.id, &r.run_id, id)?
             .ok_or(axon_dispatch::Error::NotFound)?;
-        m.dialogs
-            .lock()
-            .unwrap()
-            .question_answered(&r.instance_id.parse()?);
+        let instance = r.instance_id.parse()?;
+        m.dialogs.lock().unwrap().question_answered(&instance);
+        m.dialog_closed(&instance)?;
         let session = resolved(m, r, !req.cancel, preview.into())?;
         Ok(json!({"session":session,"question":question}))
     })

@@ -229,7 +229,6 @@ impl Mesh {
                     return Ok(());
                 }
                 old.active = false;
-                self.forget_agent(&pane.instance_id);
                 return self.save_sample(pane, before, old, None).await;
             }
             Foreground::Agent(agent) | Foreground::Busy(agent) => {
@@ -240,13 +239,7 @@ impl Mesh {
                     .context("unknown provider")?;
                 let mut record = match &before {
                     Some(old) if old.session.provider == agent.provider_id => old.clone(),
-                    old => {
-                        // Another agent in the same shell.
-                        if old.is_some() {
-                            self.forget_agent(&pane.instance_id);
-                        }
-                        self.providers.new_session(&pane, agent.provider_id)?
-                    }
+                    _ => self.providers.new_session(&pane, agent.provider_id)?,
                 };
                 // A freshly discovered CLI pane need not have emitted a hook.
                 if record.session.cwd.is_empty() {
@@ -402,6 +395,13 @@ impl Mesh {
                     != before
             {
                 return Ok(());
+            }
+            // The agent has ended, or another one runs in the same shell.
+            if before
+                .as_ref()
+                .is_some_and(|b| !record.active || b.session.provider != record.session.provider)
+            {
+                m.forget_agent(&pane.instance_id);
             }
             let mut done = false;
             if let Some(screen) = screen {
@@ -722,5 +722,36 @@ mod tests {
         assert_eq!(record.transcript_path, path2.to_string_lossy());
         assert_eq!(record.session.status, SessionStatus::Idle);
         assert!(record.session.preview.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outdated_sample_does_not_forget_the_new_agent() -> Result<()> {
+        use serde_json::json;
+        let f = crate::agent_fixture::AgentFixture::new().await?;
+        let id = &f.pane.instance_id;
+        let sessions = SessionService::new(f.mesh.store.clone());
+        f.hook(json!({"hook_event_name": "SessionStart"}))?;
+        let before = sessions.by_instance(id.as_str())?;
+        let mut ended = before.clone().unwrap();
+        ended.active = false;
+
+        // The next agent reports before the sample is stored.
+        f.hook(json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}))?;
+        f.mesh
+            .save_sample(f.pane.clone(), before, ended, None)
+            .await?;
+        assert!(f.mesh.has_reported(id));
+        assert!(f.mesh.dialogs.lock().unwrap().is_open(id));
+
+        let before = sessions.by_instance(id.as_str())?;
+        let mut ended = before.clone().unwrap();
+        ended.active = false;
+        f.mesh
+            .save_sample(f.pane.clone(), before, ended, None)
+            .await?;
+        assert!(!f.mesh.has_reported(id));
+        assert!(!f.mesh.dialogs.lock().unwrap().is_open(id));
+        f.close().await;
+        Ok(())
     }
 }

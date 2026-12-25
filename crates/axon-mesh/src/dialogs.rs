@@ -137,6 +137,15 @@ impl Dialogs {
         state.open.is_empty()
     }
 
+    /// The phone has refused a permission. Its tool will not run.
+    pub fn denied(&mut self, instance: &InstanceId) {
+        if let Some(state) = self.0.get_mut(instance)
+            && let Some(i) = state.open.iter().position(|d| d.kind == Event::Permission)
+        {
+            state.open.remove(i);
+        }
+    }
+
     /// The phone has answered a question, all of its pages.
     pub fn question_answered(&mut self, instance: &InstanceId) {
         if let Some(state) = self.0.get_mut(instance)

@@ -663,6 +663,14 @@ impl Mesh {
         self.hook_reports.lock().unwrap().contains_key(instance)
     }
 
+    /// What was typed into the dialog has gone with it.
+    fn dialog_closed(&self, instance: &axon_proto::address::InstanceId) -> Result<()> {
+        if self.dialogs.lock().unwrap().is_open(instance) {
+            return Ok(());
+        }
+        self.settle_input(instance, |d| d.dialog = Default::default())
+    }
+
     /// The agent is gone, and another one may start in the same shell.
     fn forget_agent(&self, instance: &axon_proto::address::InstanceId) {
         self.hook_reports.lock().unwrap().remove(instance);
@@ -703,6 +711,9 @@ impl Mesh {
     }
 
     fn was_reported(&self, instance: &axon_proto::address::InstanceId, prompt: &str) -> bool {
+        if prompt.is_empty() {
+            return false;
+        }
         self.hook_reports
             .lock()
             .unwrap()
@@ -729,10 +740,7 @@ impl Mesh {
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| {
                 d.tracker.reported();
-                // The user has left the dialog.
-                if interrupted {
-                    d.dialog = Default::default();
-                }
+                d.dialog = Default::default();
             })?;
         }
         let mut reports = self.hook_reports.lock().unwrap();
@@ -851,7 +859,8 @@ impl Mesh {
                     let typed = state.dialog.holds_text();
                     state.dialog.feed(bytes);
                     // The text belongs to the choice.
-                    choices = usize::from(typed && !state.dialog.holds_text() && bytes == b"\r");
+                    let enter = menu_keys(bytes) == Some(vec![MenuKey::Enter]);
+                    choices = usize::from(typed && !state.dialog.holds_text() && enter);
                 }
             } else {
                 if state.dialog.holds_text() {

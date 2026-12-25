@@ -276,13 +276,20 @@ impl Mesh {
         let kind = event.event_type;
         record.state_known = true;
         self.note_prompt_report(&instance_id, req.provider, kind, &payload)?;
-        let open = self
-            .dialogs
-            .lock()
-            .unwrap()
-            .report(&instance_id, kind, &payload);
+        let (was_open, open, turn_over) = {
+            let mut dialogs = self.dialogs.lock().unwrap();
+            let was_open = dialogs.is_open(&instance_id);
+            let open = dialogs.report(&instance_id, kind, &payload);
+            // Messages wait while an answered dialog may still be there.
+            let over = dialogs.turn_is_over(&instance_id) && !dialogs.is_closing(&instance_id);
+            (was_open, open, over)
+        };
+        if was_open && !open {
+            self.dialog_closed(&instance_id)?;
+        }
         let done = apply_hook(&mut record, &event);
-        if agent_ended && self.dialogs.lock().unwrap().turn_is_over(&instance_id) {
+        // Only a subagent goes on.
+        if kind == Event::ToolUse && turn_over {
             record.session.status = SessionStatus::Idle;
         }
         if open && record.active {
