@@ -433,11 +433,19 @@ fn format_candidates(raw: &str, matches: &[&PaneSummary]) -> String {
     msg
 }
 
+fn is_full_pane_id(raw: &str) -> bool {
+    raw.strip_prefix("p-")
+        .is_some_and(|rest| rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn ensure_complete_for_hostless(raw: &str, topo: &TopologyResponse) -> Result<()> {
+    // Only online hosts with an incomplete snapshot block hostless resolution.
+    // Offline hosts do not block; their cached panes in `topo.panes` still
+    // participate in ambiguity checking.
     let mut incomplete: Vec<&str> = topo
         .hosts
         .iter()
-        .filter(|h| !h.snapshot_complete)
+        .filter(|h| h.online && !h.snapshot_complete)
         .map(|h| h.id.as_str())
         .collect();
     if !incomplete.is_empty() {
@@ -458,6 +466,19 @@ pub(crate) fn resolve_pane_target(
 ) -> Result<PaneKey> {
     let raw = raw.trim();
     ensure!(!raw.is_empty(), "target pane cannot be empty");
+
+    // A full 16-hex pane ID (`p-<16 hex>`) with a unique match in the topology
+    // resolves directly even while another online host has an incomplete snapshot.
+    if !raw.contains(':') && is_full_pane_id(raw) {
+        let mut matches: Vec<&PaneSummary> =
+            topo.panes.iter().filter(|p| p.pane_id == raw).collect();
+        matches.sort_by_key(|a| a.key.to_string());
+        match matches.len() {
+            1 => return Ok(matches[0].key.clone()),
+            0 => {}
+            _ => bail!("{}", format_candidates(raw, &matches)),
+        }
+    }
 
     let is_complete_key = raw.parse::<PaneKey>().is_ok();
     let exact = raw
@@ -1093,5 +1114,130 @@ mod tests {
                 .to_string(),
             "mini:p-9999bbbb"
         );
+    }
+
+    #[test]
+    fn offline_host_does_not_block_hostless_targets_and_full_pane_id_bypasses_incomplete() {
+        // 1. Offline laptop (online=false, snapshot_complete=false) must NOT block
+        // hostless commands, while its cached panes still participate in ambiguity checks.
+        let offline_topo = TopologyResponse {
+            hosts: vec![
+                sample_host("ffl", true, true),
+                sample_host("mbp", false, false),
+            ],
+            panes: vec![
+                sample_pane(
+                    "ffl:p-1111aaaa2222bbbb",
+                    "demo",
+                    "unique",
+                    AgentProvider::Claude,
+                    AgentState::Idle,
+                    false,
+                    "",
+                ),
+                sample_pane(
+                    "ffl:p-3333cccc4444dddd",
+                    "shared",
+                    "work",
+                    AgentProvider::Claude,
+                    AgentState::Idle,
+                    false,
+                    "",
+                ),
+                sample_pane(
+                    "mbp:p-5555eeee6666ffff",
+                    "shared",
+                    "work",
+                    AgentProvider::Agy,
+                    AgentState::Idle,
+                    false,
+                    "",
+                ),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_pane_target("demo/unique", "ffl", &offline_topo)
+                .unwrap()
+                .to_string(),
+            "ffl:p-1111aaaa2222bbbb"
+        );
+        assert_eq!(
+            resolve_pane_target("p-1111", "ffl", &offline_topo)
+                .unwrap()
+                .to_string(),
+            "ffl:p-1111aaaa2222bbbb"
+        );
+        assert_eq!(
+            resolve_pane_target("1111", "ffl", &offline_topo)
+                .unwrap()
+                .to_string(),
+            "ffl:p-1111aaaa2222bbbb"
+        );
+        let ambig = resolve_pane_target("shared/work", "ffl", &offline_topo)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ambig.contains("ambiguous")
+                && ambig.contains("ffl:p-3333cccc4444dddd")
+                && ambig.contains("mbp:p-5555eeee6666ffff"),
+            "{ambig}"
+        );
+
+        // 2. Online incomplete host still blocks short prefixes / session/window / unmatched
+        // full IDs, EXCEPT a full 16-hex pane ID (`p-<16 hex>`) that uniquely matches.
+        let incomplete_topo = TopologyResponse {
+            hosts: vec![
+                sample_host("ffl", true, true),
+                sample_host("mini", true, false),
+            ],
+            panes: vec![
+                sample_pane(
+                    "ffl:p-0123456789abcdef",
+                    "demo",
+                    "local",
+                    AgentProvider::Claude,
+                    AgentState::Idle,
+                    false,
+                    "",
+                ),
+                sample_pane(
+                    "mini:p-fedcba9876543210",
+                    "demo",
+                    "remote",
+                    AgentProvider::Agy,
+                    AgentState::Idle,
+                    false,
+                    "",
+                ),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_pane_target("p-0123456789abcdef", "ffl", &incomplete_topo)
+                .unwrap()
+                .to_string(),
+            "ffl:p-0123456789abcdef"
+        );
+        assert_eq!(
+            resolve_pane_target("p-fedcba9876543210", "ffl", &incomplete_topo)
+                .unwrap()
+                .to_string(),
+            "mini:p-fedcba9876543210"
+        );
+        for blocked in [
+            "demo/local",
+            "p-0123",
+            "0123456789abcdef",
+            "p-aaaaaaaaaaaaaaaa",
+        ] {
+            let err = resolve_pane_target(blocked, "ffl", &incomplete_topo)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("mini") && err.contains("host prefix"),
+                "expected incomplete-host error for '{blocked}', got: {err}"
+            );
+        }
     }
 }
