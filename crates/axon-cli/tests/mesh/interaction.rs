@@ -323,7 +323,8 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     ));
     drop(terminal);
 
-    let check_bootstrap = || {
+    // A key that did not get through leaves the dialog open.
+    let check_bootstrap = |waiting: bool| {
         let boot = ok(request(owner, Method::GET, "bootstrap", Value::Null));
         for collection in ["pendingApprovals", "pendingQuestions"] {
             assert!(
@@ -340,10 +341,10 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
             .iter()
             .find(|s| s["id"] == session["id"])
             .unwrap();
-        assert_ne!(current["status"], "waiting");
+        assert_eq!(current["status"] == "waiting", waiting, "{current}");
         assert_eq!(current["queue"], json!([]));
     };
-    check_bootstrap();
+    check_bootstrap(false);
     let failed = at_shim(
         owner,
         &key,
@@ -370,7 +371,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     assert!(owner.exists("SELECT 1 FROM approvals WHERE permission_id=? AND status='resolved' AND data_json ->> 'status'='resolved_terminal'", "perm-fail"));
     assert_eq!(deny().0, StatusCode::CONFLICT);
     show_screen("", "");
-    check_bootstrap();
+    check_bootstrap(true);
 
     question("ask-fail");
     let reply = || {
@@ -384,7 +385,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     assert!(owner.exists("SELECT 1 FROM questions WHERE ask_id=? AND status='resolved' AND data_json ->> 'status'='cancelled'", "ask-fail"));
     assert_eq!(reply().0, StatusCode::CONFLICT);
     show_screen("", "");
-    check_bootstrap();
+    check_bootstrap(true);
     eventually("partial answer not retried", || {
         fs::read(&input).unwrap().ends_with(b"still-owner\r\x1b[B")
     });

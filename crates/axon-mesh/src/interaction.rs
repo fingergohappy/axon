@@ -78,7 +78,7 @@ async fn keys(m: &Mesh, r: &SessionRecord, bytes: &[u8]) -> Result<()> {
     gate(m, r).await?;
     let instance = r.instance_id.parse()?;
     // Losing track of a draft must not lose the key.
-    if let Err(error) = m.note_input(&instance, bytes).await {
+    if let Err(error) = m.note_remote_input(&instance, bytes).await {
         tracing::warn!(%error, "cannot track the input box");
     }
     input(m, &r.pane_key.parse()?, &instance, bytes).await

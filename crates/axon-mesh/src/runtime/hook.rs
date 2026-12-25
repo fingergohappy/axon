@@ -198,7 +198,7 @@ impl Mesh {
                 .dialogs
                 .lock()
                 .unwrap()
-                .agent_ended(&instance_id, &payload)
+                .has_dialog_of(&instance_id, &payload)
         {
             return Ok(false);
         }
@@ -279,13 +279,17 @@ impl Mesh {
         let (was_open, open, turn_over) = {
             let mut dialogs = self.dialogs.lock().unwrap();
             let was_open = dialogs.is_open(&instance_id);
+            if agent_ended {
+                dialogs.agent_ended(&instance_id, &payload);
+            }
             let open = dialogs.report(&instance_id, kind, &payload);
             // Messages wait while an answered dialog may still be there.
             let over = dialogs.turn_is_over(&instance_id) && !dialogs.is_closing(&instance_id);
             (was_open, open, over)
         };
         if was_open && !open {
-            self.dialog_closed(&instance_id)?;
+            let answered = kind == Event::ToolUse && !agent_ended;
+            self.dialog_closed(&instance_id, answered)?;
         }
         let done = apply_hook(&mut record, &event);
         // Only a subagent goes on.

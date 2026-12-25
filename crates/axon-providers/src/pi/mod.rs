@@ -230,6 +230,10 @@ impl AgentProvider for PiProvider {
         commands.finish()
     }
 
+    fn returns_an_interrupted_prompt(&self) -> bool {
+        false
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         hooks::normalize(raw)
     }

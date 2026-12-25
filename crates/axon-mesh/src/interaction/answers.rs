@@ -1,5 +1,6 @@
 use super::*;
 use axon_dispatch::{ApprovalService, PromptState, QuestionService};
+use axon_providers::NormalizedHookEventType as Event;
 use axon_providers::usage::{ScreenActivity, detect_screen_activity, strip_ansi};
 use std::collections::BTreeSet;
 
@@ -542,7 +543,9 @@ fn resolved(
     preview: String,
 ) -> Result<AgentSession> {
     if !SessionService::new(m.store.clone()).has_pending(&r.session.id, &r.run_id)? {
-        r.session.status = if running {
+        r.session.status = if m.dialogs.lock().unwrap().is_open(&r.instance_id.parse()?) {
+            SessionStatus::Waiting
+        } else if running {
             SessionStatus::Running
         } else {
             SessionStatus::Idle
@@ -658,12 +661,13 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
         }
         a.resolve(&r.session.id, &r.run_id, &id, decision)?;
         let instance = r.instance_id.parse()?;
-        if allow {
-            m.dialogs.lock().unwrap().answered(&instance);
-        } else {
-            m.dialogs.lock().unwrap().denied(&instance);
-        }
-        m.dialog_closed(&instance)?;
+        // A refusal stops the agent, but not one whose subagent had asked.
+        let running = {
+            let mut dialogs = m.dialogs.lock().unwrap();
+            let subagent = dialogs.settled(&instance, Event::Permission);
+            allow || subagent && !dialogs.turn_is_over(&instance)
+        };
+        m.dialog_closed(&instance, true)?;
         let (_, approval) = a
             .get(&r.session.id, &r.run_id, &id)?
             .ok_or(axon_dispatch::Error::NotFound)?;
@@ -672,7 +676,7 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
         } else {
             "已拒绝执行："
         };
-        let session = resolved(m, r, allow, format!("{preview}{}", approval.command))?;
+        let session = resolved(m, r, running, format!("{preview}{}", approval.command))?;
         Ok(json!({"session":session,"approval":approval}))
     })
     .await
@@ -750,8 +754,11 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
             .get(&r.session.id, &r.run_id, id)?
             .ok_or(axon_dispatch::Error::NotFound)?;
         let instance = r.instance_id.parse()?;
-        m.dialogs.lock().unwrap().question_answered(&instance);
-        m.dialog_closed(&instance)?;
+        m.dialogs
+            .lock()
+            .unwrap()
+            .settled(&instance, Event::Question);
+        m.dialog_closed(&instance, true)?;
         let session = resolved(m, r, !req.cancel, preview.into())?;
         Ok(json!({"session":session,"question":question}))
     })

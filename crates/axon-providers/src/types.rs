@@ -94,6 +94,10 @@ pub trait AgentProvider: Send + Sync {
     fn accepts_input_while_running(&self) -> bool {
         false
     }
+    /// Whether Esc can bring the prompt of a turn back into the input box.
+    fn returns_an_interrupted_prompt(&self) -> bool {
+        true
+    }
     fn dismiss_question_esc_count(&self, question_count: usize) -> usize;
     async fn inspect_model_state(
         &self,

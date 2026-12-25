@@ -217,11 +217,24 @@ impl Mesh {
             &update.target.transcript.pane_id,
         )?;
         let sessions = SessionService::new(self.store.clone());
-        let Some(mut record) = sessions.by_pane(&key.to_string())?.filter(|r| {
-            r.active
-                && r.run_id == update.target.session_id
-                && r.session.provider == update.target.provider_id
-        }) else {
+        let current = || -> Result<_> {
+            Ok(sessions.by_pane(&key.to_string())?.filter(|r| {
+                r.active
+                    && r.run_id == update.target.session_id
+                    && r.session.provider == update.target.provider_id
+            }))
+        };
+        let Some(record) = current()? else {
+            return Ok(());
+        };
+        // This changes the stored session.
+        for entry in update.entries.iter().filter(|e| e.role == "user") {
+            if let Ok(at) = chrono::DateTime::parse_from_rfc3339(&entry.ts) {
+                let instance = record.instance_id.parse()?;
+                self.confirm_from_history(&key, &instance, &entry.text, at.to_utc())?;
+            }
+        }
+        let Some(mut record) = current()? else {
             return Ok(());
         };
         let pane =

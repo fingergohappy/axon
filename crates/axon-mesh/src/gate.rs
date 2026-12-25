@@ -311,16 +311,22 @@ impl Mesh {
         let mut meta = GateMeta::default();
         if !observed {
             meta.has_draft = draft.has_text || draft.interrupted;
+            (meta.dialog_open, meta.dialog_closing) = {
+                let dialogs = self.dialogs.lock().unwrap();
+                (dialogs.is_open(instance), dialogs.is_closing(instance))
+            };
             if let Some(record) = &record {
+                let provider = self.providers.registry.get(record.session.provider);
+                meta.has_draft = draft.has_text
+                    || draft.interrupted
+                        && provider
+                            .as_ref()
+                            .is_none_or(|p| p.returns_an_interrupted_prompt());
                 meta.state_known = record.state_known;
-                meta.takes_input = self
-                    .providers
-                    .registry
-                    .get(record.session.provider)
-                    .is_some_and(|p| p.accepts_input_while_running())
+                meta.takes_input = provider.is_some_and(|p| p.accepts_input_while_running())
                     // Without hooks nobody knows whether a dialog is open.
                     && self.has_reported(instance)
-                    && !self.dialogs.lock().unwrap().is_closing(instance);
+                    && !meta.dialog_closing;
                 let provider = format!("{:?}-", record.session.provider);
                 if let Some(run) = gate
                     .run_id
@@ -336,7 +342,12 @@ impl Mesh {
                     run.push_str(&record.run_id);
                 }
             }
-            let state = agent_state(record.as_ref(), starting, meta, draft_policy);
+            let state = match agent_state(record.as_ref(), starting, meta, draft_policy) {
+                // Whatever else was reported, a message would go into the dialog.
+                _ if meta.dialog_open => GateState::Waiting,
+                GateState::Idle | GateState::Done if meta.dialog_closing => GateState::Running,
+                state => state,
+            };
             if let Some(busy) = &mut busy {
                 busy.state = state;
             } else if gate.run_id.is_some() {
@@ -345,6 +356,12 @@ impl Mesh {
         }
         gate.state = effective_gate(&gate, Utc::now().timestamp());
         (gate, busy, meta, last_output_changed)
+    }
+
+    /// Whether a dialog is there, or may still be there.
+    fn has_dialog(&self, instance: &InstanceId) -> bool {
+        let dialogs = self.dialogs.lock().unwrap();
+        dialogs.is_open(instance) || dialogs.is_closing(instance)
     }
 
     async fn observe_for_inject(
@@ -414,6 +431,8 @@ impl Mesh {
         prompt: &str,
         mode: DispatchDeliveryMode,
     ) -> WriteOutcome {
+        // Forgets earlier prompts, which may have had the same words.
+        self.expect_prompt_report(&initial.instance_id);
         self.inject_with_multiline(key, initial, prompt, mode, true)
             .await
     }
@@ -455,6 +474,13 @@ impl Mesh {
                         return WriteOutcome::UnknownPartialWrite;
                     }
                     interrupted = true;
+                    // Esc also closes a dialog. Wait for the agent to say so.
+                    for _ in 0..30 {
+                        if !self.has_dialog(instance) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
                 GateState::Unknown | GateState::Waiting => return WriteOutcome::ZeroWritten,
                 _ => {}
@@ -469,6 +495,14 @@ impl Mesh {
             };
             barrier_index += 1;
             async move {
+                // Not even a message that may cut in.
+                if self.has_dialog(instance) {
+                    return GateObservation {
+                        state: GateState::Unknown,
+                        observed_at: Utc::now(),
+                        ..initial.clone()
+                    };
+                }
                 settle_busy(
                     grace,
                     BUSY_RETRY_POLL,
@@ -673,6 +707,9 @@ struct GateMeta {
     has_draft: bool,
     state_known: bool,
     takes_input: bool,
+    dialog_open: bool,
+    /// It was answered, but may still be there.
+    dialog_closing: bool,
 }
 
 /// What the agent itself last reported. `starting` means that it has not
@@ -1075,6 +1112,7 @@ mod tests {
             has_draft,
             state_known: true,
             takes_input: false,
+            ..Default::default()
         };
         for (status, starting, draft, expected) in [
             // [admission, before the paste, before Enter]

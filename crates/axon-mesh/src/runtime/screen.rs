@@ -401,7 +401,7 @@ impl Mesh {
                 .as_ref()
                 .is_some_and(|b| !record.active || b.session.provider != record.session.provider)
             {
-                m.forget_agent(&pane.instance_id);
+                m.forget_agent(&pane.instance_id)?;
             }
             let mut done = false;
             if let Some(screen) = screen {

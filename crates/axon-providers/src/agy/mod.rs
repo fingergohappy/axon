@@ -136,6 +136,10 @@ impl AgentProvider for AgyProvider {
         commands.finish()
     }
 
+    fn returns_an_interrupted_prompt(&self) -> bool {
+        false
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         let reason = string(&raw["terminationReason"]);
         let error = string(&raw["error"]);

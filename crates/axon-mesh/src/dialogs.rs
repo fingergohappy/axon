@@ -1,7 +1,10 @@
 //! The dialogs an agent has open. It reports when it opens one, but not when
 //! the user answers: only that some tool has finished. That tool may belong to
 //! another dialog, or to a subagent, while this one still waits for a choice.
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use axon_proto::address::InstanceId;
 use axon_providers::NormalizedHookEventType as Event;
@@ -15,7 +18,13 @@ struct Dialog {
     /// Empty if the agent did not say what it asks about.
     tool: String,
     input: Value,
+    /// Answered from the phone, which had checked that it was in front. An
+    /// agent need not report that a tool will not run.
+    settled: Option<Instant>,
 }
+
+/// How long an agent may take to close a dialog that the phone has answered.
+const CLOSING: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct State {
@@ -45,6 +54,14 @@ fn agent(payload: &Value) -> &str {
     payload["agent_id"].as_str().unwrap_or_default()
 }
 
+impl Dialog {
+    /// A notification without a name that came after the dialog of a subagent
+    /// was closed: an agent whose turn is over does not ask.
+    fn is_stray(&self, turn_over: bool) -> bool {
+        turn_over && self.kind == Event::Permission && self.agent.is_empty() && self.tool.is_empty()
+    }
+}
+
 impl Dialogs {
     /// Note what a hook says. True if a dialog is still open after it.
     pub fn report(&mut self, instance: &InstanceId, kind: Event, payload: &Value) -> bool {
@@ -56,13 +73,15 @@ impl Dialogs {
             kind,
             tool: tool.into(),
             input: input.clone(),
+            settled: None,
         };
+        let same_agent = |d: &Dialog| d.agent == agent;
         match kind {
             Event::Permission | Event::Question if !tool.is_empty() => {
                 // The same one may have been announced without a name.
                 state
                     .open
-                    .retain(|d| !d.tool.is_empty() || d.kind == Event::Waiting);
+                    .retain(|d| !d.tool.is_empty() || d.kind == Event::Waiting || !same_agent(d));
                 if !state.open.contains(&dialog) {
                     state.open.push(dialog);
                 }
@@ -73,8 +92,9 @@ impl Dialogs {
             Event::Permission | Event::Question | Event::Waiting => state.open.push(dialog),
             Event::ToolUse => {
                 state.turn_over &= !agent.is_empty();
+                let over = state.turn_over;
                 for list in [&mut state.answered, &mut state.open] {
-                    list.retain(|d| !d.tool.is_empty() || d.agent != agent);
+                    list.retain(|d| !d.tool.is_empty() || d.agent != agent && !d.is_stray(over));
                 }
                 close(&mut state.answered, &mut state.open, &dialog);
             }
@@ -92,17 +112,26 @@ impl Dialogs {
         !state.open.is_empty()
     }
 
-    /// A subagent has ended. True if that closed a dialog.
-    pub fn agent_ended(&mut self, instance: &InstanceId, payload: &Value) -> bool {
+    /// A subagent has ended, and its dialogs with it.
+    pub fn agent_ended(&mut self, instance: &InstanceId, payload: &Value) {
         let Some(state) = self.0.get_mut(instance) else {
-            return false;
+            return;
         };
         let agent = agent(payload);
-        let before = state.open.len() + state.answered.len();
+        let over = state.turn_over;
         for list in [&mut state.open, &mut state.answered] {
-            list.retain(|d| d.agent.is_empty() || d.agent != agent);
+            list.retain(|d| (d.agent.is_empty() || d.agent != agent) && !d.is_stray(over));
         }
-        state.open.len() + state.answered.len() < before
+    }
+
+    /// Whether this subagent has left a dialog behind.
+    pub fn has_dialog_of(&self, instance: &InstanceId, payload: &Value) -> bool {
+        let agent = agent(payload);
+        !agent.is_empty()
+            && self
+                .0
+                .get(instance)
+                .is_some_and(|s| s.open.iter().chain(&s.answered).any(|d| d.agent == agent))
     }
 
     pub fn is_open(&self, instance: &InstanceId) -> bool {
@@ -111,7 +140,11 @@ impl Dialogs {
 
     /// Whether an answered dialog may still be there.
     pub fn is_closing(&self, instance: &InstanceId) -> bool {
-        self.0.get(instance).is_some_and(|s| !s.answered.is_empty())
+        self.0.get(instance).is_some_and(|s| {
+            s.answered
+                .iter()
+                .any(|d| d.settled.is_none_or(|at| at.elapsed() < CLOSING))
+        })
     }
 
     pub fn turn_is_over(&self, instance: &InstanceId) -> bool {
@@ -137,22 +170,20 @@ impl Dialogs {
         state.open.is_empty()
     }
 
-    /// The phone has refused a permission. Its tool will not run.
-    pub fn denied(&mut self, instance: &InstanceId) {
-        if let Some(state) = self.0.get_mut(instance)
-            && let Some(i) = state.open.iter().position(|d| d.kind == Event::Permission)
-        {
-            state.open.remove(i);
-        }
-    }
-
-    /// The phone has answered a question, all of its pages.
-    pub fn question_answered(&mut self, instance: &InstanceId) {
-        if let Some(state) = self.0.get_mut(instance)
-            && let Some(i) = state.open.iter().position(|d| d.kind == Event::Question)
-        {
-            state.open.remove(i);
-        }
+    /// The phone has answered the first dialog of this kind, all of its pages.
+    /// True if a subagent had asked.
+    pub fn settled(&mut self, instance: &InstanceId, kind: Event) -> bool {
+        let Some(state) = self.0.get_mut(instance) else {
+            return false;
+        };
+        let Some(i) = state.open.iter().position(|d| d.kind == kind) else {
+            return false;
+        };
+        let mut dialog = state.open.remove(i);
+        dialog.settled = Some(Instant::now());
+        let subagent = !dialog.agent.is_empty();
+        state.answered.push(dialog);
+        subagent
     }
 
     pub fn clear(&mut self, instance: &InstanceId) {
@@ -173,9 +204,15 @@ fn close(answered: &mut Vec<Dialog>, open: &mut Vec<Dialog>, ran: &Dialog) {
             return;
         }
     }
-    // The input may have been changed on the way, as by answers.
+    // Answers are added to the input of a question. Any other tool of the same
+    // name may be one that ran beside this one without asking.
+    let unknown =
+        |d: &Dialog| d.kind == Event::Question || d.input.is_null() || ran.input.is_null();
     for list in [answered, open] {
-        let mut found = list.iter().enumerate().filter(|(_, d)| same(d));
+        let mut found = list
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| same(d) && unknown(d));
         if let (Some((i, _)), None) = (found.next(), found.next()) {
             list.remove(i);
             return;
@@ -246,8 +283,9 @@ mod tests {
         assert!(d.report(&id, Event::UserPrompt, &json!({})));
         // The same command in the agent itself is another one.
         assert!(d.report(&id, Event::ToolUse, &tool("Bash", "a")));
-        assert!(!d.agent_ended(&id, &by("y")));
-        assert!(d.agent_ended(&id, &by("x")));
+        assert!(!d.has_dialog_of(&id, &by("y")));
+        assert!(d.has_dialog_of(&id, &by("x")));
+        d.agent_ended(&id, &by("x"));
         assert!(!d.is_open(&id));
 
         assert!(d.report(&id, Event::Permission, &by("x")));
@@ -291,9 +329,40 @@ mod tests {
         assert!(d.report(&id, Event::TurnDone, &json!({})));
         assert!(d.turn_is_over(&id));
         assert!(d.answered(&id));
-        assert!(d.agent_ended(&id, &sub));
+        // The notification was late.
+        assert!(d.report(&id, Event::Permission, &json!({})));
+        assert!(d.has_dialog_of(&id, &sub));
+        d.agent_ended(&id, &sub);
+        assert!(!d.has_dialog_of(&id, &sub) && !d.is_open(&id) && !d.is_closing(&id));
         assert!(d.turn_is_over(&id));
         assert!(!d.report(&id, Event::UserPrompt, &json!({})));
         assert!(!d.turn_is_over(&id));
+    }
+
+    #[test]
+    fn a_tool_that_needed_no_permission_closes_no_dialog() {
+        let id: InstanceId = "i-1".parse().unwrap();
+        let mut d = Dialogs::default();
+        assert!(d.report(&id, Event::Permission, &tool("Bash", "rm")));
+        assert!(d.report(&id, Event::ToolUse, &tool("Bash", "git status")));
+        assert!(d.answered(&id));
+        assert!(!d.report(&id, Event::ToolUse, &tool("Bash", "git diff")));
+        assert!(d.is_closing(&id));
+        assert!(!d.report(&id, Event::ToolUse, &tool("Bash", "rm")));
+        assert!(!d.is_closing(&id));
+    }
+
+    #[test]
+    fn the_phone_answers_its_own_dialog() {
+        let id: InstanceId = "i-1".parse().unwrap();
+        let mut d = Dialogs::default();
+        assert!(d.report(&id, Event::Waiting, &json!({})));
+        let sub = json!({"tool_name": "Bash", "agent_id": "x"});
+        assert!(d.report(&id, Event::Permission, &sub));
+        assert!(d.settled(&id, Event::Permission));
+        assert!(d.is_open(&id) && d.is_closing(&id));
+        d.0.get_mut(&id).unwrap().answered[0].settled = Instant::now().checked_sub(CLOSING);
+        assert!(!d.is_closing(&id));
+        assert!(!d.settled(&id, Event::Permission));
     }
 }

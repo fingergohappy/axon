@@ -417,7 +417,9 @@ impl WatchdogService {
             // The report exists, although its channel does not have it yet.
             if matches!(
                 observation.state,
-                TargetState::Exited | TargetState::Gate(GateState::Idle | GateState::Done)
+                TargetState::Exited
+                    | TargetState::Shell
+                    | TargetState::Gate(GateState::Idle | GateState::Done)
             ) {
                 let reply_in_flight: bool = tx.query_row(
                     "SELECT EXISTS(

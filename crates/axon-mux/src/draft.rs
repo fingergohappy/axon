@@ -136,6 +136,13 @@ impl DraftTracker {
         self.menu = false;
     }
 
+    /// The user has sent a prompt, so nothing can cover the box. Some agents
+    /// also use Ctrl+O for something else.
+    pub fn prompted(&mut self) {
+        self.menu = false;
+        self.transcript = false;
+    }
+
     /// Whether Esc was pressed after the last submit, with nothing typed since.
     pub fn escaped(&self) -> bool {
         self.escaped
@@ -241,7 +248,10 @@ impl DraftTracker {
         match b {
             b'\r' => self.enter(),
             b'\n' => self.new_line(),
-            0x03 => self.clear(),
+            0x03 => {
+                self.clear();
+                self.transcript = false;
+            }
             0x15 => self.delete_line(),
             0x08 | 0x7f => self.backspace(),
             // Tab accepts a suggestion, Ctrl+P recalls, Ctrl+Y inserts.
