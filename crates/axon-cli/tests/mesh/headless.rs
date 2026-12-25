@@ -81,13 +81,6 @@ case $(word RUN) in
 esac
 "#;
 
-fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 fn root() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
 }
@@ -196,7 +189,7 @@ fn headless_workers_report_resume_and_keep_accounts_apart() {
     let mut a = node(
         root.path(),
         "a",
-        free_addr(),
+        free_tcp(),
         "",
         r#"
 [worker_profiles.one]
@@ -410,7 +403,7 @@ fn headless_turns_queue_survive_restarts_and_can_be_ended() {
     let mut a = node(
         root.path(),
         "a",
-        free_addr(),
+        free_tcp(),
         "",
         "max_headless_workers = 1\n",
     );
@@ -472,7 +465,7 @@ fn headless_turns_queue_survive_restarts_and_can_be_ended() {
 #[test]
 fn a_headless_worker_on_another_host_uses_the_accounts_of_that_host() {
     let root = root();
-    let (at_a, at_b) = (free_addr(), free_addr());
+    let (at_a, at_b) = (free_tcp(), free_tcp());
     let peers = format!(
         "[[peers]]\nid = \"a\"\nurl = \"http://{at_a}\"\n\n[[peers]]\nid = \"b\"\nurl = \"http://{at_b}\"\n"
     );
@@ -530,7 +523,7 @@ fn a_headless_worker_on_another_host_uses_the_accounts_of_that_host() {
 fn a_restart_finishes_a_kill_and_starts_what_was_only_claimed() {
     let root = root();
     let slots = "max_headless_workers = 1\n";
-    let mut a = node(root.path(), "a", free_addr(), "", slots);
+    let mut a = node(root.path(), "a", free_tcp(), "", slots);
     start(&mut a);
     let lead = a.agent();
     let docs = ["first", "second"].map(|name| document(&a, name, "RUN=hold"));

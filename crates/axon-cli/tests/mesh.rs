@@ -1,5 +1,6 @@
 //! Exercise the CLI protocol, real shim/PTY and the two mesh listeners.
 //! SQL is read-only evidence of durable state, never a way to drive the workers.
+mod common;
 #[path = "mesh/control.rs"]
 mod control;
 #[path = "mesh/files.rs"]
@@ -17,7 +18,7 @@ mod terminal;
 
 use std::{
     fs,
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     os::unix::{
         fs::{DirBuilderExt, PermissionsExt},
         net::UnixStream,
@@ -35,6 +36,7 @@ use axon_proto::{
     term_frame::{Payload, StreamStatus, Subscribe, TermFrame},
     v2::{DispatchReceipt, DispatchRequest, DispatchStatus},
 };
+use common::free_tcp;
 use reqwest::{StatusCode, blocking::Client};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -1070,21 +1072,14 @@ fn three_node_mesh() {
     files::exercise(&root);
     streams::exercise(&root);
     let ids = ["a", "b", "c"];
-    let ports = ids.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = ids.map(|_| free_tcp());
     let peers: String = ids
         .iter()
         .zip(&ports)
-        .map(|(id, p)| {
-            format!(
-                "[[peers]]\nid = \"{id}\"\nurl = \"http://{}\"\n",
-                p.local_addr().unwrap()
-            )
-        })
+        .map(|(id, p)| format!("[[peers]]\nid = \"{id}\"\nurl = \"http://{p}\"\n"))
         .collect();
-    let [mut a, mut b, mut c] = std::array::from_fn(|i| {
-        Node::configure(&root, ids[i], ports[i].local_addr().unwrap(), &peers)
-    });
-    drop(ports);
+    let [mut a, mut b, mut c] =
+        std::array::from_fn(|i| Node::configure(&root, ids[i], ports[i], &peers));
     // A's first heartbeat should see both peers before the isolation check.
     c.start();
     b.start();

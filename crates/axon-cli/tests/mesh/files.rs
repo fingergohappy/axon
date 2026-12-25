@@ -73,20 +73,14 @@ fn check_git_drivers(repo: &Path, diff: impl Fn() -> Response) {
 
 pub(super) fn exercise(root: &Path) {
     let ids = ["fg", "fo"];
-    let ports = ids.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = ids.map(|_| free_tcp());
     let peers: String = ids
         .iter()
         .zip(&ports)
-        .map(|(id, p)| {
-            format!(
-                "[[peers]]\nid = \"{id}\"\nurl = \"http://{}\"\n",
-                p.local_addr().unwrap()
-            )
-        })
+        .map(|(id, p)| format!("[[peers]]\nid = \"{id}\"\nurl = \"http://{p}\"\n"))
         .collect();
-    let [mut gateway, mut owner] = std::array::from_fn(|i| {
-        Node::configure(root, ids[i], ports[i].local_addr().unwrap(), &peers)
-    });
+    let [mut gateway, mut owner] =
+        std::array::from_fn(|i| Node::configure(root, ids[i], ports[i], &peers));
     let alias = root.join("fo-link");
     symlink(&owner.dir, &alias).unwrap();
     let config = owner.dir.join("config.toml");
@@ -101,7 +95,6 @@ pub(super) fn exercise(root: &Path) {
             &format!("{}/axon.db", alias.display()),
         );
     fs::write(config, content).unwrap();
-    drop(ports);
     owner.start();
     gateway.start();
     let base = format!("http://{}/v1", gateway.addr);

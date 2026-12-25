@@ -1,13 +1,6 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt as _;
 
-fn free_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 /// macOS puts the temp directory behind the `/var` symlink. The daemon compares
 /// documents with canonical workspace roots, so use the real path throughout.
 fn real_tempdir() -> tempfile::TempDir {
@@ -21,8 +14,8 @@ fn db_rw(node: &Node) -> Connection {
 #[test]
 fn dispatch_retention_and_reboot_restore_lifecycle() {
     let root = real_tempdir();
-    let addr_a = free_addr();
-    let addr_b = free_addr();
+    let addr_a = free_tcp();
+    let addr_b = free_tcp();
     let peers = format!(
         "[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n\n[[peers]]\nid = \"b\"\nurl = \"http://{addr_b}\"\n"
     );
@@ -282,8 +275,8 @@ fn dispatch_retention_and_reboot_restore_lifecycle() {
 #[test]
 fn unknown_delivery_notifies_sender_and_resolves_via_queue_api() {
     let root = real_tempdir();
-    let addr_a = free_addr();
-    let addr_b = free_addr();
+    let addr_a = free_tcp();
+    let addr_b = free_tcp();
     let peers = format!(
         "[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n\n[[peers]]\nid = \"b\"\nurl = \"http://{addr_b}\"\n"
     );
@@ -445,8 +438,8 @@ fn unknown_delivery_notifies_sender_and_resolves_via_queue_api() {
 #[test]
 fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
     let root = real_tempdir();
-    let addr_a = free_addr();
-    let addr_b = free_addr();
+    let addr_a = free_tcp();
+    let addr_b = free_tcp();
     let peers = format!(
         "[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n\n[[peers]]\nid = \"b\"\nurl = \"http://{addr_b}\"\n"
     );
@@ -638,8 +631,8 @@ fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
 #[test]
 fn external_channel_edit_notifies_sender_retries_and_succeeds_after_accept() {
     let root = real_tempdir();
-    let addr_a = free_addr();
-    let addr_b = free_addr();
+    let addr_a = free_tcp();
+    let addr_b = free_tcp();
     let peers = format!(
         "[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n\n[[peers]]\nid = \"b\"\nurl = \"http://{addr_b}\"\n"
     );
@@ -711,7 +704,7 @@ fn external_channel_edit_notifies_sender_retries_and_succeeds_after_accept() {
 #[test]
 fn direct_jsonl_timeline_survives_restart_and_prunes_legacy_rows() {
     let root = real_tempdir();
-    let addr = free_addr();
+    let addr = free_tcp();
     let peers = format!("[[peers]]\nid = \"a\"\nurl = \"http://{addr}\"\n");
     let mut a = Node::configure(root.path(), "a", addr, &peers);
     a.start();
@@ -864,7 +857,7 @@ fn direct_jsonl_timeline_survives_restart_and_prunes_legacy_rows() {
 #[test]
 fn idle_pi_receives_queued_dispatch() {
     let root = real_tempdir();
-    let addr_a = free_addr();
+    let addr_a = free_tcp();
     let peers = format!("[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n");
     let mut a = Node::configure(root.path(), "a", addr_a, &peers);
     // Reuse the fake agent binary under name `pi` so detect.rs identifies ProviderId::Pi.
@@ -946,7 +939,7 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
     use std::os::unix::fs::PermissionsExt as _;
 
     let root = real_tempdir();
-    let addr = free_addr();
+    let addr = free_tcp();
     let mut node = Node::configure(root.path(), "a", addr, "");
 
     let stub_bin = root.path().join("stub-bin");
@@ -1266,7 +1259,7 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
 #[test]
 fn topology_names_the_command_typed_to_start_an_agent() {
     let root = real_tempdir();
-    let mut node = Node::configure(root.path(), "a", free_addr(), "");
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
     node.start();
     let launch_command = |key: &PaneKey| {
         let topology: Value = node

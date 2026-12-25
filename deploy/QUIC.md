@@ -173,6 +173,8 @@ that never does gets every event. For one that does:
 - `session.upsert` of any session leaves out `backgroundTasks` when the list is
   the same as in the last one on this connection: keep the one you have. An
   empty list is sent as `[]`.
+  After loading `/v1/bootstrap` again, open a new connection from its
+  `latestSeq`: the snapshot can be older than what this one has sent already.
 - `events.cursor` comes after many events that were left out. It has their last
   `seq` and nothing else. Store that number like the one of any event, or a
   reconnect may need `resync.required`. The numbers in between are never sent.

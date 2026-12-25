@@ -6,10 +6,7 @@ use std::io::{Read, Write};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 pub(super) fn exercise(root: &Path) {
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = free_tcp();
     let mut node = Node::configure(root, "one", addr, "");
     // Events from before the daemon started are gone, only their number stays.
     let db = Store::open(node.dir.join("axon.db"), node.id).unwrap();

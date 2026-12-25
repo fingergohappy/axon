@@ -1,16 +1,19 @@
 //! End-to-end tests for CLI ergonomics, remote creation and global search.
 //! Runs on isolated temp directories, ephemeral loopback ports, and self-signed TLS.
+mod common;
+
 use axon_proto::{
     address::PaneKey,
     layout::{SplitAxis, SplitTree},
     topology::{HistorySessionsResponse, SearchHitKind, SearchResponse, TopologyResponse},
 };
+use common::free_tcp;
 use rcgen::generate_simple_self_signed;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::SocketAddr,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, PermissionsExt},
@@ -179,21 +182,6 @@ fn eventually(label: &str, mut cond: impl FnMut() -> bool) {
         sleep(Duration::from_millis(25));
     }
     panic!("timed out waiting for {label}");
-}
-
-/// Not one that the system chooses: it could give the same to somebody else
-/// before the daemon takes it. Asks by connecting, because a process that
-/// another test starts at that moment can inherit a listener and keep the port.
-fn free_tcp() -> SocketAddr {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    loop {
-        let n = std::process::id() * 100 + NEXT.fetch_add(1, Ordering::Relaxed);
-        let addr = SocketAddr::from(([127, 0, 0, 1], 20_000 + (n % 12_000) as u16));
-        if TcpStream::connect(addr).is_err() {
-            return addr;
-        }
-    }
 }
 
 #[cfg(feature = "quic")]
@@ -719,9 +707,7 @@ fn daemon_pair(root: &Path) -> (Daemon, Daemon) {
     fs::write(&cert_path, cert.cert.pem()).unwrap();
     fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
 
-    // Keep A's port reserved while selecting B's so they are distinct.
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr_a = reserved.local_addr().unwrap();
+    let addr_a = free_tcp();
     let addr_b = free_tcp();
     #[cfg(feature = "quic")]
     let quic_b = Some(free_udp_port());
@@ -740,7 +726,6 @@ fn daemon_pair(root: &Path) -> (Daemon, Daemon) {
     // Start B before A's first heartbeat. The next heartbeat is 15s later,
     // exactly the deadline for the online assertion below.
     let b = Daemon::start_node(root, "b", addr_b, quic_b, &peers, (&cert_path, &key_path));
-    drop(reserved);
     let a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
     (a, b)
 }
