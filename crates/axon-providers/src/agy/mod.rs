@@ -49,6 +49,15 @@ fn string(value: &Value) -> &str {
     value.as_str().unwrap_or_default().trim()
 }
 
+/// Hooks name the full log, but the session is read from the short one next to
+/// it. Two names for one session make the watcher start over at each change.
+fn followed_log(path: &str) -> String {
+    match path.strip_suffix("/transcript_full.jsonl") {
+        Some(logs) => format!("{logs}/transcript.jsonl"),
+        None => path.into(),
+    }
+}
+
 fn transcript_path(reference: &TranscriptRef, env: &EnvMap) -> Option<PathBuf> {
     let explicit = Path::new(&reference.transcript_path);
     if explicit.is_file() {
@@ -176,7 +185,7 @@ impl AgentProvider for AgyProvider {
             provider_id: self.id(),
             pane_id: string(&raw["paneId"]).into(),
             session_id: string(&raw["conversationId"]).into(),
-            transcript_path: string(&raw["transcriptPath"]).into(),
+            transcript_path: followed_log(string(&raw["transcriptPath"])),
             cwd: string(&raw["cwd"]).into(),
             event_type,
             summary: summary.into(),

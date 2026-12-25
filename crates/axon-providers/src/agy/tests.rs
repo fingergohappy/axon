@@ -160,6 +160,20 @@ async fn native_session_by_open_lock() {
         ..Default::default()
     };
     assert_eq!(transcript_path(&r, &env).unwrap(), compact);
+    // Its hooks name the other log. Each change of the path would send the
+    // whole conversation again.
+    let event = p
+        .normalize_hook(&json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": sid,
+            "transcriptPath": full,
+        }))
+        .unwrap();
+    let native = p
+        .resolve_native_session("", 42, "", false, &env)
+        .await
+        .unwrap();
+    assert_eq!(event.transcript_path, native.transcript_path);
 }
 
 #[test]
