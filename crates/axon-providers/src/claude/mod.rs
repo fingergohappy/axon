@@ -91,6 +91,10 @@ impl AgentProvider for ClaudeProvider {
                 Event::ToolUse
             }
             "Stop" => Event::TurnDone,
+            "Interrupt" => {
+                summary = "interrupted".into();
+                Event::TurnDone
+            }
             "StopFailure" => {
                 summary = "API 失败".into();
                 let kind = field(raw, "error");

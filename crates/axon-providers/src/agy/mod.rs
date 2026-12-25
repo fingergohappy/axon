@@ -139,10 +139,19 @@ impl AgentProvider for AgyProvider {
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         let reason = string(&raw["terminationReason"]);
         let error = string(&raw["error"]);
+        let tool = string(&raw["toolCall"]["name"]);
+        let mut questions = vec![];
         let (event_type, summary, fully_idle) = match string(&raw["hookEventName"]) {
             "SessionStart" => (Event::SessionStart, "", None),
             "PreInvocation" => (Event::UserPrompt, "", None),
-            "PostToolUse" => (Event::ToolUse, string(&raw["toolCall"]["name"]), None),
+            "PreToolUse" if tool == "ask_question" => {
+                questions = crate::parse_ask_questions(&raw["toolCall"]["args"]);
+                if questions.is_empty() {
+                    return None;
+                }
+                (Event::Question, tool, None)
+            }
+            "PostToolUse" => (Event::ToolUse, tool, None),
             "Stop" if !error.is_empty() => (Event::Error, error, None),
             "Stop" if reason.eq_ignore_ascii_case("ERROR") => (Event::Error, reason, None),
             "Stop"
@@ -162,7 +171,7 @@ impl AgentProvider for AgyProvider {
             cwd: string(&raw["cwd"]).into(),
             event_type,
             summary: summary.into(),
-            questions: vec![],
+            questions,
             fully_idle,
             ts: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         })

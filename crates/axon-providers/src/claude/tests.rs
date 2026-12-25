@@ -167,6 +167,19 @@ fn hook_questions_permissions_errors_and_session_end() {
             event
         );
     }
+    // Claude sends no Stop when the user presses Esc or denies a permission.
+    for reason in ["stop", "permission_denied"] {
+        let event = p
+            .normalize_hook(&json!({
+                "hook_event_name": "Interrupt",
+                "session_id": "x",
+                "source": "user",
+                "reason": reason,
+            }))
+            .unwrap();
+        assert_eq!(event.event_type, Event::TurnDone);
+        assert_eq!(event.summary, "interrupted");
+    }
     let err=p.normalize_hook(&json!({"hook_event_name":"StopFailure","error":"sample","error_details":"failed\nhidden"})).unwrap();
     assert_eq!(err.event_type, Event::Error);
     assert_eq!(err.summary, "API 失败（sample）：failed");

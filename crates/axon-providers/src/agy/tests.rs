@@ -199,6 +199,24 @@ fn hooks_commands_and_immediate_input() {
     assert!(!p.send_now_capability(&env).supports_trigger);
 
     assert!(p.normalize_hook(&json!({})).is_none());
+    let ask = p
+        .normalize_hook(&json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "session",
+            "toolCall": {"id": "1", "name": "ask_question", "args": {"questions": [
+                {"question": "Mode?", "options": ["yes", "no"]}
+            ]}},
+        }))
+        .unwrap();
+    assert_eq!(ask.event_type, Event::Question);
+    assert_eq!(ask.questions[0].question, "Mode?");
+    assert!(
+        p.normalize_hook(&json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "2", "name": "run_command", "args": {"CommandLine": "ls"}},
+        }))
+        .is_none()
+    );
     let tool=p.normalize_hook(&json!({"hookEventName":"PostToolUse","conversationId":"session","toolCall":{"name":"read_file"}})).unwrap();
     assert_eq!(tool.session_id, "session");
     assert_eq!(tool.event_type, Event::ToolUse);

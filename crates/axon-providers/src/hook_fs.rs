@@ -13,7 +13,13 @@ use std::{
 };
 
 const MARKER: &str = "AXON_MANAGED_HOOK=1 ";
-const AGY: &[&str] = &["SessionStart", "PreInvocation", "PostToolUse", "Stop"];
+const AGY: &[&str] = &[
+    "SessionStart",
+    "PreInvocation",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+];
 const CODEX: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -34,6 +40,7 @@ const CLAUDE: &[&str] = &[
     "Notification",
     "Stop",
     "StopFailure",
+    "Interrupt",
     "SessionEnd",
 ];
 
