@@ -373,12 +373,40 @@ pub enum TimelineItemType {
     Live,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    Thinking,
+    #[default]
+    Tool,
+    ToolResult,
+}
+
+impl StepKind {
+    /// Normalize any provider role or legacy persisted kind string into the
+    /// three protocol-allowed step kinds (`thinking`, `tool`, `tool_result`).
+    pub fn from_role(role: &str) -> Self {
+        match role {
+            "thinking" => Self::Thinking,
+            "tool_result" | "background" | "bg_event" => Self::ToolResult,
+            _ => Self::Tool,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StepKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_role(&raw))
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepItem {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
-    pub kind: String,
+    pub kind: StepKind,
     pub label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
@@ -837,6 +865,30 @@ mod tests {
         round_trip::<TimelineItem>(
             json!({"id":"c","ts":ts,"type":"steps","summary":"tool","durationMs":12,
             "items":[{"id":"1","kind":"tool","label":"ls","detail":"ok","status":"running","badge":"1"}]}),
+        );
+        // Legacy persisted non-protocol step kinds deserialize into the 3 protocol variants
+        // and always re-serialize strictly as thinking / tool / tool_result.
+        assert_eq!(
+            from_value::<StepKind>(json!("thinking")).unwrap(),
+            StepKind::Thinking
+        );
+        assert_eq!(
+            from_value::<StepKind>(json!("question")).unwrap(),
+            StepKind::Tool
+        );
+        assert_eq!(
+            from_value::<StepKind>(json!("background")).unwrap(),
+            StepKind::ToolResult
+        );
+        assert_eq!(
+            from_value::<StepKind>(json!("bg_event")).unwrap(),
+            StepKind::ToolResult
+        );
+        assert_eq!(to_value(StepKind::Thinking).unwrap(), json!("thinking"));
+        assert_eq!(to_value(StepKind::Tool).unwrap(), json!("tool"));
+        assert_eq!(
+            to_value(StepKind::ToolResult).unwrap(),
+            json!("tool_result")
         );
         round_trip::<TimelineItem>(
             json!({"id":"d","ts":ts,"type":"live","stepText":"start","toolName":"ls","startedAt":ts}),

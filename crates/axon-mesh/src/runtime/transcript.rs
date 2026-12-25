@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, time::Duration};
 use anyhow::Result;
 use axon_dispatch::{SessionRecord, SessionService, TimelineService, WorkspaceTreeService};
 use axon_proto::{
-    v1::{SessionStatus, StepItem, TimelineItem, TimelineItemType},
+    v1::{SessionStatus, StepItem, StepKind, TimelineItem, TimelineItemType},
     v2::PaneLifecycleState,
 };
 use axon_providers::{
@@ -440,16 +440,103 @@ pub(crate) fn timeline_item_at(
         }
         _ => {
             item.item_type = TimelineItemType::Steps;
-            let label = if entry.tool_label.is_empty() {
-                clip_line(&entry.text, 100)
-            } else {
-                entry.tool_label
+            let kind = StepKind::from_role(entry.role.as_str());
+            let (label, detail) = match entry.role.as_str() {
+                "question" => {
+                    let fallback = entry
+                        .questions
+                        .iter()
+                        .map(|q| q.question.trim())
+                        .filter(|q| !q.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    let detail = if entry.text.trim().is_empty() {
+                        fallback.clone()
+                    } else {
+                        entry.text
+                    };
+                    let raw = if !entry.tool_label.trim().is_empty() {
+                        entry.tool_label.trim()
+                    } else if !detail.trim().is_empty() {
+                        detail.trim()
+                    } else {
+                        fallback.trim()
+                    };
+                    let label = if raw.is_empty() {
+                        "提问".into()
+                    } else if raw.starts_with("提问")
+                        || raw.starts_with("Question")
+                        || raw.starts_with("AskUserQuestion")
+                        || raw.starts_with("ask_question")
+                    {
+                        clip_line(raw, 100)
+                    } else {
+                        clip_line(&format!("提问：{raw}"), 100)
+                    };
+                    (label, detail)
+                }
+                "background" | "bg_event" => {
+                    let fallback = entry
+                        .background_events
+                        .iter()
+                        .filter_map(|ev| {
+                            let title = ev.title.trim();
+                            let detail = ev.detail.trim();
+                            let action = ev.action.trim();
+                            let id = ev.id.trim();
+                            if !title.is_empty() && !detail.is_empty() {
+                                Some(format!("{title}：{detail}"))
+                            } else if !title.is_empty() && !action.is_empty() {
+                                Some(format!("{title}（{action}）"))
+                            } else if !title.is_empty() {
+                                Some(title.to_owned())
+                            } else if !detail.is_empty() {
+                                Some(detail.to_owned())
+                            } else if !action.is_empty() && !id.is_empty() {
+                                Some(format!("{action} {id}"))
+                            } else if !action.is_empty() {
+                                Some(action.to_owned())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    let detail = if entry.text.trim().is_empty() {
+                        fallback.clone()
+                    } else {
+                        entry.text
+                    };
+                    let raw = if !entry.tool_label.trim().is_empty() {
+                        entry.tool_label.trim()
+                    } else if !detail.trim().is_empty() {
+                        detail.trim()
+                    } else {
+                        fallback.trim()
+                    };
+                    let label = if raw.is_empty() {
+                        "后台任务".into()
+                    } else if raw.starts_with("后台任务") || raw.starts_with("定时任务") {
+                        clip_line(raw, 100)
+                    } else {
+                        clip_line(&format!("后台任务：{raw}"), 100)
+                    };
+                    (label, detail)
+                }
+                _ => {
+                    let label = if entry.tool_label.is_empty() {
+                        clip_line(&entry.text, 100)
+                    } else {
+                        entry.tool_label
+                    };
+                    (label, entry.text)
+                }
             };
             item.summary = label.clone();
             item.items.push(StepItem {
                 label,
-                kind: entry.role,
-                detail: entry.text,
+                kind,
+                detail,
                 status: if entry.is_error { "error" } else { "ok" }.into(),
                 ..Default::default()
             });
@@ -537,6 +624,118 @@ mod tests {
         assert_eq!(wire["toolDiffs"][0]["path"], "test.rs");
         assert_eq!(wire["questions"][0]["question"], "Proceed?");
         assert_eq!(wire["backgroundEvents"][0]["action"], "start");
+    }
+
+    #[test]
+    fn steps_kind_is_restricted_to_protocol_enum_and_preserves_question_and_background_context() {
+        let allowed = ["thinking", "tool", "tool_result"];
+        let cases = [
+            ChatEntry {
+                role: "thinking".into(),
+                text: "analyzing".into(),
+                source_id: "s1".into(),
+                ..Default::default()
+            },
+            ChatEntry {
+                role: "tool".into(),
+                tool_label: "bash(ls)".into(),
+                text: "ls".into(),
+                source_id: "s2".into(),
+                ..Default::default()
+            },
+            ChatEntry {
+                role: "tool_result".into(),
+                text: "ok".into(),
+                source_id: "s3".into(),
+                ..Default::default()
+            },
+            ChatEntry {
+                role: "question".into(),
+                text: String::new(),
+                source_id: "s4".into(),
+                questions: vec![PromptQuestion {
+                    question: "Pick deployment target?".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ChatEntry {
+                role: "background".into(),
+                text: "定时任务：每小时巡检".into(),
+                source_id: "s5".into(),
+                ..Default::default()
+            },
+            ChatEntry {
+                role: "bg_event".into(),
+                text: String::new(),
+                source_id: "s6".into(),
+                background_events: vec![BackgroundTaskEvent {
+                    id: "t1".into(),
+                    action: "done".into(),
+                    title: "cargo test".into(),
+                    detail: "all passed".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ChatEntry {
+                role: "future_role".into(),
+                text: "new provider entry".into(),
+                source_id: "s7".into(),
+                ..Default::default()
+            },
+        ];
+
+        let mut wires = Vec::new();
+        for entry in cases {
+            let role = entry.role.clone();
+            let item = timeline_item("node:s1", "0123456789ab", entry).unwrap();
+            let wire = json!(item);
+            assert_eq!(wire["type"], "steps", "role={role}");
+            let kind = wire["items"][0]["kind"].as_str().unwrap();
+            assert!(
+                allowed.contains(&kind),
+                "role={role} emitted disallowed kind={kind:?}"
+            );
+            wires.push((role, wire));
+        }
+
+        // Question entry preserves question context in label/detail and structured `questions`.
+        let q = &wires[3].1;
+        assert_eq!(q["items"][0]["kind"], "tool");
+        assert!(q["items"][0]["label"].as_str().unwrap().contains("提问"));
+        assert!(
+            q["items"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Pick deployment target?")
+        );
+        assert_eq!(q["questions"][0]["question"], "Pick deployment target?");
+
+        // Background & bg_event entries map to tool_result and preserve task info.
+        let bg = &wires[4].1;
+        assert_eq!(bg["items"][0]["kind"], "tool_result");
+        assert!(
+            bg["items"][0]["label"]
+                .as_str()
+                .unwrap()
+                .contains("定时任务")
+        );
+        let bg_ev = &wires[5].1;
+        assert_eq!(bg_ev["items"][0]["kind"], "tool_result");
+        assert!(
+            bg_ev["items"][0]["label"]
+                .as_str()
+                .unwrap()
+                .contains("后台任务")
+        );
+        assert!(
+            bg_ev["items"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("cargo test")
+        );
+        assert_eq!(bg_ev["backgroundEvents"][0]["title"], "cargo test");
     }
 
     #[test]
