@@ -110,6 +110,7 @@ impl Mesh {
                         warn!(%error, "cannot scan panes");
                         Some(SessionStatus::Running)
                     });
+                    let _ = tokio::task::spawn_blocking(axon_providers::release_freed_heap).await;
                     cadence.wait(status, &mut wake).await;
                 } => {}
             }

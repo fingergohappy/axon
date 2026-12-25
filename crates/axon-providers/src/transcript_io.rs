@@ -7,6 +7,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const CHUNK: u64 = 8 << 20;
@@ -15,6 +16,25 @@ const HISTORY: u64 = 32 << 20;
 const PAGE_INIT_WINDOW: u64 = 2 << 20;
 const PAGE_MAX_STEP: u64 = 16 << 20;
 const MAX_TURN_LOOKBACK: u64 = 64 << 20;
+const LARGE_READ: u64 = 4 << 20;
+
+static FREED_HEAP: AtomicBool = AtomicBool::new(false);
+
+/// Give memory back to the system if a large transcript was read since the
+/// last call. glibc keeps freed blocks in the heap of every thread that read
+/// one, which adds up to hundreds of megabytes in a long-running daemon.
+/// Blocks for some milliseconds. Returns whether there was anything to do.
+pub fn release_freed_heap() -> bool {
+    if !FREED_HEAP.swap(false, Ordering::Relaxed) {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim has no preconditions and locks each heap itself.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    true
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawLine {
@@ -440,7 +460,7 @@ where
 
     let mut window_start = active_end;
     let mut step = PAGE_INIT_WINDOW;
-    let mut chunks_rev: Vec<Vec<RawLine>> = Vec::new();
+    let mut window: Vec<RawLine> = Vec::new();
     let mut parsed_window: Vec<crate::ChatEntry> = Vec::new();
 
     loop {
@@ -464,7 +484,7 @@ where
                 aligned
             }
         };
-        let (chunk_lines, _) = scan_indexed(
+        let (mut chunk_lines, _) = scan_indexed(
             &mut file,
             next_start,
             window_start,
@@ -514,14 +534,10 @@ where
             }
         }
 
-        chunks_rev.push(chunk_lines);
-
-        // Flatten chunks in chronological order and parse.
-        let mut flat = Vec::new();
-        for chunk in chunks_rev.iter().rev() {
-            flat.extend(chunk.iter().cloned());
-        }
-        parsed_window = parse(&flat);
+        // Older lines go in front, so the window stays in chronological order.
+        chunk_lines.append(&mut window);
+        window = chunk_lines;
+        parsed_window = parse(&window);
 
         let matching_indices: Vec<usize> = parsed_window
             .iter()
@@ -558,6 +574,10 @@ where
         }
     }
 
+    drop(window);
+    if file_len.saturating_sub(window_start) >= LARGE_READ {
+        FREED_HEAP.store(true, Ordering::Relaxed);
+    }
     crate::turn_diff::attach_summaries(&mut parsed_window, cwd);
     let mut filtered: Vec<crate::ChatEntry> = parsed_window
         .into_iter()
