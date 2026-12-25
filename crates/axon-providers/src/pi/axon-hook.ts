@@ -53,7 +53,7 @@ function listen(pi: any, wake: () => void) {
         return;
       }
       // An axon that does not know the option. It will not learn it either.
-      if (typeof error?.code === "number") return;
+      if (error?.code === 2) return;
       // Another process waits, or another program is in front for the moment.
       timer = setTimeout(next, 10_000);
       timer.unref?.();

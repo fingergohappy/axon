@@ -209,7 +209,11 @@ fn commands(pids: &[u32]) -> Option<Vec<String>> {
 /// that runs the hook. Anything else may be another agent.
 fn runs_hook(command: &str, provider: ProviderId) -> bool {
     let program = command.split_whitespace().next().unwrap_or_default();
-    let name = program.rsplit('/').next().unwrap_or_default();
+    let name = program
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('-');
     let provider = serde_json::to_value(provider).unwrap_or_default();
     let provider = provider.as_str().unwrap_or_default();
     ["sh", "bash", "dash", "zsh", "ksh"].contains(&name)

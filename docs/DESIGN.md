@@ -94,16 +94,14 @@
    - **统一单写队列 & 门禁二次复核**：同一 pane 的交互输入、v1 prompt、v2 dispatch 与审批全部进入**唯一串行写队列**。门禁观察值 `GateObservation { instanceId, runId, state, source, observedAt }` 显式包含 **`unknown`** 态（与 4 态 UI `AgentState` 分离）。自动注入在「粘贴前」与「发 `\r` 前」二次复核门禁与 `instanceId`，一旦切到 `waiting`/退回 shell/实例变更则立即中止自动提交；生成的指针文本强制剔除换行、控制字符与 `\x1b[201~`。
    - **v1 与 v2 投递模式分离**：SiliGo v1 `prompt` 保持原 4 种模式（`auto` 默认 / `queue` / `cut_in` / `interrupt`）；axon v2 `dispatch` 默认 **`safe`**（`safe` / `auto` / `queue` / `cut_in` / `interrupt`），避免污染旧端排队语义。`safe` 与 `auto` 含义相同：前台是 agent、输入框为空、没有等待选择的弹窗时立即送达并提交，**对方正在运行也送**；只有确认过会保留运行中输入的 agent 才这样做（目前是 Claude），其余的等回合结束。不满足时排队，条件满足后自动送达。`queue` 总是等回合结束。`axon reply` 的回报、Axon 的提醒与 watchdog 告警都按 `safe` 投递，并越过排在前面、仍要等回合结束的派单。
    - **状态来源**：agent 的运行 / 等待 / 空闲只来自它自己的 hook 与会话文件，输入框是否有未发出的字来自经过 daemon 的按键记录，**都不解析屏幕内容**。没有任何来源时为“未知”：不自动投递，并告知派单方原因。
-<<<<<<< HEAD
    - **hook 的安装**：`axon service install` 只放好 `axon-hook.sh`；daemon 启动时和之后每分钟检查一次，脚本与自己的数据库在同一目录才动手，给本机用过的 agent（含每个 claude 账号）补上缺少或过期的 hook。已经指向其他脚本的 hook 不碰。`axon setup --uninstall` 卸载的 agent 记在 `~/.local/state/axon/hooks-off.json`，daemon 不会再装，直到再次 `axon setup`。
-=======
    - **不经过输入框的投递**：agent 用 `axon hook --wait` 在 `POST /internal/inbox` 上长轮询，每个 `instanceId` 只留最新的一个等待者。有等待者时，消息直接交给它，不看输入框里有没有字。
      - **确认才算送达**：等待者先 `POST /internal/inbox/confirm`，得到 `ok` 才输出消息；3 秒内没有确认就退回队列。
      - **只认前台 agent 自己的 hook**：等待者与前台 agent 之间只允许有运行该 hook 的 shell，其他进程（可能是嵌套的 agent）一律拒绝。
      - **何时送**：状态未知、等待回答、有弹窗、正在提交审批或回答时不送。Claude 由 `SessionStart` / `Stop` 的 `asyncRewake` hook 等待，**只收回报、通知与看门狗提醒，且只在回合结束后**：它不把 hook 的内容当作用户的话，所以新任务仍走输入框。pi 由扩展等待，全部派单都可以收；前面有 `unknown` 时新任务仍要等。手机发来的消息是用户自己的话，始终走输入框。
      - **专用退出码**：Claude 见到退出码 2 就会醒来，而旧版 axon 遇到不认识的参数也返回 2。所以 `axon` 用 42 表示有消息，由 `axon-hook.sh.wait` 换成 2，其他一律换成 0。
-   - **`unknown` 的收尾**：领取编号是 UUIDv7，自带开始投递的时间，重启后仍可核对。此后若 agent 的 hook 或会话文件里出现原文，记为 `delivered`；若输入框里已发出别的内容，且 agent 已空闲（它自己的队列里不会再有），说明原文已被清掉，从队列移除并放行，回执仍是 `unknown`，**不重发**。看门狗提醒没有这种凭据，agent 空闲后再等 60 秒即放弃。
->>>>>>> b34e0e8 (wip direct delivery)
+     - **送出后先等它开工**：agent 空闲时收到消息后，要过一会儿才报告自己在干活。这段时间不再投递下一条，直到看到它动起来，最多 15 秒，否则 `queue` 模式的任务会插进刚开始的回合。
+   - **`unknown` 的收尾**：领取编号是 UUIDv7，自带开始投递的时间，重启后仍可核对。此后若 agent 的 hook 或会话文件里出现原文，记为 `delivered`；若输入框里已发出别的内容，且 agent 此后连续空闲 5 秒（它自己的队列里不会再有），说明原文已被清掉，从队列移除并放行，回执仍是 `unknown`，**不重发**。看门狗提醒没有这种凭据，agent 空闲后再等 60 秒即放弃。
    - **底层注入**：直接向 `axon-shim` 持有的 PTY `master_fd` 写入 bracketed paste（`\x1b[200~<pointer>\x1b[201~`）+ 延迟 `\r`，**无 997 字节限制、无 `copy-mode`、零 paste-buffer 污染**。
    - **回执**：返回真实状态（`delivered` / `queued` / `pending_owner` / `blocked_waiting` / `pane_not_found` / `peer_offline` / `rejected_self` / `unknown`）+ `dispatchId` + `targetInstanceId` + 目标门禁快照。
 3. **无双向 SSH 依赖的对称回信**：

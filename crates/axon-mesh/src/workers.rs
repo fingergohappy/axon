@@ -41,6 +41,12 @@ impl Mesh {
         let mut work = HashMap::new();
         for alert in WatchdogService::new(self.store.clone()).pending()? {
             if alert.in_flight {
+                // `give_up_lost` has to see it from time to time.
+                if alert.sender_node_id == self.store.owner()
+                    && let Some(key) = alert.sender_pane_key
+                {
+                    work.entry(Destination::Pane(key)).or_default();
+                }
                 continue;
             }
             let dest = if alert.sender_node_id != self.store.owner() {
@@ -307,22 +313,34 @@ impl Mesh {
             .is_some_and(|r| {
                 r.active && r.state_known && r.session.status == axon_proto::v1::SessionStatus::Idle
             });
+        let dispatches = DispatchService::new(self.store.clone());
+        let watchdog = WatchdogService::new(self.store.clone());
+        let lost = watchdog.quarantined_for_pane(pane)?;
         if !at_rest {
+            let mut vanished = self.vanished.lock().unwrap();
+            for claim in dispatches.unknown(pane)? {
+                vanished.entry(claim.item().id).and_modify(|t| *t = None);
+            }
+            let mut seen = self.lost_alerts.lock().unwrap();
+            for lost in lost {
+                seen.remove(&(lost.alert.dispatch_id, lost.alert.kind));
+            }
             return Ok(());
         }
         let now = Utc::now().timestamp();
-        let dispatches = DispatchService::new(self.store.clone());
         for claim in dispatches.unknown(pane)? {
             let id = claim.item().id;
-            let since = self.vanished.lock().unwrap().get(&id).copied();
-            if since.is_some_and(|t| t.elapsed() >= REST) {
+            let since = match self.vanished.lock().unwrap().get_mut(&id) {
+                Some(since) => *since.get_or_insert_with(std::time::Instant::now),
+                None => continue,
+            };
+            if since.elapsed() >= REST {
                 warn!(%pane, item = id, "a message was removed from the input box");
                 dispatches.discard_unknown(&claim, now)?;
                 self.vanished.lock().unwrap().remove(&id);
             }
         }
-        let watchdog = WatchdogService::new(self.store.clone());
-        for lost in watchdog.quarantined_for_pane(pane)? {
+        for lost in lost {
             if lost.sender_instance.as_ref() != Some(instance) {
                 continue;
             }
@@ -394,7 +412,7 @@ impl Mesh {
             else {
                 continue;
             };
-            let outcome = self.put(&instance, &claim.pointer).await;
+            let outcome = self.put(&instance, &claim.pointer, idle).await;
             self.finish_alert(alert, claim.attempt, outcome).await?;
             return Ok(outcome == WriteOutcome::Delivered);
         }
@@ -414,7 +432,7 @@ impl Mesh {
         };
         let (id, text) = (req.dispatch_id.clone(), dispatch_pointer(req));
         let outcome = match &text {
-            Ok(text) => self.put(&instance, text).await,
+            Ok(text) => self.put(&instance, text, idle).await,
             Err(_) => WriteOutcome::ZeroWritten,
         };
         let done = id.clone();
@@ -439,10 +457,25 @@ impl Mesh {
         Ok(outcome == WriteOutcome::Delivered)
     }
 
-    async fn put(&self, instance: &InstanceId, text: &str) -> WriteOutcome {
+    /// An idle agent starts a turn with the message, but reports that a moment
+    /// later. A task that is to wait for its turn must not slip in before.
+    fn is_starting(&self, instance: &InstanceId) -> bool {
+        const START: Duration = Duration::from_secs(15);
+        let mut starting = self.starting.lock().unwrap();
+        starting.retain(|_, since| since.elapsed() < START);
+        starting.contains_key(instance)
+    }
+
+    async fn put(&self, instance: &InstanceId, text: &str, is_idle: bool) -> WriteOutcome {
+        if is_idle {
+            // Before it has the message: its report may be very quick.
+            let now = std::time::Instant::now();
+            self.starting.lock().unwrap().insert(instance.clone(), now);
+        }
         if self.mailboxes.put(instance, text).await {
             WriteOutcome::Delivered
         } else {
+            self.starting.lock().unwrap().remove(instance);
             WriteOutcome::ZeroWritten
         }
     }
@@ -483,6 +516,9 @@ impl Mesh {
             self.clear_defer_tracking_for_pane(key);
             return Ok(false);
         };
+        if self.is_starting(&physical.instance_id) {
+            return Ok(false);
+        }
         if self.mailboxes.is_open(&physical.instance_id)
             && self.deliver_direct(key, &physical, alerts).await?
         {
@@ -1936,7 +1972,7 @@ async fn a_prompt_that_was_not_confirmed_is_settled_when_the_agent_got_it() -> R
     let settle = |text: &str| f.mesh.ingest_for_test(&record, entry(text, later));
     let age = || {
         let mut vanished = f.mesh.vanished.lock().unwrap();
-        for since in vanished.values_mut() {
+        for since in vanished.values_mut().flatten() {
             *since -= Duration::from_secs(6);
         }
         !vanished.is_empty()
@@ -1953,9 +1989,12 @@ async fn a_prompt_that_was_not_confirmed_is_settled_when_the_agent_got_it() -> R
         assert!(!age(), "{other}");
     }
     settle("queued before it")?;
+    assert!(age());
     assert_eq!(give_up(Idle)?, 1, "it has only just come to rest");
     assert!(age());
     assert_eq!(give_up(Running)?, 1);
+    assert!(age());
+    assert_eq!(give_up(Idle)?, 1, "the time of the turn does not count");
     settle("make the input box lower")?;
     assert!(
         service.unknown(key)?.is_empty() && !age(),
@@ -1965,6 +2004,7 @@ async fn a_prompt_that_was_not_confirmed_is_settled_when_the_agent_got_it() -> R
     // The user has removed it. It is not sent again, and holds up nothing.
     stuck("make the input box lower")?;
     settle("something else")?;
+    assert_eq!(give_up(Idle)?, 1);
     assert!(age());
     assert_eq!(give_up(Idle)?, 0);
     assert!(service.pending(key)?.is_empty());
@@ -2065,6 +2105,19 @@ async fn a_waiting_process_gets_messages_whatever_the_input_box_holds() -> Resul
     assert!(mesh.deliver_pane(key, &[]).await?);
     assert!(message.await?.is_some());
     assert_eq!(status("reply-1")?, DispatchStatus::Delivered);
+
+    // It begins a turn now, even if it has not said so yet.
+    let message = mesh.mailboxes.reader(id);
+    submit("reply-3").await?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert!(!message.is_finished());
+    f.report(SessionStatus::Running)?;
+    f.report(SessionStatus::Idle)?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert!(message.await?.is_some());
+    // Or it never will.
+    let long_ago = std::time::Instant::now() - Duration::from_secs(16);
+    mesh.starting.lock().unwrap().insert(id.clone(), long_ago);
 
     // A new task for Claude needs the prompt, and that is in use.
     let message = mesh.mailboxes.reader(id);

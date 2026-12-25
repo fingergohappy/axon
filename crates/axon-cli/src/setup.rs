@@ -34,6 +34,8 @@ axon hook --wait \"$@\"
 [ $? -eq 42 ] && exit 2
 exit 0
 ";
+const WAIT_HEAD: &str = "#!/bin/sh\n# Managed by axon setup\n";
+
 impl Setup {
     fn script_path(&self, env: &EnvMap) -> Result<PathBuf> {
         let home = user_home(env);
@@ -272,13 +274,19 @@ fn is_script(path: &Path, content: &str) -> Result<bool> {
 
 /// With the one that waits for messages.
 fn install_script(path: &Path) -> Result<()> {
-    install(path, SCRIPT)?;
-    install(&wait_script(path), WAIT_SCRIPT)
+    install(path, SCRIPT, managed(path)?)?;
+    // The name is only ours, so one of another version is replaced.
+    let wait = wait_script(path);
+    let is_ours = fs::read(&wait).is_ok_and(|old| old.starts_with(WAIT_HEAD.as_bytes()));
+    install(
+        &wait,
+        WAIT_SCRIPT,
+        is_ours && wait.symlink_metadata()?.is_file(),
+    )
 }
 
-fn install(path: &Path, content: &str) -> Result<()> {
-    let replace = is_script(path, content)?;
-    if replace && path.metadata()?.permissions().mode() & 0o7777 == 0o700 {
+fn install(path: &Path, content: &str, replace: bool) -> Result<()> {
+    if is_script(path, content)? && path.metadata()?.permissions().mode() & 0o7777 == 0o700 {
         return Ok(());
     }
     ensure!(
@@ -415,6 +423,10 @@ mod tests {
     fn only_a_message_wakes_the_agent() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join(SCRIPT_NAME);
+        let wait = wait_script(&script);
+        fs::write(&wait, "echo mine").unwrap();
+        assert!(install_script(&script).is_err());
+        fs::write(&wait, format!("{WAIT_HEAD}of another version\n")).unwrap();
         install_script(&script).unwrap();
         install_script(&script).unwrap();
         // 2 is what an older axon says to an option that it does not know.

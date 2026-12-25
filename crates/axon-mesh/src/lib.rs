@@ -256,9 +256,12 @@ struct Inner {
     prompt_reported: tokio::sync::Notify,
     mailboxes: Arc<mailbox::Mailboxes>,
     /// Unknown messages that may have been removed from the box, and since when.
-    vanished: Mutex<HashMap<i64, std::time::Instant>>,
+    vanished: Mutex<HashMap<i64, Option<std::time::Instant>>>,
     /// Alerts whose delivery has remained unknown, and since when.
     lost_alerts: Mutex<HashMap<(String, axon_proto::v2::WatchdogAlertKind), std::time::Instant>>,
+    /// Idle agents that got a message past the input box and have not yet said
+    /// that they work on it.
+    starting: Mutex<HashMap<axon_proto::address::InstanceId, std::time::Instant>>,
     dialogs: Mutex<dialogs::Dialogs>,
     /// What the agent of each launch does, to handle keys without the database.
     /// None if there is no agent.
@@ -531,6 +534,7 @@ impl Mesh {
             mailboxes: Default::default(),
             vanished: Mutex::default(),
             lost_alerts: Mutex::default(),
+            starting: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),
             dialogs: Mutex::default(),
             statuses: Mutex::default(),
@@ -639,6 +643,7 @@ impl Mesh {
         self.hook_reports.lock().unwrap().retain(|id, _| kept(id));
         self.dialogs.lock().unwrap().retain(kept);
         self.statuses.lock().unwrap().retain(|id, _| kept(id));
+        self.starting.lock().unwrap().retain(|id, _| kept(id));
         self.histories_read.lock().unwrap().retain(|id, _| kept(id));
         self.last_sent.lock().unwrap().retain(|id, _| kept(id));
         Ok(())
@@ -860,9 +865,7 @@ impl Mesh {
                 self.heartbeat_wake.notify_one();
             } else if others {
                 let mut vanished = self.vanished.lock().unwrap();
-                vanished
-                    .entry(item.id)
-                    .or_insert_with(std::time::Instant::now);
+                vanished.entry(item.id).or_default();
             } else {
                 continue;
             }
@@ -967,10 +970,14 @@ impl Mesh {
     }
 
     fn note_status(&self, record: &axon_dispatch::SessionRecord) -> Result<()> {
-        self.statuses.lock().unwrap().insert(
-            record.instance_id.parse()?,
-            record.active.then_some(record.session.status),
-        );
+        let instance: axon_proto::address::InstanceId = record.instance_id.parse()?;
+        if record.session.status != SessionStatus::Idle {
+            self.starting.lock().unwrap().remove(&instance);
+        }
+        self.statuses
+            .lock()
+            .unwrap()
+            .insert(instance, record.active.then_some(record.session.status));
         Ok(())
     }
 
