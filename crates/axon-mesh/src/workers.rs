@@ -890,7 +890,9 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
 
     // #67: Draft clears while agent is busy (normal Running screen) -> timer MUST reset!
     tokio::time::sleep(Duration::from_millis(600)).await;
-    write_screen("✶ Working on task (esc to interrupt)\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n")?;
+    write_screen(
+        "✶ Working on task (esc to interrupt)\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n",
+    )?;
     for _ in 0..40 {
         if mesh
             .mux
@@ -911,7 +913,9 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
 
     // A new draft appears -> 0.4s later (>1.0s since first draft, <1.0s since new draft!)
     // MUST NOT notify yet!
-    write_screen("────────────────────────────────────────\n❯ second draft text\n────────────────────────────────────────\n")?;
+    write_screen(
+        "────────────────────────────────────────\n❯ second draft text\n────────────────────────────────────────\n",
+    )?;
     for _ in 0..40 {
         if mesh
             .mux

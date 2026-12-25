@@ -946,7 +946,11 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         &format!("sessions/{id}/approve"),
         json!({"permId": perm_unverified, "decision": "allow"}),
     );
-    assert_eq!(unverified_resp.0, StatusCode::CONFLICT, "{unverified_resp:?}");
+    assert_eq!(
+        unverified_resp.0,
+        StatusCode::CONFLICT,
+        "{unverified_resp:?}"
+    );
     assert_eq!(fs::read(&input).unwrap(), b"\r\r");
     owner.cli(None, &["kill", &key.to_string()]);
 }

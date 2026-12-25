@@ -1038,7 +1038,10 @@ mod tests {
         let screen_other_bash = "Do you want to proceed?\nBash(rm -rf /tmp/x)\n1. Yes\n2. No\n";
         let screen_edit = "Do you want to proceed?\nEdit(src/main.rs)\n1. Yes\n2. No\n";
         assert!(approval_matches_screen(screen_ls, &claude_notif_bash));
-        assert!(!approval_matches_screen(screen_other_bash, &claude_notif_bash));
+        assert!(!approval_matches_screen(
+            screen_other_bash,
+            &claude_notif_bash
+        ));
         assert!(!approval_matches_screen(screen_edit, &claude_notif_bash));
         // Empty screen_tail (couldn't verify popup identity at hook time) -> fail closed!
         let unverified_notif = PendingApproval {

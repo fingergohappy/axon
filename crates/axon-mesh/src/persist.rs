@@ -295,8 +295,10 @@ impl Mesh {
                         %error,
                         "failed restoring persisted agent root pane"
                     );
-                    let failed_keys: Vec<PaneKey> =
-                        by_old_pane.values().map(|(r, _)| r.pane_key.clone()).collect();
+                    let failed_keys: Vec<PaneKey> = by_old_pane
+                        .values()
+                        .map(|(r, _)| r.pane_key.clone())
+                        .collect();
                     self.handle_restore_spawn_failure(
                         failed_keys,
                         &current_boot,
@@ -835,7 +837,10 @@ mod tests {
             source: "process".into(),
             observed_at: Utc::now(),
         };
-        assert_eq!(svc.submit(&req, Some(&gate))?.status, DispatchStatus::Queued);
+        assert_eq!(
+            svc.submit(&req, Some(&gate))?.status,
+            DispatchStatus::Queued
+        );
 
         // Reboot to current boot -> target becomes pending_restore=1 with queued dispatch preserved.
         let current_boot = axon_mux::boot_id();
@@ -852,7 +857,10 @@ mod tests {
         assert_eq!(failed_rows.len(), 1);
         assert!(failed_rows[0].restore_failed);
         assert!(!failed_rows[0].pending_restore);
-        assert_eq!(svc.receipt("d-restore-fail")?.status, DispatchStatus::PaneNotFound);
+        assert_eq!(
+            svc.receipt("d-restore-fail")?.status,
+            DispatchStatus::PaneNotFound
+        );
 
         let notice_id = format!(
             "reply-{}",

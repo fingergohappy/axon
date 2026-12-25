@@ -557,7 +557,10 @@ pub(super) async fn receipts(
             http::HeaderValue::from_static("1"),
         );
         if let Ok(val) = http::HeaderValue::from_str(&proven_since.to_string()) {
-            headers.insert(http::HeaderName::from_static(HEADER_RECEIPTS_PROVEN_SINCE), val);
+            headers.insert(
+                http::HeaderName::from_static(HEADER_RECEIPTS_PROVEN_SINCE),
+                val,
+            );
         }
         if !pruned_hits.is_empty()
             && let Ok(val) = http::HeaderValue::from_str(&pruned_hits.join(","))
@@ -882,7 +885,11 @@ impl Mesh {
                 .get(HEADER_RECEIPTS_PRUNED)
                 .and_then(|v| v.to_str().ok())
             {
-                for id in raw_pruned.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for id in raw_pruned
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     pruned_ids.insert(id.to_owned());
                 }
             }
@@ -2133,23 +2140,34 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
             _ => None,
         })
         .expect("expected cautious unconfirmed notice for pruned dispatch");
-    assert!(pruned_headline.contains("对端没有这条记录，可能没送达，也可能已做完并清理，重派前先确认"));
+    assert!(
+        pruned_headline.contains("对端没有这条记录，可能没送达，也可能已做完并清理，重派前先确认")
+    );
     assert!(!pruned_headline.contains("safe to retry"));
     assert!(
-        svc.receipt(&format!("reply-{}", &sha256_hex("unreached:d-pruned")[..48]))
-            .is_err()
+        svc.receipt(&format!(
+            "reply-{}",
+            &sha256_hex("unreached:d-pruned")[..48]
+        ))
+        .is_err()
     );
 
     // 4. Already replied/closed (watch_closed=1) -> untouched, ZERO notice.
     let rec_replied = svc.receipt("d-replied")?;
     assert_eq!(rec_replied.status, Status::Unknown);
     assert!(
-        svc.receipt(&format!("reply-{}", &sha256_hex("unreached:d-replied")[..48]))
-            .is_err()
+        svc.receipt(&format!(
+            "reply-{}",
+            &sha256_hex("unreached:d-replied")[..48]
+        ))
+        .is_err()
     );
     assert!(
-        svc.receipt(&format!("reply-{}", &sha256_hex("unconfirmed:d-replied")[..48]))
-            .is_err()
+        svc.receipt(&format!(
+            "reply-{}",
+            &sha256_hex("unconfirmed:d-replied")[..48]
+        ))
+        .is_err()
     );
 
     // 5. Very old dispatch (13h ago) -> silently closed (watch_closed=1), ZERO notice.

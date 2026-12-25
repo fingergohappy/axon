@@ -1398,8 +1398,7 @@ fn prune_closed_records_pruned_target_ids_for_receipt_proof() -> Result<()> {
     assert_eq!(pruned, vec!["d-done".to_owned()]);
 
     // After pruning, pruned_receipt_proof reports d-done as pruned, NOT d-never.
-    let (hits, _proven_since) =
-        svc.pruned_receipt_proof(&["d-done".into(), "d-never".into()])?;
+    let (hits, _proven_since) = svc.pruned_receipt_proof(&["d-done".into(), "d-never".into()])?;
     assert_eq!(hits, vec!["d-done".to_owned()]);
     Ok(())
 }
