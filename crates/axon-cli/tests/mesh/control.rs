@@ -215,6 +215,79 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
     assert_eq!(tab["windowPaneCount"], 2);
     assert_eq!(tab["displayName"], "Inspect");
     assert_eq!(tab["pinned"], true);
+    // Through a peer: the pane moves, its process does not.
+    let moved = rpc(
+        a,
+        Method::POST,
+        &format!("/panes/{split}/window"),
+        json!({"windowName":"Moved"}),
+    );
+    let own = moved["windowId"].as_str().unwrap();
+    assert_ne!(own, window);
+    assert_eq!(moved["sessionId"], session);
+    assert_eq!(moved["windowName"], "Moved");
+    event(&mut live, "topology.delta", |p| {
+        p["upsertedPanes"].as_array().is_some_and(|panes| {
+            panes
+                .iter()
+                .any(|s| s["key"] == split && s["windowId"] == own)
+        })
+    });
+    let after_move = rpc(
+        a,
+        Method::GET,
+        &format!("/panes/{split}/processes"),
+        Value::Null,
+    );
+    assert_eq!(after_move["panePid"], child["childPid"]);
+    let view = rpc(a, Method::GET, "/topology", Value::Null);
+    assert_eq!(find(&view["panes"], "key", key)["windowPaneCount"], 1);
+    assert_eq!(find(&view["panes"], "key", split)["windowPaneCount"], 1);
+    assert_eq!(
+        request(
+            a,
+            Method::POST,
+            &format!("/panes/{split}/window"),
+            json!({})
+        )
+        .status(),
+        StatusCode::CONFLICT
+    );
+    // And back beside the pane it left.
+    let split_again = rpc(
+        a,
+        Method::POST,
+        &format!("/panes/{split}/split"),
+        json!({"axis":"vertical","command":"exec /bin/cat"}),
+    );
+    let sibling = split_again["paneKey"].as_str().unwrap();
+    let into = format!("/panes/{split}/window");
+    for (body, status) in [
+        (json!({"windowId":own}), StatusCode::CONFLICT),
+        (
+            json!({"windowId":window,"windowName":"x"}),
+            StatusCode::CONFLICT,
+        ),
+        (json!({"windowId":"missing"}), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(request(a, Method::POST, &into, body).status(), status);
+    }
+    let back = rpc(a, Method::POST, &into, json!({"windowId":window}));
+    assert_eq!(back["windowId"], window);
+    assert_eq!(back["activePaneId"], split.split_once(':').unwrap().1);
+    let after_move = rpc(
+        a,
+        Method::GET,
+        &format!("/panes/{split}/processes"),
+        Value::Null,
+    );
+    assert_eq!(after_move["panePid"], child["childPid"]);
+    rpc(
+        a,
+        Method::DELETE,
+        &format!("/panes/{sibling}"),
+        json!({"killTree":true}),
+    );
     rpc(
         a,
         Method::DELETE,

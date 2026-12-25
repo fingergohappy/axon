@@ -1188,6 +1188,96 @@ impl<'a> SearchPane<'a> {
 }
 
 #[test]
+fn move_pane_between_windows_across_nodes() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = daemon_pair(root.path());
+    let cwd = b.dir.to_str().unwrap();
+    let new = |window: &str| {
+        a.cli(&[
+            "new",
+            "--host",
+            "b",
+            "--session",
+            "mv",
+            "--window",
+            window,
+            "--cwd",
+            cwd,
+            "--cmd",
+            "exec /bin/cat",
+        ]);
+    };
+    new("one");
+    a.cli(&[
+        "split",
+        "b:mv/one",
+        "--axis",
+        "horizontal",
+        "--cwd",
+        cwd,
+        "--cmd",
+        "exec /bin/cat",
+    ]);
+    new("two");
+    // Window name -> pane keys, as the node that owns them reports it.
+    let layout = || -> Vec<(String, Vec<PaneKey>)> {
+        let topo = topology(&b);
+        topo.windows
+            .iter()
+            .map(|w| {
+                let ids = w.split_tree.pane_ids();
+                let key = |id: &str| topo.panes.iter().find(|p| p.key.pane_id() == id).unwrap();
+                let keys = ids.iter().map(|id| key(id).key.clone()).collect();
+                (w.window_name.clone(), keys)
+            })
+            .collect()
+    };
+    let before = layout();
+    let keys = &before.iter().find(|w| w.0 == "one").unwrap().1;
+    assert_eq!(keys.len(), 2);
+    let (stays, moves) = (keys[0].clone(), keys[1].clone());
+    let two = before.iter().find(|w| w.0 == "two").unwrap().1[0].clone();
+    let target = moves.to_string();
+    eventually("both panes on a", || topology(&a).panes.len() == 3);
+
+    let named = a.cli(&["move-pane", &target, "--window", "three"]);
+    assert_eq!(named.trim(), "three");
+    let mut now = layout();
+    now.sort_by(|x, y| x.0.cmp(&y.0));
+    assert_eq!(
+        now,
+        [
+            ("one".into(), vec![stays.clone()]),
+            ("three".into(), vec![moves.clone()]),
+            ("two".into(), vec![two.clone()]),
+        ]
+    );
+
+    // It is alone now, so it cannot be moved out of a split.
+    let alone = a.cmd().args(["move-pane", &target]).output().unwrap();
+    assert!(!alone.status.success());
+
+    a.cli(&[
+        "split",
+        &target,
+        "--axis",
+        "vertical",
+        "--cwd",
+        cwd,
+        "--cmd",
+        "exec /bin/cat",
+    ]);
+    assert_eq!(
+        a.cli(&["move-pane", &target, "--to", &two.to_string()])
+            .trim(),
+        "two"
+    );
+    let now = layout();
+    assert_eq!(now.iter().find(|w| w.0 == "two").unwrap().1, [two, moves]);
+    assert_eq!(now.len(), 3);
+}
+
+#[test]
 fn global_search_across_two_nodes() {
     use SearchHitKind::{Meta, Screen, Timeline};
     let tmp = tempfile::tempdir().unwrap();

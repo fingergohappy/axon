@@ -55,6 +55,12 @@ Split an existing pane (`horizontal` = left/right, `vertical` = top/bottom):
 axon split <target> --axis horizontal|vertical [--cwd <abs-dir>] [--cmd "<command>"]
 ```
 
+Move a split pane into its own window, or with `--to` into another window on the same host. The process keeps running and the pane key does not change:
+
+```bash
+axon move-pane <target> [--window <window-name> | --to <other-target>]
+```
+
 Wrap an interactive terminal/tmux command directly into Axon:
 
 ```bash

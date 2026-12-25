@@ -213,6 +213,17 @@ enum Command {
         #[arg(long, default_value = "esc", value_parser = ["esc", "ctrl_c"])]
         kind: String,
     },
+    /// Move a split pane to a new or existing window without stopping it.
+    MovePane {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+        /// Move beside this pane's window instead of opening a new one (same host).
+        #[arg(long, conflicts_with = "window")]
+        to: Option<String>,
+        /// Name of the new window (default: the pane's name, then the old window's name).
+        #[arg(long)]
+        window: Option<String>,
+    },
     /// Set or clear a pane's display name (alias for rename).
     #[command(override_usage = "axon rename-pane [OPTIONS] <TARGET> <NEW_NAME|--clear>")]
     #[command(group(clap::ArgGroup::new("change").args(["new_name", "clear"]).required(true)))]
@@ -642,6 +653,34 @@ async fn run(cli: Cli) -> Result<()> {
             if !text.is_empty() && !text.ends_with('\n') {
                 println!();
             }
+        }
+        MovePane { target, to, window } => {
+            let topo = api.topology().await?;
+            let key = resolve_pane_target(&target, &node, &topo)?;
+            let window_id = to
+                .map(|raw| -> Result<String> {
+                    let to = resolve_pane_target(&raw, &node, &topo)?;
+                    if to.node_id() != key.node_id() {
+                        anyhow::bail!("a pane cannot move to another host");
+                    }
+                    topo.panes
+                        .iter()
+                        .find(|p| p.key == to)
+                        .map(|p| p.window_id.clone())
+                        .context("destination window not found")
+                })
+                .transpose()?;
+            let data = api
+                .control_request(
+                    Method::POST,
+                    &format!("/panes/{key}/window"),
+                    json!(axon_proto::topology::MovePaneRequest {
+                        window_id,
+                        window_name: window,
+                    }),
+                )
+                .await?;
+            println!("{}", field(&data, "windowName"));
         }
         Interrupt { target, kind } => {
             let key = resolve_target(&api, &node, &target).await?;

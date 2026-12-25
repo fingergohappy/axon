@@ -69,6 +69,18 @@ pub struct SplitPaneRequest {
     pub display_name: Option<String>,
 }
 
+/// Moves a split pane to another window on the same node: into `window_id`,
+/// beside its active pane, or into a new window. The new window's name defaults
+/// to the pane's display name, then to the name of the window it leaves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MovePaneRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptKind {
@@ -486,6 +498,9 @@ mod tests {
             json!({"axis":"horizontal","command":"pwd","cwd":"/tmp","parentPaneKey":"a:parent"}),
         );
         snapshot::<SplitPaneRequest>(json!({"axis":"vertical"}));
+        snapshot::<MovePaneRequest>(json!({}));
+        snapshot::<MovePaneRequest>(json!({"windowName":"logs"}));
+        snapshot::<MovePaneRequest>(json!({"windowId":"w-2"}));
         snapshot::<InterruptRequest>(json!({"kind":"esc"}));
         snapshot::<InterruptRequest>(json!({"kind":"ctrl_c"}));
         assert!(from_value::<InterruptRequest>(json!({"kind":"ctrlC"})).is_err());

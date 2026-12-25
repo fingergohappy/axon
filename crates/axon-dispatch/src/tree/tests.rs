@@ -119,6 +119,87 @@ fn optimistic_window_edits_move_atomically_and_keep_identity() -> Result<()> {
 }
 
 #[test]
+fn break_pane_opens_a_window_and_keeps_the_instance() -> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let (tree, first) = workspace(store.clone())?;
+    let side = tree.split_pane("w", 1, "p", "side", Horizontal, 0.5)?;
+    tree.resize_window("w", 2, 80, 24)?;
+    let side = tree.mark_live(&handshake(&side))?;
+    let persist = crate::PersistService::new(store.clone());
+    store.write(|tx| {
+        tx.execute(
+            "INSERT INTO persisted_agents(pane_key,instance_id,session_id,session_name,window_id,
+                 window_name,window_index,split_tree_json,provider,updated_at)
+             VALUES (?1,?2,'s','Project','w','Editor',0,'{}','claude',0)",
+            params![side.pane_key.to_string(), side.instance_id.as_str()],
+        )?;
+        Ok(())
+    })?;
+
+    // Stale revisions, used IDs and a lone pane leave no trace.
+    let stable = (store.cursor()?, tree.snapshot()?);
+    for (revision, window) in [(2, "new"), (3, "w")] {
+        assert!(
+            tree.break_pane(("w", revision), "side", window, "Logs")
+                .is_err()
+        );
+    }
+    assert!(tree.break_pane(("w", 3), "missing", "new", "Logs").is_err());
+    assert_eq!((store.cursor()?, tree.snapshot()?), stable);
+
+    let start = store.cursor()?.seq;
+    let window = tree.break_pane(("w", 3), "side", "new", "Logs")?.summary;
+    assert_eq!((window.session_id.as_str(), window.window_index), ("s", 1));
+    assert_eq!(window.window_name, "Logs");
+    assert_eq!(window.active_pane_id, "side");
+    assert_eq!(window.pane_rects[0].width, 80);
+    let layouts: Vec<_> = store
+        .events_after(start, 10)?
+        .events
+        .into_iter()
+        .filter(|e| e.event_type == "pane.layout")
+        .map(|e| e.payload["windowId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(layouts, ["w", "new"]);
+
+    let state = tree.snapshot()?;
+    assert_eq!(state.windows[0].summary.split_tree.pane_ids(), ["p"]);
+    for window in &state.windows {
+        window.summary.validate().unwrap();
+    }
+    let moved = tree.instance(&side.instance_id)?;
+    assert_eq!((moved.window_id.as_str(), moved.pane_index), ("new", 0));
+    assert_eq!(moved.lifecycle_state, Live);
+    assert_eq!(moved.operation_id, side.operation_id);
+    assert_eq!(moved.child_pid, side.child_pid);
+    assert_eq!(tree.instance(&first.instance_id)?.window_id, "w");
+
+    let row = persist.get(&side.pane_key)?.unwrap();
+    assert_eq!((row.window_id.as_str(), row.window_index), ("new", 1));
+    assert_eq!(row.window_name, "Logs");
+    assert!(row.split_tree_json.contains("side"));
+    assert!(
+        tree.break_pane(("new", 2), "side", "again", "Logs")
+            .is_err()
+    );
+
+    // Into an existing window of another session.
+    tree.create_session("s2", "Other")?;
+    tree.create_window("s2", "w3", "Shell", "p3")?;
+    let extra = tree.split_pane("new", 2, "side", "extra", Vertical, 0.5)?;
+    tree.move_pane(("new", 3), ("w3", 1), "side", "p3", Horizontal, 0.5)?;
+    let row = persist.get(&side.pane_key)?.unwrap();
+    assert_eq!(
+        (row.window_id.as_str(), row.session_id.as_str()),
+        ("w3", "s2")
+    );
+    assert_eq!(row.session_name, "Other");
+    assert_eq!(row.window_name, "Shell");
+    assert_eq!(tree.instance(&extra.instance_id)?.window_id, "new");
+    Ok(())
+}
+
+#[test]
 fn last_leaf_requires_explicit_window_close_and_exit_replay_is_fenced() -> Result<()> {
     let store = Store::open(":memory:", "owner")?;
     let (tree, first) = workspace(store.clone())?;

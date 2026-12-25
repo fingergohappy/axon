@@ -154,8 +154,9 @@ axon new --session dev --window top --standalone --cmd "zsh"
 axon run --session dev --window shell -- zsh
 axon wrap -- claude
 
-# Split, inspect, attach (Ctrl+] to detach cleanly), rename, or kill
+# Split, move a split to a new or existing window, inspect, attach (Ctrl+] to detach cleanly), rename, or kill
 axon split <target> --axis horizontal --cwd /abs/path
+axon move-pane <target> [--to <other-target> | --window <name>]
 axon peek <target> --lines 80
 axon attach <target>
 axon rename <target> "backend-agent"

@@ -243,17 +243,15 @@ impl WorkspaceTreeService {
             if !exists {
                 return Err(Error::NotFound);
             }
-            if tx.execute(
-                "INSERT INTO windows(window_id,session_id,host_id,
-                                     window_index,window_name,split_tree_json,window_width,window_height)
-                 VALUES (?1,?2,?3,(SELECT coalesce(max(window_index)+1,0)
-                                    FROM windows WHERE session_id=?2),?4,?5,?6,?7)
-                 ON CONFLICT(window_id) DO NOTHING",
-                params![window_id, session_id, self.store.owner(), name, layout, size.0, size.1],
-            )? == 0
-            {
-                return Err(Error::Conflict("window ID already used"));
-            }
+            insert_window(
+                tx,
+                self.store.owner(),
+                session_id,
+                window_id,
+                name,
+                &layout,
+                size,
+            )?;
             let pane = reserve(tx, &key, window_id)?;
             emit_layout(tx, &load_window(tx, window_id, None)?)?;
             Ok(pane)
@@ -347,18 +345,45 @@ impl WorkspaceTreeService {
             } else {
                 let mut dst = load_window(tx, destination.0, Some(destination.1))?;
                 dst.split(target, pane_id, axis, ratio)?;
-                if tx.execute(
-                    "UPDATE pane_instances SET window_id=?1,updated_at=unixepoch()
-                     WHERE pane_id=?2 AND window_id=?3 AND lifecycle_state IN ('creating','live')",
-                    params![destination.0, pane_id, source.0],
-                )? != 1
-                {
-                    return Err(Error::NotFound);
-                }
+                relocate(tx, pane_id, source.0, destination.0)?;
                 save_window(tx, src)?;
                 save_window(tx, dst)?;
             }
             Ok(())
+        })
+    }
+
+    /// Moves a split pane into a new window of the same session. The instance
+    /// keeps its identity, so the process and its clients are not disturbed.
+    pub fn break_pane(
+        &self,
+        source: (&str, u64),
+        pane_id: &str,
+        window_id: &str,
+        name: &str,
+    ) -> Result<WindowRecord> {
+        validate_id(pane_id)?;
+        validate_id(window_id)?;
+        check_name(name)?;
+        self.store.write(|tx| {
+            let mut src = load_window(tx, source.0, Some(source.1))?;
+            src.remove(pane_id)?;
+            let layout = serde_json::to_string(&SplitTree::new(pane_id.to_owned()))?;
+            let w = &src.summary;
+            insert_window(
+                tx,
+                &w.host_id,
+                &w.session_id,
+                window_id,
+                name,
+                &layout,
+                (w.window_width, w.window_height),
+            )?;
+            relocate(tx, pane_id, source.0, window_id)?;
+            // The source goes first: a client must never see the pane twice.
+            save_window(tx, src)?;
+            let window = load_window(tx, window_id, None)?;
+            save_window(tx, window)
         })
     }
 
@@ -429,6 +454,43 @@ impl WindowRecord {
         };
         Ok(())
     }
+}
+
+fn insert_window(
+    tx: &Transaction<'_>,
+    host_id: &str,
+    session_id: &str,
+    window_id: &str,
+    name: &str,
+    layout: &str,
+    size: (u16, u16),
+) -> Result<()> {
+    if tx.execute(
+        "INSERT INTO windows(window_id,session_id,host_id,
+                             window_index,window_name,split_tree_json,window_width,window_height)
+         VALUES (?1,?2,?3,(SELECT coalesce(max(window_index)+1,0)
+                            FROM windows WHERE session_id=?2),?4,?5,?6,?7)
+         ON CONFLICT(window_id) DO NOTHING",
+        params![window_id, session_id, host_id, name, layout, size.0, size.1],
+    )? == 0
+    {
+        return Err(Error::Conflict("window ID already used"));
+    }
+    Ok(())
+}
+
+/// Reassigns a running pane. The caller saves both windows afterwards, which
+/// also refreshes the layout copied into the persisted agent.
+fn relocate(tx: &Transaction<'_>, pane_id: &str, from: &str, to: &str) -> Result<()> {
+    if tx.execute(
+        "UPDATE pane_instances SET window_id=?1,updated_at=unixepoch()
+         WHERE pane_id=?2 AND window_id=?3 AND lifecycle_state IN ('creating','live')",
+        params![to, pane_id, from],
+    )? != 1
+    {
+        return Err(Error::NotFound);
+    }
+    crate::persist::move_window_in_tx(tx, pane_id, to)
 }
 
 fn window_row(r: &Row<'_>) -> Result<WindowRecord> {

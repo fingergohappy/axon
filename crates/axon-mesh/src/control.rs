@@ -17,10 +17,11 @@ use axon_dispatch::{
 use axon_mux::Mux;
 use axon_proto::{
     address::{PaneKey, validate_id},
+    layout::SplitAxis,
     topology::{
         CreateSessionRequest, CreateWindowRequest, DispatchEdge, DispatchesResponse, InterruptKind,
-        InterruptRequest, PaneProcess, PatchPaneRequest, PeekResponse, ProcessesResponse,
-        RenameSessionRequest, TopologyResponse,
+        InterruptRequest, MovePaneRequest, PaneProcess, PatchPaneRequest, PeekResponse,
+        ProcessesResponse, RenameSessionRequest, TopologyResponse,
     },
     v2::DispatchStatus,
 };
@@ -56,6 +57,7 @@ pub(super) fn routes() -> Router<Mesh> {
             "/panes/{key}/split",
             post(panes::split).delete(panes::close_split),
         )
+        .route("/panes/{key}/window", post(move_pane))
         .route("/panes/{key}/read", post(panes::read))
         .route("/panes/{key}/focus", post(focus))
         .route("/panes/{key}/interrupt", post(interrupt))
@@ -469,6 +471,83 @@ async fn focus(State(m): State<Mesh>, peer: Peer, Path(key): Path<PaneKey>) -> A
                     key.pane_id()
                 )?
             ))
+        })
+        .await?,
+    ))
+}
+
+async fn move_pane(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path(key): Path<PaneKey>,
+    Json(req): Json<MovePaneRequest>,
+) -> Api<Value> {
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.post(key.node_id(), &format!("/peer/v1/panes/{key}/window"), &req)
+                .await?,
+        ));
+    }
+    let requested = req
+        .window_name
+        .as_deref()
+        .map(panes::trimmed_name)
+        .transpose()?
+        .map(str::to_owned);
+    // Creation and close read the window before they write it.
+    let _guard = m.lifecycle.lock().await;
+    Ok(Json(
+        m.db(move |m| {
+            let source = m.window(&key)?;
+            let tree = WorkspaceTreeService::new(m.store.clone());
+            let from = (source.summary.window_id.as_str(), source.revision);
+            if let Some(id) = &req.window_id {
+                if requested.is_some() {
+                    return Err(Error::Conflict("choose a window or name a new one").into());
+                }
+                if id == from.0 {
+                    return Err(Error::Conflict("pane is already in this window").into());
+                }
+            }
+            if source.summary.split_tree.pane_ids().len() == 1 {
+                return Err(Error::Conflict("pane is not in a split").into());
+            }
+            let window = if let Some(id) = &req.window_id {
+                let find = || -> Result<_> {
+                    tree.snapshot()?
+                        .windows
+                        .into_iter()
+                        .find(|w| w.summary.window_id == *id)
+                        .ok_or_else(|| Error::NotFound.into())
+                };
+                let dest = find()?;
+                tree.move_pane(
+                    from,
+                    (id, dest.revision),
+                    key.pane_id(),
+                    &dest.summary.active_pane_id,
+                    SplitAxis::Horizontal,
+                    0.5,
+                )?;
+                find()?
+            } else {
+                let name = match requested {
+                    Some(name) => name,
+                    None => ReadStateService::new(m.store.clone())
+                        .get(&key)?
+                        .custom_name
+                        .unwrap_or_else(|| source.summary.window_name.clone()),
+                };
+                tree.break_pane(
+                    from,
+                    key.pane_id(),
+                    &uuid::Uuid::new_v4().to_string(),
+                    &name,
+                )?
+            };
+            let mut value = json!(window);
+            value["paneKey"] = json!(key);
+            Ok(value)
         })
         .await?,
     ))

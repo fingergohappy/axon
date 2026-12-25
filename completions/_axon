@@ -219,6 +219,7 @@ _axon_subcommands() {
     'run:Create a pane on the local or a remote --host node and attach to it'
     'wrap:Create and attach to a pane, inferring names from tmux or cwd'
     'split:Split an existing pane horizontally or vertically'
+    'move-pane:Move a split pane to a new or existing window without stopping it'
     'attach:Attach interactively to a pane'
     'kill:Kill a pane and its process tree'
     'peek:Read recent terminal output from a pane'
@@ -580,6 +581,13 @@ _axon() {
             '--host=[Host node ID]:host:_axon_hosts' \
             '1:session:{_axon_sessions -p}' \
             '2:new name:'
+          ;;
+        move-pane)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '(--window)--to=[Move into the window of this pane]:target pane:_axon_panes' \
+            '(--to)--window=[Name of the new window]:window name:' \
+            '1:target pane:_axon_panes'
           ;;
         rename-window)
           _arguments -s -S \

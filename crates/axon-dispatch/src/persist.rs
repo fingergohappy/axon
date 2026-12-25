@@ -916,6 +916,25 @@ pub(crate) fn sync_window_in_tx(
     Ok(())
 }
 
+/// Follow a running pane into another window, so a reboot restores it there.
+pub(crate) fn move_window_in_tx(
+    tx: &Transaction<'_>,
+    pane_id: &str,
+    window_id: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE persisted_agents
+         SET window_id=w.window_id, session_id=w.session_id, session_name=s.name,
+             updated_at=unixepoch()
+         FROM windows w JOIN workspace_sessions s USING(session_id)
+         WHERE w.window_id=?2 AND persisted_agents.pending_restore=0
+         AND persisted_agents.pane_key IN (SELECT pane_key FROM pane_instances
+             WHERE pane_id=?1 AND lifecycle_state IN ('creating','live'))",
+        params![pane_id, window_id],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn sync_session_name_in_tx(
     tx: &Transaction<'_>,
     session_id: &str,

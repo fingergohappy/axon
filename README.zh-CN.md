@@ -154,8 +154,9 @@ axon new --session dev --window top --standalone --cmd "zsh"
 axon run --session dev --window shell -- zsh
 axon wrap -- claude
 
-# 分屏、查看屏幕、临时接管（Ctrl+] 无损退出）、重命名与关闭
+# 分屏、将分屏移到新窗口或其他窗口、查看屏幕、临时接管（Ctrl+] 无损退出）、重命名与关闭
 axon split <target> --axis horizontal --cwd /abs/path
+axon move-pane <target> [--to <other-target> | --window <name>]
 axon peek <target> --lines 80
 axon attach <target>
 axon rename <target> "backend-agent"
