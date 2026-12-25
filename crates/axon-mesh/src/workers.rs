@@ -383,12 +383,14 @@ impl Mesh {
         // Claude does not take what a hook says for the word of its user. So a
         // new task still goes through the prompt. News about the tasks it has
         // given to others may come this way, once its turn is over.
-        let tasks = record.session.provider != ProviderId::Claude;
+        let is_claude = record.session.provider == ProviderId::Claude;
         let idle = match record.session.status {
             SessionStatus::Idle => true,
-            SessionStatus::Running if tasks => false,
+            SessionStatus::Running if !is_claude => false,
             _ => return Ok(false),
         };
+        // The others may pass over a task that comes while they work for the user.
+        let tasks = idle && !is_claude;
         if self.has_dialog(&instance) {
             return Ok(false);
         }
@@ -2131,6 +2133,16 @@ async fn a_waiting_process_gets_messages_whatever_the_input_box_holds() -> Resul
     record.session.status = SessionStatus::Waiting;
     sessions.upsert(&record)?;
     assert!(!mesh.deliver_pane(key, &[]).await?);
+    // During a turn there are only reports.
+    record.session.status = SessionStatus::Running;
+    sessions.upsert(&record)?;
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    submit("reply-4").await?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert!(message.await?.is_some());
+    assert_eq!(status("reply-4")?, DispatchStatus::Delivered);
+    assert_eq!(status("d-1")?, DispatchStatus::Queued);
+    let message = mesh.mailboxes.reader(id);
     record.session.status = SessionStatus::Idle;
     sessions.upsert(&record)?;
     assert!(mesh.deliver_pane(key, &[]).await?);

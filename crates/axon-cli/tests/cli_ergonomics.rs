@@ -181,11 +181,18 @@ fn eventually(label: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out waiting for {label}");
 }
 
+/// Not one that the system chooses: it could give the same to somebody else
+/// before the daemon takes it.
 fn free_tcp() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id() * 100 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 20_000 + (n % 12_000) as u16));
+        if TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
 }
 
 #[cfg(feature = "quic")]
