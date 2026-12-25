@@ -623,7 +623,7 @@ impl ScreenMeta {
 }
 
 fn cut_in_allowed(state: GateState, meta: ScreenMeta) -> bool {
-    !(state == GateState::Running && meta.non_empty && !meta.has_prompt)
+    !(state == GateState::Running && meta.non_empty && !meta.has_prompt) && !meta.has_draft
 }
 
 fn classify_detailed(
@@ -655,17 +655,25 @@ fn classify_detailed(
                 && rows.first().and_then(|r| r.tty_raw) == Some(false)
             {
                 state = GateState::Running;
-            } else if state == GateState::Idle
-                && matches!(
-                    inspect_input_box(screen, &agent.label),
-                    InputBoxState::Draft | InputBoxState::PromptNotFound
-                )
-            {
-                state = match draft_policy {
-                    DraftPolicy::DeferToRunning => GateState::Running,
-                    DraftPolicy::BlockPaste => GateState::Unknown,
-                    DraftPolicy::Ignore => GateState::Idle,
-                };
+            } else {
+                let box_state = inspect_input_box(screen, &agent.label);
+                if state == GateState::Idle
+                    && matches!(
+                        box_state,
+                        InputBoxState::Draft | InputBoxState::PromptNotFound
+                    )
+                {
+                    state = match draft_policy {
+                        DraftPolicy::DeferToRunning => GateState::Running,
+                        DraftPolicy::BlockPaste => GateState::Unknown,
+                        DraftPolicy::Ignore => GateState::Idle,
+                    };
+                } else if state == GateState::Running
+                    && box_state == InputBoxState::Draft
+                    && draft_policy == DraftPolicy::BlockPaste
+                {
+                    state = GateState::Unknown;
+                }
             }
             (
                 "process",
@@ -1393,5 +1401,200 @@ mod tests {
             .1,
             Unknown
         );
+
+        // #54: Running agent with a user draft must be blocked BEFORE Esc or paste
+        // in both CutIn and Interrupt modes.
+        let claude_running_draft = concat!(
+            "✶ Working on refactor (esc to interrupt)\n",
+            "────────────────────────────────────────\n",
+            "❯ half typed follow-up question\n",
+            "────────────────────────────────────────\n",
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&claude),
+                claude_running_draft,
+                DraftPolicy::DeferToRunning
+            )
+            .1,
+            Running
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&claude),
+                claude_running_draft,
+                DraftPolicy::BlockPaste
+            )
+            .1,
+            Unknown
+        );
+        assert_eq!(
+            classify_detailed(
+                std::slice::from_ref(&claude),
+                claude_running_draft,
+                DraftPolicy::Ignore
+            )
+            .1,
+            Running
+        );
+        let running_draft_meta = ScreenMeta::from_screen(claude_running_draft, "Claude Code");
+        assert!(running_draft_meta.has_draft);
+        assert!(!cut_in_allowed(Running, running_draft_meta));
+    }
+
+    #[tokio::test]
+    async fn cut_in_and_interrupt_defer_with_zero_bytes_when_running_agent_has_draft()
+    -> anyhow::Result<()> {
+        use axon_dispatch::WorkspaceTreeService;
+        use axon_mux::{Mux, SpawnRequest};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let fake_claude = dir.path().join("claude");
+        let cat = std::fs::read("/bin/cat")?;
+        std::fs::write(&fake_claude, cat)?;
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755))?;
+
+        let mut cfg: crate::NodeConfig = format!(
+            "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
+            dir.path().display(),
+            dir.path().display(),
+            dir.path().display()
+        )
+        .parse()?;
+        cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
+        cfg.db_path = crate::expand(&cfg.db_path)?;
+        let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
+        let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+        let axon_bin = std::env::current_exe()?
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("axon"))
+            .filter(|p| p.is_file());
+        let Some(axon_bin) = axon_bin else {
+            return Ok(());
+        };
+        let mux = axon_mux::NativePtyBackend::new(
+            &cfg.node_id,
+            dir.path().join("shims"),
+            &cfg.unix_socket,
+            axon_bin.to_string_lossy().into_owned(),
+        )?;
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (mesh, _worker) = Mesh::new(
+            cfg,
+            std::collections::HashMap::new(),
+            store,
+            channels,
+            mux,
+            stop_rx,
+            None,
+        )?;
+
+        let tty_file = dir.path().join("tty.txt");
+        let out_file = dir.path().join("in.bin");
+        let tree = WorkspaceTreeService::new(mesh.store.clone());
+        let pane = tree.create_initial_window(
+            "s-1",
+            Some("default"),
+            "w-1",
+            "draft-cutin",
+            "p-draft-cutin",
+            (80, 24),
+        )?;
+        let hello = mesh
+            .mux
+            .spawn_pane(SpawnRequest {
+                pane_id: "p-draft-cutin".into(),
+                instance_id: pane.instance_id.clone(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!(
+                        "tty > '{}'; stty raw -echo; exec '{}' > '{}'",
+                        tty_file.display(),
+                        fake_claude.display(),
+                        out_file.display()
+                    ),
+                ],
+                cwd: Some(dir.path().to_path_buf()),
+                cols: 80,
+                rows: 24,
+            })
+            .await?;
+        tree.mark_live(&hello)?;
+
+        // Wait until fake_claude is running and tty path is written.
+        let mut tty_path = String::new();
+        for _ in 0..50 {
+            if out_file.is_file()
+                && let Ok(t) = std::fs::read_to_string(&tty_file)
+                && !t.trim().is_empty()
+            {
+                tty_path = t.trim().to_owned();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!tty_path.is_empty(), "fixture tty not ready");
+
+        // Render a Running Claude screen with an uncommitted user draft.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&tty_path)?;
+            write!(
+                f,
+                "\x1b[2J\x1b[H✶ Working on task (esc to interrupt)\r\n────────────────────────────────────────\r\n❯ my uncommitted draft\r\n────────────────────────────────────────\r\n"
+            )?;
+            f.flush()?;
+        }
+        for _ in 0..40 {
+            if mesh
+                .mux
+                .peek_capture("p-draft-cutin", 40, true)
+                .await
+                .unwrap_or_default()
+                .contains("my uncommitted draft")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let initial = mesh.gate_settled(&pane.pane_key, &pane.instance_id).await;
+        assert_eq!(initial.state, GateState::Running);
+
+        let cut_in = mesh
+            .inject(
+                &pane.pane_key,
+                &initial,
+                "cut-in payload",
+                DispatchDeliveryMode::CutIn,
+            )
+            .await;
+        assert_eq!(cut_in, WriteOutcome::ZeroWritten);
+
+        let interrupt = mesh
+            .inject(
+                &pane.pane_key,
+                &initial,
+                "interrupt payload",
+                DispatchDeliveryMode::Interrupt,
+            )
+            .await;
+        assert_eq!(interrupt, WriteOutcome::ZeroWritten);
+
+        // Give the PTY a moment, then assert ZERO bytes (no Esc, no paste) reached fake_claude.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            std::fs::read(&out_file)?.is_empty(),
+            "neither CutIn nor Interrupt may write Esc or paste bytes while draft is present"
+        );
+
+        let _ = mesh
+            .mux
+            .kill_pane_tree("p-draft-cutin", &pane.instance_id, Duration::from_secs(2))
+            .await;
+        Ok(())
     }
 }
