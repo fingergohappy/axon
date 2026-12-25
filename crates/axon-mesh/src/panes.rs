@@ -215,6 +215,11 @@ impl Mesh {
         pid: u32,
         include_creating: bool,
     ) -> Result<Option<PaneInstance>> {
+        // A daemon that was started inside a pane makes that pane an ancestor
+        // of every worker. Their hooks and commands do not belong to it.
+        if self.caller_is_worker(pid)? {
+            return Ok(None);
+        }
         let (ancestors, sid) = axon_mux::process_ancestors(pid);
         let panes = WorkspaceTreeService::new(self.store.clone())
             .snapshot()?

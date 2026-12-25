@@ -371,18 +371,16 @@ pub(super) async fn dispatch(
     let _in_flight = m.track_in_flight_dispatch(req.dispatch_id.clone());
     let (req, sender, old) = m
         .db(move |m| {
-            // First of all the worker: a daemon that was started inside a pane
-            // makes that pane an ancestor of every worker.
-            let worker = caller_pid
-                .map(|pid| m.caller_is_worker(pid))
-                .transpose()?
-                .unwrap_or(false);
-            if !worker
-                && let Some(pid) = caller_pid
+            if let Some(pid) = caller_pid
                 && let Some(pane) = m.caller_pane_sync(pid, false)?
             {
                 req.sender_pane_key = Some(pane.pane_key);
-            } else if worker || req.sender_pane_key.as_ref().is_some_and(PaneKey::is_worker) {
+            } else if req.sender_pane_key.as_ref().is_some_and(PaneKey::is_worker)
+                || caller_pid
+                    .map(|pid| m.caller_is_worker(pid))
+                    .transpose()?
+                    .unwrap_or(false)
+            {
                 anyhow::bail!(
                     "a headless worker cannot dispatch: it has no terminal to receive the reply. End the turn with QUESTION: and let the lead dispatch"
                 );

@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 10),
+            ("user_version", 11),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -344,7 +344,7 @@ fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
     store.read(|tx| {
         assert_eq!(
             tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            10
+            11
         );
         for table in [
             "persisted_agents",
@@ -454,6 +454,27 @@ fn migrate_v9_to_v10_forgets_what_was_known_about_the_agents() -> Result<()> {
     assert_eq!(known, 0);
     let drafts = crate::DraftService::new(store);
     assert_eq!(drafts.get("i-old")?, crate::InputDraft::default());
+    Ok(())
+}
+
+/// Version 10 is in use already, so workers had to come after it.
+#[test]
+fn migrate_v10_to_v11_adds_the_tables_of_headless_workers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v10.db");
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+    for sql in MIGRATIONS[..10].iter().copied().flatten() {
+        conn.execute_batch(sql)?;
+    }
+    conn.pragma_update(None, "user_version", 10)?;
+    conn.execute(
+        "INSERT INTO meta(singleton,owner_node_id,log_epoch,latest_seq) VALUES(1,'node',7,0)",
+        [],
+    )?;
+    drop(conn);
+    let store = Store::open(&path, "node")?;
+    assert!(crate::HeadlessService::new(store).list()?.is_empty());
     Ok(())
 }
 

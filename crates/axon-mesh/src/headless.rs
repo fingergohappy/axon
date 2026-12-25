@@ -738,7 +738,6 @@ impl Mesh {
         let key = &worker.summary.worker_key;
         let id = turn.request.dispatch_id.clone();
         let result = stream.parser.result();
-        let fed = result.as_ref().is_some_and(|result| result.ok);
         let mut verdict = text::verdict(
             result.as_ref(),
             ended,
@@ -749,6 +748,7 @@ impl Mesh {
             .map(|result| result.usage_summary)
             .unwrap_or_default();
         let seconds = (Utc::now().timestamp() - turn.started_at).max(0);
+        let fed = verdict.error.is_empty();
         let footer = text::footer(worker, &usage, seconds);
         verdict.body += &footer;
         let session = stream
