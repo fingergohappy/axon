@@ -82,12 +82,12 @@ pub fn inherits_env(provider: ProviderId, key: &str) -> bool {
         "GOOGLE_GENAI_",
     ];
     let any = |prefixes: &[&str]| prefixes.iter().any(|prefix| key.starts_with(prefix));
+    // Without OpenCode: its XDG_CONFIG_HOME also belongs to git, gh and others.
     let config_dir = [
         ProviderId::Claude,
         ProviderId::Codex,
         ProviderId::Agy,
         ProviderId::Pi,
-        ProviderId::OpenCode,
     ]
     .into_iter()
     .any(|provider| config_dir_env_keys(provider).contains(&key));

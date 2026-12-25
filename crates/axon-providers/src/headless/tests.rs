@@ -136,7 +136,13 @@ fn accounts_are_whitelisted_and_isolated() {
         ] {
             assert!(!inherits_env(provider, key), "{provider:?} {key}");
         }
-        for key in ["PATH", "HOME", "HTTPS_PROXY", "DEEPSEEK_API_KEY"] {
+        for key in [
+            "PATH",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "HTTPS_PROXY",
+            "DEEPSEEK_API_KEY",
+        ] {
             assert!(inherits_env(provider, key), "{provider:?} {key}");
         }
         for key in [
