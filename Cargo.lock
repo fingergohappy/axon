@@ -108,7 +108,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "axon-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axon-dispatch",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "axon-dispatch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axon-proto",
  "chrono",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "axon-mesh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "axon-mux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "axon-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "axon-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",

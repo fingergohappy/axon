@@ -97,8 +97,8 @@ axon --version
 
 ```bash
 # 以 macOS Apple Silicon 为例
-tar -xzf axon-v0.1.0-aarch64-apple-darwin.tar.gz
-install -m 755 axon-v0.1.0-aarch64-apple-darwin/axon ~/.local/bin/axon
+tar -xzf axon-v0.2.0-aarch64-apple-darwin.tar.gz
+install -m 755 axon-v0.2.0-aarch64-apple-darwin/axon ~/.local/bin/axon
 axon --version
 ```
 
