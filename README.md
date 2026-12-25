@@ -144,16 +144,34 @@ axon daemon
 axon service install
 axon service status
 
-# Optional: install agent hooks for claude / codex / agy / pi / opencode
-# Codex asks once whether to trust them. Start it as `codex --no-daemon`: in its
-# shared background server, hooks cannot tell which pane they belong to.
-axon setup --provider all
-
 # Optional: name agents after the command you type (e.g. an alias `clt`); add to ~/.zshrc
 eval "$(axon shell-init zsh)"
 ```
 
-### 2. Workspaces, Windows, Splits & Attach
+### 2. Install the Agent Hooks
+
+Axon learns from hooks whether an agent runs, waits for you or is done. Without them the state can stay unknown, and Axon then does not deliver dispatched tasks by itself. Run this once on every machine:
+
+```bash
+axon setup                      # all agents; or one of them: --provider claude
+axon setup --uninstall          # remove them again
+```
+
+| Agent | Where the hook goes |
+| :--- | :--- |
+| claude | `~/.claude/settings.json`, and `settings.json` of every other account in `~/.claude-*` |
+| codex | `~/.codex/hooks.json` |
+| agy | `~/.gemini/config/hooks.json` |
+| pi | `~/.pi/agent/extensions/axon-hook.ts` |
+| opencode | needs none |
+
+- Your own hooks stay. Running it again changes nothing that is already in place.
+- Agents that are already running get the hooks after a restart.
+- Run it again after you add a Claude account or upgrade Axon.
+- Codex asks once whether to trust the hooks. In an Axon pane, start it as `codex --no-daemon`. By default all Codex windows share one background server, which also runs their hooks, so Axon cannot tell which pane a hook belongs to.
+- A settings file that is a symlink is not changed. Setup reports it as `skipped` and exits with an error.
+
+### 3. Workspaces, Windows, Splits & Attach
 
 ```bash
 # Inspect mesh peers and panes
@@ -183,7 +201,7 @@ axon interrupt <target> --kind esc
 axon kill <target>
 ```
 
-### 3. Cross-Machine Dispatch, Search, History & Persistence
+### 4. Cross-Machine Dispatch, Search, History & Persistence
 
 ```bash
 # Dispatch a Markdown task document to a local or remote agent pane
