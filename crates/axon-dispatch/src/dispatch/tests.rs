@@ -1200,3 +1200,181 @@ fn clean_shutdown_prior_boot_preserves_persisted_agent_queue_while_same_boot_ret
     assert_eq!(run_case("boot-1")?, (Status::PaneNotFound, 0));
     Ok(())
 }
+
+#[test]
+fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()> {
+    use crate::{
+        PersistService, PersistedAgentRow, SessionRecord, SessionService, WorkspaceTreeService,
+    };
+    use axon_proto::v1::{AgentSession, ProviderId};
+    use axon_proto::v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake};
+
+    let make_session = |id: &str, pane_key: &PaneKey, instance_id: &InstanceId, run_id: &str| -> SessionRecord {
+        let session: AgentSession = serde_json::from_value(json!({
+            "id": id,
+            "title": "agent",
+            "shortTitle": "agent",
+            "taskTitle": "",
+            "provider": "claude",
+            "machineId": "edge",
+            "branch": "",
+            "paneId": pane_key.pane_id(),
+            "paneCoord": "",
+            "cwd": "/tmp",
+            "modelId": "",
+            "modelLabel": "",
+            "modelShort": "",
+            "effort": "",
+            "ctxPct": 0,
+            "quotaText": "",
+            "quotaPct": 0,
+            "quotas": [],
+            "status": "idle",
+            "attached": true,
+            "pinned": false,
+            "muted": false,
+            "preview": "",
+            "unreadCount": 0,
+            "updatedAt": Utc::now().to_rfc3339(),
+            "queuePaused": false,
+            "queue": [],
+            "supportsSendNow": false
+        }))
+        .unwrap();
+        SessionRecord {
+            session,
+            pane_key: pane_key.to_string(),
+            instance_id: instance_id.as_str().into(),
+            run_id: run_id.into(),
+            native_session_id: "sess-paused".into(),
+            transcript_path: String::new(),
+            active: true,
+        }
+    };
+    let is_paused = |store: &Store, key: &PaneKey| -> Result<bool> {
+        store.read(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM paused_queues WHERE pane_key=?1)",
+                [key.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+    };
+
+    let store = Store::open(":memory:", "edge")?;
+    let tree = WorkspaceTreeService::new(store.clone());
+    let old_pane = tree.create_initial_window(
+        "s-1",
+        Some("default"),
+        "w-1",
+        "agent",
+        "p-paused",
+        (80, 24),
+    )?;
+    tree.mark_live(&ShimHandshake {
+        min_protocol_version: SHIM_PROTOCOL_VERSION,
+        max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+        boot_id: "boot-1".into(),
+        pane_id: "p-paused".into(),
+        instance_id: old_pane.instance_id.clone(),
+        child_pid: 2100,
+        child_start_time: 10,
+        control_gen: 1,
+        output_offset: 0,
+    })?;
+
+    let sessions = SessionService::new(store.clone());
+    sessions.upsert(&make_session(
+        "edge:sess-old",
+        &old_pane.pane_key,
+        &old_pane.instance_id,
+        "Claude-2100",
+    ))?;
+
+    let svc = DispatchService::new(store.clone());
+    svc.pause(&old_pane.pane_key)?;
+    assert!(is_paused(&store, &old_pane.pane_key)?);
+
+    let mut req = request("d-paused-60");
+    req.target = old_pane.pane_key.clone();
+    req.delivery_mode = DispatchDeliveryMode::Queue;
+    let old_gate = GateObservation {
+        instance_id: old_pane.instance_id.clone(),
+        run_id: Some("Claude-2100".into()),
+        state: GateState::Running,
+        source: "process".into(),
+        observed_at: Utc::now(),
+    };
+    svc.submit(&req, Some(&old_gate))?;
+
+    // Persist on boot-1, reboot to boot-2, restore onto the SAME pane_key with a new instance.
+    let persist = PersistService::new(store.clone());
+    let persisted_row = PersistedAgentRow {
+        pane_key: old_pane.pane_key.clone(),
+        instance_id: old_pane.instance_id.as_str().into(),
+        boot_id: "boot-1".into(),
+        session_id: "s-1".into(),
+        session_name: "default".into(),
+        window_id: "w-1".into(),
+        window_name: "agent".into(),
+        window_index: 0,
+        split_tree_json: r#"{"type":"leaf","paneId":"p-paused"}"#.into(),
+        display_name: "agent".into(),
+        pinned: false,
+        provider: ProviderId::Claude,
+        native_session_id: "sess-paused".into(),
+        cwd: "/tmp".into(),
+        pending_restore: false,
+        updated_at: 1,
+        restored_at: 0,
+        restore_failed: false,
+    };
+    persist.upsert(&persisted_row)?;
+    tree.reconcile_startup_for_boot("boot-2", &[], &[])?;
+    persist.reconcile_startup("boot-2", &[], &[], &[])?;
+    assert!(is_paused(&store, &old_pane.pane_key)?);
+
+    let new_pane = tree.create_window("s-1", "w-2", "agent", "p-paused")?;
+    tree.mark_live(&ShimHandshake {
+        min_protocol_version: SHIM_PROTOCOL_VERSION,
+        max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+        boot_id: "boot-2".into(),
+        pane_id: "p-paused".into(),
+        instance_id: new_pane.instance_id.clone(),
+        child_pid: 3100,
+        child_start_time: 20,
+        control_gen: 1,
+        output_offset: 0,
+    })?;
+    let mut restored_row = persisted_row;
+    restored_row.instance_id = new_pane.instance_id.as_str().into();
+    restored_row.boot_id = "boot-2".into();
+    restored_row.window_id = "w-2".into();
+    restored_row.pending_restore = false;
+    persist.complete_restore(&old_pane.pane_key, &restored_row)?;
+
+    // Upsert new active session on the restored instance — this deactivates old_rec
+    // and calls retire_prompts(tx, &old.pane_key, &old.instance_id).
+    sessions.upsert(&make_session(
+        "edge:sess-new",
+        &new_pane.pane_key,
+        &new_pane.instance_id,
+        "Claude-3100",
+    ))?;
+
+    // Pause state must STILL be preserved and claim() must return None while paused!
+    assert!(is_paused(&store, &new_pane.pane_key)?);
+    let new_idle_gate = GateObservation {
+        instance_id: new_pane.instance_id.clone(),
+        run_id: Some("Claude-3100".into()),
+        state: GateState::Idle,
+        source: "process".into(),
+        observed_at: Utc::now(),
+    };
+    assert!(svc.claim(&new_pane.pane_key, &new_idle_gate)?.is_none());
+
+    // After explicit resume, claim() succeeds.
+    svc.resume(&new_pane.pane_key)?;
+    assert!(svc.claim(&new_pane.pane_key, &new_idle_gate)?.is_some());
+    Ok(())
+}

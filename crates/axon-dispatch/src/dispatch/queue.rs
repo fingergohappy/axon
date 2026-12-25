@@ -514,7 +514,19 @@ pub(crate) fn retire_prompts(tx: &Transaction<'_>, pane: &str, instance: &str) -
         "DELETE FROM delivery_queue WHERE pane_key=? AND instance_id=? AND dispatch_id IS NULL AND status='queued'",
         [pane, instance],
     )?;
-    tx.execute("DELETE FROM paused_queues WHERE pane_key=?", [pane])?;
+    tx.execute(
+        "DELETE FROM paused_queues
+         WHERE pane_key = ?1
+           AND NOT EXISTS(
+               SELECT 1 FROM pane_instances
+               WHERE pane_key = ?1 AND instance_id <> ?2 AND lifecycle_state <> 'exited'
+           )
+           AND NOT EXISTS(
+               SELECT 1 FROM persisted_agents
+               WHERE pane_key = ?1 AND pending_restore = 1
+           )",
+        [pane, instance],
+    )?;
     Ok(())
 }
 
@@ -605,12 +617,13 @@ pub(crate) fn retire_exited_instance(
             retired += 1;
         }
     }
-    let still_live: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pane_instances WHERE pane_key=?1 AND lifecycle_state<>'exited')",
+    let still_live_or_pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pane_instances WHERE pane_key=?1 AND lifecycle_state<>'exited')
+             OR EXISTS(SELECT 1 FROM persisted_agents WHERE pane_key=?1 AND pending_restore=1)",
         [pane],
         |r| r.get(0),
     )?;
-    if !still_live {
+    if !still_live_or_pending {
         tx.execute("DELETE FROM paused_queues WHERE pane_key=?", [pane])?;
     }
     if had_prompt && let Ok(key) = pane.parse::<PaneKey>() {
