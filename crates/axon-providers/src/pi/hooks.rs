@@ -161,14 +161,28 @@ pub(super) fn configure(ctx: &HookInstallContext, install: bool) -> Vec<HookInst
         .as_deref()
         .context("no Pi agent directory available")
         .and_then(|path| update(path, ctx, install));
-    let (action, note) = match result {
-        Ok(action) => (action, String::new()),
-        Err(err) => ("skipped", format!("{err:#}")),
-    };
-    vec![HookInstallReport {
-        provider_id: ProviderId::Pi,
-        path: path.unwrap_or_default().display().to_string(),
-        action: action.into(),
-        note,
-    }]
+    vec![hook_fs::report(
+        ProviderId::Pi,
+        &path.unwrap_or_default(),
+        result,
+    )]
+}
+
+/// See `hook_fs::maintain`.
+pub(crate) fn maintain(ctx: &HookInstallContext) -> Option<HookInstallReport> {
+    let path = target(ctx)?;
+    if !path.ancestors().nth(2)?.is_dir() {
+        return None;
+    }
+    if let Ok(Some((source, _))) = load(&path, ctx) {
+        let script = serde_json::to_string(&ctx.hook_script_path).ok()?;
+        if source.lines().next() == Some(MARKER) && !source.contains(&script) {
+            return None;
+        }
+    }
+    Some(hook_fs::report(
+        ProviderId::Pi,
+        &path,
+        update(&path, ctx, true),
+    ))
 }

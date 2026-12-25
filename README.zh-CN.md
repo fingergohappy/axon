@@ -150,11 +150,13 @@ eval "$(axon shell-init zsh)"
 
 ### 2. 安装 Agent Hook
 
-Axon 靠 hook 知道 agent 在运行、在等你，还是已经做完。不装的话状态可能一直是“未知”，派过去的任务也就不会自动送达。每台机器跑一次：
+Axon 靠 hook 知道 agent 在运行、在等你，还是已经做完。不装的话状态可能一直是“未知”，派过去的任务也就不会自动送达。
+
+用 `axon service install` 装的服务不用管：daemon 会自己装好，并且每分钟检查一次，新账号、新装的 agent、过期的 hook 都会补上。它只处理这台机器上用过的 agent。没用这个服务，或者想手动装：
 
 ```bash
 axon setup                      # 装全部；只装一家用 --provider claude
-axon setup --uninstall          # 卸载
+axon setup --uninstall          # 卸载，之后 daemon 也不会再装
 ```
 
 | Agent | hook 装在哪 |
@@ -167,7 +169,7 @@ axon setup --uninstall          # 卸载
 
 - 你自己的 hook 会保留；重复运行不会改动已经装好的。
 - 已经在运行的 agent 要重开才会加载 hook。
-- 新增 claude 账号或升级 axon 之后，再跑一次。
+- 如果没用 `axon service install`，而是自己启动 daemon，先跑一次 `axon setup`，之后就由 daemon 维护。
 - codex 会问一次是否信任这些 hook。在 Axon 窗口里请用 `codex --no-daemon` 启动：默认所有 codex 窗口共用一个后台服务，hook 也在那里运行，Axon 就分不清是哪个窗口。
 - 配置文件如果是软链接，不会改动它，会报告 `skipped` 并以错误退出。
 

@@ -42,6 +42,16 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
     ensure!(home.is_absolute(), "service requires an absolute HOME");
     let config = config.or_else(axon_mesh::config_from_env);
     let current_path = env::var("PATH").ok();
+    if action == Action::Install {
+        // The hooks are extra: the service must start without them, too.
+        match crate::setup::prepare(&home.join(LOG_DIR), &home) {
+            Ok(true) => println!(
+                "The daemon installs the hooks of your agents. To remove them: axon setup --uninstall"
+            ),
+            Ok(false) => println!("Agent hooks are off. To install them: axon setup"),
+            Err(error) => eprintln!("warning: no agent hooks: {error:#}"),
+        }
+    }
     manager.apply(
         action,
         &home,

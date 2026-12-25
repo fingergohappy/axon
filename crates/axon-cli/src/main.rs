@@ -495,6 +495,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .await??;
         let mut term = signal(SignalKind::terminate())?;
         let mut int = signal(SignalKind::interrupt())?;
+        tokio::spawn(setup::keep_installed(cfg.db_path.clone().into()));
         return axon_mesh::serve(cfg, peers, None, async move {
             tokio::select! {_=term.recv()=>{},_=int.recv()=>{}}
         })

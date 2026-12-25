@@ -94,6 +94,7 @@
    - **统一单写队列 & 门禁二次复核**：同一 pane 的交互输入、v1 prompt、v2 dispatch 与审批全部进入**唯一串行写队列**。门禁观察值 `GateObservation { instanceId, runId, state, source, observedAt }` 显式包含 **`unknown`** 态（与 4 态 UI `AgentState` 分离）。自动注入在「粘贴前」与「发 `\r` 前」二次复核门禁与 `instanceId`，一旦切到 `waiting`/退回 shell/实例变更则立即中止自动提交；生成的指针文本强制剔除换行、控制字符与 `\x1b[201~`。
    - **v1 与 v2 投递模式分离**：SiliGo v1 `prompt` 保持原 4 种模式（`auto` 默认 / `queue` / `cut_in` / `interrupt`）；axon v2 `dispatch` 默认 **`safe`**（`safe` / `auto` / `queue` / `cut_in` / `interrupt`），避免污染旧端排队语义。`safe` 与 `auto` 含义相同：前台是 agent、输入框为空、没有等待选择的弹窗时立即送达并提交，**对方正在运行也送**；只有确认过会保留运行中输入的 agent 才这样做（目前是 Claude），其余的等回合结束。不满足时排队，条件满足后自动送达。`queue` 总是等回合结束。`axon reply` 的回报、Axon 的提醒与 watchdog 告警都按 `safe` 投递，并越过排在前面、仍要等回合结束的派单。
    - **状态来源**：agent 的运行 / 等待 / 空闲只来自它自己的 hook 与会话文件，输入框是否有未发出的字来自经过 daemon 的按键记录，**都不解析屏幕内容**。没有任何来源时为“未知”：不自动投递，并告知派单方原因。
+   - **hook 的安装**：`axon service install` 只放好 `axon-hook.sh`；daemon 启动时和之后每分钟检查一次，脚本与自己的数据库在同一目录才动手，给本机用过的 agent（含每个 claude 账号）补上缺少或过期的 hook。已经指向其他脚本的 hook 不碰。`axon setup --uninstall` 卸载的 agent 记在 `~/.local/state/axon/hooks-off.json`，daemon 不会再装，直到再次 `axon setup`。
    - **底层注入**：直接向 `axon-shim` 持有的 PTY `master_fd` 写入 bracketed paste（`\x1b[200~<pointer>\x1b[201~`）+ 延迟 `\r`，**无 997 字节限制、无 `copy-mode`、零 paste-buffer 污染**。
    - **回执**：返回真实状态（`delivered` / `queued` / `pending_owner` / `blocked_waiting` / `pane_not_found` / `peer_offline` / `rejected_self` / `unknown`）+ `dispatchId` + `targetInstanceId` + 目标门禁快照。
 3. **无双向 SSH 依赖的对称回信**：

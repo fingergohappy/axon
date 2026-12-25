@@ -170,6 +170,14 @@ fn strip(entries: &mut Vec<Value>, provider: &str, event: &str) {
     });
 }
 
+fn owned_count(entries: &[Value], provider: &str) -> usize {
+    entries
+        .iter()
+        .flat_map(|e| std::iter::once(e).chain(e["hooks"].as_array().into_iter().flatten()))
+        .filter(|h| owned(h, provider))
+        .count()
+}
+
 fn merge(doc: &mut Value, id: ProviderId, path: &str, install: bool) -> Result<()> {
     let (provider, key, events) = match id {
         ProviderId::Agy => ("agy", "axon", AGY),
@@ -204,17 +212,23 @@ fn merge(doc: &mut Value, id: ProviderId, path: &str, install: bool) -> Result<(
             .as_array_mut()
             .with_context(|| format!("{key}.{event} is not an array"))?;
         let before = entries.len();
-        strip(entries, provider, event);
         if install {
             let handler = json!({"type":"command","command":command(path,provider),"timeout":5});
-            entries.push(
-                if id == ProviderId::Agy && !matches!(event, "PreToolUse" | "PostToolUse") {
-                    handler
-                } else {
-                    group(event, provider, &[handler])
-                },
-            );
-        } else if before > 0 && entries.is_empty() {
+            let entry = if id == ProviderId::Agy && !matches!(event, "PreToolUse" | "PostToolUse") {
+                handler
+            } else {
+                group(event, provider, &[handler])
+            };
+            // Leave it where it is. Another tool may want to be last as well.
+            if entries.contains(&entry) && owned_count(entries, provider) == 1 {
+                continue;
+            }
+            strip(entries, provider, event);
+            entries.push(entry);
+            continue;
+        }
+        strip(entries, provider, event);
+        if before > 0 && entries.is_empty() {
             hooks.remove(event);
             removed = true;
         }
@@ -285,18 +299,71 @@ pub(crate) fn configure(
     targets
         .into_iter()
         .map(|target| {
-            let (action, note) = match update(&target, provider_id, ctx, install) {
-                Ok(action) => (action, String::new()),
-                Err(err) => ("skipped", format!("{err:#}")),
-            };
-            HookInstallReport {
-                provider_id,
-                path: target.display().to_string(),
-                action: action.into(),
-                note,
-            }
+            let result = update(&target, provider_id, ctx, install);
+            report(provider_id, &target, result)
         })
         .collect()
+}
+
+pub(crate) fn report(
+    provider_id: ProviderId,
+    path: &Path,
+    result: Result<&'static str>,
+) -> HookInstallReport {
+    let (action, note) = match result {
+        Ok(action) => (action, String::new()),
+        Err(err) => ("skipped", format!("{err:#}")),
+    };
+    HookInstallReport {
+        provider_id,
+        path: path.display().to_string(),
+        action: action.into(),
+        note,
+    }
+}
+
+/// Install the hooks that are missing or out of date, without the user asking.
+/// So leave out agents that were never used here, those in `off`, and hooks
+/// that call another script.
+pub fn maintain(ctx: &HookInstallContext, off: &[ProviderId]) -> Vec<HookInstallReport> {
+    let mut reports = Vec::new();
+    for id in [ProviderId::Agy, ProviderId::Claude, ProviderId::Codex] {
+        if off.contains(&id) {
+            continue;
+        }
+        for path in paths(id, ctx) {
+            let used = match id {
+                ProviderId::Agy => path.ancestors().nth(2).map(|p| p.join("antigravity-cli")),
+                _ => path.parent().map(Path::to_owned),
+            };
+            if used.is_some_and(|dir| dir.is_dir()) && !calls_another_script(&path, id, ctx) {
+                let result = update(&path, id, ctx, true);
+                reports.push(report(id, &path, result));
+            }
+        }
+    }
+    if !off.contains(&ProviderId::Pi) {
+        reports.extend(crate::pi::maintain_hook(ctx));
+    }
+    reports
+}
+
+fn calls_another_script(path: &Path, id: ProviderId, ctx: &HookInstallContext) -> bool {
+    fn any(v: &Value, ours: &str) -> bool {
+        match v {
+            Value::String(s) => s.starts_with(MARKER) && s != ours,
+            Value::Object(m) => m.values().any(|v| any(v, ours)),
+            Value::Array(a) => a.iter().any(|v| any(v, ours)),
+            _ => false,
+        }
+    }
+    let provider = match id {
+        ProviderId::Agy => "agy",
+        ProviderId::Codex => "codex",
+        _ => "claude",
+    };
+    let ours = command(&ctx.hook_script_path, provider);
+    matches!(load(path), Ok(Some((doc, _))) if any(&doc, &ours))
 }
 
 // An override may be absent from a later setup invocation. Remember the

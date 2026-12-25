@@ -6,9 +6,11 @@ use axon_providers::{
 use clap::Args;
 use serde_json::json;
 use std::{
+    collections::HashSet,
     env, fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Args)]
@@ -21,6 +23,8 @@ pub(super) struct Setup {
     hook_script: Option<String>,
 }
 
+const UPKEEP_INTERVAL: Duration = Duration::from_secs(60);
+const SCRIPT_NAME: &str = "axon-hook.sh";
 const SCRIPT: &str = "#!/bin/sh\n# Managed by axon setup\nexec axon hook \"$@\"\n";
 impl Setup {
     fn script_path(&self, env: &EnvMap) -> Result<PathBuf> {
@@ -43,7 +47,7 @@ impl Setup {
             } else {
                 Path::new(home).join(".local/state/axon")
             };
-            dir.join("axon-hook.sh")
+            dir.join(SCRIPT_NAME)
         };
         Ok(std::path::absolute(path)?)
     }
@@ -57,17 +61,7 @@ impl Setup {
             vec![registry.get(id).context("unregistered provider")?]
         };
         let active = targets.iter().any(|p| p.id() != ProviderId::OpenCode);
-        let env: EnvMap = [
-            "HOME",
-            "AXON_STATE_DIR",
-            "XDG_STATE_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "CODEX_HOME",
-            "PI_CODING_AGENT_DIR",
-        ]
-        .into_iter()
-        .filter_map(|name| env::var(name).ok().map(|value| (name.into(), value)))
-        .collect();
+        let env = environment();
         let path = if active {
             self.script_path(&env)?
         } else {
@@ -79,6 +73,15 @@ impl Setup {
         };
         if active && !self.uninstall {
             install_script(&path).with_context(|| format!("installing {}", path.display()))?;
+        }
+        if active {
+            // First: the daemon must not install again what is removed below.
+            let ids: Vec<_> = targets
+                .iter()
+                .map(|p| p.id())
+                .filter(|id| *id != ProviderId::OpenCode)
+                .collect();
+            set_off(Path::new(user_home(&ctx.env)), &ids, self.uninstall)?;
         }
         let mut configured = Vec::new();
         for provider in targets {
@@ -121,6 +124,121 @@ impl Setup {
     }
 }
 
+fn environment() -> EnvMap {
+    [
+        "HOME",
+        "AXON_STATE_DIR",
+        "XDG_STATE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "PI_CODING_AGENT_DIR",
+    ]
+    .into_iter()
+    .filter_map(|name| env::var(name).ok().map(|value| (name.into(), value)))
+    .collect()
+}
+
+/// The agents whose hooks the user removed. It belongs to the home directory
+/// like their settings do, whatever state directory is in use.
+fn off_file(home: &Path) -> PathBuf {
+    home.join(".local/state/axon/hooks-off.json")
+}
+
+fn read_off(home: &Path) -> Result<Vec<ProviderId>> {
+    let path = off_file(home);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn set_off(home: &Path, ids: &[ProviderId], off: bool) -> Result<()> {
+    let old = read_off(home)?;
+    let mut next = old.clone();
+    next.retain(|id| !ids.contains(id));
+    if off {
+        next.extend(ids);
+    }
+    if next.is_empty() && !old.is_empty() {
+        fs::remove_file(off_file(home))?;
+    } else if next.len() != old.len() {
+        let bytes = serde_json::to_vec(&next)?;
+        hook_fs::atomic_write(&off_file(home), &bytes, 0o600, !old.is_empty())?;
+    }
+    Ok(())
+}
+
+/// Leaves the script for the daemon, which installs the hooks once it is there.
+/// False if the user removed them all before.
+pub(super) fn prepare(state_dir: &Path, home: &Path) -> Result<bool> {
+    let off = read_off(home)?;
+    if default_registry()
+        .all()
+        .iter()
+        .all(|p| p.id() == ProviderId::OpenCode || off.contains(&p.id()))
+    {
+        return Ok(false);
+    }
+    install_script(&state_dir.join(SCRIPT_NAME))?;
+    Ok(true)
+}
+
+/// Only with the script beside its own database does a daemon look after the
+/// hooks: one that runs for a test must not touch the settings of the user.
+fn maintain(state_dir: &Path, env: EnvMap) -> Result<Vec<HookInstallReport>> {
+    let script = state_dir.join(SCRIPT_NAME);
+    if !managed(&script)? {
+        return Ok(Vec::new());
+    }
+    let off = read_off(Path::new(user_home(&env)))?;
+    let ctx = HookInstallContext {
+        env,
+        hook_script_path: script
+            .to_str()
+            .context("non-UTF-8 hook script path")?
+            .into(),
+    };
+    let reports = hook_fs::maintain(&ctx, &off);
+    hook_fs::update_profiles(&ctx, &reports)?;
+    Ok(reports)
+}
+
+/// A new account or a new agent can turn up at any time.
+pub(super) async fn keep_installed(db_path: PathBuf) {
+    let Some(state_dir) = db_path.parent().map(Path::to_owned) else {
+        return;
+    };
+    let mut warned = HashSet::new();
+    loop {
+        let dir = state_dir.clone();
+        match tokio::task::spawn_blocking(move || maintain(&dir, environment())).await {
+            Ok(Ok(reports)) => {
+                for r in reports {
+                    match r.action.as_str() {
+                        "unchanged" => {}
+                        "skipped" => {
+                            if warned.insert(format!("{}: {}", r.path, r.note)) {
+                                tracing::warn!(path = %r.path, note = %r.note, "agent hooks not installed");
+                            }
+                        }
+                        action => tracing::info!(path = %r.path, action, "agent hooks installed"),
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                if warned.insert(format!("{error:#}")) {
+                    tracing::warn!("cannot look after the agent hooks: {error:#}");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "cannot look after the agent hooks"),
+        }
+        tokio::time::sleep(UPKEEP_INTERVAL).await;
+    }
+}
+
 fn managed(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.is_file()
@@ -141,4 +259,128 @@ fn install_script(path: &Path) -> Result<()> {
         "refusing to overwrite an unmanaged script"
     );
     hook_fs::atomic_write(path, SCRIPT.as_bytes(), 0o700, replace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    struct Home(tempfile::TempDir);
+    impl Home {
+        fn new(dirs: &[&str]) -> Self {
+            let home = Self(tempfile::tempdir().unwrap());
+            for dir in dirs {
+                fs::create_dir_all(home.path(dir)).unwrap();
+            }
+            home
+        }
+        fn path(&self, rel: &str) -> PathBuf {
+            self.0.path().join(rel)
+        }
+        fn state(&self) -> PathBuf {
+            self.path(".local/state/axon")
+        }
+        fn prepare(&self) -> bool {
+            prepare(&self.state(), self.0.path()).unwrap()
+        }
+        fn maintain(&self) -> Vec<(String, String)> {
+            let env = [("HOME".into(), self.0.path().display().to_string())].into();
+            maintain(&self.state(), env)
+                .unwrap()
+                .into_iter()
+                .map(|r| {
+                    let path = Path::new(&r.path).strip_prefix(self.0.path()).unwrap();
+                    (path.display().to_string(), r.action)
+                })
+                .collect()
+        }
+    }
+    fn done(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(path, action)| (path.to_string(), action.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn hooks_follow_the_agents_in_use() {
+        let home = Home::new(&[".claude", ".gemini/config"]);
+        // No script: another daemon, or nobody asked for hooks here.
+        assert!(home.maintain().is_empty());
+        assert!(home.prepare());
+        // ~/.gemini alone can belong to another tool.
+        assert_eq!(
+            home.maintain(),
+            done(&[(".claude/settings.json", "created")])
+        );
+        assert!(!home.path(".codex").exists() && !home.path(".pi").exists());
+
+        for dir in [
+            ".codex",
+            ".pi/agent",
+            ".gemini/antigravity-cli",
+            ".claude-work",
+        ] {
+            fs::create_dir_all(home.path(dir)).unwrap();
+        }
+        fs::write(home.path(".claude-work/settings.json"), "{}").unwrap();
+        assert_eq!(
+            home.maintain(),
+            done(&[
+                (".gemini/config/hooks.json", "created"),
+                (".claude/settings.json", "unchanged"),
+                (".claude-work/settings.json", "updated"),
+                (".codex/hooks.json", "created"),
+                (".pi/agent/extensions/axon-hook.ts", "created"),
+            ])
+        );
+    }
+
+    #[test]
+    fn hooks_the_user_removed_stay_away() {
+        let home = Home::new(&[".claude", ".codex"]);
+        home.prepare();
+        set_off(home.0.path(), &[ProviderId::Claude], true).unwrap();
+        assert_eq!(home.maintain(), done(&[(".codex/hooks.json", "created")]));
+        set_off(home.0.path(), &[ProviderId::Claude], false).unwrap();
+        assert!(!off_file(home.0.path()).exists());
+        assert_eq!(home.maintain().len(), 2);
+
+        let home = Home::new(&[".claude"]);
+        let all = [
+            ProviderId::Agy,
+            ProviderId::Claude,
+            ProviderId::Codex,
+            ProviderId::Pi,
+        ];
+        set_off(home.0.path(), &all, true).unwrap();
+        assert!(!home.prepare() && home.maintain().is_empty());
+    }
+
+    #[test]
+    fn hooks_of_another_script_or_order_are_not_changed() {
+        let home = Home::new(&[".claude", ".pi/agent/extensions"]);
+        home.prepare();
+        home.maintain();
+        let settings = home.path(".claude/settings.json");
+        let mut doc: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        let theirs = json!({"hooks":[{"type":"command","command":"theirs"}]});
+        doc["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(theirs.clone());
+        fs::write(&settings, doc.to_string()).unwrap();
+        assert!(home.maintain().iter().all(|r| r.1 == "unchanged"));
+
+        for file in [
+            settings.as_path(),
+            &home.path(".pi/agent/extensions/axon-hook.ts"),
+        ] {
+            let moved = fs::read_to_string(file)
+                .unwrap()
+                .replace("axon-hook.sh", "other.sh");
+            fs::write(file, &moved).unwrap();
+        }
+        assert!(home.maintain().is_empty());
+    }
 }

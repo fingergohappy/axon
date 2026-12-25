@@ -26,7 +26,7 @@ use crate::{
     user_home,
 };
 
-pub(crate) use hooks::{extension_in_use, script_in_use};
+pub(crate) use hooks::{extension_in_use, maintain as maintain_hook, script_in_use};
 
 #[derive(Default)]
 pub struct PiProvider {

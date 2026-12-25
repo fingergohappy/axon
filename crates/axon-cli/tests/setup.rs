@@ -358,3 +358,74 @@ fn closed_stdout_pipe_does_not_cut_the_changes_short() {
     let reports = run(setup(root).arg("--uninstall"));
     assert!(reports.iter().all(|r| r["action"] != "removed"));
 }
+
+#[test]
+fn daemon_adds_hooks_to_a_new_account_until_they_are_uninstalled() {
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix("axh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = tmp.path();
+    let state = root.join(".local/state/axon");
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "node_id = \"n\"\nlisten = \"127.0.0.1:0\"\nunix_socket = \"{0}/axon.sock\"\ndb_path = \"{0}/axon.db\"\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    let axon = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_axon"));
+        cmd.env_clear()
+            .env("HOME", root)
+            .env("PATH", "/usr/bin:/bin")
+            .args(args);
+        cmd
+    };
+    let daemon = || {
+        Daemon(
+            axon(&["--config", config.to_str().unwrap(), "daemon"])
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let settings = root.join(".claude-new/settings.json");
+    let hooked = || {
+        fs::read_to_string(&settings)
+            .unwrap()
+            .contains("AXON_MANAGED_HOOK")
+    };
+    run(&mut axon(&["setup"]));
+    fs::create_dir(root.join(".claude-new")).unwrap();
+    fs::write(&settings, "{}").unwrap();
+    {
+        let _daemon = daemon();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !hooked() {
+            assert!(std::time::Instant::now() < until, "no hooks");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    run(&mut axon(&["setup", "--uninstall", "--provider", "claude"]));
+    assert!(!hooked());
+    fs::remove_file(root.join(".codex/hooks.json")).unwrap();
+    let _daemon = daemon();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // Codex comes after Claude.
+    while !root.join(".codex/hooks.json").exists() {
+        assert!(std::time::Instant::now() < until, "no hooks");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!hooked());
+}

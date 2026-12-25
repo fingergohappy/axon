@@ -150,11 +150,13 @@ eval "$(axon shell-init zsh)"
 
 ### 2. Install the Agent Hooks
 
-Axon learns from hooks whether an agent runs, waits for you or is done. Without them the state can stay unknown, and Axon then does not deliver dispatched tasks by itself. Run this once on every machine:
+Axon learns from hooks whether an agent runs, waits for you or is done. Without them the state can stay unknown, and Axon then does not deliver dispatched tasks by itself.
+
+After `axon service install` there is nothing to do: the daemon installs them, and checks every minute for a new account, a new agent or an outdated hook. It only touches agents that were used on this machine. Without the service, or to do it by hand:
 
 ```bash
 axon setup                      # all agents; or one of them: --provider claude
-axon setup --uninstall          # remove them again
+axon setup --uninstall          # remove them, and the daemon leaves them off
 ```
 
 | Agent | Where the hook goes |
@@ -167,7 +169,7 @@ axon setup --uninstall          # remove them again
 
 - Your own hooks stay. Running it again changes nothing that is already in place.
 - Agents that are already running get the hooks after a restart.
-- Run it again after you add a Claude account or upgrade Axon.
+- If you run the daemon without `axon service install`, run `axon setup` once. From then on the daemon looks after the hooks.
 - Codex asks once whether to trust the hooks. In an Axon pane, start it as `codex --no-daemon`. By default all Codex windows share one background server, which also runs their hooks, so Axon cannot tell which pane a hook belongs to.
 - A settings file that is a symlink is not changed. Setup reports it as `skipped` and exits with an error.
 
