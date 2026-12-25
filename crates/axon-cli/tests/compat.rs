@@ -12,7 +12,7 @@ use std::{
 fn dispatch_compat_routes_only_to_the_expected_backend() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let script = manifest.join("../../scripts/dispatch-compat.sh");
-    let dir = tempfile::tempdir_in(manifest).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let socket = root.join("s");
 

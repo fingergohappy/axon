@@ -940,6 +940,21 @@ fn crash_while_waiting(
     );
 }
 
+fn short_temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir();
+    let len = dir
+        .canonicalize()
+        .unwrap_or_else(|_| dir.clone())
+        .as_os_str()
+        .len();
+    if len <= 48 {
+        dir
+    } else {
+        let tmp = PathBuf::from("/tmp");
+        if tmp.is_dir() { tmp } else { dir }
+    }
+}
+
 #[test]
 fn three_node_mesh() {
     #[cfg(target_os = "linux")]
@@ -951,7 +966,11 @@ fn three_node_mesh() {
         );
         Reaper
     };
-    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("a")
+        .rand_bytes(5)
+        .tempdir_in(short_temp_dir())
+        .unwrap();
     let root = tmp.path().canonicalize().unwrap();
     files::exercise(&root);
     streams::exercise(&root);
