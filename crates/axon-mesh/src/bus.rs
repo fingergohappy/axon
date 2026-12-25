@@ -551,6 +551,79 @@ impl Mesh {
         }
     }
 
+    pub(crate) async fn notify_draft_deferred_sender(&self, req: &DispatchRequest) {
+        if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
+            return;
+        }
+        let Some(sender) = req.sender_pane_key.clone() else {
+            return;
+        };
+        if sender == req.target {
+            return;
+        }
+        let digest = sha256_hex(format!("draft-deferred:{}", req.dispatch_id));
+        let headline = format!(
+            "WAIT: [dispatch] draft_deferred dispatch={} target={} | 对方输入框里有没发出的内容，已暂缓投递（不会自动强投）",
+            req.dispatch_id, req.target
+        );
+        if sender.node_id() == self.store.owner() {
+            let notice = DispatchRequest {
+                dispatch_id: format!("reply-{}", &digest[..48]),
+                target: sender.clone(),
+                round: req.round,
+                channel_id: req.channel_id.clone(),
+                doc_path: None,
+                headline,
+                delivery_mode: DispatchDeliveryMode::Queue,
+                stall_timeout_sec: 300,
+                max_timeout_sec: None,
+                idle_grace_sec: 30,
+                sender_node_id: self.config.node_id.clone(),
+                sender_pane_key: None,
+            };
+            if let Err(error) = self.submit(&notice).await {
+                tracing::debug!(
+                    dispatch = %req.dispatch_id,
+                    sender = %sender,
+                    %error,
+                    "failed to notify local sender of draft-deferred dispatch"
+                );
+            }
+        } else {
+            let notice = DispatchRequest {
+                dispatch_id: format!("notice-{}", &digest[..48]),
+                target: sender.clone(),
+                round: req.round,
+                channel_id: req.channel_id.clone(),
+                doc_path: None,
+                headline,
+                delivery_mode: DispatchDeliveryMode::Queue,
+                stall_timeout_sec: 300,
+                max_timeout_sec: None,
+                idle_grace_sec: 30,
+                sender_node_id: self.config.node_id.clone(),
+                sender_pane_key: None,
+            };
+            let peer = sender.node_id().to_owned();
+            if let Err(error) = self
+                .post_with_timeout::<PeerReceipt>(
+                    &peer,
+                    "/peer/v1/dispatch",
+                    &notice,
+                    DISPATCH_RPC_TIMEOUT,
+                )
+                .await
+            {
+                tracing::debug!(
+                    dispatch = %req.dispatch_id,
+                    sender = %sender,
+                    %error,
+                    "failed to notify remote sender of draft-deferred dispatch"
+                );
+            }
+        }
+    }
+
     pub(super) async fn refresh_receipts(&self, node: &str) -> Result<()> {
         let in_flight_before = self.in_flight_dispatches.lock().unwrap().clone();
         let target = node.to_owned();
@@ -737,7 +810,7 @@ impl Mesh {
             }
         }
     }
-    async fn submit(&self, req: &DispatchRequest) -> Result<DispatchReceipt> {
+    pub(crate) async fn submit(&self, req: &DispatchRequest) -> Result<DispatchReceipt> {
         req.validate_for_peer()?;
         ensure!(
             req.target.node_id() == self.store.owner() && req.headline.len() <= 65536,

@@ -124,9 +124,16 @@ enum DraftPolicy {
 
 impl Mesh {
     pub(crate) async fn gate(&self, key: &PaneKey, instance: &InstanceId) -> GateObservation {
-        self.sample_gate(key, instance, DraftPolicy::BlockPaste)
-            .await
-            .0
+        self.gate_with_meta(key, instance).await.0
+    }
+
+    pub(crate) async fn gate_with_meta(
+        &self,
+        key: &PaneKey,
+        instance: &InstanceId,
+    ) -> (GateObservation, bool) {
+        let (gate, _busy, meta) = self.sample_gate(key, instance, DraftPolicy::BlockPaste).await;
+        (gate, meta.has_draft)
     }
 
     pub(crate) async fn gate_settled(

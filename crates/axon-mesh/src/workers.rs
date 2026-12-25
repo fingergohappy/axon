@@ -216,8 +216,41 @@ impl Mesh {
         if quarantined {
             return Ok(false);
         }
-        let gate = self.gate(key, &physical.instance_id).await;
+        let (gate, draft_blocked) = self.gate_with_meta(key, &physical.instance_id).await;
         if matches!(gate.state, GateState::Unknown | GateState::Waiting) {
+            if gate.state == GateState::Unknown && draft_blocked {
+                let pane = key.clone();
+                let queued = self
+                    .db(move |m| Ok(DispatchService::new(m.store.clone()).pending(&pane)?))
+                    .await?;
+                let now = Utc::now().timestamp();
+                let threshold = self
+                    .draft_defer_notify_secs
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    as i64;
+                let mut to_notify = Vec::new();
+                {
+                    let mut since = self.draft_blocked_since.lock().unwrap();
+                    let mut notified = self.draft_notified.lock().unwrap();
+                    for item in queued {
+                        let Delivery::Dispatch(req) = item.delivery else {
+                            continue;
+                        };
+                        if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
+                            continue;
+                        }
+                        let first = *since.entry(req.dispatch_id.clone()).or_insert(now);
+                        if now.saturating_sub(first) >= threshold
+                            && notified.insert(req.dispatch_id.clone())
+                        {
+                            to_notify.push(*req);
+                        }
+                    }
+                }
+                for req in to_notify {
+                    self.notify_draft_deferred_sender(&req).await;
+                }
+            }
             return Ok(false);
         }
         // A stale sender launch must not block the current launch.
@@ -286,6 +319,14 @@ impl Mesh {
                 }
                 _ => None,
             };
+            let delivered_id = if outcome == WriteOutcome::Delivered {
+                match &claim.item().delivery {
+                    Delivery::Dispatch(req) => Some(req.dispatch_id.clone()),
+                    Delivery::Prompt(_) => None,
+                }
+            } else {
+                None
+            };
             self.db(move |m| {
                 let service = DispatchService::new(m.store.clone());
                 service.finish(&claim, outcome, Utc::now().timestamp())?;
@@ -295,6 +336,10 @@ impl Mesh {
                 Ok(())
             })
             .await?;
+            if let Some(id) = delivered_id {
+                self.draft_blocked_since.lock().unwrap().remove(&id);
+                self.draft_notified.lock().unwrap().remove(&id);
+            }
             if let Some(req) = unknown_dispatch {
                 self.notify_unknown_sender(&req).await;
             }
@@ -608,4 +653,226 @@ fn notice_dispatch_prefixes_deliver_verbatim_without_task_wrapper() {
         assert!(!rendered.contains("[axon] dispatch="));
         assert!(!rendered.contains("axon reply"));
     }
+}
+
+#[tokio::test]
+async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> Result<()> {
+    use axon_dispatch::WorkspaceTreeService;
+    use axon_mux::{Mux, SpawnRequest};
+    use std::os::unix::fs::PermissionsExt;
+
+    let axon_bin = std::env::current_exe()?
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("axon"))
+        .filter(|p| p.is_file());
+    let Some(axon_bin) = axon_bin else {
+        return Ok(());
+    };
+
+    let dir = tempfile::tempdir()?;
+    let fake_claude = dir.path().join("claude");
+    std::fs::write(&fake_claude, std::fs::read("/bin/cat")?)?;
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut cfg: crate::NodeConfig = format!(
+        "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
+        dir.path().display(),
+        dir.path().display(),
+        dir.path().display()
+    )
+    .parse()?;
+    cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
+    cfg.db_path = crate::expand(&cfg.db_path)?;
+    let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
+    let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+    let mux = axon_mux::NativePtyBackend::new(
+        &cfg.node_id,
+        dir.path().join("shims"),
+        &cfg.unix_socket,
+        axon_bin.to_string_lossy().into_owned(),
+    )?;
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (mesh, _worker) = Mesh::new(
+        cfg,
+        std::collections::HashMap::new(),
+        store,
+        channels,
+        mux,
+        stop_rx,
+        None,
+    )?;
+    mesh.draft_defer_notify_secs
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+
+    let tree = WorkspaceTreeService::new(mesh.store.clone());
+    // Sender pane (exists as live pane so local reply- notice can queue cleanly).
+    let sender = tree.create_initial_window(
+        "s-1",
+        Some("default"),
+        "w-sender",
+        "sender",
+        "p-sender",
+        (80, 24),
+    )?;
+    tree.mark_live(&axon_proto::v2::ShimHandshake {
+        min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+        max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_MAX_VERSION,
+        boot_id: axon_mux::boot_id(),
+        pane_id: "p-sender".into(),
+        instance_id: sender.instance_id.clone(),
+        child_pid: 1234,
+        child_start_time: 1,
+        control_gen: 1,
+        output_offset: 0,
+    })?;
+
+    // Target pane running fake_claude on a real PTY.
+    let tty_file = dir.path().join("tty.txt");
+    let out_file = dir.path().join("in.bin");
+    let target = tree.create_window("s-1", "w-target", "target", "p-target")?;
+    let hello = mesh
+        .mux
+        .spawn_pane(SpawnRequest {
+            pane_id: "p-target".into(),
+            instance_id: target.instance_id.clone(),
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "tty > '{}'; stty raw -echo; exec '{}' > '{}'",
+                    tty_file.display(),
+                    fake_claude.display(),
+                    out_file.display()
+                ),
+            ],
+            cwd: Some(dir.path().to_path_buf()),
+            cols: 80,
+            rows: 24,
+        })
+        .await?;
+    tree.mark_live(&hello)?;
+
+    let mut tty_path = String::new();
+    for _ in 0..50 {
+        if out_file.is_file()
+            && let Ok(t) = std::fs::read_to_string(&tty_file)
+            && !t.trim().is_empty()
+        {
+            tty_path = t.trim().to_owned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!tty_path.is_empty(), "fixture tty not ready");
+
+    // Show a Claude screen with an uncommitted draft.
+    let write_screen = |text: &str| -> Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).open(&tty_path)?;
+        write!(f, "\x1b[2J\x1b[H{}", text.replace('\n', "\r\n"))?;
+        f.flush()?;
+        Ok(())
+    };
+    write_screen("────────────────────────────────────────\n❯ user draft not sent\n────────────────────────────────────────\n")?;
+    for _ in 0..40 {
+        if mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("user draft not sent")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let req = DispatchRequest {
+        dispatch_id: "d-draft-55".into(),
+        target: target.pane_key.clone(),
+        round: Some(1),
+        channel_id: Some("origin/ch-55".parse()?),
+        doc_path: None,
+        headline: "queued behind draft".into(),
+        delivery_mode: DispatchDeliveryMode::Queue,
+        stall_timeout_sec: 300,
+        max_timeout_sec: None,
+        idle_grace_sec: 30,
+        sender_node_id: "origin".into(),
+        sender_pane_key: Some(sender.pane_key.clone()),
+    };
+    let receipt = mesh.submit(&req).await?;
+    assert_eq!(receipt.status, axon_proto::v2::DispatchStatus::Queued);
+
+    // First deliver_pane records draft_blocked_since; threshold not elapsed yet.
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    let notice_id = format!(
+        "reply-{}",
+        &axon_proto::auth::sha256_hex("draft-deferred:d-draft-55")[..48]
+    );
+    assert!(
+        DispatchService::new(mesh.store.clone())
+            .receipt(&notice_id)
+            .is_err()
+    );
+
+    // After threshold (1s), deliver_pane notifies sender WITHOUT force-delivering.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    assert_eq!(
+        DispatchService::new(mesh.store.clone())
+            .receipt("d-draft-55")?
+            .status,
+        axon_proto::v2::DispatchStatus::Queued
+    );
+    assert!(
+        std::fs::read(&out_file)?.is_empty(),
+        "draft-deferred dispatch must NOT force-deliver"
+    );
+    let notice_rec = DispatchService::new(mesh.store.clone()).receipt(&notice_id)?;
+    assert_eq!(notice_rec.status, axon_proto::v2::DispatchStatus::Queued);
+    let sender_items = DispatchService::new(mesh.store.clone()).pending(&sender.pane_key)?;
+    let notice_item = sender_items
+        .iter()
+        .find_map(|i| match &i.delivery {
+            Delivery::Dispatch(r) if r.dispatch_id == notice_id => Some(r),
+            _ => None,
+        })
+        .expect("sender pane must have queued draft-deferred notice");
+    assert!(
+        notice_item
+            .headline
+            .contains("对方输入框里有没发出的内容"),
+        "unexpected notice: {}",
+        notice_item.headline
+    );
+
+    // Clear the draft -> next deliver_pane delivers d-draft-55 normally.
+    write_screen("────────────────────────────────────────\n❯ \n────────────────────────────────────────\n")?;
+    for _ in 0..40 {
+        if !mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("user draft not sent")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(mesh.deliver_pane(&target.pane_key, &[]).await?);
+    assert_eq!(
+        DispatchService::new(mesh.store.clone())
+            .receipt("d-draft-55")?
+            .status,
+        axon_proto::v2::DispatchStatus::Delivered
+    );
+
+    let _ = mesh
+        .mux
+        .kill_pane_tree("p-target", &target.instance_id, Duration::from_secs(2))
+        .await;
+    Ok(())
 }
