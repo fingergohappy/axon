@@ -55,6 +55,7 @@ impl Drop for TranscriptAck {
 pub struct TranscriptUpdate {
     pub target: WatchTarget,
     pub entries: Vec<ChatEntry>,
+    pub source: String,
     ack: Option<TranscriptAck>,
 }
 
@@ -495,6 +496,7 @@ impl State {
                 permit.send(TranscriptUpdate {
                     target: sub.target.clone(),
                     entries: result.entries,
+                    source: result.source,
                     ack: Some(TranscriptAck {
                         tx: Some(self.acks_tx.clone()),
                         pane: pane.to_owned(),
@@ -509,6 +511,7 @@ impl State {
             permit.send(TranscriptUpdate {
                 target: sub.target.clone(),
                 entries: result.entries,
+                source: result.source,
                 ack: None,
             });
         }

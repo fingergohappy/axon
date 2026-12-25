@@ -244,6 +244,7 @@ impl Mesh {
         let phone_prompts =
             TimelineService::new(self.store.clone()).list_phone_prompts(&record.session.id, 64)?;
         let session_id = record.session.id.clone();
+        let conv_tag = conversation_tag(&record, &update.source);
         let session = &mut record.session;
         let mut completed = false;
         for entry in update.entries {
@@ -265,7 +266,7 @@ impl Mesh {
                     _ => {}
                 }
             }
-            let item = timeline_item(&session_id, entry)?;
+            let item = timeline_item(&session_id, &conv_tag, entry)?;
             if item.item_type == TimelineItemType::User && !phone_prompts.is_empty() {
                 let mut echoed = self.providers.echoed_prompts.lock().unwrap();
                 let seen = echoed.entry(session_id.clone()).or_default();
@@ -288,18 +289,43 @@ impl Mesh {
     }
 }
 
-pub(crate) fn jsonl_item_id(session_id: &str, source_id: &str) -> String {
+/// Deterministic 12-hex-char fingerprint identifying a single native
+/// conversation/run under `sessions.id`, preventing ID and cursor collisions
+/// after `/clear`, new Codex rollouts, or new Agy conversations while staying
+/// stable across daemon restarts and same-session directory moves.
+pub(crate) fn conversation_tag(record: &SessionRecord, source: &str) -> String {
+    let input = if !record.native_session_id.is_empty() {
+        format!("{}\0id:{}", record.run_id, record.native_session_id)
+    } else {
+        let path = if !source.is_empty() {
+            source
+        } else {
+            &record.transcript_path
+        };
+        format!("{}\0path:{path}", record.run_id)
+    };
+    axon_proto::auth::sha256_hex(input)[..12].to_owned()
+}
+
+pub(crate) fn jsonl_item_id(session_id: &str, conv_tag: &str, source_id: &str) -> String {
     if source_id.is_empty() {
         fresh_id()
     } else {
-        format!("jsonl:{session_id}:{source_id}")
+        format!("jsonl:{session_id}:{conv_tag}:{source_id}")
     }
 }
 
-pub(crate) fn parse_jsonl_cursor(session_id: &str, item_id: &str) -> Option<HistoryCursor> {
+pub(crate) fn parse_jsonl_cursor(
+    session_id: &str,
+    item_id: &str,
+) -> Option<(String, HistoryCursor)> {
     let prefix = format!("jsonl:{session_id}:");
-    let raw = item_id.strip_prefix(&prefix)?;
-    HistoryCursor::parse_source_id(raw)
+    let rest = item_id.strip_prefix(&prefix)?;
+    let (tag, raw) = rest.split_once(':')?;
+    if tag.len() != 12 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((tag.to_owned(), HistoryCursor::parse_source_id(raw)?))
 }
 
 fn normalize_for_dedup(s: &str) -> String {
@@ -366,17 +392,22 @@ pub(crate) fn dedup_jsonl_against_phone_prompts(
         .collect()
 }
 
-pub(crate) fn timeline_item(session_id: &str, entry: ChatEntry) -> Result<TimelineItem> {
-    timeline_item_at(session_id, entry, Utc::now())
+pub(crate) fn timeline_item(
+    session_id: &str,
+    conv_tag: &str,
+    entry: ChatEntry,
+) -> Result<TimelineItem> {
+    timeline_item_at(session_id, conv_tag, entry, Utc::now())
 }
 
 pub(crate) fn timeline_item_at(
     session_id: &str,
+    conv_tag: &str,
     entry: ChatEntry,
     fallback_ts: DateTime<Utc>,
 ) -> Result<TimelineItem> {
     let mut item = TimelineItem {
-        id: jsonl_item_id(session_id, &entry.source_id),
+        id: jsonl_item_id(session_id, conv_tag, &entry.source_id),
         ts: entry.ts.parse().unwrap_or(fallback_ts),
         is_final: entry.is_final,
         questions: serde_json::from_value(json!(entry.questions))?,
@@ -461,6 +492,7 @@ mod tests {
     fn preserves_structured_transcript_data_and_whole_seconds() {
         let item = timeline_item(
             "node:s1",
+            "0123456789ab",
             ChatEntry {
                 role: "assistant".into(),
                 ts: "2026-01-02T03:04:05.123Z".into(),
@@ -488,7 +520,7 @@ mod tests {
         )
         .unwrap();
         let wire = json!(item);
-        assert_eq!(wire["id"], "jsonl:node:s1:o42:0");
+        assert_eq!(wire["id"], "jsonl:node:s1:0123456789ab:o42:0");
         assert_eq!(wire["ts"], "2026-01-02T03:04:05Z");
         assert_eq!(wire["type"], "assistant");
         assert_eq!(wire["markdown"], "done");

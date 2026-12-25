@@ -489,32 +489,26 @@ impl Mesh {
                 .db(move |m| Ok(SessionService::new(m.store.clone()).scan_search(closed)?))
                 .await?;
             // Read recent JSONL entries for active sessions outside the DB permit.
-            let mut active_with_jsonl: Vec<(
-                String,
-                axon_providers::watcher::WatchTarget,
-                chrono::DateTime<chrono::Utc>,
-            )> = rows
+            let mut active_with_jsonl: Vec<SessionRecord> = rows
                 .sessions
                 .values()
                 .filter(|r| {
                     r.active && (!r.transcript_path.is_empty() || !r.native_session_id.is_empty())
                 })
-                .map(|r| {
-                    (
-                        r.session.id.clone(),
-                        crate::runtime::transcript::target(r),
-                        r.session.updated_at,
-                    )
-                })
+                .cloned()
                 .collect();
-            active_with_jsonl
-                .sort_by(|a, b| Reverse(a.2).cmp(&Reverse(b.2)).then_with(|| a.0.cmp(&b.0)));
+            active_with_jsonl.sort_by(|a, b| {
+                Reverse(a.session.updated_at)
+                    .cmp(&Reverse(b.session.updated_at))
+                    .then_with(|| a.session.id.cmp(&b.session.id))
+            });
 
             let mut jsonl_by_session: Vec<(String, Vec<TimelineItem>)> = Vec::new();
             let mut jsonl_timed_out = false;
             if !active_with_jsonl.is_empty() {
                 let fetches = stream::iter(active_with_jsonl)
-                    .map(|(sid, target, updated_at)| async move {
+                    .map(|record| async move {
+                        let target = crate::runtime::transcript::target(&record);
                         let provider = self.providers.registry.get(target.provider_id)?;
                         let page = provider
                             .fetch_history_page(
@@ -526,21 +520,29 @@ impl Mesh {
                             .await
                             .ok()?;
                         let fallback_ts = if page.source.is_empty() {
-                            updated_at
+                            record.session.updated_at
                         } else {
                             tokio::fs::metadata(&page.source)
                                 .await
                                 .ok()
                                 .and_then(|meta| meta.modified().ok())
                                 .map(chrono::DateTime::<chrono::Utc>::from)
-                                .unwrap_or(updated_at)
+                                .unwrap_or(record.session.updated_at)
                         };
+                        let conv_tag =
+                            crate::runtime::transcript::conversation_tag(&record, &page.source);
+                        let sid = record.session.id;
                         let items = page
                             .entries
                             .into_iter()
                             .filter_map(|e| {
-                                crate::runtime::transcript::timeline_item_at(&sid, e, fallback_ts)
-                                    .ok()
+                                crate::runtime::transcript::timeline_item_at(
+                                    &sid,
+                                    &conv_tag,
+                                    e,
+                                    fallback_ts,
+                                )
+                                .ok()
                             })
                             .collect::<Vec<_>>();
                         Some((sid, items))

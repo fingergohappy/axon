@@ -307,6 +307,17 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
         return Ok(Json(json!({"sessionId":id,"items":[],"hasMore":false})).into_response());
     }
 
+    // Reject a stale JSONL cursor from a previous conversation/run before
+    // touching the new transcript file.
+    if let Some((ref cursor_tag, _)) = jsonl_before {
+        let expected_tag = transcript::conversation_tag(&r, &r.transcript_path);
+        if (!r.native_session_id.is_empty() || !r.transcript_path.is_empty())
+            && cursor_tag != &expected_tag
+        {
+            return Ok(Json(json!({"sessionId":id,"items":[],"hasMore":false})).into_response());
+        }
+    }
+
     let mut jsonl_items: Vec<TimelineItem> = Vec::new();
     let mut jsonl_has_more = false;
     let mut jsonl_anchor_ts: Option<i64> = None;
@@ -318,8 +329,8 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
             .registry
             .get(target.provider_id)
             .context("unknown provider")?;
-        let cursor = if let Some(c) = jsonl_before.clone() {
-            Some(c)
+        let cursor = if let Some((_, c)) = jsonl_before.as_ref() {
+            Some(c.clone())
         } else {
             anchor_db
                 .as_ref()
@@ -339,6 +350,12 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
             )
             .await
         {
+            let actual_tag = transcript::conversation_tag(&r, &history.source);
+            if let Some((ref cursor_tag, _)) = jsonl_before
+                && cursor_tag != &actual_tag
+            {
+                return Ok(Json(json!({"sessionId":id,"items":[],"hasMore":false})).into_response());
+            }
             jsonl_has_more = history.has_more;
             jsonl_anchor_ts = history.anchor_ts;
             let fallback_ts = if history.source.is_empty() {
@@ -354,7 +371,7 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
             let converted = history
                 .entries
                 .into_iter()
-                .map(|e| transcript::timeline_item_at(&id, e, fallback_ts))
+                .map(|e| transcript::timeline_item_at(&id, &actual_tag, e, fallback_ts))
                 .collect::<Result<Vec<_>>>()?;
             jsonl_items = transcript::dedup_jsonl_against_phone_prompts(converted, &phone_prompts);
             if let Some((_, anchor)) = &anchor_db {
@@ -604,6 +621,84 @@ mod tests {
         assert_eq!(p2.len(), 1);
         assert_eq!(p2[0].text, "very-first");
         assert!(!more2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conversation_switch_changes_item_ids_and_rejects_old_cursor_on_new_file() -> Result<()>
+    {
+        let (tmp, mesh) = search_fixture()?;
+        let file1 = tmp.path().join("conv-1.jsonl");
+        let file2 = tmp.path().join("conv-2.jsonl");
+        let file2_moved = tmp.path().join("moved").join("conv-2.jsonl");
+        std::fs::create_dir_all(file2_moved.parent().unwrap())?;
+        let line = concat!(
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"same offset zero"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"reply"}],"stop_reason":"end_turn"}}"#,
+            "\n"
+        );
+        std::fs::write(&file1, line)?;
+        std::fs::write(&file2, line)?;
+        std::fs::write(&file2_moved, line)?;
+
+        let mut record = mesh.providers.new_session(
+            &PaneInstance {
+                pane_key: "a:p3".parse()?,
+                instance_id: "i3".parse()?,
+                window_id: "w3".into(),
+                pane_index: 1,
+                lifecycle_state: PaneLifecycleState::Live,
+                operation_id: "op".into(),
+                boot_id: None,
+                child_pid: None,
+                child_start_time: None,
+                control_gen: None,
+                exit_code: None,
+                exit_reason: None,
+                final_offset: None,
+                exited_at: None,
+            },
+            ProviderId::Claude,
+        )?;
+        record.native_session_id = "conv-1".into();
+        record.transcript_path = file1.display().to_string();
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let (p1, _) = fetch_page(&mesh, &record, "limit=10").await?;
+        assert_eq!(p1.len(), 2);
+        let old_id_0 = p1[0].id.clone();
+        let old_id_1 = p1[1].id.clone();
+
+        // Simulate /clear or new rollout under the SAME sessions.id:
+        // run_id + native_session_id + transcript_path rotate, byte offset 0 repeats.
+        record.run_id = "run-after-clear".into();
+        record.native_session_id = "conv-2".into();
+        record.transcript_path = file2.display().to_string();
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let (p2, _) = fetch_page(&mesh, &record, "limit=10").await?;
+        assert_eq!(p2.len(), 2);
+        assert_ne!(
+            p2[0].id, old_id_0,
+            "new conversation must not collide on o0:0"
+        );
+        assert_ne!(p2[1].id, old_id_1);
+
+        // Passing old conversation's cursor to the switched session must be rejected
+        // (empty page) instead of applying the old offset to the new file.
+        let stale_cursor =
+            url::form_urlencoded::byte_serialize(old_id_1.as_bytes()).collect::<String>();
+        let (stale_page, stale_more) =
+            fetch_page(&mesh, &record, &format!("limit=10&before={stale_cursor}")).await?;
+        assert!(stale_page.is_empty() && !stale_more);
+
+        // Same native conversation moved to a new directory keeps identical IDs.
+        record.transcript_path = file2_moved.display().to_string();
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+        let (p2_moved, _) = fetch_page(&mesh, &record, "limit=10").await?;
+        assert_eq!(p2_moved[0].id, p2[0].id);
+        assert_eq!(p2_moved[1].id, p2[1].id);
         Ok(())
     }
 }
