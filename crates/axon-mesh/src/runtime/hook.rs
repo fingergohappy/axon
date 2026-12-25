@@ -192,7 +192,8 @@ impl Mesh {
             return Ok(false);
         };
         // Only matters if it has left a dialog behind.
-        if payload["hook_event_name"] == "SubagentStop"
+        let agent_ended = payload["hook_event_name"] == "SubagentStop";
+        if agent_ended
             && !self
                 .dialogs
                 .lock()
@@ -281,6 +282,9 @@ impl Mesh {
             .unwrap()
             .report(&instance_id, kind, &payload);
         let done = apply_hook(&mut record, &event);
+        if agent_ended && self.dialogs.lock().unwrap().turn_is_over(&instance_id) {
+            record.session.status = SessionStatus::Idle;
+        }
         if open && record.active {
             record.session.status = SessionStatus::Waiting;
         }

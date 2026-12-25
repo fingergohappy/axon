@@ -245,9 +245,10 @@ pub(super) fn parse_live(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEnt
                 line_out.push(entry(INTERRUPT, String::new(), ts));
             }
             "user"
-                if rec["message"]["content"]
-                    .as_str()
-                    .is_some_and(|t| t.trim_start().starts_with("<local-command-std")) =>
+                if rec["message"]["content"].as_str().is_some_and(|t| {
+                    let t = t.trim_start();
+                    t.starts_with("<local-command-std") || t.starts_with("<bash-std")
+                }) =>
             {
                 line_out.push(entry(COMMAND_DONE, String::new(), ts));
             }

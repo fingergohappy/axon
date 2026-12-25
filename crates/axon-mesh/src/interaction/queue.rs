@@ -187,6 +187,7 @@ async fn apply(
         .db(move |m| {
             let d = DispatchService::new(m.store.clone());
             d.finish(&claim, outcome, Utc::now().timestamp())?;
+            m.forget_status(&claim.item().instance_id);
             // Keep the DB permit through deletion so a worker cannot claim
             // the failed send-now text in between. Explicit queue items stay.
             if discard_unsent && outcome == WriteOutcome::ZeroWritten {

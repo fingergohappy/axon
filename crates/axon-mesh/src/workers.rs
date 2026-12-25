@@ -427,7 +427,9 @@ impl Mesh {
                 } else {
                     DispatchDeliveryMode::Safe
                 };
-                let outcome = self.inject(key, &gate, &claim.pointer, mode).await;
+                let outcome = self
+                    .inject_unconfirmed(key, &gate, &claim.pointer, mode)
+                    .await;
                 let id = alert.alert.dispatch_id.clone();
                 let remote_target = alert.alert.pane_key.node_id() != self.store.owner();
                 self.db(move |m| {
@@ -473,13 +475,9 @@ impl Mesh {
                 Ok((text, mode)) => self.inject(key, &gate, text, *mode).await,
                 Err(_) => WriteOutcome::ZeroWritten,
             };
-            let unknown_dispatch = if outcome == WriteOutcome::UnknownPartialWrite {
-                match &claim.item().delivery {
-                    Delivery::Dispatch(req) => Some((**req).clone()),
-                    Delivery::Prompt(_) => None,
-                }
-            } else {
-                None
+            let dispatch = match &claim.item().delivery {
+                Delivery::Dispatch(req) => Some((**req).clone()),
+                Delivery::Prompt(_) => None,
             };
             let close_notice = match &claim.item().delivery {
                 Delivery::Dispatch(req)
@@ -489,36 +487,39 @@ impl Mesh {
                 }
                 _ => None,
             };
-            let delivered_id = if outcome == WriteOutcome::Delivered {
-                match &claim.item().delivery {
-                    Delivery::Dispatch(req) => Some(req.dispatch_id.clone()),
-                    Delivery::Prompt(_) => None,
-                }
+            let instance = gate.instance_id.clone();
+            let confirmed = self
+                .db(move |m| {
+                    let service = DispatchService::new(m.store.clone());
+                    service.finish(&claim, outcome, Utc::now().timestamp())?;
+                    // A delivered prompt changes the stored status.
+                    m.forget_status(&instance);
+                    if let Some(id) = close_notice {
+                        let _ = service.close_watch(&id);
+                    }
+                    // The report can arrive just after the time was up.
+                    let id = claim.item().id;
+                    Ok(outcome == WriteOutcome::UnknownPartialWrite
+                        && m.confirm_late(&claim.item().target, &instance)?
+                            .contains(&id))
+                })
+                .await?;
+            let outcome = if confirmed {
+                WriteOutcome::Delivered
             } else {
-                None
+                outcome
             };
-            let claim_instance = gate.instance_id.clone();
-            self.db(move |m| {
-                let service = DispatchService::new(m.store.clone());
-                service.finish(&claim, outcome, Utc::now().timestamp())?;
-                if let Some(id) = close_notice {
-                    let _ = service.close_watch(&id);
+            if let Some(req) = dispatch {
+                if outcome == WriteOutcome::Delivered {
+                    let id = req.dispatch_id;
+                    self.defer_blocked_since.lock().unwrap().remove(&id);
+                    self.defer_notified
+                        .lock()
+                        .unwrap()
+                        .retain(|(did, _), _| did != &id);
+                } else if outcome == WriteOutcome::UnknownPartialWrite {
+                    self.notify_unknown_sender(&req).await;
                 }
-                if outcome == WriteOutcome::UnknownPartialWrite {
-                    m.confirm_late(&claim.item().target, &claim_instance)?;
-                }
-                Ok(())
-            })
-            .await?;
-            if let Some(id) = delivered_id {
-                self.defer_blocked_since.lock().unwrap().remove(&id);
-                self.defer_notified
-                    .lock()
-                    .unwrap()
-                    .retain(|(did, _), _| did != &id);
-            }
-            if let Some(req) = unknown_dispatch {
-                self.notify_unknown_sender(&req).await;
             }
             pointer?;
             return Ok(outcome == WriteOutcome::Delivered);
@@ -1298,6 +1299,109 @@ async fn reports_correct_what_the_keys_suggest() -> Result<()> {
         },
     )?;
     assert!(!blocked().await?);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_agent_in_the_shell_inherits_nothing() -> Result<()> {
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let id = &f.pane.instance_id;
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    f.hook(json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}))?;
+    assert!(f.mesh.expect_prompt_report(id));
+    assert!(f.mesh.dialogs.lock().unwrap().is_open(id));
+    f.hook(json!({"hook_event_name": "SessionEnd"}))?;
+    assert!(!f.mesh.has_reported(id));
+    assert!(!f.mesh.expect_prompt_report(id));
+    assert!(!f.mesh.dialogs.lock().unwrap().is_open(id));
+
+    // Only Claude was seen to report every prompt.
+    use axon_providers::{NormalizedHookEventType::UserPrompt, ProviderId};
+    let prompt = json!({"prompt": "go"});
+    f.mesh
+        .note_prompt_report(id, ProviderId::Codex, UserPrompt, &prompt)?;
+    assert!(f.mesh.has_reported(id));
+    assert!(!f.mesh.expect_prompt_report(id));
+    for _ in 0..40 {
+        f.mesh
+            .note_prompt_report(id, ProviderId::Codex, UserPrompt, &prompt)?;
+    }
+    assert_eq!(f.mesh.hook_reports.lock().unwrap()[id].prompts.len(), 32);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_typed_into_a_dialog_is_neither_a_choice_nor_lost() -> Result<()> {
+    use axon_proto::v1::SessionStatus::*;
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let id = &f.pane.instance_id;
+    let has_text = async || Ok::<_, anyhow::Error>(f.mesh.input_draft(id).await?.has_text);
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    f.hook(json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}))?;
+    assert_eq!(f.status()?, Waiting);
+    f.keys("t").await?;
+    f.keys("2").await?;
+    assert!(f.mesh.dialogs.lock().unwrap().is_open(id));
+    f.keys("\x7f").await?;
+    assert!(has_text().await?, "one letter is left");
+    f.keys("\x7f").await?;
+    assert!(!has_text().await?);
+    // The parts of an arrow key are no choice either.
+    f.keys("\x1b[").await?;
+    f.keys("1").await?;
+    assert!(f.mesh.dialogs.lock().unwrap().is_open(id));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_does_not_hide_the_next_dialog() -> Result<()> {
+    use axon_proto::v1::SessionStatus::*;
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let id = &f.pane.instance_id;
+    let ask = |command: &str| {
+        f.hook(
+            json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+            "tool_input": {"command": command}}),
+        )
+    };
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    ask("one")?;
+    // Hold the database, so that the next dialog comes before the answer is stored.
+    let permit = f.mesh.database.clone().acquire_owned().await?;
+    let keys = f.mesh.agent_status(id).await?;
+    assert_eq!(keys, Some(Waiting));
+    f.mesh.note_choice(id);
+    ask("two")?;
+    drop(permit);
+    f.mesh.db(|_| Ok(())).await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.status()?, Waiting);
+    // Another tool does not prove that the first dialog has gone.
+    assert!(f.mesh.dialogs.lock().unwrap().is_closing(id));
+    f.hook(json!({"hook_event_name": "Stop"}))?;
+    assert!(!f.mesh.dialogs.lock().unwrap().is_closing(id));
+    assert_eq!(f.status()?, Idle);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_subagent_that_ends_leaves_an_idle_agent_idle() -> Result<()> {
+    use axon_proto::v1::SessionStatus::*;
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    f.hook(json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "agent_id": "a"}))?;
+    f.hook(json!({"hook_event_name": "Stop"}))?;
+    assert_eq!(f.status()?, Waiting);
+    f.hook(json!({"hook_event_name": "SubagentStop", "agent_id": "a"}))?;
+    assert_eq!(f.status()?, Idle);
     f.close().await;
     Ok(())
 }

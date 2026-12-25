@@ -229,6 +229,7 @@ impl Mesh {
                     return Ok(());
                 }
                 old.active = false;
+                self.forget_agent(&pane.instance_id);
                 return self.save_sample(pane, before, old, None).await;
             }
             Foreground::Agent(agent) | Foreground::Busy(agent) => {
@@ -239,7 +240,13 @@ impl Mesh {
                     .context("unknown provider")?;
                 let mut record = match &before {
                     Some(old) if old.session.provider == agent.provider_id => old.clone(),
-                    _ => self.providers.new_session(&pane, agent.provider_id)?,
+                    old => {
+                        // Another agent in the same shell.
+                        if old.is_some() {
+                            self.forget_agent(&pane.instance_id);
+                        }
+                        self.providers.new_session(&pane, agent.provider_id)?
+                    }
                 };
                 // A freshly discovered CLI pane need not have emitted a hook.
                 if record.session.cwd.is_empty() {
@@ -355,12 +362,14 @@ impl Mesh {
         if self.histories_read.lock().unwrap().get(&instance) == Some(&seen) {
             return None;
         }
-        self.histories_read.lock().unwrap().insert(instance, seen);
         let page = provider
             .recent_entries(&target.transcript, &self.providers.env)
             .await
             .ok()?;
-        let status = super::transcript::status_after(&page.entries)?;
+        let Some(status) = super::transcript::status_after(&page.entries) else {
+            self.histories_read.lock().unwrap().insert(instance, seen);
+            return None;
+        };
         // An earlier process may have died in the middle of a turn.
         let written = tokio::fs::metadata(&page.source)
             .await
@@ -445,9 +454,7 @@ fn apply_native_session(record: &mut SessionRecord, native: NativeSession) {
     record.session.background_tasks.clear();
     record.deferred_done_at = None;
     record.session.preview.clear();
-    if record.session.status != SessionStatus::Waiting {
-        record.session.status = SessionStatus::Idle;
-    }
+    record.session.status = SessionStatus::Idle;
 }
 
 fn update_model(record: &mut SessionRecord, model: ModelStateSnapshot) {

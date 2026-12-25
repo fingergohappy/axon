@@ -168,6 +168,7 @@ impl Mesh {
                         record.session.status = SessionStatus::Idle;
                         record.session.updated_at = Utc::now();
                         sessions.upsert(&record)?;
+                        m.note_status(&record)?;
                     } else {
                         active.push(record);
                     }
@@ -263,7 +264,9 @@ impl Mesh {
                 // prompt does not return to the input box.
                 self.settle_input(&pane.instance_id, |d| {
                     d.interrupted = false;
-                    d.answered = false;
+                    d.dialog = Default::default();
+                    d.tracker.reported();
+                    d.tracker.forget_esc();
                 })?;
                 self.dialogs.lock().unwrap().clear(&pane.instance_id);
                 // Also ends a question or an approval that was still open.

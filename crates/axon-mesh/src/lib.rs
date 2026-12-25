@@ -46,9 +46,16 @@ struct DraftState {
     /// The user stopped a running turn and has sent nothing since. The agent
     /// may have put the stopped prompt back into the box.
     interrupted: bool,
-    /// The user chose something in a dialog, and the agent has not reported
-    /// anything since. The key may not have closed it.
-    answered: bool,
+    /// What was typed into a dialog, which is not in the box. It counts if the
+    /// dialog is gone: maybe it was gone already when the user typed.
+    dialog: axon_mux::draft::DraftTracker,
+}
+
+/// What the hooks of an agent have reported since the daemon started.
+struct HookReports {
+    provider: ProviderId,
+    /// The latest prompts, without spaces.
+    prompts: std::collections::VecDeque<String>,
 }
 
 impl DraftState {
@@ -56,13 +63,13 @@ impl DraftState {
         Self {
             tracker: axon_mux::draft::DraftTracker::restored(stored.has_text, stored.interrupted),
             interrupted: stored.interrupted,
-            answered: false,
+            dialog: Default::default(),
         }
     }
 
     fn summary(&self) -> InputDraft {
         InputDraft {
-            has_text: self.tracker.has_text() || self.answered,
+            has_text: self.tracker.has_text() || self.dialog.holds_text(),
             interrupted: self.interrupted,
         }
     }
@@ -232,7 +239,7 @@ struct Inner {
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
     /// Prompts that agents reported since the last message was sent to them.
     /// Has an entry only for launches whose hooks are known to work.
-    prompt_reports: Mutex<HashMap<axon_proto::address::InstanceId, Vec<String>>>,
+    hook_reports: Mutex<HashMap<axon_proto::address::InstanceId, HookReports>>,
     prompt_reported: tokio::sync::Notify,
     dialogs: Mutex<dialogs::Dialogs>,
     /// What the agent of each launch does, to handle keys without the database.
@@ -463,7 +470,7 @@ impl Mesh {
             ),
             pane_output_activity: Mutex::default(),
             drafts: Mutex::default(),
-            prompt_reports: Mutex::default(),
+            hook_reports: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),
             dialogs: Mutex::default(),
             statuses: Mutex::default(),
@@ -540,7 +547,7 @@ impl Mesh {
             .lock()
             .unwrap()
             .retain(|id, _| live.contains_key(id));
-        self.prompt_reports
+        self.hook_reports
             .lock()
             .unwrap()
             .retain(|id, _| live.contains_key(id));
@@ -610,21 +617,14 @@ impl Mesh {
         if !self.dialogs.lock().unwrap().answered(instance) {
             return;
         }
-        if let Some(state) = self.drafts.lock().unwrap().get_mut(instance) {
-            state.answered = true;
-        }
-        self.store_draft(instance);
         let id = instance.clone();
         self.in_background(move |m| {
-            // The agent has reported something newer.
-            if !m
-                .drafts
-                .lock()
-                .unwrap()
-                .get(&id)
-                .is_some_and(|d| d.answered)
             {
-                return Ok(());
+                // The agent may have reported something newer.
+                let dialogs = m.dialogs.lock().unwrap();
+                if dialogs.is_open(&id) || !dialogs.is_closing(&id) {
+                    return Ok(());
+                }
             }
             let sessions = SessionService::new(m.store.clone());
             let Some(mut record) = sessions.by_instance(id.as_str())?.filter(|r| r.active) else {
@@ -658,38 +658,56 @@ impl Mesh {
         });
     }
 
-    /// Whether hooks of this launch have arrived since the daemon started.
+    /// Whether hooks of this agent have arrived since the daemon started.
     fn has_reported(&self, instance: &axon_proto::address::InstanceId) -> bool {
-        self.prompt_reports.lock().unwrap().contains_key(instance)
+        self.hook_reports.lock().unwrap().contains_key(instance)
+    }
+
+    /// The agent is gone, and another one may start in the same shell.
+    fn forget_agent(&self, instance: &axon_proto::address::InstanceId) {
+        self.hook_reports.lock().unwrap().remove(instance);
+        self.dialogs.lock().unwrap().clear(instance);
+        self.histories_read.lock().unwrap().remove(instance);
+        if let Some(state) = self.drafts.lock().unwrap().get_mut(instance) {
+            state.dialog = Default::default();
+        }
     }
 
     /// The agent reported a message after the delivery had been given up. Then
-    /// nobody needs to look whether it arrived.
+    /// nobody needs to look whether it arrived. Returns the settled items.
     fn confirm_late(
         &self,
         pane: &axon_proto::address::PaneKey,
         instance: &axon_proto::address::InstanceId,
-    ) -> Result<()> {
+    ) -> Result<Vec<i64>> {
         use axon_dispatch::dispatch::{Delivery, WriteOutcome};
         let service = DispatchService::new(self.store.clone());
+        let mut settled = Vec::new();
         for claim in service.unknown(pane)? {
             let Delivery::Dispatch(request) = &claim.item().delivery else {
                 continue;
             };
+            // A part of it, or its id alone, may come from anywhere.
             let pointer = without_space(&workers::dispatch_pointer(request)?);
-            let arrived = self
-                .prompt_reports
-                .lock()
-                .unwrap()
-                .get(instance)
-                .is_some_and(|all| all.iter().any(|p| p.contains(&pointer)));
-            if arrived {
+            if claim.item().instance_id == *instance && self.was_reported(instance, &pointer) {
                 let now = chrono::Utc::now().timestamp();
                 service.reconcile_unknown(&claim, WriteOutcome::Delivered, now)?;
-                self.heartbeat_wake.notify_one();
+                settled.push(claim.item().id);
             }
         }
-        Ok(())
+        if !settled.is_empty() {
+            self.notify.notify_one();
+            self.heartbeat_wake.notify_one();
+        }
+        Ok(settled)
+    }
+
+    fn was_reported(&self, instance: &axon_proto::address::InstanceId, prompt: &str) -> bool {
+        self.hook_reports
+            .lock()
+            .unwrap()
+            .get(instance)
+            .is_some_and(|r| r.prompts.iter().any(|p| p.contains(prompt)))
     }
 
     fn note_prompt_report(
@@ -699,24 +717,39 @@ impl Mesh {
         kind: axon_providers::NormalizedHookEventType,
         payload: &serde_json::Value,
     ) -> Result<()> {
-        use axon_providers::NormalizedHookEventType::{SessionStart, UserPrompt};
+        use axon_providers::NormalizedHookEventType::{SessionEnd, SessionStart, UserPrompt};
+        if kind == SessionEnd {
+            self.forget_agent(instance);
+            return Ok(());
+        }
         let prompt = payload["prompt"].as_str().unwrap_or_default();
         // The agent wakes itself with these, whatever the user has open.
         let by_itself = prompt.trim_start().starts_with("<task-notification");
-        if matches!(kind, SessionStart | UserPrompt) && !by_itself {
-            self.settle_input(instance, |d| d.tracker.reported())?;
+        let interrupted = payload["hook_event_name"] == "Interrupt";
+        if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
+            self.settle_input(instance, |d| {
+                d.tracker.reported();
+                // The user has left the dialog.
+                if interrupted {
+                    d.dialog = Default::default();
+                }
+            })?;
         }
-        if kind != axon_providers::NormalizedHookEventType::Permission {
-            self.settle_input(instance, |d| d.answered = false)?;
+        let mut reports = self.hook_reports.lock().unwrap();
+        let new = || HookReports {
+            provider,
+            prompts: Default::default(),
+        };
+        let reports = reports.entry(instance.clone()).or_insert_with(new);
+        if reports.provider != provider {
+            *reports = new();
         }
-        // The others were not seen to report prompts sent during a turn.
-        if provider == ProviderId::Claude {
-            let mut reports = self.prompt_reports.lock().unwrap();
-            let reports = reports.entry(instance.clone()).or_default();
-            if kind == UserPrompt {
-                reports.push(without_space(prompt));
-                self.prompt_reported.notify_waiters();
+        if kind == UserPrompt && !prompt.is_empty() {
+            reports.prompts.push_back(without_space(prompt));
+            if reports.prompts.len() > 32 {
+                reports.prompts.pop_front();
             }
+            self.prompt_reported.notify_waiters();
         }
         Ok(())
     }
@@ -724,8 +757,16 @@ impl Mesh {
     /// Call this before sending a message. False if the agent does not report
     /// the prompts that it gets.
     fn expect_prompt_report(&self, instance: &axon_proto::address::InstanceId) -> bool {
-        let mut reports = self.prompt_reports.lock().unwrap();
-        reports.get_mut(instance).map(Vec::clear).is_some()
+        let mut reports = self.hook_reports.lock().unwrap();
+        // The others were not seen to report prompts sent during a turn.
+        let Some(reports) = reports
+            .get_mut(instance)
+            .filter(|r| r.provider == ProviderId::Claude)
+        else {
+            return false;
+        };
+        reports.prompts.clear();
+        true
     }
 
     async fn prompt_was_reported(
@@ -743,13 +784,7 @@ impl Mesh {
                 let next = self.prompt_reported.notified();
                 tokio::pin!(next);
                 next.as_mut().enable();
-                if self
-                    .prompt_reports
-                    .lock()
-                    .unwrap()
-                    .get(instance)
-                    .is_some_and(|all| all.iter().any(|p| p.contains(&prompt)))
-                {
+                if self.was_reported(instance, &prompt) {
                     return;
                 }
                 next.await;
@@ -765,6 +800,11 @@ impl Mesh {
             record.active.then_some(record.session.status),
         );
         Ok(())
+    }
+
+    /// The stored status was changed elsewhere. Read it again when needed.
+    fn forget_status(&self, instance: &axon_proto::address::InstanceId) {
+        self.statuses.lock().unwrap().remove(instance);
     }
 
     /// None if no agent runs there.
@@ -793,33 +833,47 @@ impl Mesh {
     ) -> Result<()> {
         use axon_mux::draft::{DraftTracker, MenuKey, menu_keys};
         let status = self.agent_status(instance).await?;
-        let before = self.input_draft(instance).await?;
-        // While an agent waits for an answer these go to its dialog, not into
-        // its input box.
-        if status == Some(SessionStatus::Waiting)
-            && let Some(keys) = menu_keys(bytes)
-        {
-            for key in keys {
-                if matches!(key, MenuKey::Enter | MenuKey::Number(1..=3)) {
-                    self.note_choice(instance);
-                }
-            }
-            return Ok(());
-        }
-        let after = {
+        // Loads what was stored before the daemon started.
+        self.input_draft(instance).await?;
+        let mut choices = 0;
+        let changed = {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
-            state.tracker.feed(bytes);
-            // A shell command, which may start an agent with an empty box.
-            if status.is_none() && bytes.ends_with(b"\r") {
-                state.tracker = DraftTracker::default();
+            let before = state.summary();
+            if status == Some(SessionStatus::Waiting) {
+                // These keys go to the dialog, not into the input box.
+                if state.dialog.is_clean()
+                    && let Some(keys) = menu_keys(bytes)
+                {
+                    let takes = |k: &&MenuKey| matches!(k, MenuKey::Enter | MenuKey::Number(1..=3));
+                    choices = keys.iter().filter(takes).count();
+                } else {
+                    let typed = state.dialog.holds_text();
+                    state.dialog.feed(bytes);
+                    // The text belongs to the choice.
+                    choices = usize::from(typed && !state.dialog.holds_text() && bytes == b"\r");
+                }
+            } else {
+                if state.dialog.holds_text() {
+                    state.tracker.unsure();
+                }
+                state.dialog = Default::default();
+                let running = status == Some(SessionStatus::Running);
+                state.tracker.during_turn(running);
+                state.tracker.feed(bytes);
+                // A shell command, which may start an agent with an empty box.
+                if status.is_none() && bytes.ends_with(b"\r") {
+                    state.tracker = DraftTracker::default();
+                }
+                // Esc in an idle agent leaves the box as it is.
+                state.interrupted = state.tracker.escaped() && (state.interrupted || running);
             }
-            // Esc in an idle agent leaves the box as it is.
-            state.interrupted = state.tracker.escaped()
-                && (state.interrupted || status == Some(SessionStatus::Running));
-            state.summary()
+            state.summary() != before
         };
-        if after != before {
+        for _ in 0..choices {
+            self.note_choice(instance);
+        }
+        if changed {
             self.store_draft(instance);
         }
         Ok(())

@@ -319,7 +319,8 @@ impl Mesh {
                     .get(record.session.provider)
                     .is_some_and(|p| p.accepts_input_while_running())
                     // Without hooks nobody knows whether a dialog is open.
-                    && self.has_reported(instance);
+                    && self.has_reported(instance)
+                    && !self.dialogs.lock().unwrap().is_closing(instance);
                 let provider = format!("{:?}-", record.session.provider);
                 if let Some(run) = gate
                     .run_id
@@ -392,6 +393,18 @@ impl Mesh {
             return WriteOutcome::UnknownPartialWrite;
         }
         outcome
+    }
+
+    /// For messages that nobody could settle later.
+    pub(crate) async fn inject_unconfirmed(
+        &self,
+        key: &PaneKey,
+        initial: &GateObservation,
+        pointer: &str,
+        mode: DispatchDeliveryMode,
+    ) -> WriteOutcome {
+        self.inject_with_multiline(key, initial, pointer, mode, false)
+            .await
     }
 
     pub(crate) async fn inject_prompt(

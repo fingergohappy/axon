@@ -19,6 +19,10 @@ pub struct DraftTracker {
     /// command, and no agent reports that a command opened a menu. Text sent
     /// now could end up in it.
     menu: bool,
+    /// Ctrl+O shows the transcript in place of the box.
+    transcript: bool,
+    /// The agent works, so Esc stops it instead of opening a list.
+    turn: bool,
     after_backslash: bool,
     /// The text has more than one line.
     lines: bool,
@@ -34,6 +38,8 @@ impl Default for DraftTracker {
             escaped: false,
             command: false,
             menu: false,
+            transcript: false,
+            turn: false,
             after_backslash: false,
             lines: false,
             in_paste: false,
@@ -97,7 +103,31 @@ impl DraftTracker {
     /// Whether the box may hold text that was not submitted, or a menu may
     /// cover it.
     pub fn has_text(&self) -> bool {
-        self.typed != Some(0) || self.menu
+        self.holds_text() || self.menu || self.transcript
+    }
+
+    /// Only the text, whatever covers it.
+    pub fn holds_text(&self) -> bool {
+        self.typed != Some(0)
+    }
+
+    /// Nothing was typed, and no key or paste is incomplete.
+    pub fn is_clean(&self) -> bool {
+        !self.holds_text() && !self.in_paste && self.pending.is_empty()
+    }
+
+    /// Something may have been typed that was not seen here.
+    pub fn unsure(&mut self) {
+        self.typed = None;
+    }
+
+    pub fn during_turn(&mut self, turn: bool) {
+        self.turn = turn;
+    }
+
+    /// The last Esc has had its effect.
+    pub fn forget_esc(&mut self) {
+        self.escaped = false;
     }
 
     /// The agent reported a new turn, a new session or the end of a command.
@@ -150,6 +180,9 @@ impl DraftTracker {
     }
 
     fn enter(&mut self) {
+        if self.transcript {
+            return;
+        }
         if self.after_backslash {
             // A backslash before Enter starts a new line.
             self.new_line();
@@ -161,9 +194,12 @@ impl DraftTracker {
     }
 
     fn esc(&mut self) {
-        if self.menu {
-            self.clear();
-        } else if self.escaped {
+        if self.transcript {
+            self.transcript = false;
+        } else if self.menu {
+            // Text typed since then may be in the box or in the menu.
+            self.menu = false;
+        } else if self.escaped && !self.turn {
             // A second Esc opens the list of earlier prompts.
             self.escaped = false;
             self.menu = true;
@@ -211,7 +247,7 @@ impl DraftTracker {
             // Tab accepts a suggestion, Ctrl+P recalls, Ctrl+Y inserts.
             b'\t' | 0x10 | 0x19 => self.typed = None,
             // Ctrl+O shows the transcript instead of the box, or hides it.
-            0x0f => self.menu = !self.menu,
+            0x0f => self.transcript = !self.transcript,
             // Ctrl+R searches the history, Ctrl+G opens an editor.
             0x07 | 0x12 => self.typed = None,
             // Ctrl+A and Ctrl+B move the cursor.
@@ -434,7 +470,7 @@ mod tests {
             &["/", "\x7f", "a\r"],
             // The menu of a command was closed.
             &["/cost", "\r", "\x1b"],
-            &["/config", "\r", "search", "\x1b[27u"],
+            &["/config", "\r", "search", "\x15", "\x1b[27u"],
             &["\x0f", "\x0f"],
         ] {
             assert!(!has_text(keys), "{keys:?}");
@@ -444,6 +480,8 @@ mod tests {
     #[test]
     fn filled_while_typing_or_when_unsure() {
         for keys in [
+            // Typed into the menu, or ahead while a command still ran.
+            &["/config", "\r", "search", "\x1b[27u"],
             &["a"][..],
             &["你"],
             &["hello", "\r", "next"],
@@ -546,6 +584,25 @@ mod tests {
         assert!(t.escaped());
         t.feed(b"\x03");
         assert!(!t.escaped());
+    }
+
+    #[test]
+    fn what_covers_the_box_is_not_what_is_in_it() {
+        // Esc closes a menu, not the text that was typed since.
+        assert!(has_text(&["/compact\r", "next", "\x1b"]));
+        assert!(!has_text(&["/cost\r", "\x1b"]));
+        // The transcript hides a draft and gives it back.
+        assert!(has_text(&["draft", "\x0f", "\x1b"]));
+        assert!(has_text(&["draft", "\x0f", "\r", "\x0f"]));
+        assert!(has_text(&["\x0f"]));
+        assert!(!has_text(&["\x0f", "\x0f"]));
+        // Esc twice opens a list, but not while the agent works.
+        assert!(has_text(&["\x1b", "\x1b"]));
+        let mut t = DraftTracker::default();
+        t.during_turn(true);
+        t.feed(b"\x1b");
+        t.feed(b"\x1b");
+        assert!(t.escaped() && !t.has_text());
     }
 
     #[test]

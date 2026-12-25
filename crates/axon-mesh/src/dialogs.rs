@@ -11,14 +11,24 @@ use serde_json::Value;
 struct Dialog {
     /// The subagent that asks. Empty for the agent itself.
     agent: String,
-    question: bool,
+    kind: Event,
     /// Empty if the agent did not say what it asks about.
     tool: String,
     input: Value,
 }
 
 #[derive(Default)]
-pub(crate) struct Dialogs(HashMap<InstanceId, Vec<Dialog>>);
+struct State {
+    open: Vec<Dialog>,
+    /// The user allowed these. The agent will report that their tools have run.
+    /// Until then nothing proves that the key has closed the dialog.
+    answered: Vec<Dialog>,
+    /// The agent itself has ended its turn. Its subagents may go on.
+    turn_over: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Dialogs(HashMap<InstanceId, State>);
 
 /// The tool in a hook and its input, under the names that each agent uses.
 fn tool(payload: &Value) -> (&str, &Value) {
@@ -38,82 +48,102 @@ fn agent(payload: &Value) -> &str {
 impl Dialogs {
     /// Note what a hook says. True if a dialog is still open after it.
     pub fn report(&mut self, instance: &InstanceId, kind: Event, payload: &Value) -> bool {
-        let open = self.0.entry(instance.clone()).or_default();
+        let state = self.0.entry(instance.clone()).or_default();
         let (tool, input) = tool(payload);
         let agent = agent(payload);
+        let dialog = Dialog {
+            agent: agent.into(),
+            kind,
+            tool: tool.into(),
+            input: input.clone(),
+        };
         match kind {
             Event::Permission | Event::Question if !tool.is_empty() => {
-                let dialog = Dialog {
-                    agent: agent.into(),
-                    question: kind == Event::Question,
-                    tool: tool.into(),
-                    input: input.clone(),
-                };
-                if !open.contains(&dialog) {
-                    open.push(dialog);
+                // The same one may have been announced without a name.
+                state
+                    .open
+                    .retain(|d| !d.tool.is_empty() || d.kind == Event::Waiting);
+                if !state.open.contains(&dialog) {
+                    state.open.push(dialog);
                 }
             }
             // A notification repeats a dialog without naming it.
-            Event::Permission | Event::Question | Event::Waiting if !open.is_empty() => {}
-            Event::Permission | Event::Question | Event::Waiting => open.push(Dialog {
-                agent: String::new(),
-                question: true,
-                tool: String::new(),
-                input: Value::Null,
-            }),
+            Event::Permission | Event::Question if !state.open.is_empty() => {}
+            Event::Waiting if state.open.contains(&dialog) => {}
+            Event::Permission | Event::Question | Event::Waiting => state.open.push(dialog),
             Event::ToolUse => {
-                open.retain(|d| !d.tool.is_empty());
-                // The input may have been changed on the way, as by answers.
-                let same = |d: &Dialog| d.tool == tool && d.agent == agent;
-                let index = open
-                    .iter()
-                    .position(|d| same(d) && d.input == *input)
-                    .or_else(|| {
-                        (open.iter().filter(|d| same(d)).count() == 1)
-                            .then(|| open.iter().position(same))?
-                    });
-                if let Some(index) = index {
-                    open.remove(index);
+                state.turn_over &= !agent.is_empty();
+                for list in [&mut state.answered, &mut state.open] {
+                    list.retain(|d| !d.tool.is_empty() || d.agent != agent);
                 }
+                close(&mut state.answered, &mut state.open, &dialog);
             }
             // A subagent in the background can still ask while the agent itself
             // ends its turn or begins another one.
             Event::UserPrompt | Event::TurnDone | Event::Error
                 if payload["hook_event_name"] != "Interrupt" =>
             {
-                open.retain(|d| !d.agent.is_empty())
+                state.turn_over = kind != Event::UserPrompt;
+                state.open.retain(|d| !d.agent.is_empty());
+                state.answered.retain(|d| !d.agent.is_empty());
             }
-            _ => open.clear(),
+            _ => *state = State::default(),
         }
-        !open.is_empty()
+        !state.open.is_empty()
     }
 
     /// A subagent has ended. True if that closed a dialog.
     pub fn agent_ended(&mut self, instance: &InstanceId, payload: &Value) -> bool {
-        let Some(open) = self.0.get_mut(instance) else {
+        let Some(state) = self.0.get_mut(instance) else {
             return false;
         };
-        let (before, agent) = (open.len(), agent(payload));
-        open.retain(|d| d.agent.is_empty() || d.agent != agent);
-        open.len() < before
+        let agent = agent(payload);
+        let before = state.open.len() + state.answered.len();
+        for list in [&mut state.open, &mut state.answered] {
+            list.retain(|d| d.agent.is_empty() || d.agent != agent);
+        }
+        state.open.len() + state.answered.len() < before
     }
 
     pub fn is_open(&self, instance: &InstanceId) -> bool {
-        self.0.get(instance).is_some_and(|open| !open.is_empty())
+        self.0.get(instance).is_some_and(|s| !s.open.is_empty())
+    }
+
+    /// Whether an answered dialog may still be there.
+    pub fn is_closing(&self, instance: &InstanceId) -> bool {
+        self.0.get(instance).is_some_and(|s| !s.answered.is_empty())
+    }
+
+    pub fn turn_is_over(&self, instance: &InstanceId) -> bool {
+        self.0.get(instance).is_some_and(|s| s.turn_over)
     }
 
     /// The user chose something in the first dialog. True if this was a
     /// request for permission and no other dialog is left.
     pub fn answered(&mut self, instance: &InstanceId) -> bool {
-        let Some(open) = self.0.get_mut(instance) else {
+        let Some(state) = self.0.get_mut(instance) else {
             return false;
         };
         // A question can have several pages.
-        if open.first().is_none_or(|d| d.question) {
+        if state
+            .open
+            .first()
+            .is_none_or(|d| d.kind != Event::Permission)
+        {
             return false;
         }
-        open.remove(0);
-        open.is_empty()
+        let dialog = state.open.remove(0);
+        state.answered.push(dialog);
+        state.open.is_empty()
+    }
+
+    /// The phone has answered a question, all of its pages.
+    pub fn question_answered(&mut self, instance: &InstanceId) {
+        if let Some(state) = self.0.get_mut(instance)
+            && let Some(i) = state.open.iter().position(|d| d.kind == Event::Question)
+        {
+            state.open.remove(i);
+        }
     }
 
     pub fn clear(&mut self, instance: &InstanceId) {
@@ -122,6 +152,25 @@ impl Dialogs {
 
     pub fn retain(&mut self, live: impl Fn(&InstanceId) -> bool) {
         self.0.retain(|id, _| live(id));
+    }
+}
+
+/// Remove the dialog of a tool that has run.
+fn close(answered: &mut Vec<Dialog>, open: &mut Vec<Dialog>, ran: &Dialog) {
+    let same = |d: &Dialog| d.tool == ran.tool && d.agent == ran.agent;
+    for list in [&mut *answered, &mut *open] {
+        if let Some(i) = list.iter().position(|d| same(d) && d.input == ran.input) {
+            list.remove(i);
+            return;
+        }
+    }
+    // The input may have been changed on the way, as by answers.
+    for list in [answered, open] {
+        let mut found = list.iter().enumerate().filter(|(_, d)| same(d));
+        if let (Some((i, _)), None) = (found.next(), found.next()) {
+            list.remove(i);
+            return;
+        }
     }
 }
 
@@ -198,5 +247,44 @@ mod tests {
             Event::TurnDone,
             &json!({"hook_event_name": "Interrupt"})
         ));
+    }
+
+    #[test]
+    fn an_answered_dialog_counts_until_its_own_tool_has_run() {
+        let id: InstanceId = "i-1".parse().unwrap();
+        let mut d = Dialogs::default();
+        // Without a name it can be answered as well.
+        assert!(d.report(&id, Event::Permission, &json!({})));
+        assert!(d.answered(&id));
+        assert!(d.is_closing(&id));
+        assert!(!d.report(&id, Event::ToolUse, &tool("Bash", "a")));
+        assert!(!d.is_closing(&id));
+
+        // Announced without a name, then with one: still a single dialog.
+        assert!(d.report(&id, Event::Permission, &json!({})));
+        assert!(d.report(&id, Event::Permission, &tool("Bash", "a")));
+        assert!(d.answered(&id));
+        // Another tool of the same agent says nothing about it.
+        assert!(!d.report(&id, Event::ToolUse, &tool("Read", "x")));
+        assert!(d.is_closing(&id));
+        assert!(!d.report(&id, Event::ToolUse, &tool("Bash", "a")));
+        assert!(!d.is_closing(&id));
+
+        // The agent waits for input of its own while a subagent works.
+        let sub = json!({"tool_name": "Read", "agent_id": "x"});
+        assert!(d.report(&id, Event::Permission, &sub));
+        assert!(d.report(&id, Event::Waiting, &json!({})));
+        assert!(d.report(&id, Event::ToolUse, &sub));
+        assert!(!d.report(&id, Event::ToolUse, &tool("Bash", "a")));
+
+        // The turn of the agent ends before its subagent.
+        assert!(d.report(&id, Event::Permission, &sub));
+        assert!(d.report(&id, Event::TurnDone, &json!({})));
+        assert!(d.turn_is_over(&id));
+        assert!(d.answered(&id));
+        assert!(d.agent_ended(&id, &sub));
+        assert!(d.turn_is_over(&id));
+        assert!(!d.report(&id, Event::UserPrompt, &json!({})));
+        assert!(!d.turn_is_over(&id));
     }
 }

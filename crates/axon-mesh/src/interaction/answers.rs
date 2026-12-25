@@ -743,6 +743,10 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         let (_, question) = q
             .get(&r.session.id, &r.run_id, id)?
             .ok_or(axon_dispatch::Error::NotFound)?;
+        m.dialogs
+            .lock()
+            .unwrap()
+            .question_answered(&r.instance_id.parse()?);
         let session = resolved(m, r, !req.cancel, preview.into())?;
         Ok(json!({"session":session,"question":question}))
     })
