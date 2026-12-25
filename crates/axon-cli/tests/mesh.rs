@@ -70,8 +70,11 @@ fn copy_cat(dst: &Path) {
 }
 
 /// macOS kills an unmodified copy of a system binary, so sign the copy again.
+/// `fs::copy` would clone it there, and a clone of a compressed system file
+/// sometimes misses the attribute with its data. codesign then refuses it.
 fn copy_program(src: &str, dst: &Path) {
-    fs::copy(src, dst).unwrap();
+    fs::write(dst, fs::read(src).unwrap()).unwrap();
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o755)).unwrap();
     #[cfg(target_os = "macos")]
     {
         let status = Command::new("/usr/bin/codesign")
