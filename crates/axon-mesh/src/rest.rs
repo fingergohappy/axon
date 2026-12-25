@@ -8,6 +8,7 @@ mod sessions;
 use crate::{Mesh, auth, compat, files, interaction};
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{SessionRecord, SessionService};
+use axon_proto::address::PaneKey;
 use axon_proto::v1::*;
 use axum::{
     Json, Router,
@@ -41,6 +42,7 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/agent/send", post(handle))
         .route("/agent/session", post(handle))
         .route("/media/{media}", get(handle))
+        .route("/panes/{key}/attachments", post(handle))
         .layer(DefaultBodyLimit::max(files::MAX_UPLOAD))
 }
 
@@ -196,6 +198,18 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
             return relay(m, node, req).await;
         }
         return files::handle(m, None, "media", Some(id), req).await;
+    }
+    if let Some(key) = path.remove("key") {
+        let key: PaneKey = key
+            .parse()
+            .map_err(|_| error(ERR_BAD_REQUEST, "invalid pane key"))?;
+        if key.node_id() != local {
+            return relay(m, key.node_id(), req).await;
+        }
+        m.live_pane(&key)
+            .await
+            .map_err(|_| error(ERR_SESSION_NOT_FOUND, "pane not found"))?;
+        return files::pane_upload(m, req).await;
     }
     if let Some(node) = path.remove("host") {
         if node != local {

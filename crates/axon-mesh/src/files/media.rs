@@ -327,6 +327,28 @@ pub(crate) fn injected_text(text: &str, attachments: &[Attachment]) -> String {
     lines.join("\n")
 }
 
+/// Stores files for a pane and returns their paths on this host, so a client
+/// can paste them into a remote terminal. Bare shells have no agent session,
+/// so these files get no media row or URL.
+pub(crate) async fn pane_upload(m: &Mesh, req: Request) -> Result<Response> {
+    let (_, files) = multipart(req, FormParts::Files).await?;
+    if files.is_empty() {
+        return Err(bad("at least one file is required"));
+    }
+    let base = db_dir(m)?;
+    let paths = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let dir = std::path::absolute(&base)?.join("media/inbox");
+        let mut batch = stage(&base, "inbox", files)?;
+        // Disarm the cleanup. The files are complete.
+        Ok(std::mem::take(&mut batch.files)
+            .iter()
+            .map(|f| dir.join(&f.disk_name).to_string_lossy().into_owned())
+            .collect())
+    })
+    .await??;
+    Ok((StatusCode::CREATED, Json(json!({"localPaths":paths}))).into_response())
+}
+
 pub(super) async fn upload(m: &Mesh, record: SessionRecord, req: Request) -> Result<Response> {
     let (mut form, files) = multipart(req, FormParts::All).await?;
     if files.is_empty() {

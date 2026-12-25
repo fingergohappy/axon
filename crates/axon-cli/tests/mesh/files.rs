@@ -313,6 +313,41 @@ pub(super) fn exercise(root: &Path) {
     );
     assert!(owner.exists("SELECT 1 FROM events WHERE type='timeline.append' AND json_extract(payload_json,'$.notify')=0 AND json_extract(payload_json,'$.item.id')=?", sent["item"]["id"].as_str().unwrap()));
     assert!(!gateway.dir.join("media").exists());
+
+    // A bare shell pane has no session, but still takes files from another host.
+    let pane = owner.cli(None, &["new", "--cmd", "exec /bin/cat"]);
+    let pane_upload = |key: &str, name: &'static str| {
+        http.post(format!("{base}/panes/{key}/attachments"))
+            .bearer_auth(TOKEN)
+            .multipart(Form::new().part("files", Part::bytes(b"\x89PNG".to_vec()).file_name(name)))
+            .send()
+            .unwrap()
+    };
+    let body = expect(pane_upload(&pane, "../a b.png"), StatusCode::CREATED);
+    let local = Path::new(body["localPaths"][0].as_str().unwrap());
+    assert!(local.is_absolute() && local.to_str().unwrap().ends_with("_a b.png"));
+    assert!(
+        local
+            .canonicalize()
+            .unwrap()
+            .starts_with(owner.dir.canonicalize().unwrap().join("media/inbox"))
+    );
+    assert_eq!(fs::read(local).unwrap(), b"\x89PNG");
+    assert!(!gateway.dir.join("media").exists());
+    let missing = format!("{}:p-missing", owner.id);
+    assert_eq!(
+        expect(pane_upload(&missing, "a.png"), StatusCode::NOT_FOUND)["error"]["message"],
+        "pane not found"
+    );
+    assert_eq!(
+        http.post(format!("{base}/panes/{pane}/attachments"))
+            .multipart(Form::new().part("files", Part::bytes(vec![1]).file_name("a")))
+            .send()
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    owner.cli(None, &["kill", &pane]);
     owner.stop(false);
     assert_eq!(
         expect(upload(1), StatusCode::SERVICE_UNAVAILABLE)["error"]["code"],
