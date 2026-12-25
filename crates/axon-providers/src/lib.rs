@@ -26,7 +26,7 @@ pub use detect::*;
 pub use env::*;
 pub use questions::parse_ask_questions;
 pub use registry::{Registry, default_registry};
-pub use shortcuts::COMMON_NAV_SHORTCUTS;
+pub use shortcuts::{COMMON_NAV_SHORTCUTS, default_shortcuts};
 pub use transcript_io::StreamCursor;
 pub use turn_diff::TurnDiffAccumulator;
 pub use types::*;

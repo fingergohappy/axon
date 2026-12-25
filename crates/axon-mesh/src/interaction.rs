@@ -4,7 +4,11 @@ mod answers;
 mod models;
 mod queue;
 
-use crate::{Mesh, compat::encode_keys, rest::error};
+use crate::{
+    Mesh,
+    compat::{encode_keys, encode_shortcut_keys},
+    rest::error,
+};
 use anyhow::{Result, ensure};
 use axon_dispatch::{SessionRecord, SessionService};
 use axon_mux::Mux;
@@ -109,22 +113,7 @@ pub(crate) async fn handle(
         "keys" => {
             let req: Request = serde_json::from_value(body)?;
             let shortcuts = provider(m, &record)?.shortcuts();
-            let names = req
-                .keys
-                .into_iter()
-                .flat_map(|name| {
-                    shortcuts
-                        .iter()
-                        .find(|s| {
-                            s.label == name
-                                || s.id == name
-                                || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(&name))
-                        })
-                        .map(|s| s.tmux_keys.clone())
-                        .unwrap_or_else(|| vec![name])
-                })
-                .collect::<Vec<_>>();
-            let bytes = encode_keys(&names, &req.text)?;
+            let bytes = encode_shortcut_keys(&req.keys, &req.text, &shortcuts)?;
             ensure!(!bytes.is_empty(), "keys or text required");
             keys(m, &record, &bytes).await?;
             Ok(json!({"ok":true}))

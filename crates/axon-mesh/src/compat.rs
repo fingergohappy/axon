@@ -264,6 +264,31 @@ pub(crate) async fn handle(
     Ok(Json(value).into_response())
 }
 
+/// Expand shortcut labels/ids/aliases (e.g. `"↑"`, `"↓"`, `"↵"`, `"alt_m"`)
+/// into their `tmux_keys` sequences before encoding. Literal `text` is passed
+/// through untouched.
+pub(crate) fn encode_shortcut_keys(
+    keys: &[String],
+    text: &str,
+    shortcuts: &[axon_providers::Shortcut],
+) -> Result<Vec<u8>> {
+    let names = keys
+        .iter()
+        .flat_map(|name| {
+            shortcuts
+                .iter()
+                .find(|s| {
+                    s.label == *name
+                        || s.id == *name
+                        || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+                })
+                .map(|s| s.tmux_keys.clone())
+                .unwrap_or_else(|| vec![name.clone()])
+        })
+        .collect::<Vec<_>>();
+    encode_keys(&names, text)
+}
+
 pub(crate) fn encode_keys(keys: &[String], text: &str) -> Result<Vec<u8>> {
     let mut bytes = text.as_bytes().to_vec();
     for key in keys {

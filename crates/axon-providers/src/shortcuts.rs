@@ -56,3 +56,8 @@ pub(crate) fn with_controls(middle: impl IntoIterator<Item = Shortcut>) -> Vec<S
     shortcuts.extend(COMMON_NAV_SHORTCUTS.iter().cloned());
     shortcuts
 }
+
+/// Baseline terminal shortcuts shared across providers (`Esc`, `Ctrl+C`, `↑`, `↓`, `↵`).
+pub fn default_shortcuts() -> Vec<Shortcut> {
+    with_controls([])
+}

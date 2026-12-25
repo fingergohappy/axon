@@ -1,17 +1,18 @@
 //! Adapt JSON sessions to the same shim subscriptions, remote single-hop
 //! streams and generation-fenced input as the binary terminal.
 use super::*;
-use crate::{Api, compat::encode_keys, rest};
+use crate::{Api, compat::encode_shortcut_keys, rest};
 use axon_proto::{
     address::{validate_id, validate_node_name},
     term_frame::{MAX_COLS, MAX_ROWS},
     v1::EventEnvelope,
 };
+use axon_providers::{Shortcut, default_shortcuts};
 use axum::{Json, extract::Path};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
+use std::sync::{RwLock, atomic::AtomicBool};
 
 type Target = (PaneKey, InstanceId);
 
@@ -76,6 +77,7 @@ struct Subscription {
     task: AbortHandle,
     grant: Grant,
     commands: CommandSender,
+    shortcuts: Arc<RwLock<Vec<Shortcut>>>,
 }
 
 pub(crate) struct Subscriptions {
@@ -119,10 +121,12 @@ impl Subscriptions {
                 let (commands, rx) = command_queue();
                 let grant = Grant::default();
                 let active = Arc::new(AtomicBool::new(true));
+                let shortcuts = Arc::new(RwLock::new(default_shortcuts()));
                 let link = Link {
                     id: id.into(),
                     out: self.out.clone(),
                     active: active.clone(),
+                    shortcuts: shortcuts.clone(),
                 };
                 let task = self.tasks.spawn(link.run(
                     mesh.clone(),
@@ -137,6 +141,7 @@ impl Subscriptions {
                         task,
                         grant,
                         commands,
+                        shortcuts,
                     },
                 );
             }
@@ -148,7 +153,11 @@ impl Subscriptions {
                 if generation == 0 {
                     return Ok(());
                 }
-                let Some(payload) = control(msg) else {
+                let payload = {
+                    let shortcuts = route.shortcuts.read().unwrap_or_else(|e| e.into_inner());
+                    control(msg, &shortcuts)
+                };
+                let Some(payload) = payload else {
                     return Ok(());
                 };
                 let len = match &payload {
@@ -201,7 +210,7 @@ fn dimensions(msg: &Value) -> Option<(u16, u16)> {
     ((1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows)).then_some((cols, rows))
 }
 
-fn control(msg: &Value) -> Option<Payload> {
+fn control(msg: &Value, shortcuts: &[Shortcut]) -> Option<Payload> {
     if msg["type"] == "terminal.resize" {
         let (cols, rows) = dimensions(msg)?;
         return Some(Payload::Resize { cols, rows });
@@ -214,7 +223,7 @@ fn control(msg: &Value) -> Option<Payload> {
         } else {
             serde_json::from_value(msg["keys"].clone()).ok()?
         };
-        encode_keys(&keys, msg["text"].as_str().unwrap_or("")).ok()?
+        encode_shortcut_keys(&keys, msg["text"].as_str().unwrap_or(""), shortcuts).ok()?
     };
     (!bytes.is_empty()).then_some(Payload::Input(bytes))
 }
@@ -236,6 +245,36 @@ struct Link {
     id: String,
     out: mpsc::Sender<Frame>,
     active: Arc<AtomicBool>,
+    shortcuts: Arc<RwLock<Vec<Shortcut>>>,
+}
+
+async fn session_shortcuts(mesh: &Mesh, id: &str) -> Vec<Shortcut> {
+    let provider = if let Some((owner, _)) = id.split_once(':') {
+        if owner == mesh.store.owner() {
+            rest::session(mesh, id)
+                .await
+                .ok()
+                .map(|r| r.session.provider)
+        } else {
+            mesh.bootstraps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(owner)
+                .and_then(|b| {
+                    b.response
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.provider)
+                })
+        }
+    } else {
+        None
+    };
+    provider
+        .and_then(|p| mesh.providers.registry.get(p))
+        .map(|p| p.shortcuts())
+        .unwrap_or_else(default_shortcuts)
 }
 
 impl Link {
@@ -262,6 +301,8 @@ impl Link {
         (mut cols, mut rows): (u16, u16),
     ) -> Result<&'static str> {
         let (pane_key, launch) = target(&mesh, &self.id).await?;
+        let shortcuts = session_shortcuts(&mesh, &self.id).await;
+        *self.shortcuts.write().unwrap_or_else(|e| e.into_inner()) = shortcuts;
         let (out, mut frames) = mpsc::channel(1);
         let stream = Stream {
             id: 1,
@@ -333,6 +374,7 @@ mod tests {
                 commands,
                 grant: Grant::default(),
                 task: subs.tasks.spawn(std::future::pending()),
+                shortcuts: Arc::new(RwLock::new(default_shortcuts())),
             },
         );
         active
@@ -383,16 +425,71 @@ mod tests {
 
     #[test]
     fn raw_input_is_lossless_and_invalid_data_never_falls_back_to_text() {
+        let defaults = default_shortcuts();
         let mut msg = json!({"type":"terminal.input","dataBase64":"AP8=","text":"ignored"});
-        assert_eq!(control(&msg), Some(Payload::Input(vec![0, 255])));
+        assert_eq!(control(&msg, &defaults), Some(Payload::Input(vec![0, 255])));
         msg["dataBase64"] = json!("!");
-        assert!(control(&msg).is_none());
+        assert!(control(&msg, &defaults).is_none());
     }
 
     #[test]
     fn invalid_size_cannot_terminate_an_existing_stream() {
+        let defaults = default_shortcuts();
         for cols in [0, 513, 65537] {
-            assert!(control(&json!({"type":"terminal.resize","cols":cols,"rows":32})).is_none());
+            assert!(
+                control(
+                    &json!({"type":"terminal.resize","cols":cols,"rows":32}),
+                    &defaults
+                )
+                .is_none()
+            );
         }
+    }
+
+    #[test]
+    fn terminal_input_maps_shortcut_labels_without_altering_text_or_base64() {
+        let defaults = default_shortcuts();
+        let nav = control(
+            &json!({
+                "type": "terminal.input",
+                "keys": ["↑", "↓", "↵"]
+            }),
+            &defaults,
+        );
+        assert_eq!(nav, Some(Payload::Input(b"\x1b[A\x1b[B\r".to_vec())));
+
+        // Provider-specific shortcuts (e.g. Agy S-Tab / alt_m) map identically to REST /keys.
+        let agy_shortcuts = axon_providers::default_registry()
+            .get(axon_providers::ProviderId::Agy)
+            .unwrap()
+            .shortcuts();
+        let agy = control(
+            &json!({
+                "type": "terminal.input",
+                "keys": ["S-Tab", "alt_m", "↑", "↵"]
+            }),
+            &agy_shortcuts,
+        );
+        assert_eq!(agy, Some(Payload::Input(b"\x1b[Z\x1bm\x1b[A\r".to_vec())));
+
+        // Literal text must NEVER be rewritten by shortcut mapping.
+        let literal = control(
+            &json!({
+                "type": "terminal.input",
+                "text": "↑↓↵"
+            }),
+            &defaults,
+        );
+        assert_eq!(literal, Some(Payload::Input("↑↓↵".as_bytes().to_vec())));
+
+        // Raw dataBase64 must NEVER be rewritten by shortcut mapping.
+        let raw = control(
+            &json!({
+                "type": "terminal.input",
+                "dataBase64": BASE64_STANDARD.encode("↑↓↵")
+            }),
+            &defaults,
+        );
+        assert_eq!(raw, Some(Payload::Input("↑↓↵".as_bytes().to_vec())));
     }
 }
