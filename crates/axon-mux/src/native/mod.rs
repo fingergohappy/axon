@@ -536,7 +536,44 @@ impl Mux for NativePtyBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener as StdUnixListener;
+    use std::os::{
+        fd::{FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, net::UnixListener as StdUnixListener},
+    };
+
+    /// Bind an `AF_UNIX`/`SOCK_STREAM` socket without calling `listen()`.
+    /// Even if a sibling test concurrently forks before the FD closes, the
+    /// socket cannot accept connections and `connect()` deterministically
+    /// returns `ECONNREFUSED` on both Linux and macOS.
+    fn bind_stale_stream_socket(path: &Path) {
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: `sockaddr_un` is a C POD struct zero-initialized before setting fields.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        assert!(bytes.len() < addr.sun_path.len());
+        // SAFETY: `bytes` fits within `sun_path` leaving a trailing NUL terminator.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr().cast(),
+                addr.sun_path.as_mut_ptr(),
+                bytes.len(),
+            );
+        }
+        // SAFETY: creates a fresh unconnected Unix stream socket.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        // SAFETY: `fd` is a valid newly opened descriptor; wrap immediately so it closes on exit.
+        let _guard = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `addr` is initialized with a NUL-terminated path of `sun_path` size.
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                (&addr as *const libc::sockaddr_un).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "bind: {}", std::io::Error::last_os_error());
+    }
 
     #[tokio::test]
     async fn probe_stale_socket_distinguishes_dead_live_and_non_socket() {
@@ -550,11 +587,9 @@ mod tests {
                 .unwrap()
         );
 
-        // 2. Dead socket (listener dropped -> ECONNREFUSED) -> true.
+        // 2. Dead socket (bound non-listening socket -> ECONNREFUSED) -> true.
         let dead = dir.path().join("dead.sock");
-        {
-            let _listener = StdUnixListener::bind(&dead).unwrap();
-        }
+        bind_stale_stream_socket(&dead);
         assert!(NativePtyBackend::probe_stale_socket(&dead).await.unwrap());
 
         // 3. Live socket -> rejected.

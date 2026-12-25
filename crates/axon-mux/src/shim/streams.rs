@@ -423,8 +423,8 @@ mod tests {
             (id, remote)
         };
         let (observer, _watching) = add(false);
-        let (a, first) = add(true);
-        let (b, second) = add(true);
+        let (a, mut first) = add(true);
+        let (b, mut second) = add(true);
         assert_eq!(clients.resize_owner, Some(a));
         assert!(!clients.should_apply_resize(b, 80, 24));
         assert!(clients.should_apply_resize(b, 90, 24));
@@ -433,10 +433,14 @@ mod tests {
         assert_eq!(clients.resize_owner, Some(a));
         clients.set_paused(b, false).unwrap();
         assert!(!clients.should_apply_resize(b, 90, 24));
+        // Mirror production `Connection::drop`: explicitly shut down before drop
+        // so a sibling test's concurrent fork() cannot delay EOF via a CLOEXEC dup.
+        first.shutdown().await.unwrap();
         drop(first);
         assert!(!clients.secondary_writer(b));
         assert_eq!(clients.resize_owner, Some(b));
         assert!(!clients.clients.contains_key(&a));
+        second.shutdown().await.unwrap();
         drop(second);
         assert!(clients.unattended());
         assert_eq!(clients.set_paused(observer, false).unwrap().0, None);
