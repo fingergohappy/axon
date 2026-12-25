@@ -30,6 +30,12 @@ pub(super) struct Terminal {
     alt_saved_cursor: bool,
     // Last printed glyph, for REP (CSI Ps b). vt100 0.16 ignores REP.
     last_char: Option<char>,
+    // State of the main screen that vt100 keeps but does not expose.
+    saved_cursor: Option<Vec<u8>>,
+    margins: bool,
+    origin_mode: bool,
+    // DECAWM, which vt100 0.16 ignores.
+    no_wrap: bool,
 }
 
 impl Terminal {
@@ -40,6 +46,10 @@ impl Terminal {
             string: None,
             alt_saved_cursor: false,
             last_char: None,
+            saved_cursor: None,
+            margins: false,
+            origin_mode: false,
+            no_wrap: false,
         }
     }
 
@@ -181,15 +191,7 @@ impl Terminal {
             return;
         }
         if self.pending.len() <= MAX_CONTROL {
-            if let [0x1b, b'[', b'?', modes @ .., b'h'] = self.pending.as_slice() {
-                for mode in modes.split(|b| *b == b';') {
-                    match mode {
-                        b"1049" => self.alt_saved_cursor = true,
-                        b"47" | b"1047" => self.alt_saved_cursor = false,
-                        _ => {}
-                    }
-                }
-            }
+            self.track_state();
             let replies = &mut parsed.replies;
             match self.pending.as_slice() {
                 b"\x1b[?u" => parsed.queried = true,
@@ -219,17 +221,80 @@ impl Terminal {
         self.pending.clear();
     }
 
+    /// Remembers what a complete sequence changes in the state that vt100
+    /// ignores or hides. Must run before vt100 processes it.
+    fn track_state(&mut self) {
+        let screen = self.vt.screen();
+        let main = !screen.alternate_screen();
+        let save_cursor = || {
+            let (y, x) = screen.cursor_position();
+            let mut saved = format!("\x1b[{};{}H", y + 1, x + 1).into_bytes();
+            saved.extend(screen.attributes_formatted());
+            saved.extend_from_slice(b"\x1b7");
+            Some(saved)
+        };
+        match self.pending.as_slice() {
+            b"\x1b7" if main => self.saved_cursor = save_cursor(),
+            b"\x1bc" => {
+                self.saved_cursor = None;
+                (self.margins, self.origin_mode, self.no_wrap) = (false, false, false);
+            }
+            [0x1b, b'[', args @ .., b'r']
+                if main && args.iter().all(|b| b.is_ascii_digit() || *b == b';') =>
+            {
+                let rows = screen.size().0;
+                let mut args = args.split(|b| *b == b';').map(|arg| {
+                    str::from_utf8(arg)
+                        .ok()
+                        .and_then(|arg| arg.parse::<u16>().ok())
+                        .filter(|n| *n > 0)
+                });
+                let top = args.next().flatten().unwrap_or(1);
+                let bottom = args.next().flatten().unwrap_or(rows).min(rows);
+                self.margins = top < bottom && (top, bottom) != (1, rows);
+            }
+            [0x1b, b'[', b'?', modes @ .., op @ (b'h' | b'l')] => {
+                let on = *op == b'h';
+                for mode in modes.split(|b| *b == b';') {
+                    match mode {
+                        b"6" if main => self.origin_mode = on,
+                        b"7" => self.no_wrap = !on,
+                        b"1049" if on => {
+                            self.alt_saved_cursor = true;
+                            if main {
+                                self.saved_cursor = save_cursor();
+                            }
+                        }
+                        b"47" | b"1047" if on => self.alt_saved_cursor = false,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// vt100 ignores ED 3 and has no other way to drop only its scrollback.
     /// Programs that print everything again would leave a copy of it there.
     fn clear_history(&mut self) {
         let screen = self.vt.screen();
-        if screen.alternate_screen() {
+        // Margins cannot be read back. Better keep the history than lose them.
+        if screen.alternate_screen() || self.margins || self.origin_mode {
             return;
         }
         let (rows, cols) = screen.size();
-        let raw = self.restore(false);
-        self.vt = Parser::new(rows, cols, SCROLLBACK);
-        self.vt.process(&raw);
+        let mut old = std::mem::replace(&mut self.vt, Parser::new(rows, cols, SCROLLBACK));
+        let main = old.screen().contents_formatted();
+        let modes = old.screen().input_mode_formatted();
+        switch_grid(&mut old);
+        self.vt.process(b"\x1b[?47h");
+        self.vt.process(&old.screen().contents_formatted());
+        self.vt.process(b"\x1b[?47l");
+        if let Some(saved) = &self.saved_cursor {
+            self.vt.process(saved);
+        }
+        self.vt.process(&main);
+        self.vt.process(&modes);
     }
 
     pub(super) fn resize(&mut self, cols: u16, rows: u16) {
@@ -276,12 +341,12 @@ impl Terminal {
                 cursor_y,
                 cols,
                 rows,
-                raw_bytes: self.restore(true),
+                raw_bytes: self.restore(),
             },
         }
     }
 
-    fn restore(&self, with_history: bool) -> Vec<u8> {
+    fn restore(&self) -> Vec<u8> {
         let screen = self.vt.screen();
         // Switch a clone to read the inactive grid. DECRST 1049 restores
         // the saved cursor and SGR, whereas DEC 47 only swaps the grids.
@@ -293,7 +358,8 @@ impl Terminal {
             switch_grid(&mut other);
         }
         let mut raw =
-            b"\x1b[?2026h\x1b[?1049l\x1b[?6l\x1b[r\x1b[?9;1000;1002;1003;1005;1006l".to_vec();
+            b"\x1b[?2026h\x1b[?1049l\x1b[?6l\x1b[r\x1b[?7h\x1b[?9;1000;1002;1003;1005;1006l"
+                .to_vec();
         let mut screens = Vec::new();
         if screen.alternate_screen() {
             paint(&mut screens, other.screen());
@@ -305,16 +371,18 @@ impl Terminal {
         }
         paint(&mut screens, screen);
         screens.extend(screen.input_mode_formatted());
-        screens.extend_from_slice(b"\x1b[?2026l");
-        if with_history {
-            if other.screen().alternate_screen() {
-                switch_grid(&mut other);
-            }
-            let room = MAX_PAYLOAD_LEN - 1024 - raw.len() - screens.len();
-            raw.extend_from_slice(HISTORY_START);
-            replay_history(&mut raw, other.screen_mut(), room.min(HISTORY_LIMIT));
-            raw.extend_from_slice(HISTORY_END);
+        if self.no_wrap {
+            screens.extend_from_slice(b"\x1b[?7l");
         }
+        screens.extend_from_slice(b"\x1b[?2026l");
+        if other.screen().alternate_screen() {
+            switch_grid(&mut other);
+        }
+        // Two dense screens can take all the room.
+        let room = MAX_PAYLOAD_LEN.saturating_sub(1024 + raw.len() + screens.len());
+        raw.extend_from_slice(HISTORY_START);
+        replay_history(&mut raw, other.screen_mut(), room.min(HISTORY_LIMIT));
+        raw.extend_from_slice(HISTORY_END);
         raw.extend(screens);
         raw
     }
@@ -418,7 +486,14 @@ fn replay_history(raw: &mut Vec<u8>, screen: &mut Screen, mut room: usize) {
         if screen.scrollback() < offset {
             break;
         }
-        let mut line = screen.rows_formatted(0, cols).next().unwrap_or_default();
+        // Rows keep the width they had when they left the screen, so a
+        // narrower one can end in the middle of a wide glyph.
+        let split = screen.cell(0, cols - 1).is_some_and(vt100::Cell::is_wide);
+        let width = cols - u16::from(split);
+        let mut line = Vec::new();
+        if width > 0 {
+            line = screen.rows_formatted(0, width).next().unwrap_or_default();
+        }
         line.extend_from_slice(b"\x1b[m");
         line.extend_from_slice(if offset == 1 {
             b"\r\n"
@@ -441,20 +516,15 @@ fn replay_history(raw: &mut Vec<u8>, screen: &mut Screen, mut room: usize) {
 }
 
 /// Ends the top row. A wrapped line continues, so that clients can reflow it.
+/// vt100 does not mark rows that wrap because a wide glyph does not fit.
 fn line_end(screen: &Screen, cols: u16) -> &'static [u8] {
-    let filled = |col: u16| {
-        screen
-            .cell(0, col)
-            .is_some_and(|cell| cell.has_contents() || cell.is_wide_continuation())
-    };
-    // Rows keep the width they had when they left the screen.
-    if !screen.row_wrapped(0) || screen.cell(0, cols).is_some() {
-        b"\r\n"
-    } else if filled(cols - 1) {
+    let same_width = screen.cell(0, cols - 1).is_some() && screen.cell(0, cols).is_none();
+    let full = screen
+        .cell(0, cols - 1)
+        .is_some_and(|cell| cell.has_contents() || cell.is_wide_continuation());
+    if screen.size().0 > 1 && same_width && full && screen.row_wrapped(0) {
         // Wrap now, as the next row may start with a gap.
         b" \x08\x1b[X"
-    } else if cols > 2 && filled(cols - 2) && screen.cell(1, 0).is_some_and(vt100::Cell::is_wide) {
-        b"" // The wide glyph did not fit and wraps again.
     } else {
         b"\r\n"
     }
@@ -872,7 +942,7 @@ mod tests {
     }
 
     fn assert_restores(term: &mut Terminal, client: &mut Parser) {
-        let raw = term.restore(true);
+        let raw = term.restore();
         client.process(&raw);
         let mut expected = rows(&mut term.vt);
         let height = usize::from(term.vt.screen().size().0);
@@ -905,7 +975,7 @@ mod tests {
         // Reconnecting replaces the scrollback instead of adding to it. vt100 ignores ED 3.
         let mut terminal = Terminal::new(12, 4);
         for _ in 0..3 {
-            terminal.process(&term.restore(true));
+            terminal.process(&term.restore());
             assert_eq!(rows(&mut terminal.vt).len(), count);
         }
         term.process(b"\r\nmore\r\nand more");
@@ -926,7 +996,7 @@ mod tests {
             term.resize(cols, 3);
             term.process(b"6\r\n7\r\n8");
             let mut client = Parser::new(3, cols, SCROLLBACK);
-            client.process(&term.restore(true));
+            client.process(&term.restore());
             let text = |vt: &mut Parser| -> Vec<_> {
                 vt.screen_mut().set_scrollback(usize::MAX);
                 let rows = rows(vt);
@@ -964,15 +1034,109 @@ mod tests {
     fn clearing_the_history_keeps_the_screen_and_modes() {
         let mut term = Terminal::new(12, 3);
         term.process(b"1\r\n2\r\n3\r\n4\r\n\x1b[?2004h\x1b[31mfive");
-        let before = term.restore(false);
+        let view = |term: &Terminal| {
+            let raw = term.restore();
+            let (head, _, screen) = split_history(&raw).unwrap();
+            [head, screen].concat()
+        };
+        let before = view(&term);
         term.process(b"\x1b[3J");
-        assert_eq!(term.restore(false), before);
+        assert_eq!(view(&term), before);
         assert_eq!(term.capture(usize::MAX, false), "3\n4\nfive");
         term.process(b"\r\n6");
         assert_eq!(term.capture(usize::MAX, false), "3\n4\nfive\n6");
         // The alternate screen has no history of its own.
         term.process(b"\x1b[?1049h\x1b[3J\x1b[?1049l");
         assert_eq!(term.capture(usize::MAX, false), "3\n4\nfive\n6");
+    }
+
+    #[test]
+    fn clearing_the_history_keeps_the_saved_cursor_and_margins() {
+        let mut term = Terminal::new(12, 4);
+        term.process(b"1\r\n2\r\n3\r\n4\r\n5\x1b[2;3H\x1b[31m\x1b7\x1b[m\x1b[4;1H\x1b[3J\x1b8red");
+        assert_eq!(
+            term.capture(usize::MAX, true),
+            "2\x1b[m\n3\x1b[C\x1b[31mred\x1b[m\n4\x1b[m\n5\x1b[m"
+        );
+        assert_eq!(term.vt.screen().cursor_position(), (1, 5));
+
+        // A fixed last row, as in programs with a status line.
+        let mut term = Terminal::new(12, 4);
+        term.process(b"1\r\n2\r\n3\r\n4\r\nstatus\x1b[1;3r\x1b[3J\x1b[3;1Ha\r\nb\r\nc");
+        assert!(term.capture(4, false).ends_with("b\nc\nstatus"));
+        term.process(b"\x1b[r\x1b[3J");
+        assert_eq!(term.capture(usize::MAX, false).lines().count(), 4);
+    }
+
+    #[test]
+    fn snapshot_restores_disabled_wrapping_after_the_history() {
+        let mut term = Terminal::new(12, 3);
+        term.process(b"a line that wraps\r\n1\r\n2\r\n3\x1b[?7l");
+        let raw = term.restore();
+        assert!(raw.ends_with(b"\x1b[?7l\x1b[?2026l"));
+        let (head, ..) = split_history(&raw).unwrap();
+        assert!(head.windows(5).any(|w| w == b"\x1b[?7h"));
+        term.process(b"\x1b[?7h");
+        assert!(!term.restore().ends_with(b"\x1b[?7l\x1b[?2026l"));
+    }
+
+    #[test]
+    fn history_from_other_sizes_keeps_one_row_per_row() {
+        for (size, text, new) in [
+            ((12, 3), "12345界7890\r\n2\r\n3\r\n4\r\n", (6, 3)),
+            ((8, 3), "界\r\n2\r\n3\r\n4\r\n", (1, 3)),
+            ((12, 4), "x界界界界界界界\r\n1\r\n2\r\n3\r\n4\r\n", (12, 4)),
+            ((8, 3), "12345678界\r\n2\r\n3\r\n4\r\n", (9, 3)),
+            ((4, 4), "abcdef\r\n1\r\n2\r\n3\r\n4\r\n", (4, 1)),
+            ((4, 4), "abcdef\r\n1\r\n2\r\n3\r\n4\r\n", (2, 2)),
+        ] {
+            let mut term = Terminal::new(size.0, size.1);
+            term.process(text.as_bytes());
+            term.resize(new.0, new.1);
+            let mut client = Parser::new(new.1, new.0, SCROLLBACK);
+            client.process(&term.restore());
+            assert_eq!(
+                rows(&mut client).len(),
+                rows(&mut term.vt).len(),
+                "{text:?} {new:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_dense_screens_leave_no_room_for_the_history() {
+        // Fill both screens up to just below the limit in `paint`.
+        let limit = (MAX_PAYLOAD_LEN - 1024) / 2;
+        let cells = |count: usize| {
+            let mut raw = b"\x1b[m\x1b[H\x1b[2J".to_vec();
+            for i in 0..count {
+                write!(raw, "\x1b[38;2;{};123;192mA", 100 + i % 2).unwrap();
+            }
+            raw
+        };
+        let size = |count: usize| {
+            let mut term = Terminal::new(512, 512);
+            term.process(&cells(count));
+            term.vt.screen().contents_formatted().len()
+        };
+        let (mut low, mut high) = (1000, 512 * 512);
+        while high - low > 1 {
+            let middle = usize::midpoint(low, high);
+            if size(middle) <= limit {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        assert!(limit - size(low) < 40);
+        let mut term = Terminal::new(512, 512);
+        term.process(&b"history\r\n".repeat(600));
+        term.process(&cells(low));
+        term.process(b"\x1b[?47h");
+        term.process(&cells(low));
+        let raw = decode(&term, CURSOR_VISIBLE | ALT_SCREEN);
+        assert!(raw.len() <= MAX_PAYLOAD_LEN);
+        assert!(raw.len() > MAX_PAYLOAD_LEN - 1024, "both screens are dense");
     }
 
     #[test]
