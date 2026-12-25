@@ -62,7 +62,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS** (14+) | Apple Silicon (`aarch64`) | `.tar.gz` | `launchd`（`axon service install`） | 已支持 |
 | **macOS** (14+) | Intel (`x86_64`) | `.tar.gz` | `launchd`（`axon service install`） | 已支持 |
-| **Fedora / Linux** | `x86_64` | `.rpm` 与 `.tar.gz` | `systemd --user`（`axon service install`） | 已支持 |
+| **Fedora / Linux** | `x86_64` | `.rpm`、`.deb`、`gnu` 与静态 `musl` `.tar.gz` | `systemd --user`（`axon service install`） | 已支持 |
+| **Debian / Ubuntu / Raspberry Pi OS（64 位）** | `aarch64`（`arm64`） / `x86_64`（`amd64`） | `.deb`、静态 `musl` 与 `gnu` `.tar.gz` | `systemd --user`（`axon service install`） | 已支持 |
 | **Fedora / Linux** | `aarch64` | `.rpm` 与 `.tar.gz` | `systemd --user`（`axon service install`） | 已支持 |
 | **Windows** | `x86_64` / `aarch64` | 通过 **WSL2** 使用 Linux `.tar.gz` | WSL2 内 `systemd` | 暂通过 WSL2（原生支持见 Roadmap） |
 
@@ -82,7 +83,17 @@ sudo dnf install ./axon-<version>-1.fc*.<arch>.rpm
 axon --version
 ```
 
+#### Debian / Ubuntu / Raspberry Pi OS（`.deb`）
+
+```bash
+# 树莓派（64 位 arm64）或 amd64；内置静态 musl 二进制，无 glibc 版本限制
+sudo apt install ./axon_<version>_arm64.deb
+axon --version
+```
+
 #### macOS 与 Linux（`.tar.gz`）
+
+> 树莓派（Raspberry Pi OS Bullseye / Bookworm / Trixie）或较老 Linux 发行版建议优先使用静态链接的 `*-unknown-linux-musl.tar.gz`（零 glibc 依赖）。
 
 ```bash
 # 以 macOS Apple Silicon 为例
