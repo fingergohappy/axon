@@ -25,6 +25,8 @@ pub(super) struct Terminal {
     pending: Vec<u8>,
     string: Option<u8>,
     alt_saved_cursor: bool,
+    // Last printed glyph, for REP (CSI Ps b). vt100 0.16 ignores REP.
+    last_char: Option<char>,
 }
 
 impl Terminal {
@@ -34,6 +36,7 @@ impl Terminal {
             pending: Vec::new(),
             string: None,
             alt_saved_cursor: false,
+            last_char: None,
         }
     }
 
@@ -66,6 +69,9 @@ impl Terminal {
                     }
                 } else {
                     self.vt.process(&bytes[..n]);
+                    if let Some(&c) = bytes[..n].iter().rfind(|b| matches!(b, b' '..=b'~')) {
+                        self.last_char = Some(c.into());
+                    }
                 }
                 bytes = &bytes[n..];
                 continue;
@@ -126,6 +132,19 @@ impl Terminal {
             self.vt.process(b"\r\n");
         }
         self.vt.process(c.encode_utf8(&mut [0; 4]).as_bytes());
+        if c.width().is_some_and(|width| width > 0) {
+            self.last_char = Some(c);
+        }
+    }
+
+    /// Repeats the last glyph. Programs use REP within one line, so a line
+    /// width bounds the work a hostile count can cause.
+    fn repeat(&mut self, count: u16) {
+        if let Some(c) = self.last_char {
+            for _ in 0..count.clamp(1, self.vt.screen().size().1) {
+                self.character(c);
+            }
+        }
     }
 
     fn escape(&mut self, byte: u8, parsed: &mut Parsed) {
@@ -178,6 +197,12 @@ impl Terminal {
                     let (y, x) = self.vt.screen().cursor_position();
                     let col = (x + 1).min(self.vt.screen().size().1);
                     write!(replies, "\x1b[{prefix}{};{col}R", y + 1).unwrap();
+                }
+                [0x1b, b'[', args @ .., b'b'] if args.iter().all(u8::is_ascii_digit) => {
+                    let count = args.iter().fold(0u16, |n, b| {
+                        n.saturating_mul(10).saturating_add(u16::from(b - b'0'))
+                    });
+                    self.repeat(count);
                 }
                 b"\x1b[?1047h" => self.vt.process(b"\x1b[?47h"),
                 b"\x1b[?1047l" => self.vt.process(b"\x1b[?47l"),
@@ -400,6 +425,51 @@ mod tests {
         );
         assert_eq!((cursor_y, cursor_x), term.vt.screen().cursor_position());
         raw_bytes
+    }
+
+    #[test]
+    fn rep_repeats_the_last_glyph() {
+        let line = |bytes: &[u8]| {
+            let mut term = Terminal::new(10, 3);
+            term.process(bytes);
+            term.capture(3, false)
+        };
+        assert_eq!(line(b"-\x1b[4b|"), "-----|");
+        assert_eq!(line("─\x1b[9b".as_bytes()), "─".repeat(10));
+        assert_eq!(line("界\x1b[2b|".as_bytes()), "界界界|");
+        // SGR and cursor moves between the glyph and REP keep the glyph.
+        assert_eq!(line(b"ab\x1b[31m\x1b[2b"), "abbb");
+        // A missing or zero count means one. No glyph means no output.
+        assert_eq!(line(b"x\x1b[b"), "xx");
+        assert_eq!(line(b"x\x1b[0b"), "xx");
+        assert_eq!(line(b"\x1b[5b|"), "|");
+        // Huge counts stop at one line width.
+        assert_eq!(line(b"x\x1b[99999999b").matches('x').count(), 11);
+        // The sequence can be split across PTY reads.
+        let mut term = Terminal::new(10, 3);
+        for part in [&b"-\x1b"[..], b"[", b"3", b"b"] {
+            term.process(part);
+        }
+        assert_eq!(term.capture(3, false), "----");
+        // Single-row and single-column grids must not panic.
+        for (cols, rows) in [(1, 1), (1, 5), (5, 1)] {
+            Terminal::new(cols, rows).process("界\x1b[50bx\x1b[50b".as_bytes());
+        }
+    }
+
+    // A client that hydrates from the snapshot must see the full rule.
+    #[test]
+    fn snapshot_keeps_rules_drawn_with_rep() {
+        let mut term = Terminal::new(128, 3);
+        term.process("─\x1b[127b\r\n> hi".as_bytes());
+        let Payload::HydrateSnapshot { raw_bytes, .. } = term.snapshot(1).payload else {
+            panic!("expected snapshot");
+        };
+        let mut client = Parser::new(3, 128, 0);
+        client.process(&raw_bytes);
+        let rows: Vec<_> = client.screen().rows(0, 128).collect();
+        assert_eq!(rows[0], "─".repeat(128));
+        assert_eq!(rows[1], "> hi");
     }
 
     #[test]
