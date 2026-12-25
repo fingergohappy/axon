@@ -85,7 +85,7 @@ An agent without a pane: the official CLI in JSON stream mode, one process per t
 ```bash
 axon worker spawn <doc.md> "<headline>" (--profile <name> | --provider claude|codex|agy|pi [--config-dir <dir>]) \
   [--host <host>] [--cwd <abs-dir>] [--name <n>] [--model <id>] [--effort <level>] [--timeout <seconds>]   # prints the key, w-...
-axon worker list [--host <host>]     # state: running, idle_cold (done), waiting_lead, failed, stopped
+axon worker list [--host <host>]     # state: starting, running, idle_cold (done), waiting_lead, failed, stopped
 axon peek <worker>                   # its steps
 axon dispatch <worker> <same doc.md> "<headline>"   # next turn, resumes the conversation
 axon kill <worker>

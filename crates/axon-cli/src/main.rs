@@ -468,7 +468,13 @@ async fn resolve_target(api: &ApiClient, node: &str, raw: &str) -> Result<PaneKe
         return Ok(key);
     }
     let topo = api.topology().await?;
-    resolve_pane_target(raw, node, &topo)
+    resolve_pane_target(raw, node, &topo).map_err(|error| {
+        if worker::parts(raw).is_some() {
+            anyhow::anyhow!("{error}, and no headless worker (see axon worker list)")
+        } else {
+            error
+        }
+    })
 }
 
 async fn run(cli: Cli) -> Result<()> {

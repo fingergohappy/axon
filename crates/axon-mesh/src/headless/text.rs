@@ -3,10 +3,10 @@ use std::fmt::Write;
 
 use axon_dispatch::{
     channel::{embed, is_report_section, prose_lines, sections},
-    headless::{Turn, Worker},
+    headless::{Turn, Worker, fed_digest},
     watchdog::redact,
 };
-use axon_proto::headless::WorkerState;
+use axon_proto::headless::{WorkerState, WorkerSummary};
 use axon_providers::headless::{TurnResult, provider_name};
 
 const MAX_BODY: usize = 200_000;
@@ -42,12 +42,15 @@ pub(super) fn prompt(worker: &Worker, turn: &Turn) -> Prompt {
     let channel = &info.channel_id;
     let headline = turn.request.headline.trim();
     let parts = sections(&turn.document);
-    let resumed = info.provider_session_id.is_some() && worker.fed_sections <= parts.len();
+    // Counting sections only works while nobody edited the earlier ones.
+    let fed = worker.fed_sections;
+    let unchanged = fed > 0 && fed <= parts.len() && fed_digest(&parts[..fed]) == worker.fed_digest;
+    let resumed = info.provider_session_id.is_some() && unchanged;
     let (rules, what, document) = if resumed {
-        let key = info.worker_key.to_string();
-        let new: String = parts[worker.fed_sections..]
+        let own = signature(info);
+        let new: String = parts[fed..]
             .iter()
-            .filter(|part| !(is_report_section(part) && part.contains(&key)))
+            .filter(|part| !(is_report_section(part) && part.contains(&own)))
             .copied()
             .collect();
         (
@@ -150,11 +153,11 @@ fn answered(text: &str) -> Verdict {
     let Some((kind, status, line)) = marker(text) else {
         let first = prose_lines(text)
             .into_iter()
-            .map(one_line)
+            .map(|line| one_line(line).trim_start_matches(['#', ' ']).to_owned())
             .find(|line| !line.is_empty())
             .unwrap_or_else(|| "已结束".into());
         return Verdict {
-            status: format!("DONE: {}", first.trim_start_matches(['#', ' '])),
+            status: format!("DONE: {first}"),
             body: format!(
                 "{}\n（最终输出没有写 DONE/BLOCKED/QUESTION，按 DONE 处理，请自行确认。）\n",
                 embed(text)
@@ -179,38 +182,55 @@ fn answered(text: &str) -> Verdict {
     }
 }
 
-/// Find the status anywhere in the text, because models like to write a
-/// sentence first. A request for the lead outranks DONE: overlooking one
-/// leaves the task hanging.
+/// The rules put the status on the first line, and there it is final: further
+/// down the same words can be a quote or an example. Models like to write a
+/// sentence first, so without one the rest is searched. A request for the lead
+/// then outranks DONE, because overlooking one leaves the task hanging.
 fn marker(text: &str) -> Option<(&'static str, String, &str)> {
+    const KINDS: [&str; 3] = ["QUESTION", "BLOCKED", "DONE"];
     let lines = prose_lines(text);
-    ["QUESTION", "BLOCKED", "DONE"]
+    let first = lines.iter().position(|line| !line.trim().is_empty())?;
+    let find = |kind, at| status_line(&lines, at, kind);
+    KINDS
         .into_iter()
-        .find_map(|kind| {
-            lines.iter().enumerate().find_map(|(at, line)| {
-                let decorated = |c: char| c.is_whitespace() || "*_#>".contains(c);
-                let rest = line
-                    .trim_start_matches(decorated)
-                    .strip_prefix(kind)?
-                    .trim_start_matches(['*', '_']);
-                let rest = rest
-                    .strip_prefix(':')
-                    .or_else(|| rest.strip_prefix('：'))?
-                    .trim_start_matches(decorated);
-                let mut summary = one_line(rest);
-                if line.trim_start().starts_with("**") {
-                    summary = summary.trim_end_matches("**").to_owned();
-                }
-                if summary.is_empty() {
-                    summary = lines[at + 1..]
-                        .iter()
-                        .map(|line| one_line(line))
-                        .find(|line| !line.is_empty())
-                        .unwrap_or_else(|| "（没有说明）".into());
-                }
-                Some((kind, format!("{kind}: {summary}"), *line))
-            })
+        .find_map(|kind| find(kind, first))
+        .or_else(|| {
+            KINDS
+                .into_iter()
+                .find_map(|kind| (first..lines.len()).find_map(|at| find(kind, at)))
         })
+}
+
+/// Headings and emphasis may surround the status. Quotes and list items are
+/// about something else.
+fn status_line<'a>(
+    lines: &[&'a str],
+    at: usize,
+    kind: &'static str,
+) -> Option<(&'static str, String, &'a str)> {
+    let emphasis = |c: char| matches!(c, '*' | '_');
+    let line = lines[at];
+    let plain = line.trim_start().trim_start_matches('#').trim_start();
+    let rest = plain
+        .trim_start_matches(emphasis)
+        .strip_prefix(kind)?
+        .trim_start_matches(emphasis);
+    let rest = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('：'))?
+        .trim_start_matches(|c: char| emphasis(c) || c.is_whitespace());
+    let mut summary = one_line(rest);
+    if plain.starts_with("**") {
+        summary = summary.trim_end_matches("**").trim_end().to_owned();
+    }
+    if summary.is_empty() {
+        summary = lines[at + 1..]
+            .iter()
+            .map(|line| one_line(line))
+            .find(|line| !line.is_empty())
+            .unwrap_or_else(|| "（没有说明）".into());
+    }
+    Some((kind, format!("{kind}: {summary}"), line))
 }
 
 pub(super) fn state_of(status: &str) -> WorkerState {
@@ -221,14 +241,22 @@ pub(super) fn state_of(status: &str) -> WorkerState {
     }
 }
 
-/// Tells the lead who ran and how to go on. It also marks the section as this
-/// worker's own, which is then not fed back to it.
+/// Stands in for a report that the channel refuses. The turn has to end, or it
+/// would be concluded again and again.
+pub(super) fn refused(why: &str) -> Verdict {
+    failed(&format!("最终输出没能写进文档：{why}"), &[], "")
+}
+
+/// How the footer starts. It marks a section as this worker's own, which is
+/// then not fed back to it.
+fn signature(info: &WorkerSummary) -> String {
+    format!("\n---\nworker `{}`", info.worker_key)
+}
+
+/// Tells the lead who ran and how to go on.
 pub(super) fn footer(worker: &Worker, usage: &str, seconds: i64) -> String {
     let info = &worker.summary;
-    let mut facts = vec![
-        format!("worker `{}`", info.worker_key),
-        provider_name(info.provider).to_owned(),
-    ];
+    let mut facts = vec![signature(info), provider_name(info.provider).to_owned()];
     facts.extend(
         info.profile
             .as_ref()
@@ -239,15 +267,20 @@ pub(super) fn footer(worker: &Worker, usage: &str, seconds: i64) -> String {
         facts.push(usage.to_owned());
     }
     format!(
-        "\n---\n{}。继续：`axon channel append {} \"...\"`，再 `axon dispatch {} <文档路径> \"...\"`。\n",
+        "{}。继续：`axon channel append {} \"...\"`，再 `axon dispatch {} <文档路径> \"...\"`。\n",
         facts.join(" · "),
         info.channel_id,
         info.worker_key
     )
 }
 
+/// Drops control characters like the channel does, so that a line which is
+/// empty there is empty here as well.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn clip(text: &str) -> &str {

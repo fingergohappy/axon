@@ -99,6 +99,8 @@ pub struct Snapshot {
     pub pane_meta: Vec<read_state::PaneMeta>,
     pub pending_restore_pane_keys: Vec<String>,
     pub pending_reply_dispatch_ids: Vec<String>,
+    /// Pane key and instance of every headless worker that still takes work.
+    pub workers: Vec<(String, String)>,
 }
 
 impl Store {
@@ -337,12 +339,20 @@ impl Store {
                 stmt.query_map([&target_prefix], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let workers = tx
+                .prepare(
+                    "SELECT worker_key,instance_id FROM headless_workers
+                     WHERE state NOT IN ('stopped','promoted') ORDER BY worker_key",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(Snapshot {
                 cursor: cursor(tx)?,
                 workspace: tree::snapshot(tx)?,
                 pane_meta: read_state::snapshot(tx)?,
                 pending_restore_pane_keys,
                 pending_reply_dispatch_ids,
+                workers,
             })
         })
     }

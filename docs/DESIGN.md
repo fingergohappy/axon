@@ -280,18 +280,20 @@ url = "http://100.z.z.z:7420"
 2. 进程的 stdin / stdout / stderr 都是 `<db 目录>/workers/<id>/` 下的文件，进程自成一个 session。daemon 重启后按 pid + 启动时间 + boot id 认回进程，从上次读到的位置继续。
 3. 进程退出后，Axon 从最终输出里找 `QUESTION:` / `BLOCKED:` / `DONE:`，写入 `## Report` 并通知派单方。没有正常结果一律报 `BLOCKED`，附退出原因和脱敏后的最后几行报错。worker 自己 `axon reply` 过，就不再写第二份。
 4. 静默只提醒、不结束：等模型超过 `--stall-timeout`（默认 5 分钟），或工具运行超过 30 分钟。只有显式 `--timeout` 会结束进程。
-5. worker 不能再派单，也不能再起 worker。daemon 自己的账号目录、API key 和 `AXON_*` / `CLAUDE_CODE_*` 变量不会传给它。
+5. worker 不能再派单，也不能再起 worker 或开窗口。这是防模型误用，不是安全隔离：worker 与 daemon 是同一个用户，刻意绕开是拦不住的。
+6. daemon 环境里各家的账号目录、API key、自定义接口地址，以及 `AXON_*` / `CLAUDE_CODE_*` 等身份变量不会传给 worker。例外是 pi，它靠 API key 连接各个模型服务，key 和接口地址会保留。
+7. `axon peek` 的步骤和静默提醒会遮住命名的凭据、Bearer token 和 URL 里的密码；目录里的原始输出不遮，权限为 `0700`，只留最近一轮。agy 只能从命令行参数收任务，同机其他用户可以用 `ps` 看到文档内容。
 
 接口（`/v1`、`/peer/v1` 和 CLI 私有 socket 相同，字段为 camelCase）：
 
 | 路由 | 说明 |
 | :--- | :--- |
 | `POST /v1/machines/{host}/workers` | 创建。`profile` 与 `provider`（可带 `configDir`）二选一，另需 `cwd`、`channelId` |
-| `GET /v1/workers[?local=true]` | 列出全网或本机的 worker：`workerKey`、`state`、`provider`、`profile`、`channelId`、`parentPaneKey`、`queued`、`lastError` 等 |
+| `GET /v1/workers[?local=true]` | 列出全网或本机的 worker：`workerKey`、`state`、`provider`、`profile`、`channelId`、`parentPaneKey`、`queued`、`lastError` 等；`missing` 是没有应答的在线节点 |
 | `POST /v1/dispatch` | `target` 为 worker key 时追加一轮；`cut_in` / `interrupt` 会被拒绝 |
-| `POST /v1/panes/{key}/peek`、`/kill` | 与 pane 相同；`peek` 返回步骤记录 |
+| `GET /v1/panes/{key}/peek`、`DELETE /v1/panes/{key}` | 与 pane 相同（结束时 body 为 `{"killTree":true}`）；`peek` 返回步骤记录 |
 
-`state`：`idle_cold`（可继续派）、`running`、`waiting_lead`（等回答）、`failed`（可重试）、`stopped`；`promoted` 预留给转成终端窗口的功能。
+`state`：`starting`（已创建，还没有跑过）、`idle_cold`（可继续派）、`running`、`waiting_lead`（等回答）、`failed`（可重试）、`stopped`；`promoted` 预留给转成终端窗口的功能。
 
 ---
 

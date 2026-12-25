@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    client::{ApiClient, target_host},
+    client::{ApiClient, NotFound, target_host},
     field,
 };
 
@@ -59,10 +59,10 @@ pub(crate) struct Spawn {
     #[arg(long)]
     effort: Option<String>,
     /// End the turn after this many seconds and report BLOCKED. No limit by default.
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
     /// Remind the sender after this many seconds without a model reply (at least 30 minutes while a tool runs).
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     stall_timeout: u64,
     /// Print the worker and the dispatch receipt as JSON.
     #[arg(long)]
@@ -79,7 +79,10 @@ impl Action {
         match self {
             Self::Spawn(options) => options.run(api, node, sender).await,
             Self::List { host, json } => {
-                let mut workers = list(api).await?;
+                let WorkersResponse {
+                    mut workers,
+                    missing,
+                } = list(api).await?;
                 if let Some(host) = host {
                     let host = target_host(node, Some(&host))?;
                     workers.retain(|w| w.worker_key.node_id() == host);
@@ -92,6 +95,9 @@ impl Action {
                     for w in &workers {
                         println!("{}", row(w));
                     }
+                }
+                if !missing.is_empty() {
+                    eprintln!("No answer from {}.", missing.join(", "));
                 }
                 Ok(())
             }
@@ -127,37 +133,65 @@ fn row(w: &WorkerSummary) -> String {
     line
 }
 
-async fn list(api: &ApiClient) -> Result<Vec<WorkerSummary>> {
+async fn list(api: &ApiClient) -> Result<WorkersResponse> {
     let data = api
         .control_request(Method::GET, "/workers", Value::Null)
         .await?;
-    Ok(serde_json::from_value::<WorkersResponse>(data)?.workers)
+    Ok(serde_json::from_value(data)?)
 }
 
-/// None means that `raw` does not look like a worker at all.
-pub(crate) async fn resolve(api: &ApiClient, raw: &str) -> Result<Option<PaneKey>> {
-    let raw = raw.trim();
-    let (host, id) = match raw.split_once(':') {
-        Some((host, id)) => (Some(host), id),
-        None => (None, raw),
+/// Host prefix in lower case and ID prefix, if `raw` can mean a worker.
+pub(crate) fn parts(raw: &str) -> Option<(Option<String>, &str)> {
+    let (host, id) = match raw.trim().split_once(':') {
+        Some((host, id)) => (Some(host.to_ascii_lowercase()), id),
+        None => (None, raw.trim()),
     };
-    if !id.starts_with("w-") || id.contains('/') {
+    // `local:` and `native:` name a pane backend.
+    let backend = matches!(host.as_deref(), Some("local" | "native"));
+    (id.starts_with("w-") && !id.contains(['/', ':']) && !backend).then_some((host, id))
+}
+
+/// None means that no worker matches. `raw` can still name a pane then.
+pub(crate) async fn resolve(api: &ApiClient, raw: &str) -> Result<Option<PaneKey>> {
+    let Some((host, id)) = parts(raw) else {
         return Ok(None);
+    };
+    if let Some(host) = &host
+        && is_worker_id(id)
+    {
+        return Ok(Some(format!("{host}:{id}").parse()?));
     }
-    if host.is_some() && is_worker_id(id) {
-        return Ok(Some(raw.parse()?));
-    }
-    let mut found: Vec<_> = list(api)
-        .await?
-        .into_iter()
-        .map(|w| w.worker_key)
+    let listed = match list(api).await {
+        Ok(listed) => listed,
+        Err(error) if error.is::<NotFound>() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    pick(raw, host.as_deref(), id, &listed)
+}
+
+fn pick(
+    raw: &str,
+    host: Option<&str>,
+    id: &str,
+    listed: &WorkersResponse,
+) -> Result<Option<PaneKey>> {
+    let found: Vec<_> = listed
+        .workers
+        .iter()
+        .map(|worker| &worker.worker_key)
         .filter(|key| {
             key.pane_id().starts_with(id) && host.is_none_or(|host| key.node_id() == host)
         })
         .collect();
-    match found.len() {
-        1 => Ok(found.pop()),
-        0 => bail!("no headless worker matches '{raw}' (see axon worker list)"),
+    // A short ID could also match on a host that did not answer.
+    ensure!(
+        host.is_some() || is_worker_id(id) && !found.is_empty() || listed.missing.is_empty(),
+        "cannot resolve '{raw}' while {} does not answer; add the host, e.g. '<host>:{raw}'",
+        listed.missing.join(", ")
+    );
+    match found[..] {
+        [] => Ok(None),
+        [key] => Ok(Some(key.clone())),
         _ => bail!(
             "'{raw}' matches several headless workers: {}",
             found
@@ -256,5 +290,61 @@ impl Spawn {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(keys: &[&str], missing: &[&str]) -> WorkersResponse {
+        let workers = keys
+            .iter()
+            .map(|key| {
+                serde_json::from_value(json!({
+                    "workerKey": key, "name": "", "provider": "codex", "cwd": "/",
+                    "channelId": "a/c", "state": "running", "queued": 0,
+                    "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+                }))
+                .unwrap()
+            })
+            .collect();
+        WorkersResponse {
+            workers,
+            missing: missing.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn a_target_that_can_name_a_pane_is_left_to_the_topology() {
+        for raw in [
+            "local:w-1",
+            "Native:w-1",
+            "a:local:w-1",
+            "w-demo/win",
+            "a:w-demo/win",
+            "p-1",
+        ] {
+            assert_eq!(parts(raw), None, "{raw}");
+        }
+        assert_eq!(parts("FFL:w-1"), Some((Some("ffl".into()), "w-1")));
+        assert_eq!(
+            pick("w-demo", None, "w-demo", &listed(&[], &[])).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_short_id_needs_every_host() {
+        let (a, b) = ("a:w-0123456789abcdef", "b:w-01ffffffffffffff");
+        let key = |raw: &str| Some(raw.parse::<PaneKey>().unwrap());
+        let one = listed(&[a], &["b"]);
+        assert!(pick("w-01", None, "w-01", &one).is_err());
+        assert_eq!(pick("a:w-01", Some("a"), "w-01", &one).unwrap(), key(a));
+        let id = "w-0123456789abcdef";
+        assert_eq!(pick(id, None, id, &one).unwrap(), key(a));
+        let both = listed(&[a, b], &[]);
+        assert!(pick("w-01", None, "w-01", &both).is_err());
+        assert_eq!(pick("w-01f", None, "w-01f", &both).unwrap(), key(b));
     }
 }

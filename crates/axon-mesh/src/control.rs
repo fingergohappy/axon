@@ -4,6 +4,7 @@ mod topology;
 use crate::{
     Api, Mesh,
     auth::Sender,
+    headless::Caller,
     history,
     panes::{self, Create, Destination},
     search,
@@ -215,9 +216,12 @@ async fn dispatches(
 async fn create_session(
     State(m): State<Mesh>,
     peer: Peer,
+    caller: Caller,
     Path(host): Path<String>,
     Json(req): Json<CreateSessionRequest>,
 ) -> Api<Value> {
+    m.refuse_worker(caller, req.parent_pane_key.as_ref())
+        .await?;
     if m.remote_host(peer, &host)? {
         return Ok(Json(
             m.post(&host, &format!("/peer/v1/machines/{host}/sessions"), &req)
@@ -234,9 +238,12 @@ async fn create_session(
 async fn create_window(
     State(m): State<Mesh>,
     peer: Peer,
+    caller: Caller,
     Path((host, id)): Path<(String, String)>,
     Json(req): Json<CreateWindowRequest>,
 ) -> Api<Value> {
+    m.refuse_worker(caller, req.parent_pane_key.as_ref())
+        .await?;
     validate_id(&id)?;
     if m.remote_host(peer, &host)? {
         return Ok(Json(

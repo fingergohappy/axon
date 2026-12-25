@@ -1,4 +1,4 @@
-use crate::{Api, Mesh, auth::Sender};
+use crate::{Api, Mesh, auth::Sender, headless::Caller};
 use anyhow::{Context, Result, bail, ensure};
 use axon_dispatch::{
     Error, ReadStateService, WorkspaceTreeService,
@@ -458,7 +458,13 @@ impl Mesh {
     }
 }
 
-pub(super) async fn create(State(m): State<Mesh>, Json(req): Json<Create>) -> Api<Value> {
+pub(super) async fn create(
+    State(m): State<Mesh>,
+    caller: Caller,
+    Json(req): Json<Create>,
+) -> Api<Value> {
+    m.refuse_worker(caller, req.parent_pane_key.as_ref())
+        .await?;
     Ok(Json(
         tokio::spawn(async move { m.spawn(req, Destination::Legacy).await }).await??,
     ))
@@ -466,9 +472,12 @@ pub(super) async fn create(State(m): State<Mesh>, Json(req): Json<Create>) -> Ap
 pub(super) async fn split(
     State(m): State<Mesh>,
     peer: Option<Extension<Sender>>,
+    caller: Caller,
     Path(key): Path<PaneKey>,
     Json(req): Json<SplitPaneRequest>,
 ) -> Api<Value> {
+    m.refuse_worker(caller, req.parent_pane_key.as_ref())
+        .await?;
     if m.remote(peer, &key)? {
         return Ok(Json(
             m.post(key.node_id(), &format!("/peer/v1/panes/{key}/split"), &req)

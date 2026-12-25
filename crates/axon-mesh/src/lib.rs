@@ -294,6 +294,9 @@ fn classify_api_error(err: &anyhow::Error) -> (StatusCode, String) {
         Some(Forbidden) => StatusCode::FORBIDDEN,
         Some(Conflict(_) | RevisionConflict) => StatusCode::CONFLICT,
         _ if err.is::<bus::ExternalEditConflict>() => StatusCode::CONFLICT,
+        _ if err.is::<headless::PeerRefusal>() => err
+            .downcast_ref::<headless::PeerRefusal>()
+            .map_or(StatusCode::BAD_REQUEST, |refusal| refusal.status),
         Some(Sql(_) | Io(_) | Poisoned) => StatusCode::INTERNAL_SERVER_ERROR,
         _ if err.is::<auth::PeerHttpError>() => err
             .downcast_ref::<auth::PeerHttpError>()
@@ -1243,7 +1246,8 @@ impl Mesh {
                 snapshot_fetched_at: cached.fetched_at,
                 ..Default::default()
             };
-            for p in panes {
+            let workers = view["snapshot"]["workers"].as_array().into_iter().flatten();
+            for p in panes.iter().chain(workers) {
                 if let Some(key) = p["paneKey"].as_str() {
                     state.live_panes.insert(key.to_owned());
                 }

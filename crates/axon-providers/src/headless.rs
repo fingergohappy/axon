@@ -68,29 +68,33 @@ pub fn config_dir_env(provider: ProviderId, dir: &str) -> Result<BTreeMap<String
 }
 
 /// The daemon may have been started from an agent's shell. Neither that
-/// agent's identity nor its account may leak into a worker, and an API key
-/// must not silently replace the account's own sign-in. pi keeps its keys,
-/// because they are how it reaches most of its model providers.
+/// agent's identity, nor any account or key it used, may leak into a worker:
+/// an inherited key or base URL would silently replace the chosen sign-in.
+/// The filter covers all providers, because a worker can call another CLI. pi
+/// keeps keys and base URLs, which are how it reaches its model providers.
 pub fn inherits_env(provider: ProviderId, key: &str) -> bool {
-    let secrets: &[&str] = match provider {
-        ProviderId::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
-        ProviderId::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-        ProviderId::Agy => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        ProviderId::Pi | ProviderId::OpenCode => &[],
-    };
-    !(secrets.contains(&key)
-        || config_dir_env_keys(provider).contains(&key)
-        || matches!(
-            key,
-            "AXON_PANE_ID"
-                | "AXON_PANE_KEY"
-                | "AXON_INSTANCE_ID"
-                | "AXON_LAUNCH_COMMAND"
-                | "CLAUDECODE"
-                | "TMUX"
-                | "TMUX_PANE"
-        )
-        || key.starts_with("CLAUDE_CODE_"))
+    const IDENTITY: [&str; 4] = ["AXON_", "SILIGOD_", "CLAUDE_CODE_", "TMUX"];
+    const ACCOUNTS: [&str; 5] = [
+        "ANTHROPIC_",
+        "OPENAI_",
+        "CODEX_",
+        "GEMINI_",
+        "GOOGLE_GENAI_",
+    ];
+    let any = |prefixes: &[&str]| prefixes.iter().any(|prefix| key.starts_with(prefix));
+    let config_dir = [
+        ProviderId::Claude,
+        ProviderId::Codex,
+        ProviderId::Agy,
+        ProviderId::Pi,
+        ProviderId::OpenCode,
+    ]
+    .into_iter()
+    .any(|provider| config_dir_env_keys(provider).contains(&key));
+    !(key == "CLAUDECODE"
+        || config_dir
+        || any(&IDENTITY)
+        || provider != ProviderId::Pi && (key == "GOOGLE_API_KEY" || any(&ACCOUNTS)))
 }
 
 pub struct TurnRequest<'a> {
@@ -401,7 +405,11 @@ impl StreamParser {
         let content = || event["message"]["content"].as_array().into_iter().flatten();
         match event["type"].as_str() {
             Some("system") if event["subtype"] == "init" => self.session(&event["session_id"], out),
+            // Not from the model: the CLI words an API error like an answer.
+            Some("assistant") if event["is_api_error_message"] == true => {}
             Some("assistant") => {
+                // It goes on after a result, so that one was not the last.
+                self.result = None;
                 for block in content() {
                     match block["type"].as_str() {
                         Some("text") if !subagent => {
@@ -450,7 +458,7 @@ impl StreamParser {
                 self.complete(
                     TurnResult {
                         ok,
-                        final_text: text,
+                        final_text: if text == error { String::new() } else { text },
                         error,
                         usage_summary: usage,
                     },
@@ -532,9 +540,10 @@ impl StreamParser {
                 "agent_message" => {
                     let text = item["text"].as_str().unwrap_or_default();
                     // Commentary announces the next step. It is not an answer.
+                    // Older versions do not name the phase.
                     if item["phase"] == "final_answer" {
                         self.final_answer = Some(text.to_owned());
-                    } else {
+                    } else if item["phase"].is_null() {
                         text.clone_into(&mut self.text);
                     }
                     Self::say(text, false, out);
@@ -639,8 +648,11 @@ impl StreamParser {
                 self.text = text;
                 self.pi_ended = false;
             }
-            Some("agent_start") => self.pi_ended = false,
-            Some("agent_end") => self.pi_ended = true,
+            Some("agent_start") => {
+                self.pi_ended = false;
+                self.result = None;
+            }
+            Some("agent_end") => self.pi_ended = event["willRetry"] != true,
             // turn_end follows every model call, agent_end can be retried.
             Some("agent_settled") => {
                 let result = self.pi_result(event["aborted"] == true);

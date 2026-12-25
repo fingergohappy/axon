@@ -112,23 +112,45 @@ fn accounts_are_whitelisted_and_isolated() {
     );
     assert!(config_dir_env(ProviderId::Agy, "~/c").is_err());
 
-    for (provider, key) in [
-        (ProviderId::Claude, "CLAUDE_CONFIG_DIR"),
-        (ProviderId::Claude, "ANTHROPIC_API_KEY"),
-        (ProviderId::Claude, "CLAUDECODE"),
-        (ProviderId::Claude, "CLAUDE_CODE_SESSION_ID"),
-        (ProviderId::Codex, "CODEX_HOME"),
-        (ProviderId::Codex, "OPENAI_API_KEY"),
-        (ProviderId::Pi, "PI_CODING_AGENT_DIR"),
-        (ProviderId::Pi, "AXON_PANE_KEY"),
-        (ProviderId::Pi, "AXON_PANE_ID"),
+    // No worker gets the identity or the account of whoever started the daemon,
+    // not even that of another provider.
+    for provider in [
+        ProviderId::Claude,
+        ProviderId::Codex,
+        ProviderId::Agy,
+        ProviderId::Pi,
     ] {
-        assert!(!inherits_env(provider, key), "{key}");
+        for key in [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "PI_CODING_AGENT_DIR",
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "AXON_PANE_KEY",
+            "AXON_CONFIG",
+            "AXON_URL",
+            "AXON_TOKEN",
+            "SILIGOD_TOKEN",
+            "TMUX_PANE",
+        ] {
+            assert!(!inherits_env(provider, key), "{provider:?} {key}");
+        }
+        for key in ["PATH", "HOME", "HTTPS_PROXY", "DEEPSEEK_API_KEY"] {
+            assert!(inherits_env(provider, key), "{provider:?} {key}");
+        }
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+        ] {
+            let kept = provider == ProviderId::Pi;
+            assert_eq!(inherits_env(provider, key), kept, "{provider:?} {key}");
+        }
     }
-    for key in ["PATH", "HOME", "HTTPS_PROXY", "AXON_CONFIG"] {
-        assert!(inherits_env(ProviderId::Claude, key), "{key}");
-    }
-    assert!(inherits_env(ProviderId::Pi, "DEEPSEEK_API_KEY"));
 }
 
 fn ok(text: &str, tokens: &str) -> WorkerEvent {
@@ -342,4 +364,41 @@ fn summaries_stay_on_one_short_line() {
     let long = tool_summary(&serde_json::json!({"command": "字".repeat(500)}));
     assert_eq!(long.chars().count(), MAX_SUMMARY_CHARS + 1);
     assert_eq!(tool_summary(&serde_json::json!({"other": 1})), "");
+}
+
+#[test]
+fn an_api_error_is_not_an_answer() {
+    let (parser, events) = run(
+        ProviderId::Claude,
+        r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"No such model"}]},"error":"model_not_found","is_api_error_message":true}
+{"type":"result","subtype":"success","is_error":true,"result":"No such model"}"#,
+    );
+    let result = parser.result().unwrap();
+    assert_eq!(
+        (result.error.as_str(), result.final_text.as_str()),
+        ("No such model", "")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AssistantOutput { .. }))
+    );
+}
+
+#[test]
+fn a_result_that_is_not_the_last_does_not_count() {
+    let (parser, _) = run(
+        ProviderId::Claude,
+        r#"{"type":"result","subtype":"success","result":"DONE: early"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#,
+    );
+    assert_eq!(parser.result(), None);
+    let (parser, _) = run(ProviderId::Pi, r#"{"type":"agent_end","willRetry":true}"#);
+    assert_eq!(parser.result(), None);
+    let (parser, _) = run(
+        ProviderId::Codex,
+        r#"{"type":"item.completed","item":{"id":"1","type":"agent_message","phase":"commentary","text":"I will look"}}
+{"type":"turn.completed"}"#,
+    );
+    assert_eq!(parser.result().unwrap().final_text, "");
 }

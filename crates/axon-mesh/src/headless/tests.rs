@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use axon_dispatch::{channel::sections, headless::fed_digest};
 use axon_proto::{headless::WorkerState, v1::ProviderId};
 use axon_providers::headless::TurnResult;
 use serde_json::json;
@@ -29,6 +30,7 @@ fn worker(session: Option<&str>, fed: usize) -> Worker {
         instance_id: "i".parse().unwrap(),
         env: BTreeMap::new(),
         fed_sections: fed,
+        fed_digest: fed_digest(&sections(DOC)[..fed.min(1)]),
         steps_json: "[]".into(),
     }
 }
@@ -60,8 +62,9 @@ const DOC: &str = "# t\n\n## Task\n\nBUILD IT\n";
 
 #[test]
 fn a_resumed_turn_gets_everything_new_and_nothing_old() {
+    let own = footer(&worker(None, 0), "", 5);
     let doc = format!(
-        "{DOC}\n## Report\n\nQUESTION: a?\nworker `a:w-0123456789abcdef`\n\n## Follow-up\n\nUSE A\n\n## Follow-up\n\nALSO B\n"
+        "{DOC}\n## Report\n\nQUESTION: a?\n{own}\n## Follow-up\n\nUSE A\n\n## Follow-up\n\nALSO B\n"
     );
     let first = prompt(&worker(None, 0), &turn(&doc, "go")).text;
     for part in ["BUILD IT", "USE A", "ALSO B", "go", "a/c", "QUESTION: <"] {
@@ -74,12 +77,11 @@ fn a_resumed_turn_gets_everything_new_and_nothing_old() {
     for part in ["BUILD IT", "QUESTION: a?"] {
         assert!(!next.contains(part), "{part}");
     }
-    // A shortened document cannot be continued by position.
-    assert!(
-        prompt(&worker(Some("s"), 9), &turn(&doc, ""))
-            .text
-            .contains("BUILD IT")
-    );
+    // A document that was shortened or edited cannot be continued by position.
+    for (fed, doc) in [(9, doc.clone()), (1, doc.replace("BUILD IT", "BREAK IT"))] {
+        let again = prompt(&worker(Some("s"), fed), &turn(&doc, "")).text;
+        assert!(again.contains(" IT") && again.contains("You are a headless worker started"));
+    }
     let nothing = prompt(&worker(Some("s"), 1), &turn(DOC, "try again")).text;
     assert!(nothing.contains("try again") && nothing.contains("Nothing was added"));
     assert!(
@@ -105,9 +107,20 @@ fn the_status_is_found_on_any_line_outside_code() {
             WorkerState::WaitingLead,
         ),
         (
-            "DONE: part one\nQUESTION: which db?",
+            "Halfway.\nDONE: part one\nQUESTION: which db?",
             "QUESTION: which db?",
             WorkerState::WaitingLead,
+        ),
+        // The first line decides, whatever the evidence below quotes.
+        (
+            "\n**DONE:** ok\nBLOCKED: is a state\n### QUESTION: old one",
+            "DONE: ok",
+            WorkerState::IdleCold,
+        ),
+        (
+            "Report:\n> QUESTION: keep it?\n* BLOCKED: on 403\nDONE: ok",
+            "DONE: ok",
+            WorkerState::IdleCold,
         ),
         (
             "BLOCKED:\n\nno disk",
@@ -252,4 +265,91 @@ fn a_stream_continues_after_a_restart_without_repeating_steps() {
         assert_eq!(shown.matches(text).count(), 1, "{shown}");
     }
     assert!(second.answered);
+}
+
+#[test]
+fn a_status_without_words_is_still_a_valid_report() {
+    for text in [
+        "###",
+        "# #\n\u{7}",
+        "DONE: \u{7}",
+        "**DONE: \u{7}**",
+        "BLOCKED:\n\u{1b}",
+    ] {
+        let verdict = done(text);
+        let (_, summary) = verdict.status.split_once(':').unwrap();
+        assert!(!summary.trim().is_empty(), "{text:?}: {}", verdict.status);
+        assert!(!verdict.status.contains(char::is_control), "{text:?}");
+    }
+    let plain = refused("invalid input: x");
+    assert!(plain.status.starts_with("BLOCKED: [worker] "));
+    assert_eq!(plain.state, WorkerState::Failed);
+}
+
+#[test]
+fn a_report_that_only_mentions_the_worker_is_fed_to_it() {
+    let worker = worker(Some("s"), 1);
+    let own = footer(&worker, "", 5);
+    let document = format!(
+        "{DOC}\n## Report\n\nDONE: mine\n{own}\n## Report\n\nDONE: a:w-0123456789abcdef is wrong\n"
+    );
+    let text = prompt(&worker, &turn(&document, "")).text;
+    assert!(
+        text.contains("is wrong") && !text.contains("mine"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_trace_masks_credentials_and_keeps_paths() {
+    let path = "/Users/Me/code/Project2/crates/some-long-directory/file.rs";
+    let mut steps = Steps::default();
+    steps.event(&WorkerEvent::ToolActivity {
+        id: "t".into(),
+        tool: "Bash".into(),
+        summary: format!("curl -H 'Authorization: Bearer abc123' https://u:pw99@h/ {path}"),
+        done: false,
+        is_error: false,
+    });
+    // The credential arrives in two pieces.
+    for text in ["api_key=se", "cret77"] {
+        steps.event(&WorkerEvent::AssistantOutput {
+            text: text.into(),
+            is_delta: true,
+        });
+    }
+    for shown in [steps.encode(), steps.render(&worker(None, 0), 50)] {
+        for secret in ["abc123", "pw99", "cret77"] {
+            assert!(!shown.contains(secret), "{secret}: {shown}");
+        }
+        assert!(shown.contains(path), "{shown}");
+    }
+}
+
+#[test]
+fn a_peer_lists_its_workers_as_alive() {
+    let pane = |key: &str, state: &str| json!({"paneKey": key, "instanceId": key, "lifecycleState": state});
+    let mut view = json!({"snapshot": {"workspace": {"paneInstances": [
+        pane("a:p-1", "live"), pane("a:p-2", "exited")
+    ]}}});
+    let keys = |view: &Value| -> Vec<String> {
+        crate::peers::live_instances(view)
+            .unwrap()
+            .iter()
+            .map(|p| p["paneKey"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(keys(&view), ["a:p-1"]);
+    view["snapshot"]["workers"] = json!([{"paneKey": "a:w-1", "instanceId": "i"}]);
+    assert_eq!(keys(&view), ["a:p-1", "a:w-1"]);
+}
+
+#[test]
+fn the_rest_of_an_oversized_line_is_dropped() {
+    let mut stream = Stream::new(&worker(None, 0), &turn(DOC, ""));
+    let chunk = vec![b'x'; MAX_LINE + 1];
+    stream.feed(&chunk);
+    stream.feed(b"tail of it\nnoise\n");
+    assert_eq!(stream.consumed, chunk.len() as u64 + 17);
+    assert_eq!(stream.parser.failure_hint(), "noise");
 }

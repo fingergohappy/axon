@@ -492,7 +492,9 @@ impl DispatchService {
                      SELECT pane_key FROM persisted_agents WHERE pending_restore = 1
                      UNION
                      SELECT worker_key FROM headless_workers
-                     WHERE state NOT IN ('stopped','promoted')",
+                     WHERE state NOT IN ('stopped','promoted')
+                     UNION
+                     SELECT worker_key FROM headless_turns WHERE status<>'finished'",
                 )?;
                 stmt.query_map([], |r| r.get(0))?
                     .collect::<rusqlite::Result<HashSet<_>>>()?

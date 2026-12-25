@@ -156,7 +156,11 @@ def headless(pick):
         options = custom(model, effort)
     else:
         options = (["--model", model] if model else []) + (["--effort", effort] if effort else [])
-    return " ".join(shlex.quote(a) for a in ["--provider", tool] + options)
+    # Goes through $(...), where the shell splits words but keeps quotes.
+    for a in options:
+        if a.split() != [a]:
+            raise SystemExit("cannot pass %r to axon worker spawn" % a)
+    return " ".join(["--provider", tool] + options)
 
 
 def read_picks(args):

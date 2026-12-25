@@ -67,6 +67,16 @@ case $(word RUN) in
       && echo ALLOWED >> "$HOME/nested.log"
     "$FAKE_AXON" worker spawn "$HOME/docs/axon-channel/other.md" hi --provider codex >> "$HOME/nested.log" 2>&1 \
       && echo ALLOWED >> "$HOME/nested.log"
+    "$FAKE_AXON" new --cmd true >> "$HOME/nested.log" 2>&1 && echo ALLOWED >> "$HOME/nested.log"
+    # An orphan without the variable is still in the session of the turn.
+    ( (
+      sleep 0.5
+      env -u AXON_PANE_KEY "$FAKE_AXON" dispatch "$(word LEAD)" "$HOME/docs/axon-channel/other.md" hi \
+        > "$HOME/orphan.tmp" 2>&1 && echo ALLOWED >> "$HOME/orphan.tmp"
+      mv "$HOME/orphan.tmp" "$HOME/orphan.log"
+    ) & )
+    n=0
+    while [ ! -e "$HOME/orphan.log" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
     final 'DONE: tried' ;;
 esac
 "#;
@@ -383,7 +393,12 @@ env = { CLAUDE_CONFIG_DIR = "~/.claude-gone" }
     let log = fs::read_to_string(a.dir.join("nested.log")).unwrap();
     assert!(!log.contains("ALLOWED"), "{log}");
     assert!(
-        log.contains("cannot dispatch") && log.contains("cannot start another"),
+        log.contains("cannot dispatch") && log.matches("cannot start windows").count() == 2,
+        "{log}"
+    );
+    let log = fs::read_to_string(a.dir.join("orphan.log")).unwrap();
+    assert!(
+        log.contains("cannot dispatch") && !log.contains("ALLOWED"),
         "{log}"
     );
     a.cli(None, &["kill", &lead.to_string()]);
@@ -508,5 +523,48 @@ fn a_headless_worker_on_another_host_uses_the_accounts_of_that_host() {
     );
     a.cli(None, &["kill", &key.to_string()]);
     assert_eq!(state(&a, &key), "stopped");
+    a.cli(None, &["kill", &lead.to_string()]);
+}
+
+#[test]
+fn a_restart_finishes_a_kill_and_starts_what_was_only_claimed() {
+    let root = root();
+    let slots = "max_headless_workers = 1\n";
+    let mut a = node(root.path(), "a", free_addr(), "", slots);
+    start(&mut a);
+    let lead = a.agent();
+    let docs = ["first", "second"].map(|name| document(&a, name, "RUN=hold"));
+    let [first, second] =
+        [0, 1].map(|at| spawn(&a, Some(&lead), &docs[at], &["--provider", "claude"]));
+    let mut running = None;
+    eventually("running worker", || {
+        running = worker_pid(&a, &first);
+        running.is_some()
+    });
+    let (pid, started) = running.unwrap();
+
+    // The daemon dies after it stored the kill, and after it claimed a turn.
+    a.stop(true);
+    let db = rusqlite::Connection::open(a.dir.join("axon.db")).unwrap();
+    for (sql, key) in [
+        (
+            "UPDATE headless_workers SET state='stopped' WHERE worker_key=?",
+            &first,
+        ),
+        (
+            "UPDATE headless_turns SET status='running',started_at=unixepoch() WHERE worker_key=?",
+            &second,
+        ),
+    ] {
+        assert_eq!(db.execute(sql, [key.to_string()]).unwrap(), 1);
+    }
+    drop(db);
+    assert!(axon_mux::is_running(pid, started));
+    start(&mut a);
+    assert!(await_report(&docs[0], 1).contains("axon kill"));
+    assert!(!axon_mux::is_running(pid, started));
+    fs::write(a.dir.join("release"), "").unwrap();
+    assert!(await_report(&docs[1], 1).contains("DONE: waited"));
+    assert_eq!(calls(&a, &second).len(), 1);
     a.cli(None, &["kill", &lead.to_string()]);
 }

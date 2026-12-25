@@ -2,7 +2,7 @@
 //! the full stream stays in the output file of the turn.
 use std::collections::VecDeque;
 
-use axon_dispatch::headless::Worker;
+use axon_dispatch::{headless::Worker, watchdog::redact_line};
 use axon_proto::headless::WorkerState;
 use axon_providers::headless::{WorkerEvent, provider_name};
 use chrono::{DateTime, Local, Utc};
@@ -39,8 +39,18 @@ impl Steps {
         Self(serde_json::from_str(json).unwrap_or_default())
     }
 
+    /// What is stored or shown is masked here and not in `push`: a credential
+    /// can arrive in two pieces.
     pub fn encode(&self) -> String {
-        serde_json::to_string(&self.0).unwrap_or_else(|_| "[]".into())
+        let steps: Vec<_> = self
+            .0
+            .iter()
+            .map(|step| Step {
+                text: redact_line(&step.text),
+                ..step.clone()
+            })
+            .collect();
+        serde_json::to_string(&steps).unwrap_or_else(|_| "[]".into())
     }
 
     fn push(&mut self, kind: Kind, id: &str, text: &str) {
@@ -128,7 +138,8 @@ impl Steps {
                 Kind::Text => " ",
                 Kind::End => "■",
             };
-            let text = step.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = redact_line(&step.text);
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             format!("{} {mark} {text}", clock(step.at))
         }));
         // Keep the header: without it a short tail does not say what it is.

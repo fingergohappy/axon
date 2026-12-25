@@ -31,7 +31,8 @@ CREATE TABLE headless_workers (
     name TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL, profile_name TEXT,
     launch_env_json TEXT NOT NULL DEFAULT '{}', cwd TEXT NOT NULL,
     parent_pane_key TEXT, channel_id TEXT NOT NULL,
-    fed_sections INTEGER NOT NULL DEFAULT 0, provider_session_id TEXT,
+    fed_sections INTEGER NOT NULL DEFAULT 0, fed_digest TEXT NOT NULL DEFAULT '',
+    provider_session_id TEXT,
     state TEXT NOT NULL DEFAULT 'starting' CHECK(state IN
         ('starting','running','idle_cold','waiting_lead','promoted','stopped','failed')),
     permission_profile TEXT NOT NULL DEFAULT 'bypass', model TEXT, effort TEXT,
@@ -71,6 +72,8 @@ pub struct Worker {
     pub env: BTreeMap<String, String>,
     /// Document sections the provider session has already seen.
     pub fed_sections: usize,
+    /// Of those sections, to notice when they were edited.
+    pub fed_digest: String,
     pub steps_json: String,
 }
 
@@ -100,8 +103,11 @@ pub struct TurnOutcome {
     pub state: WorkerState,
     pub error: String,
     /// Set once the provider session holds this turn, so the next one can
-    /// resume it. Otherwise the same text is sent again.
+    /// resume it.
     pub session_id: Option<String>,
+    /// The turn went well, so its text need not be sent again. After a failure
+    /// a repeated paragraph costs less than one the worker never saw.
+    pub fed: bool,
     pub steps_json: String,
 }
 
@@ -134,7 +140,7 @@ const WORKER: &str = "SELECT worker_key,name,provider,profile_name,cwd,channel_i
     parent_pane_key,provider_session_id,model,effort,last_error,created_at,updated_at,
     (SELECT count(*) FROM headless_turns t
      WHERE t.worker_key=headless_workers.worker_key AND t.status='queued'),
-    instance_id,launch_env_json,fed_sections,recent_steps_json FROM headless_workers";
+    instance_id,launch_env_json,fed_sections,recent_steps_json,fed_digest FROM headless_workers";
 
 fn worker(row: &Row<'_>) -> Result<Worker> {
     Ok(Worker {
@@ -158,6 +164,7 @@ fn worker(row: &Row<'_>) -> Result<Worker> {
         instance_id: row.get::<_, String>(15)?.parse()?,
         env: serde_json::from_str(&row.get::<_, String>(16)?)?,
         fed_sections: row.get(17)?,
+        fed_digest: row.get(19)?,
         steps_json: row.get(18)?,
     })
 }
@@ -388,7 +395,8 @@ impl HeadlessService {
             Ok(tx
                 .query_row(
                     "SELECT headline FROM reply_outbox
-                     WHERE json_extract(report_json,'$.dispatchId')=? ORDER BY id DESC LIMIT 1",
+                     WHERE json_extract(report_json,'$.dispatchId')=? AND status<>'failed'
+                     ORDER BY id DESC LIMIT 1",
                     [dispatch_id],
                     |r| r.get(0),
                 )
@@ -409,6 +417,7 @@ impl HeadlessService {
             let Some((key, document)) = row else {
                 return Ok(());
             };
+            let parts = sections(&document);
             let now = Utc::now().timestamp();
             tx.execute(
                 "UPDATE headless_turns SET status='finished',document='',finished_at=?
@@ -419,7 +428,8 @@ impl HeadlessService {
                 "UPDATE headless_workers SET last_error=?2,recent_steps_json=?3,updated_at=?4,
                    state=CASE WHEN state IN ('stopped','promoted') THEN state ELSE ?5 END,
                    provider_session_id=coalesce(?6,provider_session_id),
-                   fed_sections=CASE WHEN ?6 IS NULL THEN fed_sections ELSE ?7 END
+                   fed_sections=CASE WHEN ?7 THEN ?8 ELSE fed_sections END,
+                   fed_digest=CASE WHEN ?7 THEN ?9 ELSE fed_digest END
                  WHERE worker_key=?1",
                 params![
                     key,
@@ -428,7 +438,9 @@ impl HeadlessService {
                     now,
                     outcome.state.as_str(),
                     outcome.session_id,
-                    sections(&document).len()
+                    outcome.fed,
+                    parts.len(),
+                    fed_digest(&parts)
                 ],
             )?;
             Ok(())
@@ -519,6 +531,11 @@ fn accept(
         ));
     }
     Ok(None)
+}
+
+/// Blank lines at the end do not count: an append adds one.
+pub fn fed_digest(parts: &[&str]) -> String {
+    sha256_hex(parts.concat().trim_end())
 }
 
 fn deliver(tx: &Transaction<'_>, dispatch_id: &str) -> Result<()> {

@@ -44,6 +44,7 @@ fn outcome(session: Option<&str>) -> TurnOutcome {
         state: WorkerState::IdleCold,
         error: String::new(),
         session_id: session.map(str::to_owned),
+        fed: session.is_some(),
         steps_json: "[]".into(),
     }
 }
@@ -98,10 +99,18 @@ fn a_turn_is_delivered_when_it_starts_and_remembers_what_was_fed() -> Result<()>
     assert_eq!(resumed.summary.provider_session_id.as_deref(), Some("s-1"));
     assert_eq!(resumed.fed_sections, 1);
     assert_eq!(sections(&turn.document).len(), 2);
-    // The session never saw this text, so it is sent again next time.
-    service.finish("d2", &outcome(None))?;
+    // The turn failed, so its text is sent again next time.
+    let failed = TurnOutcome {
+        fed: false,
+        ..outcome(Some("s-1"))
+    };
+    service.finish("d2", &failed)?;
     let after = service.get(&worker.summary.worker_key)?;
     assert_eq!(after.fed_sections, 1);
+    let edited = doc.replace("do it", "do that");
+    for (doc, same) in [(&doc, true), (&edited, false)] {
+        assert_eq!(fed_digest(&sections(doc)[..1]) == after.fed_digest, same);
+    }
     assert_eq!(after.summary.provider_session_id.as_deref(), Some("s-1"));
     Ok(())
 }
@@ -191,7 +200,11 @@ fn retention_keeps_receipts_of_usable_workers_and_drops_old_ones() -> Result<()>
     let now = Utc::now().timestamp();
     let prune = || dispatches.prune_closed(&HashMap::new(), &Default::default(), now);
     assert!(prune()?.is_empty());
+    let listed = || Ok::<_, Error>(store.snapshot()?.workers);
+    let key = worker.summary.worker_key.to_string();
+    assert_eq!(listed()?, [(key, worker.instance_id.to_string())]);
     service.stop(&worker.summary.worker_key)?;
+    assert!(listed()?.is_empty());
     assert_eq!(prune()?, ["d1"]);
 
     assert!(service.prune(now)?.is_empty());
@@ -207,6 +220,26 @@ fn retention_keeps_receipts_of_usable_workers_and_drops_old_ones() -> Result<()>
 }
 
 #[test]
+fn a_turn_that_is_being_ended_keeps_its_dispatch() -> Result<()> {
+    let (_dir, store) = store();
+    let service = HeadlessService::new(store.clone());
+    let dispatches = DispatchService::new(store);
+    let worker = new_worker(&service, "a/c1");
+    service.submit(&request("d1", &worker), DOC)?;
+    service.claim(1)?;
+    service.started("d1", &process(7))?;
+    // The worker replied on its own, and then it was killed.
+    dispatches.close_watch("d1")?;
+    service.stop(&worker.summary.worker_key)?;
+    let now = Utc::now().timestamp();
+    let prune = || dispatches.prune_closed(&HashMap::new(), &Default::default(), now);
+    assert!(prune()?.is_empty());
+    service.finish("d1", &outcome(None))?;
+    assert_eq!(prune()?, ["d1"]);
+    Ok(())
+}
+
+#[test]
 fn a_report_filed_by_the_worker_is_found_by_its_dispatch() -> Result<()> {
     let (_dir, store) = store();
     let service = HeadlessService::new(store.clone());
@@ -215,10 +248,13 @@ fn a_report_filed_by_the_worker_is_found_by_its_dispatch() -> Result<()> {
         "dispatchId": "d1", "sectionId": "s", "kind": "report", "heading": "## Report",
         "body": "x", "statusLine": "QUESTION: which one"
     }))?;
-    OutboxService::new(store).enqueue(&"a/c1".parse()?, &report, None, 1)?;
+    OutboxService::new(store.clone()).enqueue(&"a/c1".parse()?, &report, None, 1)?;
     assert_eq!(
         service.own_report("d1")?.as_deref(),
         Some("QUESTION: which one")
     );
+    // One that can never arrive does not count.
+    store.write(|tx| Ok(tx.execute("UPDATE reply_outbox SET status='failed'", [])?))?;
+    assert_eq!(service.own_report("d1")?, None);
     Ok(())
 }

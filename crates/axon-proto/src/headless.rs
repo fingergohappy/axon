@@ -101,6 +101,9 @@ pub struct WorkerSummary {
 #[serde(rename_all = "camelCase")]
 pub struct WorkersResponse {
     pub workers: Vec<WorkerSummary>,
+    /// Online hosts that did not answer, so their workers are not listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 #[cfg(test)]

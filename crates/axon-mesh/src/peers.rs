@@ -91,6 +91,21 @@ pub(super) async fn list(State(m): State<Mesh>) -> Api<Value> {
     peers.retain(|p| m.peers.contains_key(&p.id));
     Ok(Json(json!(peers)))
 }
+/// What a peer still runs: panes, and headless workers, which are in no
+/// workspace. Older peers do not list the latter.
+pub(crate) fn live_instances(view: &Value) -> Option<Vec<&Value>> {
+    let snapshot = &view["snapshot"];
+    let panes = snapshot["workspace"]["paneInstances"].as_array()?;
+    let workers = snapshot["workers"].as_array().into_iter().flatten();
+    Some(
+        panes
+            .iter()
+            .filter(|pane| pane["lifecycleState"] != "exited")
+            .chain(workers)
+            .collect(),
+    )
+}
+
 pub(super) async fn snapshot(State(m): State<Mesh>) -> Api<Value> {
     Ok(Json(m.db(Mesh::snapshot).await?))
 }
@@ -130,7 +145,10 @@ impl Mesh {
                 "cursor": s.cursor, "workspace": s.workspace,
                 "paneMeta": s.pane_meta.iter().map(meta).collect::<Vec<_>>(),
                 "pendingRestorePaneKeys": s.pending_restore_pane_keys,
-                "pendingReplyDispatchIds": s.pending_reply_dispatch_ids
+                "pendingReplyDispatchIds": s.pending_reply_dispatch_ids,
+                "workers": s.workers.iter()
+                    .map(|(key, instance)| json!({"paneKey": key, "instanceId": instance}))
+                    .collect::<Vec<_>>()
             }
         }))
     }
@@ -199,19 +217,14 @@ impl Mesh {
             // Before reconciling receipts, migrate target_instance_id for any
             // remote dispatches whose target pane was restored onto a new
             // instance at the same pane_key (#61).
-            if let Some(v) = &view
-                && let Some(panes) = v["snapshot"]["workspace"]["paneInstances"].as_array()
-            {
+            if let Some(live) = view.as_ref().and_then(live_instances) {
                 let mut live_by_pane: std::collections::HashMap<
                     String,
                     axon_proto::address::InstanceId,
                 > = std::collections::HashMap::new();
                 let mut all_live_instances: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
-                for p in panes {
-                    if p["lifecycleState"].as_str() == Some("exited") {
-                        continue;
-                    }
+                for p in live {
                     if let Some(inst_str) = p["instanceId"].as_str() {
                         all_live_instances.insert(inst_str.to_owned());
                         if let Some(pane_key) = p["paneKey"].as_str()
@@ -311,14 +324,7 @@ impl Mesh {
                 .flatten()
                 .filter_map(|k| k.as_str())
                 .collect();
-            let live_panes: Option<Vec<&serde_json::Value>> = view
-                .as_ref()
-                .and_then(|v| v["snapshot"]["workspace"]["paneInstances"].as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|p| p["lifecycleState"].as_str() != Some("exited"))
-                        .collect()
-                });
+            let live_panes = view.as_ref().and_then(live_instances);
             for (task, id) in watchdog.active_dispatches()? {
                 if task.target.node_id() != node || task.sender_node_id != m.store.owner() {
                     continue;

@@ -44,6 +44,12 @@ pub fn redact(lines: &[String]) -> Vec<String> {
     result
 }
 
+/// Mask only named credentials, bearer tokens and passwords in URLs. Unlike
+/// `redact`, it keeps long paths and hashes readable.
+pub fn redact_line(line: &str) -> String {
+    scrub(&Terminal::Text.clean(line))
+}
+
 #[derive(Clone, Copy)]
 enum Terminal {
     Text,
