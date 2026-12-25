@@ -127,7 +127,12 @@ async fn run(cfg: ShimConfig) -> Result<()> {
         cmd.cwd(cwd);
     }
     for (k, _) in std::env::vars_os() {
-        if k == "TMUX" || k == "TMUX_PANE" || k.as_encoded_bytes().starts_with(b"SILIGOD_") {
+        if k == "TMUX"
+            || k == "TMUX_PANE"
+            // A daemon started from a pane has the command of that pane.
+            || k == proc::LAUNCH_COMMAND_ENV
+            || k.as_encoded_bytes().starts_with(b"SILIGOD_")
+        {
             cmd.env_remove(k);
         }
     }

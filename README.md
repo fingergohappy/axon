@@ -132,6 +132,9 @@ axon service status
 
 # Optional: install agent hooks for claude / codex / agy / pi / opencode
 axon setup --provider all
+
+# Optional: name agents after the command you type (e.g. an alias `clt`); add to ~/.zshrc
+eval "$(axon shell-init zsh)"
 ```
 
 ### 2. Workspaces, Windows, Splits & Attach

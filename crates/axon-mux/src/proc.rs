@@ -380,6 +380,9 @@ fn read_proc_environ_file(
     Some(env)
 }
 
+/// Set by the `axon shell-init` hook to the command name the user typed.
+pub const LAUNCH_COMMAND_ENV: &str = "AXON_LAUNCH_COMMAND";
+
 /// Reads ONLY the requested environment variable keys from a live process.
 /// Returns `None` if the process cannot be inspected; non-requested variables
 /// (such as API keys or tokens) are never materialized in memory.

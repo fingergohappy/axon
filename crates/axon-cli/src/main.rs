@@ -120,6 +120,11 @@ enum Command {
     },
     /// Install or remove agent hooks without contacting the daemon.
     Setup(setup::Setup),
+    /// Print the shell hook that reports typed command names. Add `eval "$(axon shell-init zsh)"` to ~/.zshrc.
+    ShellInit {
+        #[arg(value_parser=["zsh"])]
+        shell: String,
+    },
     Peers {
         #[arg(long)]
         json: bool,
@@ -453,6 +458,10 @@ async fn run(cli: Cli) -> Result<()> {
     if let Setup(options) = cli.command {
         return options.run();
     }
+    if let ShellInit { .. } = cli.command {
+        print!("{}", include_str!("shell_init.zsh"));
+        return Ok(());
+    }
     if matches!(cli.command, Daemon) {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
@@ -518,6 +527,7 @@ async fn run(cli: Cli) -> Result<()> {
         | Shim
         | Hook { .. }
         | Setup(_)
+        | ShellInit { .. }
         | Service(_)
         | Pair { .. }
         | Grep(_)

@@ -669,6 +669,7 @@ mod tests {
             pane_pid: 1,
             pane_tty: "pts/0".into(),
             fg_command: "sh".into(),
+            launch_command: String::new(),
             cwd: cwd.into(),
             title: String::new(),
             provider,

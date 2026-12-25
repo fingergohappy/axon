@@ -1270,3 +1270,61 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
     node.cli(None, &["kill", &agy_plain_pane.to_string()]);
     node.stop(false);
 }
+
+#[test]
+fn topology_names_the_command_typed_to_start_an_agent() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_addr(), "");
+    node.start();
+    let launch_command = |key: &PaneKey| {
+        let topology: Value = node
+            .http
+            .get(format!("http://{}/v1/topology", node.addr))
+            .bearer_auth(TOKEN)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        topology["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["key"] == key.to_string() && p["provider"] == "codex")
+            .map(|p| p["launchCommand"].as_str().unwrap_or("").to_owned())
+    };
+    let expect = |command: &str, want: &str| {
+        let key: PaneKey = node.cli(None, &["new", "--cmd", command]).parse().unwrap();
+        eventually(command, || launch_command(&key).as_deref() == Some(want));
+        node.cli(None, &["kill", &key.to_string()]);
+    };
+    // The command of the daemon itself never leaks into a pane.
+    expect("exec ./codex", "");
+    expect("AXON_LAUNCH_COMMAND=co exec ./codex", "co");
+    expect("AXON_LAUNCH_COMMAND='a b;' exec ./codex", "");
+
+    if Command::new("zsh").arg("--version").output().is_err() {
+        eprintln!("zsh is not installed, skipping the shell hook");
+        node.stop(false);
+        return;
+    }
+    fs::write(
+        node.dir.join(".zshrc"),
+        format!("eval \"$('{AXON}' shell-init zsh)\"\nalias cx='FOO=1 ./codex'\nPS1='ready> '\n"),
+    )
+    .unwrap();
+    let key: PaneKey = node
+        .cli(None, &["new", "--cmd", "ZDOTDIR=$PWD exec zsh -i"])
+        .parse()
+        .unwrap();
+    let (mut terminal, screen) = Terminal::open(&node, &key);
+    if !screen.contains("ready> ") {
+        terminal.expect("ready> ");
+    }
+    terminal.send(Payload::Input(b"cx\r".to_vec()));
+    eventually("alias name", || {
+        launch_command(&key).as_deref() == Some("cx")
+    });
+    drop(terminal);
+    node.cli(None, &["kill", &key.to_string()]);
+    node.stop(false);
+}

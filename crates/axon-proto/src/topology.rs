@@ -154,6 +154,9 @@ pub struct PaneSummary {
     pub pane_pid: u32,
     pub pane_tty: String,
     pub fg_command: String,
+    /// The command the user typed to start the agent, e.g. a shell alias. Empty when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub launch_command: String,
     pub cwd: String,
     pub title: String,
     pub provider: AgentProvider,

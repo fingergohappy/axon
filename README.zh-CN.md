@@ -132,6 +132,9 @@ axon service status
 
 # 可选：一键安装 claude / codex / agy / pi / opencode 的状态 Hook
 axon setup --provider all
+
+# 可选：让 Agent 按你实际敲的命令命名（例如 alias `clt`），加到 ~/.zshrc
+eval "$(axon shell-init zsh)"
 ```
 
 ### 2. 工作区、窗口、分屏与接管

@@ -2,7 +2,10 @@
 use crate::{Mesh, runtime, workers::gate};
 use anyhow::{Context, Result};
 use axon_dispatch::{SessionService, Snapshot, read_state::PaneMeta};
-use axon_mux::proc::{ProcessSnapshot, read_start_time};
+use axon_mux::{
+    proc::{LAUNCH_COMMAND_ENV, ProcessSnapshot, read_start_time},
+    read_process_env_keys,
+};
 use axon_proto::{
     address::PaneKey,
     layout::SplitTree,
@@ -59,6 +62,7 @@ fn pane_summary(
         pane_pid: 0,
         pane_tty: String::new(),
         fg_command: String::new(),
+        launch_command: String::new(),
         cwd: String::new(),
         title: String::new(),
         provider: AgentProvider::Shell,
@@ -88,6 +92,19 @@ fn fill_missing_cwd(cwd: &mut String, pid: u32) {
     {
         *cwd = path;
     }
+}
+
+/// Reads what `axon shell-init` exported just before the shell started `pid`.
+fn launch_command(pid: u32) -> String {
+    read_process_env_keys(pid, &[LAUNCH_COMMAND_ENV])
+        .and_then(|mut env| env.remove(LAUNCH_COMMAND_ENV))
+        .filter(|name| {
+            (1..=32).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        })
+        .unwrap_or_default()
 }
 
 fn dir_name(path: &str) -> String {
@@ -197,10 +214,11 @@ impl Mesh {
                     .unwrap_or(root);
                 pane.pane_tty = root.tty.clone();
                 pane.fg_command = fg.comm.clone();
-                if pane.provider == AgentProvider::Shell
-                    && let gate::Foreground::Agent(agent) = gate::foreground(&rows)
-                {
-                    pane.provider = runtime::provider(agent.provider_id);
+                if let gate::Foreground::Agent(agent) = gate::foreground(&rows) {
+                    if pane.provider == AgentProvider::Shell {
+                        pane.provider = runtime::provider(agent.provider_id);
+                    }
+                    pane.launch_command = launch_command(agent.pid);
                 }
                 fill_missing_cwd(&mut pane.cwd, pane.pane_pid);
             }

@@ -522,6 +522,7 @@ mod tests {
             pane_pid: 1,
             pane_tty: String::new(),
             fg_command: fg.into(),
+            launch_command: String::new(),
             cwd: "/tmp".into(),
             title: String::new(),
             provider,

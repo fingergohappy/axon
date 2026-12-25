@@ -148,6 +148,8 @@ unix_socket = "{}/axon.sock"
         self.daemon = Some(
             self.command()
                 .args(["daemon", "--config", "config.toml"])
+                // As if started from a pane whose shell runs the shell-init hook.
+                .env("AXON_LAUNCH_COMMAND", "axon")
                 .spawn()
                 .unwrap(),
         );

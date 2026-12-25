@@ -309,7 +309,7 @@ url = "http://100.z.z.z:7420"
 #### 拓扑、事件与跨端状态
 - `GET /v1/topology`：返回 `{ latestSeq, cursors: Map<hostId, { logEpoch, seq }>, hosts: [HostSummary], sessions: [SessionSummary], windows: [WindowSummary], panes: [PaneSummary] }`。
   - `HostSummary`: `id`, `label`, `os`, `online`, `snapshotComplete`, `snapshotRev`, `logEpoch`, `latestSeq`, `rttMs`, `error`, `bootId`, `updatedAt`
-  - `PaneSummary`: `key`（绝对 `PaneKey`：`<hostId>:<paneId>` 或 `<hostId>:local:<paneId>`）, `backend`（`native | local`）, `paneId`, `instanceId?`, `session`, `windowId`, `windowIndex`, `windowName`, `paneIndex`, `windowPaneCount`, `panePid`, `paneTty`, `fgCommand`, `cwd`, `title`, `provider`, `state`（`waiting|running|done|idle`）, `unreadDone`, `doneRev`, `readThrough`, `hookMsg`, `displayName`, `dirName`, `summary`, `ctxPct`, `modelId`, `modelLabel`, `quotaText`, `quotaPct`, `pinned`, `attached`
+  - `PaneSummary`: `key`（绝对 `PaneKey`：`<hostId>:<paneId>` 或 `<hostId>:local:<paneId>`）, `backend`（`native | local`）, `paneId`, `instanceId?`, `session`, `windowId`, `windowIndex`, `windowName`, `paneIndex`, `windowPaneCount`, `panePid`, `paneTty`, `fgCommand`, `launchCommand?`（用户启动 Agent 时敲的命令名，由 `axon shell-init` 上报）, `cwd`, `title`, `provider`, `state`（`waiting|running|done|idle`）, `unreadDone`, `doneRev`, `readThrough`, `hookMsg`, `displayName`, `dirName`, `summary`, `ctxPct`, `modelId`, `modelLabel`, `quotaText`, `quotaPct`, `pinned`, `attached`
 - `GET /v1/events?after_seq=<seq>`：增量事件补拉，返回 `{ events, latestSeq, minRetainedSeq, hasMore, resyncRequired }`（严格对齐 SiliGo v1，空数组为 `[]`）。
 - `/v1/ws` 新增事件类型（兼容忽略未知类型的旧版 iOS 客户端）：
   - `host.status`（`online`, `snapshotComplete`, `rttMs`, `error`, `bootId`）
