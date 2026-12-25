@@ -21,13 +21,28 @@ pub enum ScreenActivity {
     Idle,
 }
 
-static WORKING: LazyLock<Regex> = LazyLock::new(|| {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkingSignal {
+    /// Active cancel hint (`esc to interrupt` / `ctrl+c to stop`) or startup loading banner without prompt.
+    Strong,
+    /// Only a spinner glyph line (braille `[\u2801-\u28ff]` or `✻/• Working…`) with no cancel hint.
+    SpinnerOnly,
+}
+
+static BRAILLE_SPINNER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[\u2801-\u28ff]").unwrap());
+
+static CANCEL_HINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ix)\b(?:esc\s+to\s+(?:interrupt|cancel|abort|stop)|ctrl\+c\s+to\s+(?:interrupt|cancel|stop))\b")
+        .unwrap()
+});
+
+static STATUS_SPINNER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?ix)^[\u2801-\u28ff]|",
-        r"\b(?:esc\s+to\s+(?:interrupt|cancel|abort|stop)|ctrl\+c\s+to\s+(?:interrupt|cancel|stop))\b|",
-        r"^[✻✳✽✢✶✹•]\s+(?:working|thinking|planning|generating|executing|running|searching|",
+        r"(?ix)^[✻✳✽✢✶✹•]\s+(?:working|thinking|planning|generating|executing|running|searching|",
         r"reading|writing|evaluating|compacting|brewing|hatching|pondering)\b.*(?:…|\.\.\.|\(\s*[0-9]+[smh])"
-    )).unwrap()
+    ))
+    .unwrap()
 });
 
 static WAITING: LazyLock<Regex> = LazyLock::new(|| {
@@ -94,6 +109,16 @@ static STARTUP_LOADING: LazyLock<Regex> = LazyLock::new(|| {
 /// A permission prompt can overlay an existing spinner. A cancellation marker
 /// only applies immediately above the input box and before new work begins.
 pub fn detect_screen_activity(screen: &str, provider: &str) -> ScreenActivity {
+    detect_screen_activity_detail(screen, provider).0
+}
+
+/// Like [`detect_screen_activity`], and when returning [`ScreenActivity::Working`]
+/// also reports whether the screen carries a strong working indicator (cancel hint
+/// or startup loading banner) versus a spinner glyph alone.
+pub fn detect_screen_activity_detail(
+    screen: &str,
+    provider: &str,
+) -> (ScreenActivity, Option<WorkingSignal>) {
     let clean = strip_ansi(screen);
     let lines = tail_lines(&clean, 18);
     let recent = &lines[lines.len().saturating_sub(12)..];
@@ -102,23 +127,29 @@ pub fn detect_screen_activity(screen: &str, provider: &str) -> ScreenActivity {
     // A spinner, however, can still be active above the prompt.
     let waiting_area = &recent[prompt_idx.unwrap_or(0)..];
     if waiting_area.iter().any(|line| WAITING.is_match(line)) {
-        return ScreenActivity::Waiting;
+        return (ScreenActivity::Waiting, None);
     }
     if prompt_idx.is_none()
         && recent
             .iter()
             .any(|line| MODAL_WITHOUT_PROMPT.is_match(line))
     {
-        return ScreenActivity::Waiting;
+        return (ScreenActivity::Waiting, None);
     }
-    if recent.iter().any(|line| WORKING.is_match(line)) {
-        return ScreenActivity::Working;
+    if recent.iter().any(|line| CANCEL_HINT.is_match(line)) {
+        return (ScreenActivity::Working, Some(WorkingSignal::Strong));
+    }
+    if recent
+        .iter()
+        .any(|line| BRAILLE_SPINNER.is_match(line) || STATUS_SPINNER.is_match(line))
+    {
+        return (ScreenActivity::Working, Some(WorkingSignal::SpinnerOnly));
     }
     if prompt_idx.is_none() && recent.iter().any(|line| STARTUP_WAITING.is_match(line)) {
-        return ScreenActivity::Waiting;
+        return (ScreenActivity::Waiting, None);
     }
     if prompt_idx.is_none() && recent.iter().any(|line| STARTUP_LOADING.is_match(line)) {
-        return ScreenActivity::Working;
+        return (ScreenActivity::Working, Some(WorkingSignal::Strong));
     }
     let mut top = lines
         .iter()
@@ -139,9 +170,9 @@ pub fn detect_screen_activity(screen: &str, provider: &str) -> ScreenActivity {
         .iter()
         .any(|line| line.len() <= 120 && INTERRUPTED.is_match(line))
     {
-        return ScreenActivity::Interrupted;
+        return (ScreenActivity::Interrupted, None);
     }
-    ScreenActivity::Idle
+    (ScreenActivity::Idle, None)
 }
 
 fn is_known_placeholder(text: &str) -> bool {

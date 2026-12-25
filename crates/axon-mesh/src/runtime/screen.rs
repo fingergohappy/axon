@@ -239,7 +239,8 @@ impl Mesh {
                 record
             }
         };
-        let screen = self.mux.peek_capture(name, 40, true).await?;
+        let (screen, output_offset) = self.mux.capture_with_offset(name, 40, true).await?;
+        let (output_quiet, _) = self.record_pane_output(&pane.instance_id, output_offset);
         let adapter = self
             .providers
             .registry
@@ -251,7 +252,7 @@ impl Mesh {
         {
             update_model(&mut record, model);
         }
-        self.save_sample(pane, before, record, Some((screen, busy)))
+        self.save_sample(pane, before, record, Some((screen, busy, output_quiet)))
             .await
     }
 
@@ -260,7 +261,7 @@ impl Mesh {
         pane: PaneInstance,
         before: Option<SessionRecord>,
         mut record: SessionRecord,
-        screen: Option<(String, bool)>,
+        screen: Option<(String, bool, Duration)>,
     ) -> Result<()> {
         self.db(move |m| {
             let sessions = SessionService::new(m.store.clone());
@@ -277,22 +278,38 @@ impl Mesh {
                 return Ok(());
             }
             let mut done = false;
-            if let Some((screen, busy)) = screen {
+            if let Some((screen, busy, output_quiet)) = screen {
                 let id = provider(record.session.provider).as_str();
                 let previous = record.session.status;
                 let locked = previous == SessionStatus::Waiting
                     && sessions.has_pending(&record.session.id, &record.run_id)?;
                 let age = Utc::now().timestamp() - record.session.updated_at.timestamp();
                 let clean = usage::strip_ansi(&screen);
-                let raw_activity = usage::detect_screen_activity(&clean, id);
+                let (raw_activity, working_signal) =
+                    usage::detect_screen_activity_detail(&clean, id);
+                let input_box = usage::inspect_input_box(&screen, id);
                 let has_prompt = usage::has_input_prompt(&clean, id);
-                let activity = match raw_activity {
-                    ScreenActivity::Waiting => GateState::Waiting,
-                    ScreenActivity::Working => GateState::Running,
-                    ScreenActivity::Idle | ScreenActivity::Interrupted if busy => {
-                        GateState::Running
+                let stale_spinner_threshold = Duration::from_secs(
+                    m.stale_spinner_quiet_secs
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                );
+                let stale_spinner = raw_activity == ScreenActivity::Working
+                    && working_signal == Some(usage::WorkingSignal::SpinnerOnly)
+                    && !busy
+                    && input_box == usage::InputBoxState::Empty
+                    && output_quiet >= stale_spinner_threshold
+                    && !m.is_authoritatively_running(&pane.instance_id, &record.run_id);
+                let activity = if stale_spinner {
+                    GateState::Idle
+                } else {
+                    match raw_activity {
+                        ScreenActivity::Waiting => GateState::Waiting,
+                        ScreenActivity::Working => GateState::Running,
+                        ScreenActivity::Idle | ScreenActivity::Interrupted if busy => {
+                            GateState::Running
+                        }
+                        ScreenActivity::Idle | ScreenActivity::Interrupted => GateState::Idle,
                     }
-                    ScreenActivity::Idle | ScreenActivity::Interrupted => GateState::Idle,
                 };
                 let dismissed_on_screen = raw_activity == ScreenActivity::Interrupted
                     || (raw_activity == ScreenActivity::Idle && !busy && has_prompt);
@@ -304,12 +321,23 @@ impl Mesh {
                     dismissed_on_screen,
                     raw_activity == ScreenActivity::Interrupted,
                 );
+                if !stale_spinner
+                    && matches!(
+                        raw_activity,
+                        ScreenActivity::Interrupted | ScreenActivity::Idle
+                    )
+                    && !busy
+                    && record.session.status == SessionStatus::Idle
+                {
+                    m.set_authoritative_running(&pane.instance_id, None);
+                }
                 let same_run = before
                     .as_ref()
                     .is_none_or(|old| old.run_id == record.run_id);
                 done = same_run
                     && previous == SessionStatus::Running
-                    && record.session.status == SessionStatus::Idle;
+                    && record.session.status == SessionStatus::Idle
+                    && !stale_spinner;
                 update_usage(&mut record, &screen, id);
                 let background = usage::detect_screen_background_tasks(&screen, id);
                 m.providers.track_tasks(&mut record, |tracker| {

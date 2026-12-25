@@ -247,6 +247,7 @@ impl Mesh {
         let conv_tag = conversation_tag(&record, &update.source);
         let session = &mut record.session;
         let mut completed = false;
+        let mut auth_running_update: Option<bool> = None;
         for entry in update.entries {
             if !entry.text.is_empty() {
                 session.preview = clip_line(&entry.text, 160);
@@ -257,11 +258,13 @@ impl Mesh {
                     "user" => {
                         completed = false;
                         session.status = SessionStatus::Running;
+                        auth_running_update = Some(true);
                     }
                     "assistant" if entry.is_final == Some(true) => {
                         completed |=
                             session.status == SessionStatus::Running || session.unread_count == 0;
                         session.status = SessionStatus::Idle;
+                        auth_running_update = Some(false);
                     }
                     _ => {}
                 }
@@ -280,6 +283,11 @@ impl Mesh {
                 }
             }
             timeline.push(item);
+        }
+        if let Some(running) = auth_running_update
+            && let Ok(inst) = record.instance_id.parse()
+        {
+            self.set_authoritative_running(&inst, running.then_some(record.run_id.as_str()));
         }
         let (rev, seq) = self.publish_session_ephemeral(&mut record, completed, &timeline)?;
         if completed {

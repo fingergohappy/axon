@@ -680,6 +680,13 @@ impl Mesh {
                     req.dispatch_id, req.target
                 ),
             ),
+            crate::workers::gate::DeferBlockKind::RunningQuiet => (
+                format!("running-quiet:{}", req.dispatch_id),
+                format!(
+                    "WAIT: [dispatch] running_quiet dispatch={} target={} | 对方显示运行中但持续无输出，派单仍在排队（不会自动强投）",
+                    req.dispatch_id, req.target
+                ),
+            ),
         };
         let digest = sha256_hex(digest_seed);
         if sender.node_id() == self.store.owner() {

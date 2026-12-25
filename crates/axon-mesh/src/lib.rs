@@ -162,6 +162,12 @@ impl Drop for InFlightDispatchGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutputActivity {
+    pub(crate) last_offset: u64,
+    pub(crate) last_changed: std::time::Instant,
+}
+
 struct Inner {
     config: NodeConfig,
     peers: HashMap<String, PeerEntry>,
@@ -190,6 +196,10 @@ struct Inner {
     defer_notified:
         Mutex<HashMap<(String, workers::gate::DeferBlockKind), axon_proto::address::PaneKey>>,
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
+    pane_output_activity: Mutex<HashMap<axon_proto::address::InstanceId, OutputActivity>>,
+    authoritative_running: Mutex<HashMap<axon_proto::address::InstanceId, String>>,
+    stale_spinner_quiet_secs: std::sync::atomic::AtomicU64,
+    running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
@@ -405,6 +415,10 @@ impl Mesh {
                     .filter(|&v| v > 0)
                     .unwrap_or(60),
             ),
+            pane_output_activity: Mutex::default(),
+            authoritative_running: Mutex::default(),
+            stale_spinner_quiet_secs: std::sync::atomic::AtomicU64::new(60),
+            running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
             topologies: Mutex::default(),
             attachments: Mutex::default(),
@@ -427,6 +441,82 @@ impl Mesh {
             observer,
         }));
         Ok((mesh, worker))
+    }
+
+    pub(crate) fn record_pane_output(
+        &self,
+        instance_id: &axon_proto::address::InstanceId,
+        offset: u64,
+    ) -> (Duration, std::time::Instant) {
+        let now = std::time::Instant::now();
+        let mut map = self.pane_output_activity.lock().unwrap();
+        let entry = map.entry(instance_id.clone()).or_insert(OutputActivity {
+            last_offset: offset,
+            last_changed: now,
+        });
+        if entry.last_offset != offset {
+            entry.last_offset = offset;
+            entry.last_changed = now;
+            (Duration::ZERO, now)
+        } else {
+            (
+                now.saturating_duration_since(entry.last_changed),
+                entry.last_changed,
+            )
+        }
+    }
+
+    pub(crate) fn prune_pane_output_activity(
+        &self,
+        live: &HashMap<axon_proto::address::InstanceId, u64>,
+    ) {
+        let now = std::time::Instant::now();
+        {
+            let mut map = self.pane_output_activity.lock().unwrap();
+            map.retain(|id, _| live.contains_key(id));
+            for (id, &offset) in live {
+                let entry = map.entry(id.clone()).or_insert(OutputActivity {
+                    last_offset: offset,
+                    last_changed: now,
+                });
+                if entry.last_offset != offset {
+                    entry.last_offset = offset;
+                    entry.last_changed = now;
+                }
+            }
+        }
+        self.authoritative_running
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains_key(id));
+    }
+
+    pub(crate) fn set_authoritative_running(
+        &self,
+        instance_id: &axon_proto::address::InstanceId,
+        run_id: Option<&str>,
+    ) {
+        let mut map = self.authoritative_running.lock().unwrap();
+        match run_id {
+            Some(run) if !run.is_empty() => {
+                map.insert(instance_id.clone(), run.to_owned());
+            }
+            _ => {
+                map.remove(instance_id);
+            }
+        }
+    }
+
+    pub(crate) fn is_authoritatively_running(
+        &self,
+        instance_id: &axon_proto::address::InstanceId,
+        run_id: &str,
+    ) -> bool {
+        self.authoritative_running
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .is_some_and(|r| r == run_id)
     }
 
     pub(crate) fn wake_peer_feed(&self, node: &str) {

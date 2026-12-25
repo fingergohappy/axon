@@ -220,6 +220,80 @@ impl Mesh {
             .retain(|_, pane| active_panes.contains(pane));
     }
 
+    async fn track_quiet_running_deferrals(
+        &self,
+        key: &PaneKey,
+        last_output_changed: std::time::Instant,
+    ) -> Result<()> {
+        let pane = key.clone();
+        let queued = self
+            .db(move |m| Ok(DispatchService::new(m.store.clone()).pending(&pane)?))
+            .await?;
+        let queued_ids: std::collections::HashSet<String> = queued
+            .iter()
+            .filter_map(|item| match &item.delivery {
+                Delivery::Dispatch(req)
+                    if !axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
+                        && matches!(
+                            req.delivery_mode,
+                            DispatchDeliveryMode::Safe
+                                | DispatchDeliveryMode::Auto
+                                | DispatchDeliveryMode::Queue
+                        ) =>
+                {
+                    Some(req.dispatch_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let now = std::time::Instant::now();
+        // If output just advanced on this sample, the agent is actively producing output,
+        // not quiet-running; clear any stale defer timers and wait for actual silence.
+        if now.saturating_duration_since(last_output_changed) < Duration::from_millis(50) {
+            self.clear_defer_timers_for_pane(key);
+            return Ok(());
+        }
+        let threshold = Duration::from_secs(
+            self.running_quiet_notify_secs
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let kind = gate::DeferBlockKind::RunningQuiet;
+        let mut to_notify = Vec::new();
+        {
+            let mut since = self.defer_blocked_since.lock().unwrap();
+            let mut notified = self.defer_notified.lock().unwrap();
+            since.retain(|id, (pane, _, _)| pane != key || queued_ids.contains(id));
+            notified.retain(|(id, _), pane| pane != key || queued_ids.contains(id));
+            for item in queued {
+                let Delivery::Dispatch(req) = item.delivery else {
+                    continue;
+                };
+                if !queued_ids.contains(&req.dispatch_id) {
+                    continue;
+                }
+                let first = match since.get_mut(&req.dispatch_id) {
+                    Some((_, prev_kind, ts)) if *prev_kind == kind => *ts,
+                    _ => {
+                        since.insert(req.dispatch_id.clone(), (key.clone(), kind, now));
+                        now
+                    }
+                };
+                let effective_start = first.max(last_output_changed);
+                if now.saturating_duration_since(effective_start) >= threshold
+                    && notified
+                        .insert((req.dispatch_id.clone(), kind), key.clone())
+                        .is_none()
+                {
+                    to_notify.push(*req);
+                }
+            }
+        }
+        for req in to_notify {
+            self.notify_draft_deferred_sender(&req, kind).await;
+        }
+        Ok(())
+    }
+
     async fn deliver_pane(&self, key: &PaneKey, alerts: &[AlertDelivery]) -> Result<bool> {
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
             return Ok(false);
@@ -251,8 +325,14 @@ impl Mesh {
         if quarantined {
             return Ok(false);
         }
-        let (gate, block_kind) = self.gate_with_meta(key, &physical.instance_id).await;
-        if let Some(kind) = block_kind {
+        let gate::GateSample {
+            gate,
+            block_kind,
+            last_output_changed,
+        } = self.gate_with_meta(key, &physical.instance_id).await;
+        if let Some(kind @ (gate::DeferBlockKind::Draft | gate::DeferBlockKind::PromptNotFound)) =
+            block_kind
+        {
             let pane = key.clone();
             let queued = self
                 .db(move |m| Ok(DispatchService::new(m.store.clone()).pending(&pane)?))
@@ -307,10 +387,17 @@ impl Mesh {
             }
             return Ok(false);
         }
-        // Block cleared (draft removed / prompt recognized / normal Running, Waiting, or Idle):
-        // immediately reset deferral timers for this pane (#67).
-        self.clear_defer_timers_for_pane(key);
+        // Clear Draft/PromptNotFound timers immediately once cleared (#67).
+        if block_kind != Some(gate::DeferBlockKind::RunningQuiet) {
+            self.clear_defer_timers_for_pane(key);
+        }
         if matches!(gate.state, GateState::Unknown | GateState::Waiting) {
+            if block_kind == Some(gate::DeferBlockKind::RunningQuiet)
+                && let Some(last_changed) = last_output_changed
+            {
+                self.track_quiet_running_deferrals(key, last_changed)
+                    .await?;
+            }
             return Ok(false);
         }
         // A stale sender launch must not block the current launch.
@@ -409,6 +496,12 @@ impl Mesh {
             pointer?;
             return Ok(outcome == WriteOutcome::Delivered);
         }
+        if block_kind == Some(gate::DeferBlockKind::RunningQuiet)
+            && let Some(last_changed) = last_output_changed
+        {
+            self.track_quiet_running_deferrals(key, last_changed)
+                .await?;
+        }
         Ok(false)
     }
 
@@ -494,6 +587,7 @@ impl Mesh {
                 warn!(%error, "cannot acknowledge shim exit");
             }
         }
+        self.prune_pane_output_activity(&live);
         // Under self.lifecycle, no spawn_with_pane_id is in progress. Retire
         // stale `creating` panes (spawn timeout > 15s) or already-`closing`
         // panes whose shim is confirmed absent so they never pin snapshot_complete=false.
@@ -1032,6 +1126,357 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
     assert_eq!(
         DispatchService::new(mesh.store.clone())
             .receipt("d-draft-55")?
+            .status,
+        axon_proto::v2::DispatchStatus::Delivered
+    );
+
+    let _ = mesh
+        .mux
+        .kill_pane_tree("p-target", &target.instance_id, Duration::from_secs(2))
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_spinner_recovers_after_quiet_and_quiet_running_notifies_once() -> Result<()> {
+    use axon_dispatch::{SessionService, WorkspaceTreeService};
+    use axon_mux::{Mux, SpawnRequest};
+    use std::os::unix::fs::PermissionsExt;
+
+    let expected_bin = std::env::current_exe()?
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("axon"));
+    let axon_bin = std::env::var_os("CARGO_BIN_EXE_axon")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| expected_bin.clone().filter(|p| p.is_file()))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing axon binary at {:?}; build it first with `cargo build -p axon-cli` before running `cargo test -p axon-mesh`",
+                expected_bin
+            )
+        });
+
+    let dir = tempfile::tempdir()?;
+    let fake_claude = dir.path().join("claude");
+    std::fs::write(&fake_claude, std::fs::read("/bin/cat")?)?;
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut cfg: crate::NodeConfig = format!(
+        "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
+        dir.path().display(),
+        dir.path().display(),
+        dir.path().display()
+    )
+    .parse()?;
+    cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
+    cfg.db_path = crate::expand(&cfg.db_path)?;
+    let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
+    let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+    let mux = axon_mux::NativePtyBackend::new(
+        &cfg.node_id,
+        dir.path().join("shims"),
+        &cfg.unix_socket,
+        axon_bin.to_string_lossy().into_owned(),
+    )?;
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (mesh, _worker) = Mesh::new(
+        cfg,
+        std::collections::HashMap::new(),
+        store,
+        channels,
+        mux,
+        stop_rx,
+        None,
+    )?;
+    mesh.stale_spinner_quiet_secs
+        .store(2, std::sync::atomic::Ordering::Relaxed);
+    mesh.running_quiet_notify_secs
+        .store(2, std::sync::atomic::Ordering::Relaxed);
+
+    let tree = WorkspaceTreeService::new(mesh.store.clone());
+    let sender = tree.create_initial_window(
+        "s-1",
+        Some("default"),
+        "w-sender",
+        "sender",
+        "p-sender",
+        (80, 24),
+    )?;
+    tree.mark_live(&axon_proto::v2::ShimHandshake {
+        min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+        max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_MAX_VERSION,
+        boot_id: axon_mux::boot_id(),
+        pane_id: "p-sender".into(),
+        instance_id: sender.instance_id.clone(),
+        child_pid: 1234,
+        child_start_time: 1,
+        control_gen: 1,
+        output_offset: 0,
+    })?;
+
+    let tty_file = dir.path().join("tty.txt");
+    let out_file = dir.path().join("in.bin");
+    let target = tree.create_window("s-1", "w-target", "target", "p-target")?;
+    let hello = mesh
+        .mux
+        .spawn_pane(SpawnRequest {
+            pane_id: "p-target".into(),
+            instance_id: target.instance_id.clone(),
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "tty > '{}'; stty raw -echo; exec '{}' > '{}'",
+                    tty_file.display(),
+                    fake_claude.display(),
+                    out_file.display()
+                ),
+            ],
+            cwd: Some(dir.path().to_path_buf()),
+            cols: 80,
+            rows: 24,
+        })
+        .await?;
+    tree.mark_live(&hello)?;
+
+    let mut tty_path = String::new();
+    for _ in 0..50 {
+        if out_file.is_file()
+            && let Ok(t) = std::fs::read_to_string(&tty_file)
+            && !t.trim().is_empty()
+        {
+            tty_path = t.trim().to_owned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!tty_path.is_empty(), "fixture tty not ready");
+
+    let write_screen = |text: &str| -> Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).open(&tty_path)?;
+        write!(f, "\x1b[2J\x1b[H{}", text.replace('\n', "\r\n"))?;
+        f.flush()?;
+        Ok(())
+    };
+
+    // Exact incident screen from #71: orphaned braille glyph above empty input box.
+    write_screen(
+        "⡿ ✓ 6/• 未重启任何 axon daemon…\n────────────────────────────────────────\n> \n────────────────────────────────────────\n",
+    )?;
+    for _ in 0..40 {
+        if mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("未重启任何 axon daemon")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let req = DispatchRequest {
+        dispatch_id: "d-stale-71".into(),
+        target: target.pane_key.clone(),
+        round: Some(1),
+        channel_id: Some("origin/ch-71".parse()?),
+        doc_path: None,
+        headline: "queued behind stale spinner".into(),
+        delivery_mode: DispatchDeliveryMode::Queue,
+        stall_timeout_sec: 300,
+        max_timeout_sec: None,
+        idle_grace_sec: 30,
+        sender_node_id: "origin".into(),
+        sender_pane_key: Some(sender.pane_key.clone()),
+    };
+    mesh.submit(&req).await?;
+
+    // 1. Immediately after rendering, spinner is fresh -> stays Running & queued.
+    let g1 = mesh.gate(&target.pane_key, &target.instance_id).await;
+    assert_eq!(g1.state, GateState::Running, "g1={g1:?}");
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+
+    // 2. While PTY keeps outputting bytes (simulating live spinning), even past 2.2s
+    //    it must stay Running and NOT recover to Idle.
+    for tick in 0..6 {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        write_screen(&format!(
+            "⡿ ✓ 6/• 未重启任何 axon daemon… ({tick})\n────────────────────────────────────────\n> \n────────────────────────────────────────\n"
+        ))?;
+        assert_eq!(
+            mesh.gate(&target.pane_key, &target.instance_id).await.state,
+            GateState::Running
+        );
+    }
+
+    // 3. When authoritative hook/transcript says Running, even > 2.2s of complete silence
+    //    must NOT downgrade to Idle.
+    let pane_inst = tree.instance(&target.instance_id)?;
+    mesh.sample_screen(pane_inst.clone()).await?;
+    let sess = SessionService::new(mesh.store.clone())
+        .by_instance(target.instance_id.as_str())?
+        .expect("session created by sample_screen");
+    mesh.set_authoritative_running(&target.instance_id, Some(&sess.run_id));
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(
+        mesh.gate(&target.pane_key, &target.instance_id).await.state,
+        GateState::Running,
+        "authoritative hook/transcript Running must veto stale-spinner downgrade"
+    );
+    mesh.set_authoritative_running(&target.instance_id, None);
+
+    // 4. Strong working signal (`esc to interrupt`, e.g. long silent command) must NEVER
+    //    downgrade to Idle even after silence; instead, once quiet >= running_quiet_notify_secs,
+    //    it notifies sender ONCE with `WAIT: [dispatch] running_quiet` without force-delivering.
+    write_screen(
+        "✶ Running long command (esc to interrupt)\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n",
+    )?;
+    for _ in 0..40 {
+        if mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("Running long command")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let quiet_notice_id = format!(
+        "reply-{}",
+        &axon_proto::auth::sha256_hex("running-quiet:d-stale-71")[..48]
+    );
+    // 4a. Active output while Running -> must NEVER notify.
+    for tick in 0..6 {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        write_screen(&format!(
+            "✶ Running long command ({tick}s • esc to interrupt)\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n"
+        ))?;
+        assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+        assert!(
+            DispatchService::new(mesh.store.clone())
+                .receipt(&quiet_notice_id)
+                .is_err(),
+            "active-output Running must not spam WAIT notice"
+        );
+    }
+    // 4b. Silence while Running -> stays Running and sends ONE `running_quiet` notice.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(
+        mesh.gate(&target.pane_key, &target.instance_id).await.state,
+        GateState::Running,
+        "strong cancel hint must never downgrade to Idle"
+    );
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    assert!(
+        std::fs::read(&out_file)?.is_empty(),
+        "quiet-running notice must NOT force-deliver"
+    );
+    let sender_items = DispatchService::new(mesh.store.clone()).pending(&sender.pane_key)?;
+    let quiet_notices: Vec<_> = sender_items
+        .iter()
+        .filter_map(|i| match &i.delivery {
+            Delivery::Dispatch(r) if r.dispatch_id == quiet_notice_id => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(quiet_notices.len(), 1, "expected exactly one WAIT notice");
+    assert!(
+        quiet_notices[0]
+            .headline
+            .contains("对方显示运行中但持续无输出"),
+        "unexpected quiet notice: {}",
+        quiet_notices[0].headline
+    );
+    // Repeated ticks must not duplicate the notice.
+    assert!(!mesh.deliver_pane(&target.pane_key, &[]).await?);
+    let sender_items_after = DispatchService::new(mesh.store.clone()).pending(&sender.pane_key)?;
+    assert_eq!(
+        sender_items_after
+            .iter()
+            .filter(
+                |i| matches!(&i.delivery, Delivery::Dispatch(r) if r.dispatch_id == quiet_notice_id)
+            )
+            .count(),
+        1
+    );
+
+    // 5. Draft below stale spinner -> must NOT recover to Idle.
+    write_screen(
+        "⡿ ✓ 6/• 未重启任何 axon daemon…\n────────────────────────────────────────\n> unfinished draft\n────────────────────────────────────────\n",
+    )?;
+    for _ in 0..40 {
+        if mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("unfinished draft")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_ne!(
+        mesh.gate(&target.pane_key, &target.instance_id).await.state,
+        GateState::Idle,
+        "draft in input box must not downgrade to Idle"
+    );
+
+    // 6. Restore exact incident screen (frozen braille glyph + empty input box) with NO
+    //    authoritative hook/transcript Running -> wait past quiet threshold -> sample_screen
+    //    repairs session status to Idle and deliver_pane delivers d-stale-71 cleanly!
+    write_screen(
+        "⡿ ✓ 6/• 未重启任何 axon daemon…\n────────────────────────────────────────\n> \n────────────────────────────────────────\n",
+    )?;
+    for _ in 0..40 {
+        if !mesh
+            .mux
+            .peek_capture("p-target", 40, true)
+            .await
+            .unwrap_or_default()
+            .contains("unfinished draft")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Seed output tracker and wait past quiet threshold (and db_age >= 3s).
+    assert_eq!(
+        mesh.gate(&target.pane_key, &target.instance_id).await.state,
+        GateState::Running
+    );
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    // Wait until session updated_at age >= 3s so merge_activity transitions Running -> Idle.
+    let mut sess_now = SessionService::new(mesh.store.clone())
+        .by_instance(target.instance_id.as_str())?
+        .unwrap();
+    sess_now.session.updated_at = Utc::now() - chrono::Duration::seconds(10);
+    SessionService::new(mesh.store.clone()).upsert(&sess_now)?;
+    mesh.sample_screen(pane_inst).await?;
+    let repaired = SessionService::new(mesh.store.clone())
+        .by_instance(target.instance_id.as_str())?
+        .unwrap();
+    assert_eq!(
+        repaired.session.status,
+        axon_proto::v1::SessionStatus::Idle,
+        "sample_screen must repair stale spinner session status to Idle"
+    );
+    assert!(
+        mesh.deliver_pane(&target.pane_key, &[]).await?,
+        "stale frozen braille spinner must recover to Idle and deliver queued dispatch"
+    );
+    assert_eq!(
+        DispatchService::new(mesh.store.clone())
+            .receipt("d-stale-71")?
             .status,
         axon_proto::v2::DispatchStatus::Delivered
     );

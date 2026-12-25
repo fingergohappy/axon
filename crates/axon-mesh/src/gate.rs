@@ -15,7 +15,8 @@ use axon_proto::{
 use axon_providers::{
     DetectContext, DetectResult, detect_best_signature, is_bare_shell,
     usage::{
-        InputBoxState, ScreenActivity, detect_screen_activity, has_input_prompt, inspect_input_box,
+        InputBoxState, ScreenActivity, WorkingSignal, detect_screen_activity,
+        detect_screen_activity_detail, has_input_prompt, inspect_input_box,
     },
 };
 use chrono::Utc;
@@ -126,19 +127,22 @@ enum DraftPolicy {
 pub(crate) enum DeferBlockKind {
     Draft,
     PromptNotFound,
+    RunningQuiet,
+}
+
+pub(crate) struct GateSample {
+    pub(crate) gate: GateObservation,
+    pub(crate) block_kind: Option<DeferBlockKind>,
+    pub(crate) last_output_changed: Option<std::time::Instant>,
 }
 
 impl Mesh {
     pub(crate) async fn gate(&self, key: &PaneKey, instance: &InstanceId) -> GateObservation {
-        self.gate_with_meta(key, instance).await.0
+        self.gate_with_meta(key, instance).await.gate
     }
 
-    pub(crate) async fn gate_with_meta(
-        &self,
-        key: &PaneKey,
-        instance: &InstanceId,
-    ) -> (GateObservation, Option<DeferBlockKind>) {
-        let (gate, _busy, meta) = self
+    pub(crate) async fn gate_with_meta(&self, key: &PaneKey, instance: &InstanceId) -> GateSample {
+        let (gate, busy, meta, last_output_changed) = self
             .sample_gate(key, instance, DraftPolicy::BlockPaste)
             .await;
         let block_kind = if gate.state == GateState::Unknown && gate.run_id.is_some() {
@@ -151,10 +155,18 @@ impl Mesh {
             } else {
                 None
             }
+        } else if gate.state == GateState::Running
+            || (gate.state == GateState::Unknown && busy.is_some())
+        {
+            Some(DeferBlockKind::RunningQuiet)
         } else {
             None
         };
-        (gate, block_kind)
+        GateSample {
+            gate,
+            block_kind,
+            last_output_changed,
+        }
     }
 
     pub(crate) async fn gate_settled(
@@ -166,7 +178,7 @@ impl Mesh {
             ADMISSION_BUSY_GRACE,
             BUSY_RETRY_POLL,
             || async {
-                let (gate, busy, _) = self
+                let (gate, busy, _, _) = self
                     .sample_gate(key, instance, DraftPolicy::DeferToRunning)
                     .await;
                 (gate, busy)
@@ -185,7 +197,12 @@ impl Mesh {
         key: &PaneKey,
         instance: &InstanceId,
         draft_policy: DraftPolicy,
-    ) -> (GateObservation, Option<TransientBusy>, ScreenMeta) {
+    ) -> (
+        GateObservation,
+        Option<TransientBusy>,
+        ScreenMeta,
+        Option<std::time::Instant>,
+    ) {
         let unknown = || GateObservation {
             instance_id: instance.clone(),
             run_id: None,
@@ -194,7 +211,7 @@ impl Mesh {
             observed_at: Utc::now(),
         };
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
-            return (unknown(), None, ScreenMeta::default());
+            return (unknown(), None, ScreenMeta::default(), None);
         }
         let sample = async {
             let physical = self.mux.observe_gate(key.pane_id()).await.ok()?;
@@ -206,6 +223,8 @@ impl Mesh {
                     observer.observe(key, instance).await,
                     None,
                     ScreenMeta::default(),
+                    Duration::ZERO,
+                    None,
                 ));
             }
             let mut processes = self.mux.inspect_pane_processes(key.pane_id()).await.ok()?;
@@ -217,7 +236,13 @@ impl Mesh {
                 .await
                 .ok()?;
             }
-            let screen = self.mux.peek_capture(key.pane_id(), 60, true).await.ok()?;
+            let (screen, output_offset) = self
+                .mux
+                .capture_with_offset(key.pane_id(), 60, true)
+                .await
+                .ok()?;
+            let (output_quiet, last_output_changed) =
+                self.record_pane_output(instance, output_offset);
             let provider_label = match foreground(&processes) {
                 Foreground::Agent(agent) | Foreground::Busy(agent) => agent.label,
                 _ => String::new(),
@@ -235,35 +260,46 @@ impl Mesh {
                 },
                 busy,
                 screen_meta,
+                output_quiet,
+                Some(last_output_changed),
             ))
         };
-        let (mut gate, mut busy, screen_meta) = match timeout(Duration::from_secs(3), sample).await
-        {
-            Ok(Some(triple)) => triple,
-            Ok(None) => {
-                tracing::warn!(
-                    pane = %key,
-                    instance = %instance,
-                    "gate observation sample unavailable; returning unknown"
-                );
-                return (unknown(), None, ScreenMeta::default());
-            }
-            Err(_) => {
-                tracing::warn!(
-                    pane = %key,
-                    instance = %instance,
-                    "gate observation timed out after 3s; returning unknown"
-                );
-                return (unknown(), None, ScreenMeta::default());
-            }
-        };
+        let (mut gate, mut busy, screen_meta, output_quiet, last_output_changed) =
+            match timeout(Duration::from_secs(3), sample).await {
+                Ok(Some(tuple)) => tuple,
+                Ok(None) => {
+                    tracing::warn!(
+                        pane = %key,
+                        instance = %instance,
+                        "gate observation sample unavailable; returning unknown"
+                    );
+                    return (unknown(), None, ScreenMeta::default(), None);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        pane = %key,
+                        instance = %instance,
+                        "gate observation timed out after 3s; returning unknown"
+                    );
+                    return (unknown(), None, ScreenMeta::default(), None);
+                }
+            };
         // A close may have committed while process inspection was in progress.
         let id = instance.clone();
         let pane_key = key.clone();
         if gate.instance_id != *instance {
-            return (unknown(), None, ScreenMeta::default());
+            return (unknown(), None, ScreenMeta::default(), None);
         }
         let observed = self.observer.is_some();
+        let stale_spinner_threshold = Duration::from_secs(
+            self.stale_spinner_quiet_secs
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let candidate_stale_spinner = !observed
+            && screen_meta.activity == ScreenActivity::Working
+            && screen_meta.working_signal == Some(WorkingSignal::SpinnerOnly)
+            && screen_meta.input_box == InputBoxState::Empty
+            && output_quiet >= stale_spinner_threshold;
         let (mut gate, busy) = match self
             .db(move |m| {
                 let pane = WorkspaceTreeService::new(m.store.clone()).instance(&id)?;
@@ -272,44 +308,61 @@ impl Mesh {
                     "stale instance"
                 );
                 // Hooks can veto an apparently safe screen, never authorize one.
-                if !observed
-                    && let Some(record) =
-                        SessionService::new(m.store.clone()).by_instance(id.as_str())?
-                    && record.active
-                {
-                    let db_age = Utc::now().timestamp() - record.session.updated_at.timestamp();
-                    let db_waiting_active = record.session.status == SessionStatus::Waiting
-                        && !screen_meta.dismisses_stale_waiting(db_age);
-                    if let Some(run) = &mut gate.run_id {
-                        // A different agent can take the foreground on the same
-                        // launch before the next provider scan retires old work.
-                        anyhow::ensure!(
-                            run.starts_with(&format!("{:?}-", record.session.provider)),
-                            "foreground provider changed"
-                        );
-                        run.push(':');
-                        run.push_str(&record.run_id);
-                        gate.state = match (gate.state, record.session.status) {
-                            (_, SessionStatus::Waiting) if db_waiting_active => GateState::Waiting,
-                            (GateState::Idle, SessionStatus::Running) => GateState::Running,
-                            (state, _) => state,
-                        };
-                    } else if let Some(b) = &mut busy {
-                        if !b
-                            .run_id
-                            .starts_with(&format!("{:?}-", record.session.provider))
-                        {
-                            busy = None;
-                        } else {
-                            b.run_id.push(':');
-                            b.run_id.push_str(&record.run_id);
-                            b.screen_state = match (b.screen_state, record.session.status) {
+                if !observed {
+                    let record = SessionService::new(m.store.clone())
+                        .by_instance(id.as_str())?
+                        .filter(|r| r.active);
+                    let auth_running = record
+                        .as_ref()
+                        .is_some_and(|r| m.is_authoritatively_running(&id, &r.run_id));
+                    let stale_spinner = candidate_stale_spinner
+                        && !auth_running
+                        && busy.is_none()
+                        && gate.run_id.is_some();
+                    if stale_spinner && gate.state == GateState::Running {
+                        gate.state = GateState::Idle;
+                    }
+                    if let Some(record) = record {
+                        let db_age = Utc::now().timestamp() - record.session.updated_at.timestamp();
+                        let db_waiting_active = record.session.status == SessionStatus::Waiting
+                            && !screen_meta.dismisses_stale_waiting(db_age);
+                        let db_running_veto = record.session.status == SessionStatus::Running
+                            && (!stale_spinner || auth_running || db_age < 3);
+                        if let Some(run) = &mut gate.run_id {
+                            // A different agent can take the foreground on the same
+                            // launch before the next provider scan retires old work.
+                            anyhow::ensure!(
+                                run.starts_with(&format!("{:?}-", record.session.provider)),
+                                "foreground provider changed"
+                            );
+                            run.push(':');
+                            run.push_str(&record.run_id);
+                            gate.state = match (gate.state, record.session.status) {
                                 (_, SessionStatus::Waiting) if db_waiting_active => {
                                     GateState::Waiting
                                 }
-                                (GateState::Idle, SessionStatus::Running) => GateState::Running,
+                                (GateState::Idle, SessionStatus::Running) if db_running_veto => {
+                                    GateState::Running
+                                }
                                 (state, _) => state,
                             };
+                        } else if let Some(b) = &mut busy {
+                            if !b
+                                .run_id
+                                .starts_with(&format!("{:?}-", record.session.provider))
+                            {
+                                busy = None;
+                            } else {
+                                b.run_id.push(':');
+                                b.run_id.push_str(&record.run_id);
+                                b.screen_state = match (b.screen_state, record.session.status) {
+                                    (_, SessionStatus::Waiting) if db_waiting_active => {
+                                        GateState::Waiting
+                                    }
+                                    (GateState::Idle, SessionStatus::Running) => GateState::Running,
+                                    (state, _) => state,
+                                };
+                            }
                         }
                     }
                 }
@@ -325,11 +378,11 @@ impl Mesh {
                     %error,
                     "gate db verification failed; returning unknown"
                 );
-                return (unknown(), None, ScreenMeta::default());
+                return (unknown(), None, ScreenMeta::default(), None);
             }
         };
         gate.state = effective_gate(&gate, Utc::now().timestamp());
-        (gate, busy, screen_meta)
+        (gate, busy, screen_meta, last_output_changed)
     }
 
     async fn observe_for_inject(
@@ -340,7 +393,7 @@ impl Mesh {
         draft_policy: DraftPolicy,
     ) -> (GateObservation, Option<TransientBusy>) {
         use DispatchDeliveryMode::{CutIn, Interrupt};
-        let (mut gate, busy, screen_meta) = self
+        let (mut gate, busy, screen_meta, _) = self
             .sample_gate(key, &initial.instance_id, draft_policy)
             .await;
         let matches_run = same_run(
@@ -636,6 +689,7 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
 #[derive(Debug, Clone, Copy)]
 struct ScreenMeta {
     activity: ScreenActivity,
+    working_signal: Option<WorkingSignal>,
     input_box: InputBoxState,
     has_prompt: bool,
     has_draft: bool,
@@ -646,6 +700,7 @@ impl Default for ScreenMeta {
     fn default() -> Self {
         Self {
             activity: ScreenActivity::default(),
+            working_signal: None,
             input_box: InputBoxState::Empty,
             has_prompt: false,
             has_draft: false,
@@ -656,10 +711,11 @@ impl Default for ScreenMeta {
 
 impl ScreenMeta {
     fn from_screen(screen: &str, provider: &str) -> Self {
-        let raw = detect_screen_activity(screen, provider);
+        let (raw, working_signal) = detect_screen_activity_detail(screen, provider);
         let box_state = inspect_input_box(screen, provider);
         Self {
             activity: raw,
+            working_signal,
             input_box: box_state,
             has_prompt: has_input_prompt(screen, provider),
             has_draft: raw != ScreenActivity::Waiting && box_state == InputBoxState::Draft,

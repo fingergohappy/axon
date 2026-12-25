@@ -8,7 +8,8 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 pub use activity::{
-    InputBoxState, ScreenActivity, detect_screen_activity, has_uncommitted_input, inspect_input_box,
+    InputBoxState, ScreenActivity, WorkingSignal, detect_screen_activity,
+    detect_screen_activity_detail, has_uncommitted_input, inspect_input_box,
 };
 pub use ansi::strip_ansi;
 pub use background::{

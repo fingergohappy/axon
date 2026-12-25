@@ -79,7 +79,7 @@ async fn connect(path: &Path) -> Result<(UnixStream, ShimHandshake)> {
 }
 
 impl Endpoint {
-    async fn open(&self, action: Action) -> Result<UnixStream> {
+    async fn open_with_hello(&self, action: Action) -> Result<(UnixStream, ShimHandshake)> {
         let (mut s, h) = connect(&self.path).await?;
         if h.instance_id != self.hello.instance_id
             || h.control_gen != self.hello.control_gen
@@ -88,7 +88,10 @@ impl Endpoint {
             return reject("stale shim control");
         }
         send(&mut s, &Request::Call(self.token, action)).await?;
-        Ok(s)
+        Ok((s, h))
+    }
+    async fn open(&self, action: Action) -> Result<UnixStream> {
+        Ok(self.open_with_hello(action).await?.0)
     }
     async fn rpc<T: DeserializeOwned>(&self, action: Action) -> Result<T> {
         let budget = match &action {
@@ -98,6 +101,17 @@ impl Endpoint {
         timeout(budget, async {
             let mut s = self.open(action).await?;
             receive(&mut s).await
+        })
+        .await?
+    }
+    async fn rpc_with_offset<T: DeserializeOwned>(&self, action: Action) -> Result<(T, u64)> {
+        let budget = match &action {
+            Action::Kill(_, grace) => grace.saturating_add(TIMEOUT),
+            _ => TIMEOUT,
+        };
+        timeout(budget, async {
+            let (mut s, h) = self.open_with_hello(action).await?;
+            Ok((receive(&mut s).await?, h.output_offset))
         })
         .await?
     }
@@ -244,6 +258,24 @@ impl NativePtyBackend {
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(true),
             _ => Ok(false),
         }
+    }
+
+    /// Capture the screen together with the shim's live monotonic `output_offset`
+    /// without an extra socket round-trip.
+    pub async fn capture_with_offset(
+        &self,
+        pane: &str,
+        lines: usize,
+        ansi: bool,
+    ) -> Result<(String, u64)> {
+        let ep = self.endpoint(pane)?;
+        let (screen, offset) = ep.rpc_with_offset(Action::Capture(lines, ansi)).await?;
+        if let Some((stored, _)) = self.controls.lock().unwrap().get_mut(pane)
+            && stored.hello.instance_id == ep.hello.instance_id
+        {
+            stored.hello.output_offset = offset;
+        }
+        Ok((screen, offset))
     }
 
     async fn probe_stale_socket(path: &Path) -> Result<bool> {

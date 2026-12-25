@@ -250,6 +250,39 @@ fn idle_prompt_separates_prose_from_approval_ui() {
 }
 
 #[test]
+fn detect_screen_activity_detail_distinguishes_spinner_only_from_strong_signals() {
+    use ScreenActivity::*;
+    use WorkingSignal::*;
+    assert_eq!(
+        detect_screen_activity_detail(
+            "⡿ ✓ 6/• 未重启任何 axon daemon…\n────────────────────\n>\n────────────────────",
+            "agy"
+        ),
+        (Working, Some(SpinnerOnly))
+    );
+    assert_eq!(
+        detect_screen_activity_detail("⠋ Thinking...\n❯", "claude"),
+        (Working, Some(SpinnerOnly))
+    );
+    assert_eq!(
+        detect_screen_activity_detail("• Working (12s • esc to interrupt)\n›", "codex"),
+        (Working, Some(Strong))
+    );
+    assert_eq!(
+        detect_screen_activity_detail("Ctrl+C to stop\n>", "claude"),
+        (Working, Some(Strong))
+    );
+    assert_eq!(
+        detect_screen_activity_detail("Antigravity CLI 1.6.4\n~/code/mycode/axon", "agy"),
+        (Working, Some(Strong))
+    );
+    assert_eq!(
+        detect_screen_activity_detail("────────────────────\n>\n────────────────────", "agy"),
+        (Idle, None)
+    );
+}
+
+#[test]
 fn prompt_does_not_skip_interruption_after_body_divider() {
     for prompt in ["❯", "────────────\n❯", "────────────\n❯\n────────────"]
     {
