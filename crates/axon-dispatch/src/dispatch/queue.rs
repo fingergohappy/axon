@@ -244,7 +244,8 @@ impl DispatchService {
     }
 
     /// Like `claim`, for an agent that keeps messages arriving during a turn.
-    /// Dispatches need not wait for its end, except in queue mode.
+    /// Dispatches need not wait for its end, except in queue mode. The next one
+    /// that need not wait goes past those that do.
     pub fn claim_during_turn(
         &self,
         target: &PaneKey,
@@ -280,8 +281,9 @@ impl DispatchService {
             if busy || !crate::tree::allows_delivery(tx, target, &gate.instance_id)? {
                 return Ok(None);
             }
-            let (mut item, state, now) = loop {
-                let Some(item) = load_items(tx, target, "queued", 1, selected)?.pop() else {
+            let mut items = load_items(tx, target, "queued", -1, selected)?.into_iter();
+            let (mut item, now) = loop {
+                let Some(item) = items.next() else {
                     return Ok(None);
                 };
                 if let Some((id, _)) = requested
@@ -296,19 +298,28 @@ impl DispatchService {
                     // A long drain can outlive the original observation.
                     return Ok(None);
                 }
-                if item.instance_id == gate.instance_id {
-                    break (item, state, now);
+                if item.instance_id != gate.instance_id {
+                    settle(tx, &item, Status::PaneNotFound, now)?;
+                    continue;
                 }
-                settle(tx, &item, Status::PaneNotFound, now)?;
+                let decision = match &item.delivery {
+                    Delivery::Dispatch(req) => {
+                        dispatch_decision(delivery_mode(req), state, takes_input)
+                    }
+                    Delivery::Prompt(_) if selected.is_some() => {
+                        prompt_decision(PromptDeliveryMode::CutIn, state)
+                    }
+                    Delivery::Prompt(req) => prompt_decision(req.delivery_mode, state),
+                };
+                if decision == Decision::Deliver
+                    || matches!(state, GateState::Idle | GateState::Done)
+                {
+                    break (item, now);
+                }
+                if !takes_input {
+                    return Ok(None);
+                }
             };
-            let immediate = match &item.delivery {
-                Delivery::Dispatch(req) => dispatch_decision(req.delivery_mode, state, takes_input),
-                Delivery::Prompt(_) if selected.is_some() => prompt_decision(PromptDeliveryMode::CutIn, state),
-                Delivery::Prompt(req) => prompt_decision(req.delivery_mode, state),
-            };
-            if immediate != Decision::Deliver && !matches!(state, GateState::Idle | GateState::Done) {
-                return Ok(None);
-            }
             let token = Uuid::new_v4();
             if tx.execute(
                 "UPDATE delivery_queue SET status='applying',claim_token=? WHERE id=? AND status='queued'",

@@ -676,12 +676,13 @@ impl Mesh {
             let Delivery::Dispatch(request) = &claim.item().delivery else {
                 continue;
             };
+            let pointer = without_space(&workers::dispatch_pointer(request)?);
             let arrived = self
                 .prompt_reports
                 .lock()
                 .unwrap()
                 .get(instance)
-                .is_some_and(|all| all.iter().any(|p| p.contains(&request.dispatch_id)));
+                .is_some_and(|all| all.iter().any(|p| p.contains(&pointer)));
             if arrived {
                 let now = chrono::Utc::now().timestamp();
                 service.reconcile_unknown(&claim, WriteOutcome::Delivered, now)?;

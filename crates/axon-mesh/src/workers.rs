@@ -412,18 +412,22 @@ impl Mesh {
             let observed = gate.clone();
             if let Some(claim) = self
                 .db(move |m| {
-                    Ok(WatchdogService::new(m.store.clone()).claim_inbox(
+                    Ok(WatchdogService::new(m.store.clone()).claim_inbox_if(
                         &id,
                         kind,
                         Some(&observed),
                         Utc::now().timestamp(),
+                        takes_input,
                     )?)
                 })
                 .await?
             {
-                let outcome = self
-                    .inject(key, &gate, &claim.pointer, DispatchDeliveryMode::Safe)
-                    .await;
+                let mode = if takes_input {
+                    DispatchDeliveryMode::CutIn
+                } else {
+                    DispatchDeliveryMode::Safe
+                };
+                let outcome = self.inject(key, &gate, &claim.pointer, mode).await;
                 let id = alert.alert.dispatch_id.clone();
                 let remote_target = alert.alert.pane_key.node_id() != self.store.owner();
                 self.db(move |m| {
@@ -764,11 +768,14 @@ fn pointer(delivery: &Delivery) -> Result<(String, DispatchDeliveryMode)> {
             };
             Ok((prompt.text.clone(), mode))
         }
-        Delivery::Dispatch(req) => Ok((dispatch_pointer(req)?, req.delivery_mode)),
+        Delivery::Dispatch(req) => Ok((
+            dispatch_pointer(req)?,
+            axon_dispatch::dispatch::delivery_mode(req),
+        )),
     }
 }
 
-fn dispatch_pointer(req: &DispatchRequest) -> Result<String> {
+pub(crate) fn dispatch_pointer(req: &DispatchRequest) -> Result<String> {
     if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id) {
         return Ok(req.headline.clone());
     }
@@ -1128,12 +1135,51 @@ async fn a_message_counts_as_delivered_only_if_the_agent_reports_it() -> Result<
     assert_eq!(dispatches.receipt("lost")?.status, DispatchStatus::Unknown);
 
     // A late report settles it, so that nobody has to look.
-    f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "[axon] dispatch=lost"}))?;
+    let pointer = dispatch_pointer(&f.dispatch("lost", DispatchDeliveryMode::Safe)?)?;
+    f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": pointer}))?;
     assert_eq!(
         dispatches.receipt("lost")?.status,
         DispatchStatus::Delivered
     );
     assert!(dispatches.unknown(key)?.is_empty());
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_report_reaches_a_running_agent_at_once() -> Result<()> {
+    use axon_proto::{
+        v1::SessionStatus::*,
+        v2::DispatchStatus::{Delivered, Queued},
+    };
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let mesh = &f.mesh;
+    let dispatches = DispatchService::new(mesh.store.clone());
+    let status = |id: &str| dispatches.receipt(id).map(|r| r.status);
+    f.hook(serde_json::json!({"hook_event_name": "SessionStart"}))?;
+    f.report(Running)?;
+
+    // A task that waits for the end of the turn does not hold the report up.
+    mesh.submit(&f.dispatch("task", DispatchDeliveryMode::Queue)?)
+        .await?;
+    let mut reply = f.dispatch("reply-1", DispatchDeliveryMode::Queue)?;
+    reply.headline = "DONE: finished".into();
+    mesh.submit(&reply).await?;
+
+    // The user is typing.
+    f.keys("half a sen").await?;
+    assert!(!f.deliver().await?);
+    assert_eq!(status("reply-1")?, Queued);
+    f.keys("\x03").await?;
+    assert!(f.deliver().await?);
+    assert_eq!(status("reply-1")?, Delivered);
+    assert!(f.received().await?.ends_with("DONE: finished\x1b[201~\r"));
+
+    assert!(!f.deliver().await?);
+    assert_eq!(status("task")?, Queued);
+    f.report(Idle)?;
+    assert!(f.deliver().await?);
+    assert_eq!(status("task")?, Delivered);
     f.close().await;
     Ok(())
 }

@@ -106,6 +106,16 @@ pub fn prompt_decision(mode: PromptDeliveryMode, state: GateState) -> Decision {
     }
 }
 
+/// Reports and notices are news for an agent that waits for them, whatever mode
+/// they were sent with. They are held back only as long as a new task would be.
+pub fn delivery_mode(request: &DispatchRequest) -> DispatchDeliveryMode {
+    if is_notice_dispatch_id(&request.dispatch_id) {
+        DispatchDeliveryMode::Safe
+    } else {
+        request.delivery_mode
+    }
+}
+
 /// `takes_input`: the agent keeps a message that arrives during a turn.
 pub fn dispatch_decision(
     mode: DispatchDeliveryMode,

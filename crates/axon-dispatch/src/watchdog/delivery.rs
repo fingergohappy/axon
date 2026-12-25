@@ -181,6 +181,19 @@ impl WatchdogService {
         gate: Option<&GateObservation>,
         now: i64,
     ) -> Result<Option<InboxClaim>> {
+        self.claim_inbox_if(id, kind, gate, now, false)
+    }
+
+    /// Like `claim_inbox`. `takes_input`: the sender keeps messages that arrive
+    /// during a turn, so the alert need not wait for its end.
+    pub fn claim_inbox_if(
+        &self,
+        id: &str,
+        kind: Kind,
+        gate: Option<&GateObservation>,
+        now: i64,
+        takes_input: bool,
+    ) -> Result<Option<InboxClaim>> {
         self.store.write(|tx| {
             let task = Task::load(tx, id)?;
             if task.request.sender_node_id != self.store.owner() {
@@ -189,7 +202,12 @@ impl WatchdogService {
             let (Some(pane_key), Some(instance), Some(gate)) = (task.request.sender_pane_key, task.state.sender_instance, gate) else {
                 return Ok(None);
             };
-            if instance != gate.instance_id || !matches!(effective_gate(gate, now), GateState::Idle | GateState::Done) {
+            let ready = match effective_gate(gate, now) {
+                GateState::Idle | GateState::Done => true,
+                GateState::Running => takes_input,
+                _ => false,
+            };
+            if instance != gate.instance_id || !ready {
                 return Ok(None);
             }
             if crate::dispatch::write_blocked(tx, &pane_key, &instance)? || !crate::tree::allows_delivery(tx, &pane_key, &instance)? {
