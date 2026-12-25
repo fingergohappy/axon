@@ -19,8 +19,49 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{fmt, time::Duration};
 use uuid::Uuid;
+
+/// Distinguishes pane creation failures that definitely happened before the
+/// child command could start (`NotCreated`) from failures during or after
+/// `mux.spawn_pane` (`Uncertain`), so `axon wrap --fallback` never re-runs the
+/// user's command when a shim/process may already be starting or running.
+#[derive(Debug)]
+pub(crate) enum CreateFailure {
+    NotCreated(anyhow::Error),
+    Uncertain {
+        status: http::StatusCode,
+        source: anyhow::Error,
+    },
+}
+
+impl fmt::Display for CreateFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCreated(err) => fmt::Display::fmt(err, f),
+            Self::Uncertain { source, .. } => fmt::Display::fmt(source, f),
+        }
+    }
+}
+
+impl std::error::Error for CreateFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotCreated(err) | Self::Uncertain { source: err, .. } => Some(err.as_ref()),
+        }
+    }
+}
+
+fn not_created(err: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(CreateFailure::NotCreated(err.into()))
+}
+
+fn uncertain(status: http::StatusCode, err: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(CreateFailure::Uncertain {
+        status,
+        source: err.into(),
+    })
+}
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -177,19 +218,18 @@ impl Mesh {
         destination: Destination,
         preferred_pane_id: Option<String>,
     ) -> Result<Value> {
-        let display_name = req.display_name()?;
+        let display_name = req.display_name().map_err(not_created)?;
         let parent_pane_key = req.parent_pane_key;
         let window_name = req.window.or_else(|| display_name.clone());
         let argv = match (req.argv, req.command) {
             (Some(args), None) if !args.is_empty() => args,
             (None, Some(cmd)) => vec!["/bin/sh".into(), "-c".into(), cmd],
             (None, None) => vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())],
-            _ => anyhow::bail!("choose argv or command"),
+            _ => return Err(not_created(anyhow::anyhow!("choose argv or command"))),
         };
-        ensure!(
-            !argv[0].is_empty() && !argv.iter().any(|arg| arg.contains('\0')),
-            "invalid argv"
-        );
+        if argv[0].is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
+            return Err(not_created(anyhow::anyhow!("invalid argv")));
+        }
         let fallback_pane_id = format!("p-{}", &Uuid::new_v4().simple().to_string()[..16]);
         let _guard = self.lifecycle.lock().await;
         let (intent, mut launch, session_id) = self
@@ -263,7 +303,8 @@ impl Mesh {
                 };
                 Ok((intent, launch, session_id))
             })
-            .await?;
+            .await
+            .map_err(not_created)?;
         launch.instance_id = intent.instance_id.clone();
         let id = &intent.instance_id;
         let pane = intent.pane_key.pane_id();
@@ -273,9 +314,30 @@ impl Mesh {
                 h
             }
             Err(e) => {
+                let pre_exec_validation = matches!(
+                    e,
+                    axon_mux::MuxError::Address(_) | axon_mux::MuxError::Layout(_)
+                );
+                if pre_exec_validation {
+                    let _ = self
+                        .record_exit(ShimExitRecord {
+                            pane_id: pane.into(),
+                            instance_id: id.clone(),
+                            exit_code: None,
+                            exit_reason: "spawn_failed".into(),
+                            exited_at: Utc::now(),
+                            final_offset: 0,
+                        })
+                        .await;
+                    return Err(not_created(e));
+                }
                 // Failure after exec can leave a live shim. Never fabricate
                 // an exit for a matching launch or a startup timeout.
-                let evidence = self.mux.reconcile_shims().await?;
+                let evidence = self
+                    .mux
+                    .reconcile_shims()
+                    .await
+                    .map_err(|err| uncertain(http::StatusCode::INTERNAL_SERVER_ERROR, err))?;
                 if let Some(h) = evidence
                     .live
                     .iter()
@@ -288,25 +350,31 @@ impl Mesh {
                         .iter()
                         .find(|v| &v.instance_id == id && v.pane_id == pane)
                     {
-                        self.record_exit(exit.clone()).await?;
-                        self.mux.ack_exit_record(pane, id).await?;
+                        let _ = self.record_exit(exit.clone()).await;
+                        let _ = self.mux.ack_exit_record(pane, id).await;
                     } else if !matches!(e, axon_mux::MuxError::Timeout(_))
                         && !evidence
                             .isolated
                             .iter()
                             .any(|(p, _)| p.file_stem() == Some(pane.as_ref()))
                     {
-                        self.record_exit(ShimExitRecord {
-                            pane_id: pane.into(),
-                            instance_id: id.clone(),
-                            exit_code: None,
-                            exit_reason: "spawn_failed".into(),
-                            exited_at: Utc::now(),
-                            final_offset: 0,
-                        })
-                        .await?;
+                        let _ = self
+                            .record_exit(ShimExitRecord {
+                                pane_id: pane.into(),
+                                instance_id: id.clone(),
+                                exit_code: None,
+                                exit_reason: "spawn_failed".into(),
+                                exited_at: Utc::now(),
+                                final_offset: 0,
+                            })
+                            .await;
                     }
-                    return Err(e.into());
+                    let status = if matches!(e, axon_mux::MuxError::Timeout(_)) {
+                        http::StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        http::StatusCode::INTERNAL_SERVER_ERROR
+                    };
+                    return Err(uncertain(status, e));
                 }
             }
         };
@@ -330,11 +398,12 @@ impl Mesh {
                 Ok(value)
             })
             .await;
-        if result.is_err() {
+        if let Err(err) = result {
             let _ = self
                 .mux
                 .kill_pane_tree(pane, id, Duration::from_millis(300))
                 .await;
+            return Err(uncertain(http::StatusCode::INTERNAL_SERVER_ERROR, err));
         }
         result
     }
@@ -758,5 +827,97 @@ mod tests {
         let found_creating =
             match_caller_pane(&panes, "boot-1", &[(300, 3000)], None, true, |_| None).unwrap();
         assert_eq!(found_creating.pane_key, creating.pane_key);
+    }
+
+    #[tokio::test]
+    async fn spawn_reports_not_created_before_exec_and_uncertain_on_timeout_or_post_spawn()
+    -> Result<()> {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse;
+        use std::future::IntoFuture as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("fake-shim.pid");
+        let fake_shim = dir.path().join("fake-shim.sh");
+        std::fs::write(
+            &fake_shim,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 15\n",
+                pid_file.display()
+            ),
+        )?;
+        std::fs::set_permissions(&fake_shim, std::fs::Permissions::from_mode(0o755))?;
+
+        let store = axon_dispatch::Store::open(":memory:", "n1")?;
+        let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+        let mux = axon_mux::NativePtyBackend::new(
+            "n1",
+            dir.path().join("shims"),
+            dir.path().join("axon.sock"),
+            &fake_shim,
+        )?;
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (mesh, _) = Mesh::new(
+            crate::NodeConfig {
+                node_id: "n1".into(),
+                ..Default::default()
+            },
+            std::collections::HashMap::new(),
+            store.clone(),
+            channels,
+            mux,
+            stop_rx,
+            None,
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(axum::serve(listener, mesh.routes(true)).into_future());
+        let client = reqwest::Client::new();
+
+        // 1. Pre-spawn validation rejection (invalid cwd) -> 400 + createOutcome: "not_created".
+        let resp = client
+            .post(format!("http://{addr}/v1/panes"))
+            .json(&json!({"cwd": "/nonexistent-axon-dir-64", "command": "echo hi"}))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = resp.json().await?;
+        assert_eq!(body["createOutcome"], "not_created", "body={body}");
+
+        // 2. Real MuxError::Timeout during spawn_pane -> 504 + createOutcome: "uncertain",
+        // and pane remains `creating` (never fabricated `exited`).
+        let resp = client
+            .post(format!("http://{addr}/v1/panes"))
+            .json(&json!({"cwd": dir.path().to_str().unwrap(), "command": "echo hi"}))
+            .send()
+            .await?;
+        // Clean up the hanging fake shim child so no stray process remains.
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw_pid.trim().parse::<i32>()
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        server.abort();
+        assert_eq!(resp.status(), reqwest::StatusCode::GATEWAY_TIMEOUT);
+        let body: Value = resp.json().await?;
+        assert_eq!(body["createOutcome"], "uncertain", "body={body}");
+        let snap = WorkspaceTreeService::new(store).snapshot()?;
+        assert_eq!(snap.pane_instances.len(), 1);
+        assert_eq!(snap.pane_instances[0].lifecycle_state, Life::Creating);
+
+        // 3. Post-spawn failure (e.g. mark_live / set_initial_meta) -> 500 + createOutcome: "uncertain".
+        let post_spawn = crate::ApiError::from(uncertain(
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+            anyhow::anyhow!("mark_live failed"),
+        ))
+        .into_response();
+        assert_eq!(post_spawn.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(post_spawn.into_body(), 16 * 1024).await?)?;
+        assert_eq!(body["createOutcome"], "uncertain", "body={body}");
+        Ok(())
     }
 }

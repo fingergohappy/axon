@@ -559,12 +559,32 @@ enum Phase2Action {
     RecoveryShell,
 }
 
+fn is_definite_not_created(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("createOutcome")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s == "not_created")
+        })
+        .unwrap_or(false)
+}
+
 fn classify_phase2_failure(err: &anyhow::Error) -> Phase2Action {
-    if !err.is::<NamePatchFailed>() && (err.is::<HttpError>() || err.is::<NotFound>()) {
-        Phase2Action::FallbackUserCmd
-    } else {
-        Phase2Action::RecoveryShell
+    if err.is::<NamePatchFailed>() {
+        return Phase2Action::RecoveryShell;
     }
+    if let Some(http) = err.downcast_ref::<HttpError>()
+        && is_definite_not_created(&http.body)
+    {
+        return Phase2Action::FallbackUserCmd;
+    }
+    if let Some(NotFound(body)) = err.downcast_ref::<NotFound>()
+        && is_definite_not_created(body)
+    {
+        return Phase2Action::FallbackUserCmd;
+    }
+    Phase2Action::RecoveryShell
 }
 
 async fn close_pane(api: &ApiClient, key: &PaneKey) -> Result<()> {
@@ -972,22 +992,51 @@ mod tests {
         let no_fallback = wrap(&["--cwd", "/tmp", "echo", "hi"]);
         assert!(!no_fallback.allows_local_fallback(false));
 
-        // #46: definite HTTP error -> FallbackUserCmd; uncertain transport error -> RecoveryShell
-        // without re-running user command.
-        let http_err: anyhow::Error = HttpError {
-            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            body: "boom".into(),
+        // #46 / #64: fail-closed Phase 2 classification — only an explicit
+        // `createOutcome: "not_created"` permits re-running the user's command.
+        let not_created_400: anyhow::Error = HttpError {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            body: r#"{"error":"invalid working directory","createOutcome":"not_created"}"#.into(),
         }
         .into();
         assert_eq!(
-            classify_phase2_failure(&http_err),
+            classify_phase2_failure(&not_created_400),
             Phase2Action::FallbackUserCmd
         );
-        let transport_err = anyhow::anyhow!("connection reset by peer");
+        let not_created_404 = anyhow::Error::msg(NotFound(
+            r#"{"error":"not found","createOutcome":"not_created"}"#.into(),
+        ));
         assert_eq!(
-            classify_phase2_failure(&transport_err),
-            Phase2Action::RecoveryShell
+            classify_phase2_failure(&not_created_404),
+            Phase2Action::FallbackUserCmd
         );
+        for uncertain in [
+            anyhow::Error::from(HttpError {
+                status: reqwest::StatusCode::GATEWAY_TIMEOUT,
+                body: r#"{"error":"Gateway Timeout","createOutcome":"uncertain"}"#.into(),
+            }),
+            anyhow::Error::from(HttpError {
+                status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                body: r#"{"error":"Internal Server Error","createOutcome":"uncertain"}"#.into(),
+            }),
+            anyhow::Error::from(HttpError {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                body: r#"{"error":"deadline has elapsed"}"#.into(),
+            }),
+            anyhow::Error::from(HttpError {
+                status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                body: "boom".into(),
+            }),
+            anyhow::anyhow!("patch failed")
+                .context(NamePatchFailed("alpha:p-1".parse().unwrap())),
+            anyhow::anyhow!("connection reset by peer"),
+        ] {
+            assert_eq!(
+                classify_phase2_failure(&uncertain),
+                Phase2Action::RecoveryShell,
+                "expected RecoveryShell for {uncertain:?}"
+            );
+        }
         let recovery = local.build_recovery_shell_command();
         assert_eq!(recovery.get_current_dir(), Some(Path::new("/tmp")));
         assert_ne!(recovery.get_program(), OsStr::new("echo"));

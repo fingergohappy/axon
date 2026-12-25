@@ -1773,7 +1773,15 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
     .unwrap();
     fs::set_permissions(&recovery_shell, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let spawn_mock = |sock_path: std::path::PathBuf, reject_with_500: bool| {
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        DefiniteNotCreated,
+        SpawnTimeoutUncertain,
+        LegacyBare400,
+        Disconnect,
+    }
+
+    let spawn_mock = |sock_path: std::path::PathBuf, mode: MockMode| {
         let listener = UnixListener::bind(&sock_path).unwrap();
         let saw_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_create_bg = Arc::clone(&saw_create);
@@ -1800,16 +1808,37 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
                     let _ = stream.write_all(resp.as_bytes());
                 } else if req.starts_with("POST /v1/panes ") {
                     saw_create_bg.store(true, std::sync::atomic::Ordering::SeqCst);
-                    if reject_with_500 {
-                        let body = r#"{"error":"spawn failed"}"#;
-                        let resp = format!(
-                            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                    } else {
-                        drop(stream);
+                    match mode {
+                        MockMode::DefiniteNotCreated => {
+                            let body =
+                                r#"{"error":"invalid working directory","createOutcome":"not_created"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        MockMode::SpawnTimeoutUncertain => {
+                            let body =
+                                r#"{"error":"Gateway Timeout","createOutcome":"uncertain"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 504 Gateway Timeout\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        MockMode::LegacyBare400 => {
+                            let body = r#"{"error":"deadline has elapsed"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        MockMode::Disconnect => drop(stream),
                     }
                     break;
                 }
@@ -1862,9 +1891,9 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
         (String::from_utf8_lossy(&out).into_owned(), stderr)
     };
 
-    // Case 1: Definite 500 rejection -> falls back to running user command directly.
-    let sock1 = root.join("mock-500.sock");
-    let (srv1, saw1) = spawn_mock(sock1.clone(), true);
+    // Case 1: Explicit `createOutcome: "not_created"` -> falls back to running user command directly.
+    let sock1 = root.join("mock-not-created.sock");
+    let (srv1, saw1) = spawn_mock(sock1.clone(), MockMode::DefiniteNotCreated);
     let (out1, err1) = run_in_pty(&sock1);
     srv1.join().unwrap();
     assert!(
@@ -1874,29 +1903,36 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
     assert!(out1.contains("USER_CMD_RAN"), "out={out1:?} err={err1:?}");
     assert!(
         user_marker.exists(),
-        "definite 500 rejection must fall back to user cmd"
+        "explicit not_created rejection must fall back to user cmd"
     );
     fs::remove_file(&user_marker).unwrap();
 
-    // Case 2: Uncertain disconnect -> must NOT re-run user command, must open recovery shell.
-    let sock2 = root.join("mock-drop.sock");
-    let (srv2, saw2) = spawn_mock(sock2.clone(), false);
-    let (out2, err2) = run_in_pty(&sock2);
-    srv2.join().unwrap();
-    assert!(
-        saw2.load(std::sync::atomic::Ordering::SeqCst),
-        "must have reached POST /v1/panes; stderr={err2}"
-    );
-    assert!(
-        err2.contains("create status uncertain"),
-        "expected warning in stderr: {err2:?}"
-    );
-    assert!(
-        out2.contains("RECOVERY_SHELL_ALIVE"),
-        "out={out2:?} err={err2:?}"
-    );
-    assert!(
-        !user_marker.exists(),
-        "uncertain create failure must NOT re-run user command"
-    );
+    // Cases 2-4 (#64): Spawn timeout (504 uncertain), bare 400 without createOutcome,
+    // and disconnect MUST NOT re-run user command and MUST open recovery shell.
+    for (name, mode) in [
+        ("mock-timeout.sock", MockMode::SpawnTimeoutUncertain),
+        ("mock-bare-400.sock", MockMode::LegacyBare400),
+        ("mock-drop.sock", MockMode::Disconnect),
+    ] {
+        let sock = root.join(name);
+        let (srv, saw) = spawn_mock(sock.clone(), mode);
+        let (out, err) = run_in_pty(&sock);
+        srv.join().unwrap();
+        assert!(
+            saw.load(std::sync::atomic::Ordering::SeqCst),
+            "{name}: must have reached POST /v1/panes; stderr={err}"
+        );
+        assert!(
+            err.contains("create status uncertain"),
+            "{name}: expected warning in stderr: {err:?}"
+        );
+        assert!(
+            out.contains("RECOVERY_SHELL_ALIVE"),
+            "{name}: out={out:?} err={err:?}"
+        );
+        assert!(
+            !user_marker.exists(),
+            "{name}: uncertain create failure must NOT re-run user command"
+        );
+    }
 }

@@ -65,17 +65,45 @@ pub(crate) fn error(code: &'static str, msg: impl Into<String>) -> anyhow::Error
 
 pub(crate) fn failure(e: anyhow::Error) -> Response {
     use axon_dispatch::Error::*;
-    let (code, message) = if let Some(Domain(code, msg)) = e.downcast_ref::<Domain>() {
+    if let Some(crate::panes::CreateFailure::Uncertain { status, .. }) =
+        e.downcast_ref::<crate::panes::CreateFailure>()
+    {
+        let code = if *status == StatusCode::GATEWAY_TIMEOUT {
+            ERR_PROVIDER_ERROR
+        } else {
+            ERR_INTERNAL
+        };
+        let message = status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_owned();
+        return (
+            *status,
+            axum::Json(ErrorResponse {
+                error: ErrorBody {
+                    code: code.into(),
+                    message,
+                    details: Default::default(),
+                },
+            }),
+        )
+            .into_response();
+    }
+    let inner = match e.downcast_ref::<crate::panes::CreateFailure>() {
+        Some(crate::panes::CreateFailure::NotCreated(src)) => src,
+        _ => &e,
+    };
+    let (code, message) = if let Some(Domain(code, msg)) = inner.downcast_ref::<Domain>() {
         (*code, msg.as_str())
     } else {
-        match e.downcast_ref::<axon_dispatch::Error>() {
+        match inner.downcast_ref::<axon_dispatch::Error>() {
             Some(NotFound) => (ERR_SESSION_NOT_FOUND, "session not found"),
             Some(Conflict(_) | RevisionConflict) => (ERR_CONFLICT, "conflicting operation"),
             Some(Sql(_) | Io(_) | Poisoned | Json(_)) => (ERR_INTERNAL, "storage error"),
-            _ if e.is::<tokio::task::JoinError>() || e.is::<std::io::Error>() => {
+            _ if inner.is::<tokio::task::JoinError>() || inner.is::<std::io::Error>() => {
                 (ERR_INTERNAL, "internal error")
             }
-            _ if e.is::<axon_mux::MuxError>() => (ERR_PROVIDER_ERROR, "terminal unavailable"),
+            _ if inner.is::<axon_mux::MuxError>() => (ERR_PROVIDER_ERROR, "terminal unavailable"),
             _ => (ERR_BAD_REQUEST, "invalid request"),
         }
     };

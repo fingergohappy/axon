@@ -160,7 +160,7 @@ impl fmt::Display for NamePatchFailed {
 }
 
 #[derive(Debug)]
-pub(crate) struct NotFound(String);
+pub(crate) struct NotFound(pub(crate) String);
 
 impl fmt::Display for NotFound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

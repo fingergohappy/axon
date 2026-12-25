@@ -204,39 +204,66 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
         Self(e.into())
     }
 }
+fn classify_api_error(err: &anyhow::Error) -> (StatusCode, String) {
+    use axon_dispatch::Error::*;
+    let status = match err.downcast_ref::<axon_dispatch::Error>() {
+        Some(NotFound) => StatusCode::NOT_FOUND,
+        Some(Forbidden) => StatusCode::FORBIDDEN,
+        Some(Conflict(_) | RevisionConflict) => StatusCode::CONFLICT,
+        _ if err.is::<bus::ExternalEditConflict>() => StatusCode::CONFLICT,
+        Some(Sql(_) | Io(_) | Poisoned) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ if err.is::<auth::PeerHttpError>() => err
+            .downcast_ref::<auth::PeerHttpError>()
+            .map(|e| e.status)
+            .unwrap_or(StatusCode::BAD_GATEWAY),
+        _ if err.is::<reqwest::Error>() => err
+            .downcast_ref::<reqwest::Error>()
+            .and_then(|e| e.status())
+            .unwrap_or(StatusCode::BAD_GATEWAY),
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let msg = if status.is_server_error()
+        || err.is::<reqwest::Error>()
+        || err.is::<auth::PeerHttpError>()
+    {
+        status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_owned()
+    } else {
+        err.to_string()
+    };
+    (status, msg)
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        use axon_dispatch::Error::*;
-        let status = match self.0.downcast_ref::<axon_dispatch::Error>() {
-            Some(NotFound) => StatusCode::NOT_FOUND,
-            Some(Forbidden) => StatusCode::FORBIDDEN,
-            Some(Conflict(_) | RevisionConflict) => StatusCode::CONFLICT,
-            _ if self.0.is::<bus::ExternalEditConflict>() => StatusCode::CONFLICT,
-            Some(Sql(_) | Io(_) | Poisoned) => StatusCode::INTERNAL_SERVER_ERROR,
-            _ if self.0.is::<auth::PeerHttpError>() => self
-                .0
-                .downcast_ref::<auth::PeerHttpError>()
-                .map(|e| e.status)
-                .unwrap_or(StatusCode::BAD_GATEWAY),
-            _ if self.0.is::<reqwest::Error>() => self
-                .0
-                .downcast_ref::<reqwest::Error>()
-                .and_then(|e| e.status())
-                .unwrap_or(StatusCode::BAD_GATEWAY),
-            _ => StatusCode::BAD_REQUEST,
-        };
-        let msg = if status.is_server_error()
-            || self.0.is::<reqwest::Error>()
-            || self.0.is::<auth::PeerHttpError>()
-        {
-            status
-                .canonical_reason()
-                .unwrap_or("request failed")
-                .to_owned()
-        } else {
-            self.0.to_string()
-        };
-        (status, axum::Json(json!({"error":msg}))).into_response()
+        if let Some(cf) = self.0.downcast_ref::<panes::CreateFailure>() {
+            return match cf {
+                panes::CreateFailure::NotCreated(inner) => {
+                    let (status, msg) = classify_api_error(inner);
+                    (
+                        status,
+                        axum::Json(json!({"error": msg, "createOutcome": "not_created"})),
+                    )
+                        .into_response()
+                }
+                panes::CreateFailure::Uncertain { status, source } => {
+                    tracing::warn!(error = %source, status = %status, "pane create outcome uncertain");
+                    let msg = status
+                        .canonical_reason()
+                        .unwrap_or("request failed")
+                        .to_owned();
+                    (
+                        *status,
+                        axum::Json(json!({"error": msg, "createOutcome": "uncertain"})),
+                    )
+                        .into_response()
+                }
+            };
+        }
+        let (status, msg) = classify_api_error(&self.0);
+        (status, axum::Json(json!({"error": msg}))).into_response()
     }
 }
 
