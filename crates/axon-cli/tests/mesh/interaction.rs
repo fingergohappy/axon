@@ -847,6 +847,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_b, "decision": "allow"}),
     );
     assert_eq!(post_esc.0, StatusCode::CONFLICT, "{post_esc:?}");
+    assert_eq!(post_esc.1["error"]["code"], "prompt_not_waiting");
     assert!(fs::read(&input).unwrap().is_empty());
 
     // Matching short command screen `Bash(ls -la)` -> approving B succeeds and writes `\r`.
@@ -892,6 +893,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_notif, "decision": "allow"}),
     );
     assert_eq!(other_bash.0, StatusCode::CONFLICT, "{other_bash:?}");
+    assert_eq!(other_bash.1["error"]["code"], "prompt_mismatch");
     assert_eq!(fs::read(&input).unwrap(), b"\r");
 
     show_screen(
@@ -905,6 +907,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_notif, "decision": "allow"}),
     );
     assert_eq!(wrong_tool.0, StatusCode::CONFLICT, "{wrong_tool:?}");
+    assert_eq!(wrong_tool.1["error"]["code"], "prompt_mismatch");
     assert_eq!(fs::read(&input).unwrap(), b"\r");
 
     show_screen(
@@ -951,6 +954,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         StatusCode::CONFLICT,
         "{unverified_resp:?}"
     );
+    assert_eq!(unverified_resp.1["error"]["code"], "prompt_mismatch");
     assert_eq!(fs::read(&input).unwrap(), b"\r\r");
 
     // 4. #70: Whole-command comparison + description separation + wrapped command matching
@@ -975,6 +979,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_multiline, "decision": "allow"}),
     );
     assert_eq!(multiline_resp.0, StatusCode::CONFLICT, "{multiline_resp:?}");
+    assert_eq!(multiline_resp.1["error"]["code"], "prompt_mismatch");
     assert_eq!(fs::read(&input).unwrap(), b"\r\r");
 
     // 4b. Description line equals card command (`git push`) must be rejected (409).
@@ -997,6 +1002,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_desc_eq, "decision": "allow"}),
     );
     assert_eq!(desc_eq_resp.0, StatusCode::CONFLICT, "{desc_eq_resp:?}");
+    assert_eq!(desc_eq_resp.1["error"]["code"], "prompt_mismatch");
     assert_eq!(fs::read(&input).unwrap(), b"\r\r");
 
     // 4c. Soft-wrapped long command with description:
@@ -1026,6 +1032,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         StatusCode::CONFLICT,
         "{wrapped_nodesc_resp:?}"
     );
+    assert_eq!(wrapped_nodesc_resp.1["error"]["code"], "prompt_mismatch");
     assert_eq!(fs::read(&input).unwrap(), b"\r\r");
 
     hook(json!({
@@ -1046,6 +1053,77 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
     eventually("matching wrapped PermissionRequest wrote third CR", || {
         fs::read(&input).unwrap() == b"\r\r\r"
     });
+
+    // 5. #76: Question (`answer`) path distinguishes `prompt_mismatch`, `prompt_not_waiting`,
+    //    and already-answered `conflict` (all HTTP 409).
+    show_screen(
+        "Waiting for user input\nPick deployment target\n1. staging\n2. prod\nEnter to confirm\n",
+        "Pick deployment target",
+    );
+    hook(json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "AskUserQuestion",
+        "askId": "ask-76",
+        "tool_input": {
+            "questions": [{
+                "question": "Pick deployment target",
+                "options": [{"label": "staging"}, {"label": "prod"}]
+            }]
+        }
+    }));
+
+    // 5a. Waiting screen shows a different prompt -> 409 `prompt_mismatch`, 0 extra bytes.
+    show_screen(
+        "Waiting for user input\nUnrelated question\n1. alpha\n2. beta\nEnter to confirm\n",
+        "Unrelated question",
+    );
+    let q_mismatch = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/answer"),
+        json!({"askId": "ask-76", "answers": {"q1": {"selectedIds": ["opt-1"]}}}),
+    );
+    assert_eq!(q_mismatch.0, StatusCode::CONFLICT, "{q_mismatch:?}");
+    assert_eq!(q_mismatch.1["error"]["code"], "prompt_mismatch");
+    assert_eq!(fs::read(&input).unwrap(), b"\r\r\r");
+
+    // 5b. Idle screen -> 409 `prompt_not_waiting`, 0 extra bytes.
+    show_screen(
+        "Interrupted by user\n────────────────────\n❯ draft text\n────────────────────\n",
+        "draft text",
+    );
+    let q_not_waiting = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/answer"),
+        json!({"askId": "ask-76", "answers": {"q1": {"selectedIds": ["opt-1"]}}}),
+    );
+    assert_eq!(q_not_waiting.0, StatusCode::CONFLICT, "{q_not_waiting:?}");
+    assert_eq!(q_not_waiting.1["error"]["code"], "prompt_not_waiting");
+    assert_eq!(fs::read(&input).unwrap(), b"\r\r\r");
+
+    // 5c. Matching screen -> 200 OK; second submit of same askId -> 409 `conflict`.
+    show_screen(
+        "Waiting for user input\nPick deployment target\n1. staging\n2. prod\nEnter to confirm\n",
+        "Pick deployment target",
+    );
+    let q_ok = ok(request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/answer"),
+        json!({"askId": "ask-76", "answers": {"q1": {"selectedIds": ["opt-1"]}}}),
+    ));
+    assert_eq!(q_ok["question"]["status"], "submitted");
+    let q_dup = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/answer"),
+        json!({"askId": "ask-76", "answers": {"q1": {"selectedIds": ["opt-1"]}}}),
+    );
+    assert_eq!(q_dup.0, StatusCode::CONFLICT, "{q_dup:?}");
+    assert_eq!(q_dup.1["error"]["code"], "conflict");
 
     owner.cli(None, &["kill", &key.to_string()]);
 }

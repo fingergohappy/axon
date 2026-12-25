@@ -114,7 +114,9 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
         | ERR_QUESTION_NOT_FOUND
         | ERR_MEDIA_NOT_FOUND
         | ERR_QUEUE_ITEM_NOT_FOUND => StatusCode::NOT_FOUND,
-        ERR_CONFLICT => StatusCode::CONFLICT,
+        ERR_CONFLICT | ERR_SCREEN_UNAVAILABLE | ERR_PROMPT_NOT_WAITING | ERR_PROMPT_MISMATCH => {
+            StatusCode::CONFLICT
+        }
         ERR_MACHINE_OFFLINE => StatusCode::SERVICE_UNAVAILABLE,
         ERR_PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
         ERR_PROVIDER_ERROR => StatusCode::BAD_GATEWAY,

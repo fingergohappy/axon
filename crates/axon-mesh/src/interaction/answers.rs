@@ -517,18 +517,18 @@ async fn verify_prompt_screen(
         .mux
         .peek_capture(&r.session.pane_id, 40, true)
         .await
-        .map_err(|_| error(ERR_CONFLICT, "terminal screen unavailable"))?;
+        .map_err(|_| error(ERR_SCREEN_UNAVAILABLE, "terminal screen unavailable"))?;
     let clean = strip_ansi(&raw);
     let provider_id = format!("{:?}", r.session.provider).to_ascii_lowercase();
     if detect_screen_activity(&clean, &provider_id) != ScreenActivity::Waiting {
         return Err(error(
-            ERR_CONFLICT,
+            ERR_PROMPT_NOT_WAITING,
             "terminal is no longer showing a waiting prompt",
         ));
     }
     if !matches(&clean) {
         return Err(error(
-            ERR_CONFLICT,
+            ERR_PROMPT_MISMATCH,
             "terminal prompt does not match this request; handle it in the terminal",
         ));
     }
@@ -562,13 +562,26 @@ struct Input {
 
 impl Input {
     async fn waiting(m: &Mesh, r: &SessionRecord) -> Result<Self> {
-        let initial = gate(m, r).await?;
+        let key: PaneKey = r.pane_key.parse()?;
+        let instance: InstanceId = r.instance_id.parse()?;
+        let initial = m.gate_settled(&key, &instance).await;
+        if initial.state == GateState::Unknown {
+            return Err(error(ERR_SCREEN_UNAVAILABLE, "unverified foreground agent"));
+        }
+        if m.observer.is_none()
+            && !initial
+                .run_id
+                .as_deref()
+                .is_some_and(|id| id.ends_with(&format!(":{}", r.run_id)))
+        {
+            return Err(error(ERR_CONFLICT, "session run changed"));
+        }
         if initial.state != GateState::Waiting {
-            return Err(error(ERR_CONFLICT, "agent is no longer waiting"));
+            return Err(error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting"));
         }
         Ok(Self {
             mesh: m.clone(),
-            key: r.pane_key.parse()?,
+            key,
             initial,
         })
     }
@@ -577,14 +590,19 @@ impl Input {
         input(&self.mesh, &self.key, &self.initial.instance_id, bytes).await
     }
 
-    async fn verify(&self, r: &SessionRecord, dismissed: bool) -> Result<()> {
-        let g = gate(&self.mesh, r).await?;
-        if g.instance_id != self.initial.instance_id
-            || g.run_id != self.initial.run_id
-            || g.state == GateState::Unknown
-            || (!dismissed && g.state != GateState::Waiting)
-        {
+    async fn verify(&self, _r: &SessionRecord, dismissed: bool) -> Result<()> {
+        let g = self
+            .mesh
+            .gate_settled(&self.key, &self.initial.instance_id)
+            .await;
+        if g.state == GateState::Unknown {
+            return Err(error(ERR_SCREEN_UNAVAILABLE, "terminal screen unavailable"));
+        }
+        if g.instance_id != self.initial.instance_id || g.run_id != self.initial.run_id {
             return Err(error(ERR_CONFLICT, "question no longer active"));
+        }
+        if !dismissed && g.state != GateState::Waiting {
+            return Err(error(ERR_PROMPT_NOT_WAITING, "question no longer active"));
         }
         Ok(())
     }
@@ -1419,9 +1437,118 @@ mod tests {
             err.to_string().contains("unverified") || err.to_string().contains("no longer"),
             "{err}"
         );
+        let resp = crate::rest::failure(err);
+        assert_eq!(resp.status(), http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["error"]["code"], "screen_unavailable", "{val}");
         assert_eq!(
             approvals
                 .get("node:s1", "run-1", "perm-a")
+                .unwrap()
+                .unwrap()
+                .0,
+            PromptState::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn unverified_pane_answer_leaves_pending_question_unclaimed() {
+        use axon_dispatch::{Store, WorkspaceTreeService};
+        use axon_mux::NativePtyBackend;
+        use axon_proto::config::NodeConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = NodeConfig {
+            node_id: "node".into(),
+            db_path: dir.path().join("axon.db").display().to_string(),
+            unix_socket: dir.path().join("axon.sock").display().to_string(),
+            ..Default::default()
+        };
+        let store = Store::open(&cfg.db_path, "node").unwrap();
+        let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone()).unwrap();
+        let mux = NativePtyBackend::new(
+            "node",
+            dir.path().join("shims"),
+            dir.path().join("axon.sock"),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (mesh, _worker) = Mesh::new(
+            cfg,
+            Default::default(),
+            store.clone(),
+            channels,
+            mux,
+            stop_rx,
+            None,
+        )
+        .unwrap();
+
+        let tree = WorkspaceTreeService::new(store.clone());
+        tree.create_session("s1", "main").unwrap();
+        let created = tree.create_window("s1", "w1", "W1", "p1").unwrap();
+
+        let question_a = PendingQuestion {
+            ask_id: "ask-a".into(),
+            session_id: "node:s1".into(),
+            title: "Pick one".into(),
+            questions: vec![PromptQuestion {
+                id: "q1".into(),
+                question: "Pick".into(),
+                multi_select: false,
+                options: vec![PromptQuestionOption {
+                    id: "opt-1".into(),
+                    label: "one".into(),
+                    description: String::new(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let record = SessionRecord {
+            pane_key: "node:p1".into(),
+            instance_id: created.instance_id.to_string(),
+            run_id: "run-1".into(),
+            native_session_id: "nat-1".into(),
+            active: true,
+            transcript_path: String::new(),
+            session: serde_json::from_value(json!({
+                "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",
+                "machineId": "node", "branch": "", "paneId": "p1", "paneCoord": "", "cwd": "",
+                "modelId": "", "modelLabel": "", "modelShort": "", "effort": "",
+                "ctxPct": 0, "quotaText": "", "quotaPct": 0, "quotas": [], "status": "waiting",
+                "attached": true, "pinned": false, "muted": false, "preview": "", "unreadCount": 0,
+                "updatedAt": chrono::Utc::now(), "queuePaused": false, "queue": [],
+                "supportsSendNow": false
+            }))
+            .unwrap(),
+        };
+        SessionService::new(store.clone()).upsert(&record).unwrap();
+
+        let questions = QuestionService::new(store.clone());
+        questions.create("run-1", &question_a).unwrap();
+
+        let err = answer(
+            &mesh,
+            record,
+            json!({"askId": "ask-a", "answers": {"q1": {"selectedIds": ["opt-1"]}}}),
+        )
+        .await
+        .unwrap_err();
+        let resp = crate::rest::failure(err);
+        assert_eq!(resp.status(), http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["error"]["code"], "screen_unavailable", "{val}");
+        assert_eq!(
+            questions
+                .get("node:s1", "run-1", "ask-a")
                 .unwrap()
                 .unwrap()
                 .0,
