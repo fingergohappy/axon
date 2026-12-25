@@ -1810,8 +1810,7 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
                     saw_create_bg.store(true, std::sync::atomic::Ordering::SeqCst);
                     match mode {
                         MockMode::DefiniteNotCreated => {
-                            let body =
-                                r#"{"error":"invalid working directory","createOutcome":"not_created"}"#;
+                            let body = r#"{"error":"invalid working directory","createOutcome":"not_created"}"#;
                             let resp = format!(
                                 "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                                 body.len(),
@@ -1820,8 +1819,7 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
                             let _ = stream.write_all(resp.as_bytes());
                         }
                         MockMode::SpawnTimeoutUncertain => {
-                            let body =
-                                r#"{"error":"Gateway Timeout","createOutcome":"uncertain"}"#;
+                            let body = r#"{"error":"Gateway Timeout","createOutcome":"uncertain"}"#;
                             let resp = format!(
                                 "HTTP/1.1 504 Gateway Timeout\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                                 body.len(),

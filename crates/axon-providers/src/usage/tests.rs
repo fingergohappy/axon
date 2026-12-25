@@ -341,10 +341,13 @@ fn inspect_input_box_covers_all_five_providers() {
         .join("\n");
 
     // 1. Claude: empty, short draft, 20-line draft, missing prompt.
-    let claude_footer = "────────────────────────────────────────\n  ~/code/axon | main | Opus 5.6 | ctx 12%";
+    let claude_footer =
+        "────────────────────────────────────────\n  ~/code/axon | main | Opus 5.6 | ctx 12%";
     assert_eq!(
         inspect_input_box(
-            &format!("────────────────────────────────────────\n❯\u{a0}Try \"fix tests\"\n{claude_footer}"),
+            &format!(
+                "────────────────────────────────────────\n❯\u{a0}Try \"fix tests\"\n{claude_footer}"
+            ),
             "Claude Code"
         ),
         InputBoxState::Empty
@@ -358,7 +361,9 @@ fn inspect_input_box_covers_all_five_providers() {
     );
     assert_eq!(
         inspect_input_box(
-            &format!("────────────────────────────────────────\n❯ line 0\n{body20}\n{claude_footer}"),
+            &format!(
+                "────────────────────────────────────────\n❯ line 0\n{body20}\n{claude_footer}"
+            ),
             "Claude Code"
         ),
         InputBoxState::Draft
@@ -391,7 +396,9 @@ fn inspect_input_box_covers_all_five_providers() {
     let agy_footer = "────────────────────────────────────────\n  ~/code/axon | ctx 14%";
     assert_eq!(
         inspect_input_box(
-            &format!("────────────────────────────────────────\n> Auto mode: edits & safe commands\n{agy_footer}"),
+            &format!(
+                "────────────────────────────────────────\n> Auto mode: edits & safe commands\n{agy_footer}"
+            ),
             "agy"
         ),
         InputBoxState::Empty
@@ -422,17 +429,27 @@ fn inspect_input_box_covers_all_five_providers() {
     let pi_empty_ansi = format!(
         "\x1b[38;2;195;94;10m{pi_rule}\n\x1b[7m\x1b[39m \x1b[0m\n\x1b[38;2;195;94;10m{pi_rule}\n\x1b[39m{pi_footer}"
     );
-    assert_eq!(inspect_input_box(&pi_empty_plain, "pi"), InputBoxState::Empty);
-    assert_eq!(inspect_input_box(&pi_empty_ansi, "Pi"), InputBoxState::Empty);
+    assert_eq!(
+        inspect_input_box(&pi_empty_plain, "pi"),
+        InputBoxState::Empty
+    );
+    assert_eq!(
+        inspect_input_box(&pi_empty_ansi, "Pi"),
+        InputBoxState::Empty
+    );
     assert!(has_input_prompt(&pi_empty_ansi, "pi"));
 
     let pi_short_ansi = format!(
         "\x1b[38;2;195;94;10m{pi_rule}\n\x1b[39mdraft text not sent\x1b[7m \x1b[0m\n\x1b[38;2;195;94;10m{pi_rule}\n{pi_footer}"
     );
-    assert_eq!(inspect_input_box(&pi_short_ansi, "Pi"), InputBoxState::Draft);
+    assert_eq!(
+        inspect_input_box(&pi_short_ansi, "Pi"),
+        InputBoxState::Draft
+    );
     assert!(has_input_prompt(&pi_short_ansi, "pi"));
 
-    let pi_20_pasted = format!("{pi_rule}\ndraft text not sent[paste #1 +21 lines]\n{pi_rule}\n{pi_footer}");
+    let pi_20_pasted =
+        format!("{pi_rule}\ndraft text not sent[paste #1 +21 lines]\n{pi_rule}\n{pi_footer}");
     assert_eq!(inspect_input_box(&pi_20_pasted, "pi"), InputBoxState::Draft);
 
     let pi_20_typed = format!(
@@ -516,7 +533,10 @@ fn inspect_input_box_covers_all_five_providers() {
     );
 
     assert_eq!(
-        inspect_input_box("OpenCode modal without prompt border\nEsc to close", "opencode"),
+        inspect_input_box(
+            "OpenCode modal without prompt border\nEsc to close",
+            "opencode"
+        ),
         InputBoxState::PromptNotFound
     );
     assert!(!has_input_prompt(

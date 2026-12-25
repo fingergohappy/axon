@@ -886,10 +886,19 @@ fn idle_pi_receives_queued_dispatch() {
     let (mut term, _) = Terminal::open(&a, &pi_pane);
     let doc = a.dir.join("docs/axon-channel/pi-queue-task.md");
     fs::create_dir_all(doc.parent().unwrap()).unwrap();
-    fs::write(&doc, "# Pi Queue\n\n## Task\nDeliver queued task to idle Pi.\n").unwrap();
+    fs::write(
+        &doc,
+        "# Pi Queue\n\n## Task\nDeliver queued task to idle Pi.\n",
+    )
+    .unwrap();
     let raw = a.cli(
         Some(&sender),
-        &["dispatch", &pi_pane.to_string(), doc.to_str().unwrap(), "pi-queued-headline"],
+        &[
+            "dispatch",
+            &pi_pane.to_string(),
+            doc.to_str().unwrap(),
+            "pi-queued-headline",
+        ],
     );
     let receipt: DispatchReceipt = serde_json::from_str(&raw).unwrap();
     assert_eq!(

@@ -1027,8 +1027,7 @@ mod tests {
                 status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
                 body: "boom".into(),
             }),
-            anyhow::anyhow!("patch failed")
-                .context(NamePatchFailed("alpha:p-1".parse().unwrap())),
+            anyhow::anyhow!("patch failed").context(NamePatchFailed("alpha:p-1".parse().unwrap())),
             anyhow::anyhow!("connection reset by peer"),
         ] {
             assert_eq!(

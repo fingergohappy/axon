@@ -1305,7 +1305,12 @@ mod tests {
             "$0.000 (sub) 0.0%/1.0M (auto)\n",
         );
         assert_eq!(
-            classify_detailed(std::slice::from_ref(&pi), pi_idle, DraftPolicy::DeferToRunning).1,
+            classify_detailed(
+                std::slice::from_ref(&pi),
+                pi_idle,
+                DraftPolicy::DeferToRunning
+            )
+            .1,
             Idle
         );
         assert_eq!(
@@ -1313,7 +1318,12 @@ mod tests {
             Idle
         );
         assert_eq!(
-            classify_detailed(std::slice::from_ref(&pi), pi_draft, DraftPolicy::DeferToRunning).1,
+            classify_detailed(
+                std::slice::from_ref(&pi),
+                pi_draft,
+                DraftPolicy::DeferToRunning
+            )
+            .1,
             Running
         );
         assert_eq!(
