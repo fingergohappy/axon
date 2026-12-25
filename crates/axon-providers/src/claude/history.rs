@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use super::{field, first_line, tools};
-use crate::{ChatEntry, clip_line, parse_ask_questions};
+use crate::{ChatEntry, INTERRUPT, clip_line, parse_ask_questions};
 use regex::Regex;
 use serde_json::Value;
 
@@ -187,6 +187,14 @@ fn assistant(rec: &Value, ts: &str, out: &mut Vec<ChatEntry>, previous: &str) ->
 }
 
 pub(super) fn parse_indexed(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEntry> {
+    let mut entries = parse_live(lines);
+    entries.retain(|e| e.role != INTERRUPT);
+    entries
+}
+
+/// Like `parse_indexed`, plus an `INTERRUPT` entry where the user stopped the
+/// turn. It changes the session state and is never shown.
+pub(super) fn parse_live(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEntry> {
     let mut out = Vec::new();
     let mut previous = String::new();
     for line in lines {
@@ -232,6 +240,10 @@ pub(super) fn parse_indexed(lines: &[crate::transcript_io::RawLine]) -> Vec<Chat
             continue;
         }
         match field(&rec, "type") {
+            "user" if rec["interruptedMessageId"].is_string() => {
+                previous.clear();
+                line_out.push(entry(INTERRUPT, String::new(), ts));
+            }
             "user" => {
                 previous.clear();
                 user(&rec, &rec["message"]["content"], ts, &mut line_out);

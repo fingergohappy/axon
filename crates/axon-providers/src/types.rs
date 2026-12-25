@@ -227,6 +227,9 @@ pub struct BackgroundTaskEvent {
     pub snapshot: Vec<BackgroundTaskItem>,
 }
 
+/// Role of an entry that only says that the user stopped the running turn.
+pub const INTERRUPT: &str = "interrupt";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatEntry {

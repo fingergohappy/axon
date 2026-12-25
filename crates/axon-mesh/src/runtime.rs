@@ -677,6 +677,43 @@ mod agy_background_done_tests {
         Ok(())
     }
 
+    #[test]
+    fn interrupted_turn_becomes_idle_and_closes_the_open_approval() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mesh, _worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let record = mesh.providers.new_session(&pane, ProviderId::Claude)?;
+        let sessions = SessionService::new(mesh.store.clone());
+        sessions.upsert(&record)?;
+        let req: hook::Hook = serde_json::from_value(json!({
+            "provider": "claude",
+            "paneId": pane.pane_key.pane_id(),
+            "instanceId": pane.instance_id.as_str(),
+            "payload": {
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+            },
+        }))?;
+        assert!(mesh.ingest_hook(req, None, None)?);
+        let status = || -> Result<_> {
+            let r = sessions.by_instance(pane.instance_id.as_str())?.unwrap();
+            let open = sessions.has_pending(&r.session.id, &r.run_id)?;
+            Ok((r.session.status, open))
+        };
+        assert_eq!(status()?, (SessionStatus::Waiting, true));
+
+        mesh.ingest_entries(TranscriptUpdate::without_ack(
+            transcript::target(&record),
+            vec![ChatEntry {
+                role: axon_providers::INTERRUPT.into(),
+                ..Default::default()
+            }],
+            String::new(),
+        ))?;
+        assert_eq!(status()?, (SessionStatus::Idle, false));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn full_agy_background_lifecycle_emits_exactly_one_done_and_one_push() -> Result<()> {
         let dir = tempfile::tempdir()?;

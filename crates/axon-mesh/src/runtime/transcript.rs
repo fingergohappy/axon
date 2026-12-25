@@ -254,6 +254,13 @@ impl Mesh {
         let mut completed = false;
         let mut auth_running_update: Option<bool> = None;
         for entry in update.entries {
+            if entry.role == axon_providers::INTERRUPT {
+                // Also ends a question or an approval that was still open.
+                completed |= session.status != SessionStatus::Idle;
+                session.status = SessionStatus::Idle;
+                auth_running_update = Some(false);
+                continue;
+            }
             if !entry.text.is_empty() {
                 session.preview = clip_line(&entry.text, 160);
             }

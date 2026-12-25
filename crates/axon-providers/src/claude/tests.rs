@@ -354,6 +354,32 @@ async fn multi_edit_and_write_share_the_final_turn_summary() {
 }
 
 #[tokio::test]
+async fn interruption_is_reported_live_and_hidden_from_history() {
+    let (tmp, env) = isolated();
+    let user = json!({"type":"user","message":{"role":"user","content":"go"}});
+    let stop = json!({"type":"user","interruptedMessageId":"m1","message":{"role":"user",
+        "content":[{"type":"text","text":"[Request interrupted by user]"}]}});
+    let file = write(tmp.path(), "demo.jsonl", &format!("{user}\n"));
+    let r = TranscriptRef {
+        transcript_path: file.display().to_string(),
+        ..Default::default()
+    };
+    let first = ClaudeProvider
+        .poll_transcript(&r, None, &env)
+        .await
+        .unwrap();
+    write(tmp.path(), "demo.jsonl", &format!("{user}\n{stop}\n"));
+    let next = ClaudeProvider
+        .poll_transcript(&r, first.next_cursor.as_ref(), &env)
+        .await
+        .unwrap();
+    let roles = |e: &[crate::ChatEntry]| e.iter().map(|e| e.role.clone()).collect::<Vec<_>>();
+    assert_eq!(roles(&next.entries), [crate::INTERRUPT]);
+    let (history, _) = ClaudeProvider.fetch_history(&r, 10, &env).await.unwrap();
+    assert_eq!(roles(&history), ["user"]);
+}
+
+#[tokio::test]
 async fn queued_command_attachments_parse_user_prompts_and_task_notifications() {
     let (tmp, env) = isolated();
     let rows = [

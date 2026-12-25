@@ -182,7 +182,7 @@ impl AgentProvider for ClaudeProvider {
             };
             Ok(TranscriptPollResult {
                 next_cursor: Some(next),
-                entries: history::parse_indexed(&lines),
+                entries: history::parse_live(&lines),
                 source: path.to_string_lossy().into_owned(),
             })
         })
