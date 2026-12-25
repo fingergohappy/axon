@@ -1135,6 +1135,17 @@ async fn an_agent_that_the_user_has_used_is_not_taken_for_a_new_one() -> Result<
     let gate = async || f.mesh.gate(&f.pane.pane_key, id).await.state;
     gate().await;
     assert_eq!(gate().await, axon_proto::v2::GateState::Idle);
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    for (file, state) in [
+        ("/s/1.jsonl", axon_proto::v2::GateState::Unknown),
+        ("", axon_proto::v2::GateState::Idle),
+    ] {
+        let mut record = sessions.by_instance(id.as_str())?.expect("a session");
+        record.native_session_id = "1".into();
+        record.transcript_path = file.into();
+        sessions.upsert(&record)?;
+        assert_eq!(gate().await, state, "{file:?}");
+    }
     f.keys("go\r").await?;
     assert_eq!(gate().await, axon_proto::v2::GateState::Unknown);
     f.close().await;

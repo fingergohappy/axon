@@ -45,7 +45,7 @@ Parent lineage:
 Common agent launch examples:
 - `agy`: `--cmd "agy --dangerously-skip-permissions --settings '{\"trustedWorkspaces\":[\"<abs-dir>\"]}'"`
 - `claude`: `--cmd "claude --dangerously-skip-permissions"`
-- `codex`: `--cmd "codex"`
+- `codex`: `--cmd "codex --no-daemon"` (without the flag, its hooks run in a shared background server and Axon cannot tell which pane they belong to)
 
 A new pane gets the **daemon's** environment, not yours. Pass what the program needs inside `--cmd`, e.g. `--cmd "env CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR claude ..."` for a Claude that must run under the same account as you.
 

@@ -38,7 +38,8 @@ def catalog():
 
 
 def launch(model, effort):
-    cmd = ["codex"]
+    # Hooks that run in the shared background server do not know their Axon pane.
+    cmd = ["codex", "--no-daemon"]
     if model:
         cmd += ["-m", model]
     if effort:

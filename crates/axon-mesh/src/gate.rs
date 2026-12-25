@@ -400,8 +400,9 @@ impl Mesh {
         // The command that started it ends with Enter as well. No agent takes
         // input that soon.
         let first = started + second;
-        record.native_session_id.is_empty()
-            && record.transcript_path.is_empty()
+        // Codex has a session id from the start, but no file before the first
+        // prompt.
+        record.transcript_path.is_empty()
             && !self.has_reported(instance)
             && self
                 .last_sent

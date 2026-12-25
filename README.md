@@ -145,6 +145,8 @@ axon service install
 axon service status
 
 # Optional: install agent hooks for claude / codex / agy / pi / opencode
+# Codex asks once whether to trust them. Start it as `codex --no-daemon`: in its
+# shared background server, hooks cannot tell which pane they belong to.
 axon setup --provider all
 
 # Optional: name agents after the command you type (e.g. an alias `clt`); add to ~/.zshrc
@@ -161,7 +163,7 @@ axon panes [--host <node>] [--json]
 
 # Create a pane locally or on a remote peer
 axon new --session dev --window api --cwd /abs/path/to/repo --cmd "claude"
-axon new --host mac-mini --session dev --window worker --cwd /Users/me/repo --cmd "codex"
+axon new --host mac-mini --session dev --window worker --cwd /Users/me/repo --cmd "codex --no-daemon"
 
 # Sub-agent lineage: automatically inherits $AXON_PANE_KEY inside an Axon pane
 axon new --session dev --window sub --parent <target> --cmd "claude"
