@@ -254,6 +254,7 @@ impl Mesh {
         let mut completed = false;
         let mut auth_running_update: Option<bool> = None;
         for entry in update.entries {
+            record.state_known = true;
             if entry.role == axon_providers::INTERRUPT {
                 // Also ends a question or an approval that was still open.
                 completed |= session.status != SessionStatus::Idle;

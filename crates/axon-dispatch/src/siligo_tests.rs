@@ -12,6 +12,7 @@ fn session(store: &Store) -> Result<SessionRecord> {
         native_session_id: "provider-id".into(),
         active: true,
         deferred_done_at: None,
+        state_known: false,
         transcript_path: "/private/transcript".into(),
         session: serde_json::from_value(json!({
             "id": "node:s", "title": "", "shortTitle": "", "taskTitle": "", "provider": "codex",

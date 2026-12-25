@@ -74,6 +74,15 @@ fn escape(bytes: &[u8]) -> Option<(Escape<'_>, usize)> {
 }
 
 impl DraftTracker {
+    /// Continue after a restart, when only these two facts are left.
+    pub fn restored(has_text: bool, escaped: bool) -> Self {
+        Self {
+            typed: (!has_text).then_some(0),
+            escaped,
+            ..Self::default()
+        }
+    }
+
     /// Whether the box may hold text that was not submitted.
     pub fn has_text(&self) -> bool {
         self.typed != Some(0)

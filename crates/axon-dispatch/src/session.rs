@@ -44,6 +44,9 @@ CREATE INDEX timeline_page ON timeline_items(session_id,ordinal);
 pub(crate) const DEFERRED_DONE_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN deferred_done_at INTEGER;";
 
+pub(crate) const STATE_KNOWN_MIGRATION: &str =
+    "ALTER TABLE sessions ADD COLUMN state_known INTEGER NOT NULL DEFAULT 0;";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     pub session: AgentSession,
@@ -54,6 +57,9 @@ pub struct SessionRecord {
     pub transcript_path: String,
     pub active: bool,
     pub deferred_done_at: Option<i64>,
+    /// Whether `session.status` comes from the agent itself (its hooks or its
+    /// session file) in this run. Otherwise the status is only a default.
+    pub state_known: bool,
 }
 
 pub const AXON_TIMELINE_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
@@ -63,10 +69,10 @@ pub struct SessionService(Store);
 
 const MAX_ROWS: usize = 5000;
 const ACTIVE_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known
      FROM sessions INDEXED BY active_session_per_pane WHERE active=1 ORDER BY pane_key LIMIT ?";
 const CLOSED_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known
      FROM sessions WHERE active=0 ORDER BY rowid DESC LIMIT ?";
 const ACTIVE_ORDINAL: &str = "SELECT ordinal FROM timeline_items INDEXED BY timeline_page
      WHERE session_id=?1 AND ordinal<=?2 ORDER BY ordinal DESC LIMIT 1";
@@ -146,6 +152,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
         transcript_path: r.get("transcript_path")?,
         active: r.get("active")?,
         deferred_done_at: r.get("deferred_done_at")?,
+        state_known: r.get("state_known")?,
     })
 }
 
@@ -501,11 +508,11 @@ impl SessionService {
             }
         }
         tx.execute(
-                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at)
-                 VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
+                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known)
+                 VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
                  native_session_id=excluded.native_session_id,transcript_path=excluded.transcript_path,
                  active=excluded.active,session_json=excluded.session_json,
-                 deferred_done_at=excluded.deferred_done_at",
+                 deferred_done_at=excluded.deferred_done_at,state_known=excluded.state_known",
                 params![
                     s.id,
                     record.pane_key,
@@ -515,7 +522,8 @@ impl SessionService {
                     record.transcript_path,
                     record.active,
                     serde_json::to_string(s)?,
-                    record.deferred_done_at
+                    record.deferred_done_at,
+                    record.state_known
                 ],
             )?;
         if record.active {

@@ -263,6 +263,7 @@ impl Mesh {
             request_id = Some(id);
         }
         let kind = event.event_type;
+        record.state_known = true;
         let done = apply_hook(&mut record, &event);
         self.set_authoritative_running(
             &instance_id,

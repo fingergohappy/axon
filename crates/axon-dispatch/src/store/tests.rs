@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 9),
+            ("user_version", 10),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),

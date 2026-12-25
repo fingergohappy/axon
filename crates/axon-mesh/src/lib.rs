@@ -33,9 +33,33 @@ pub use workers::Observer;
 
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
-    AXON_TIMELINE_RETENTION_SECS, ChannelService, DispatchService, EVENT_RETENTION_SECS, Store,
-    TimelineService, WorkspaceTreeService,
+    AXON_TIMELINE_RETENTION_SECS, ChannelService, DispatchService, DraftService,
+    EVENT_RETENTION_SECS, InputDraft, SessionService, Store, TimelineService, WorkspaceTreeService,
 };
+
+#[derive(Default)]
+struct DraftState {
+    tracker: axon_mux::draft::DraftTracker,
+    /// The user stopped a running turn and has sent nothing since. The agent
+    /// may have put the stopped prompt back into the box.
+    interrupted: bool,
+}
+
+impl DraftState {
+    fn restored(stored: InputDraft) -> Self {
+        Self {
+            tracker: axon_mux::draft::DraftTracker::restored(stored.has_text, stored.interrupted),
+            interrupted: stored.interrupted,
+        }
+    }
+
+    fn summary(&self) -> InputDraft {
+        InputDraft {
+            has_text: self.tracker.has_text(),
+            interrupted: self.interrupted,
+        }
+    }
+}
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 use axon_mux::{Mux, NativePtyBackend};
@@ -198,6 +222,7 @@ struct Inner {
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
     pane_output_activity: Mutex<HashMap<axon_proto::address::InstanceId, OutputActivity>>,
     authoritative_running: Mutex<HashMap<axon_proto::address::InstanceId, String>>,
+    drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
     stale_spinner_quiet_secs: std::sync::atomic::AtomicU64,
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
@@ -417,6 +442,7 @@ impl Mesh {
             ),
             pane_output_activity: Mutex::default(),
             authoritative_running: Mutex::default(),
+            drafts: Mutex::default(),
             stale_spinner_quiet_secs: std::sync::atomic::AtomicU64::new(60),
             running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
@@ -489,6 +515,76 @@ impl Mesh {
             .lock()
             .unwrap()
             .retain(|id, _| live.contains_key(id));
+        self.drafts
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains_key(id));
+    }
+
+    /// Whether the input box of this launch holds unsent text.
+    pub(crate) async fn input_draft(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+    ) -> Result<InputDraft> {
+        if let Some(state) = self.drafts.lock().unwrap().get(instance) {
+            return Ok(state.summary());
+        }
+        let id = instance.clone();
+        let stored = self
+            .db(move |m| Ok(DraftService::new(m.store.clone()).get(id.as_str())?))
+            .await?;
+        // Keys may have arrived during the read. They know better.
+        Ok(self
+            .drafts
+            .lock()
+            .unwrap()
+            .entry(instance.clone())
+            .or_insert_with(|| DraftState::restored(stored))
+            .summary())
+    }
+
+    /// Call before the keys are written, so that no message can slip in
+    /// behind text that is on its way.
+    pub(crate) async fn note_input(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let before = self.input_draft(instance).await?;
+        let esc = {
+            let mut drafts = self.drafts.lock().unwrap();
+            let state = drafts.entry(instance.clone()).or_default();
+            state.tracker.feed(bytes);
+            state.interrupted &= state.tracker.escaped();
+            state.tracker.escaped() && !state.interrupted
+        };
+        // Esc in an idle agent leaves the box as it is.
+        if esc {
+            let id = instance.clone();
+            let running = self
+                .db(move |m| {
+                    Ok(SessionService::new(m.store.clone())
+                        .by_instance(id.as_str())?
+                        .is_some_and(|r| {
+                            r.active && r.session.status == axon_proto::v1::SessionStatus::Running
+                        }))
+                })
+                .await?;
+            if running && let Some(state) = self.drafts.lock().unwrap().get_mut(instance) {
+                state.interrupted = state.tracker.escaped();
+            }
+        }
+        if self.input_draft(instance).await? != before {
+            let id = instance.clone();
+            self.db(move |m| {
+                // Two clients can type at once: store what holds now.
+                let now = m.drafts.lock().unwrap().get(&id).map(DraftState::summary);
+                let drafts = DraftService::new(m.store.clone());
+                Ok(drafts.set(id.as_str(), now.unwrap_or_default())?)
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn set_authoritative_running(
@@ -835,6 +931,7 @@ impl Mesh {
                     let pruned_dispatches = m.prune_dispatches_in_db()?;
                     let pruned_timeline = TimelineService::new(m.store.clone())
                         .prune_jsonl_and_closed(now - AXON_TIMELINE_RETENTION_SECS)?;
+                    DraftService::new(m.store.clone()).prune()?;
                     if pruned_events > 0
                         || retired > 0
                         || pruned_dispatches > 0

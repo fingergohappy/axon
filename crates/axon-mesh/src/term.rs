@@ -609,7 +609,8 @@ impl Stream {
             .entry(pane.instance_id.clone())
             .or_default() += 1;
         mesh.topology_wake.notify_one();
-        let _attachment = Attachment(mesh, pane.instance_id);
+        let instance = pane.instance_id.clone();
+        let _attachment = Attachment(mesh.clone(), pane.instance_id);
         self.state(stream.ack.clone()).await?;
         loop {
             tokio::select! {
@@ -629,7 +630,13 @@ impl Stream {
                                 continue;
                             };
                             match payload {
-                                Payload::Input(bytes) => stream.input(&lease, &bytes).await?,
+                                Payload::Input(bytes) => {
+                                    // Losing track of a draft must not lose the key.
+                                    if let Err(error) = mesh.note_input(&instance, &bytes).await {
+                                        tracing::warn!(%error, "cannot track the input box");
+                                    }
+                                    stream.input(&lease, &bytes).await?
+                                }
                                 Payload::Resize {cols, rows} => stream.resize_with_lease(&lease, cols, rows).await?,
                                 _ => unreachable!(),
                             }

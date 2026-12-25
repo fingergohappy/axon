@@ -201,6 +201,7 @@ impl Providers {
             run_id: fresh_id(),
             active: true,
             deferred_done_at: None,
+            state_known: false,
             session: AgentSession {
                 id: format!("{}:{}", key.node_id(), fresh_id()),
                 machine_id: key.node_id().to_owned(),
