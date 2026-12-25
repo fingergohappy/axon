@@ -388,6 +388,7 @@ fn hook_caller_accepts_foreground_child_and_rejects_nested_or_sibling_agents() {
         stat: stat.into(),
         comm: comm.into(),
         args: args.into(),
+        argv: Vec::new(),
         holds_tty: None,
     };
     let procs = vec![

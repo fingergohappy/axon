@@ -222,6 +222,8 @@ pub struct ProcessInfo {
     pub tty: String,
     pub comm: String,
     pub args: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holds_tty: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,7 +247,7 @@ unsafe extern "C" {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_procargs2(raw: &[u8]) -> Option<String> {
+fn parse_procargs2_argv(raw: &[u8]) -> Option<Vec<String>> {
     if raw.len() < 4 {
         return None;
     }
@@ -275,7 +277,12 @@ fn parse_procargs2(raw: &[u8]) -> Option<String> {
         parts.push(String::from_utf8_lossy(&body[pos..pos + off]).into_owned());
         pos += off + 1;
     }
-    (!parts.is_empty()).then(|| parts.join(" "))
+    (!parts.is_empty()).then_some(parts)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs2(raw: &[u8]) -> Option<String> {
+    parse_procargs2_argv(raw).map(|parts| parts.join(" "))
 }
 
 #[cfg(target_os = "macos")]
@@ -341,7 +348,7 @@ fn macos_argmax() -> usize {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_proc_args(pid: u32) -> Option<String> {
+fn macos_proc_argv(pid: u32) -> Option<Vec<String>> {
     let cap = macos_argmax();
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     thread_local! {
@@ -367,8 +374,29 @@ fn macos_proc_args(pid: u32) -> Option<String> {
         if rc != 0 || len < 4 || len > buf.len() {
             return None;
         }
-        parse_procargs2(&buf[..len])
+        parse_procargs2_argv(&buf[..len])
     })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_proc_args(pid: u32) -> Option<String> {
+    macos_proc_argv(pid).map(|parts| parts.join(" "))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_argv(pid: u32) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = raw
+        .split(|&b| b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    while parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    (!parts.is_empty()).then_some(parts)
 }
 
 #[cfg(target_os = "macos")]
@@ -429,10 +457,16 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
             // Mapping VM stacks of hundreds of GUI/daemon processes is what
             // makes `/bin/ps -axww` slow on macOS; non-TTY pane descendants
             // populate `args` lazily in `pane_processes()`.
-            let args = if has_tty {
-                macos_proc_args(pid).unwrap_or_else(|| comm.clone())
+            let (argv, args) = if has_tty {
+                match macos_proc_argv(pid) {
+                    Some(parts) => {
+                        let joined = parts.join(" ");
+                        (parts, joined)
+                    }
+                    None => (Vec::new(), comm.clone()),
+                }
             } else {
-                String::new()
+                (Vec::new(), String::new())
             };
             let ppid = info.pbi_ppid;
             let row = ProcessInfo {
@@ -443,6 +477,7 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
                 tty,
                 comm,
                 args,
+                argv,
                 holds_tty: None,
                 tty_raw: None,
             };
@@ -462,6 +497,7 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
                 tty: "??".into(),
                 comm: String::new(),
                 args: String::new(),
+                argv: Vec::new(),
                 holds_tty: None,
                 tty_raw: None,
             };
@@ -571,6 +607,7 @@ impl ProcessSnapshot {
                 tty,
                 comm,
                 args,
+                argv: Vec::new(),
                 holds_tty: None,
                 tty_raw: None,
             };
@@ -621,8 +658,27 @@ impl ProcessSnapshot {
         let mut rows: Vec<ProcessInfo> = self.pane(root_pid, tty).into_iter().cloned().collect();
         #[cfg(target_os = "macos")]
         for row in &mut rows {
-            if row.args.is_empty() && !row.stat.starts_with('Z') {
-                row.args = macos_proc_args(row.pid).unwrap_or_else(|| row.comm.clone());
+            if row.argv.is_empty() && !row.stat.starts_with('Z') {
+                if let Some(parts) = macos_proc_argv(row.pid) {
+                    if row.args.is_empty() {
+                        row.args = parts.join(" ");
+                    }
+                    row.argv = parts;
+                } else if row.args.is_empty() {
+                    row.args = row.comm.clone();
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        for row in &mut rows {
+            if row.argv.is_empty()
+                && !row.stat.starts_with('Z')
+                && let Some(parts) = linux_proc_argv(row.pid)
+            {
+                if row.args.is_empty() {
+                    row.args = parts.join(" ");
+                }
+                row.argv = parts;
             }
         }
         fill_foreground_tty_fds(&mut rows);
@@ -1142,6 +1198,19 @@ mod tests {
             parse_procargs2(&buf).as_deref(),
             Some("node /opt/codex.js --model=o3")
         );
+        assert_eq!(
+            parse_procargs2_argv(&buf),
+            Some(vec![
+                "node".to_owned(),
+                "/opt/codex.js".to_owned(),
+                "--model=o3".to_owned()
+            ])
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let self_argv = linux_proc_argv(std::process::id()).expect("self /proc/cmdline");
+            assert!(!self_argv.is_empty());
+        }
         assert_eq!(parse_procargs2(&[]), None);
         assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
 

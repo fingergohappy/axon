@@ -19,46 +19,443 @@ static WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SHELL: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^-?(bash|zsh|fish|sh|dash|ksh|tcsh|csh|nu|pwsh)$"));
-static PI_BATCH: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r"(?i)(?:^|[/\s])rpc-entry(?:\.[cm]?js)?(?:\s|$)",
-        r"|(?:^|\s)(?:-p|--print|--list-models|--export|--help|-h|--version|-v|--mode(?:=|\s+)(?:json|rpc))\b",
-        r"|(?:^|[/\s])pi(?:\.[cm]?js)?(?:-(?:linux|darwin|macos|aarch64|x86_64|arm64|coding-agent)\S*)?\s+(?:install|remove|uninstall|update|list|auth|mcp)(?:\s|$)"
-    ))
-});
-static CLAUDE_BATCH: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r"(?i)(?:^|\s)(?:-p|--print|--bg|--background|--help|-h|--version|-v)\b",
-        r"|(?:^|[/\s])claude(?:\.[cm]?js)?\s+(?:attach|logs|stop|rm|agents|mcp|config|doctor|update|upgrade|install|uninstall|migrate-installer|setup-token|auth|login|logout|plugin|plugins|api-key)(?:\s|$)"
-    ))
-});
-static CODEX_BATCH: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r"(?i)(?:^|\s)(?:--help|-h|--version|-v)\b",
-        r"|(?:^|[/\s])codex(?:-(?:linux|darwin|aarch64|x86_64|arm64|macos|cli)\S*|\.[cm]?js)?\s+(?:exec|e|review|login|logout|auth|mcp|mcp-server|plugin|app-server|remote-control|completion|update|doctor|sandbox|debug|queue|archive|delete|migrate-rollouts|migrate-nfs-db|unarchive|exec-server|features|apply|a|cloud|execpolicy|help)(?:\s|$)"
-    ))
-});
-static AGY_BATCH: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r"(?i)(?:^|\s)(?:-p|--print|--prompt|--hub|--help|-h|--version|-v)\b",
-        r"|(?:^|[/\s])(?:agy|antigravity)(?:\.[cm]?js)?\s+(?:acp|agent|agents|changelog|conversations|exec|run|help|install|login|logout|auth|mcp|config|doctor|update|upgrade|version)(?:\s|$)"
-    ))
-});
-static OPENCODE_BATCH: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(concat!(
-        r"(?i)(?:^|\s)(?:--help|-h|--version|-v)\b",
-        r"|(?:^|[/\s])opencode(?:\.[cm]?js)?\s+(?:run|serve|web|acp|auth|agent|models|stats|export|import|github|mcp|upgrade|uninstall|debug)(?:\s|$)"
-    ))
-});
+static PI_RPC_ENTRY: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)^rpc-entry(?:\.[cm]?js)?$"));
 
-fn is_batch_invocation(provider: ProviderId, args: &str) -> bool {
-    match provider {
-        ProviderId::Pi => PI_BATCH.is_match(args),
-        ProviderId::Claude => CLAUDE_BATCH.is_match(args),
-        ProviderId::Codex => CODEX_BATCH.is_match(args),
-        ProviderId::Agy => AGY_BATCH.is_match(args),
-        ProviderId::OpenCode => OPENCODE_BATCH.is_match(args),
+fn basename_lower(token: &str) -> String {
+    token
+        .rsplit('/')
+        .next()
+        .unwrap_or(token)
+        .to_ascii_lowercase()
+}
+
+/// Quote-aware fallback tokenizer used only when exact OS `argv` is unavailable
+/// (e.g. flattened `ps` command lines or unit tests that only set `args`).
+fn split_args_fallback(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some('\\') if quote == Some('"') => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
     }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn is_wrapper_exe(base: &str) -> bool {
+    matches!(
+        base,
+        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "bash" | "sh"
+    )
+}
+
+fn wrapper_option_takes_value(base: &str, flag: &str) -> bool {
+    match base {
+        "node" | "nodejs" => matches!(
+            flag,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "--conditions"
+                | "-C"
+                | "--env-file"
+                | "--env-file-if-exists"
+                | "-e"
+                | "--eval"
+                | "-p"
+                | "--print"
+        ),
+        "bun" => matches!(flag, "-r" | "--preload" | "--cwd" | "--env-file" | "-e"),
+        "deno" => matches!(flag, "-c" | "--config" | "--import-map" | "--env-file"),
+        "python" | "python3" => matches!(flag, "-c" | "-m" | "-W" | "-X"),
+        "bash" | "sh" => matches!(flag, "-c" | "-o" | "+o"),
+        _ => false,
+    }
+}
+
+/// Find the index of the provider entrypoint token in `tokens`, skipping
+/// `env` prefixes, `KEY=VALUE` assignments, and runtime wrapper executables + flags.
+fn provider_command_index(tokens: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        let base = basename_lower(tok);
+        if base == "env" {
+            i += 1;
+            while i < tokens.len() {
+                let t = &tokens[i];
+                if t == "--" {
+                    i += 1;
+                    break;
+                }
+                if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" || t == "-S" {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') || (t.contains('=') && !t.starts_with('=')) {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if is_wrapper_exe(&base) {
+            i += 1;
+            while i < tokens.len() {
+                let t = &tokens[i];
+                if t == "--" {
+                    i += 1;
+                    break;
+                }
+                if t.starts_with('-') {
+                    if !t.contains('=') && wrapper_option_takes_value(&base, t) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            return (i < tokens.len()).then_some(i);
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn flag_takes_value(provider: ProviderId, flag: &str) -> bool {
+    match provider {
+        ProviderId::Claude => matches!(
+            flag,
+            "-m" | "--model"
+                | "--fallback-model"
+                | "--agent"
+                | "--agents"
+                | "--system-prompt"
+                | "--append-system-prompt"
+                | "--system-prompt-file"
+                | "--append-system-prompt-file"
+                | "--permission-mode"
+                | "--settings"
+                | "--setting-sources"
+                | "--mcp-config"
+                | "--session-id"
+                | "-r"
+                | "--resume"
+                | "--add-dir"
+                | "--allowedtools"
+                | "--allowed-tools"
+                | "--disallowedtools"
+                | "--disallowed-tools"
+                | "--tools"
+                | "--output-format"
+                | "--input-format"
+                | "--max-turns"
+                | "--max-budget-usd"
+                | "--effort"
+                | "--betas"
+                | "--plugin-dir"
+                | "--file"
+                | "-w"
+                | "--worktree"
+                | "--from-pr"
+                | "-n"
+                | "--name"
+                | "--debug-file"
+                | "--json-schema"
+                | "--cwd"
+                | "--dir"
+        ),
+        ProviderId::Codex => matches!(
+            flag,
+            "-m" | "--model"
+                | "-c"
+                | "--config"
+                | "-p"
+                | "--profile"
+                | "-C"
+                | "--cd"
+                | "-s"
+                | "--sandbox"
+                | "-a"
+                | "--ask-for-approval"
+                | "-i"
+                | "--image"
+                | "--add-dir"
+                | "--enable"
+                | "--disable"
+                | "--local-provider"
+                | "--cwd"
+        ),
+        ProviderId::Pi => matches!(
+            flag,
+            "--model"
+                | "--provider"
+                | "--models"
+                | "--mode"
+                | "--session"
+                | "--session-dir"
+                | "--session-id"
+                | "--append-system-prompt"
+                | "--system-prompt"
+                | "--thinking"
+                | "--tools"
+                | "-e"
+                | "--extension"
+                | "--skill"
+                | "--prompt-template"
+                | "--theme"
+                | "--api-key"
+        ),
+        ProviderId::Agy => matches!(
+            flag,
+            "-m" | "--model"
+                | "-c"
+                | "--config"
+                | "--profile"
+                | "--cwd"
+                | "--dir"
+                | "-r"
+                | "--resume"
+                | "--session"
+                | "--session-id"
+                | "--workspace"
+                | "--mode"
+        ),
+        ProviderId::OpenCode => matches!(
+            flag,
+            "-m" | "--model"
+                | "-c"
+                | "--config"
+                | "--agent"
+                | "-s"
+                | "--session"
+                | "--port"
+                | "--hostname"
+                | "--log-level"
+                | "--cwd"
+        ),
+    }
+}
+
+fn is_batch_flag(provider: ProviderId, flag_lower: &str) -> bool {
+    if matches!(flag_lower, "-h" | "--help" | "-v" | "--version") {
+        return true;
+    }
+    match provider {
+        ProviderId::Pi => matches!(flag_lower, "-p" | "--print" | "--list-models" | "--export"),
+        ProviderId::Claude => matches!(flag_lower, "-p" | "--print" | "--bg" | "--background"),
+        ProviderId::Codex => false,
+        ProviderId::Agy => matches!(flag_lower, "-p" | "--print" | "--prompt" | "--hub"),
+        ProviderId::OpenCode => false,
+    }
+}
+
+fn is_batch_subcommand(provider: ProviderId, sub_lower: &str) -> bool {
+    match provider {
+        ProviderId::Pi => {
+            PI_RPC_ENTRY.is_match(&basename_lower(sub_lower))
+                || matches!(
+                    sub_lower,
+                    "install" | "remove" | "uninstall" | "update" | "list" | "auth" | "mcp"
+                )
+        }
+        ProviderId::Claude => matches!(
+            sub_lower,
+            "attach"
+                | "logs"
+                | "stop"
+                | "rm"
+                | "agents"
+                | "mcp"
+                | "config"
+                | "doctor"
+                | "update"
+                | "upgrade"
+                | "install"
+                | "uninstall"
+                | "migrate-installer"
+                | "setup-token"
+                | "auth"
+                | "login"
+                | "logout"
+                | "plugin"
+                | "plugins"
+                | "api-key"
+        ),
+        ProviderId::Codex => matches!(
+            sub_lower,
+            "exec"
+                | "e"
+                | "review"
+                | "login"
+                | "logout"
+                | "auth"
+                | "mcp"
+                | "mcp-server"
+                | "plugin"
+                | "app-server"
+                | "remote-control"
+                | "completion"
+                | "update"
+                | "doctor"
+                | "sandbox"
+                | "debug"
+                | "queue"
+                | "archive"
+                | "delete"
+                | "migrate-rollouts"
+                | "migrate-nfs-db"
+                | "unarchive"
+                | "exec-server"
+                | "features"
+                | "apply"
+                | "a"
+                | "cloud"
+                | "execpolicy"
+                | "help"
+        ),
+        ProviderId::Agy => matches!(
+            sub_lower,
+            "acp"
+                | "agent"
+                | "agents"
+                | "changelog"
+                | "conversations"
+                | "exec"
+                | "run"
+                | "help"
+                | "install"
+                | "login"
+                | "logout"
+                | "auth"
+                | "mcp"
+                | "config"
+                | "doctor"
+                | "update"
+                | "upgrade"
+                | "version"
+        ),
+        ProviderId::OpenCode => matches!(
+            sub_lower,
+            "run"
+                | "serve"
+                | "web"
+                | "acp"
+                | "auth"
+                | "agent"
+                | "models"
+                | "stats"
+                | "export"
+                | "import"
+                | "github"
+                | "mcp"
+                | "upgrade"
+                | "uninstall"
+                | "debug"
+        ),
+    }
+}
+
+fn is_batch_invocation(provider: ProviderId, proc: &ProcNode) -> bool {
+    let owned: Vec<String>;
+    let (tokens, exact_argv): (&[String], bool) = if !proc.argv.is_empty() {
+        (&proc.argv, true)
+    } else {
+        owned = split_args_fallback(&proc.args);
+        (&owned, false)
+    };
+    let Some(cmd_idx) = provider_command_index(tokens) else {
+        return false;
+    };
+    if provider == ProviderId::Pi && PI_RPC_ENTRY.is_match(&basename_lower(&tokens[cmd_idx])) {
+        return true;
+    }
+    let mut i = cmd_idx + 1;
+    let mut saw_positional = false;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "--" {
+            break;
+        }
+        if tok.starts_with('-') && tok.len() > 1 {
+            if let Some((flag_part, val_part)) = tok.split_once('=') {
+                let flag_lower = flag_part.to_ascii_lowercase();
+                if provider == ProviderId::Pi
+                    && flag_lower == "--mode"
+                    && matches!(val_part.to_ascii_lowercase().as_str(), "json" | "rpc")
+                {
+                    return true;
+                }
+                if is_batch_flag(provider, &flag_lower) {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            let flag_lower = tok.to_ascii_lowercase();
+            if provider == ProviderId::Pi && flag_lower == "--mode" {
+                if let Some(val) = tokens.get(i + 1)
+                    && matches!(val.to_ascii_lowercase().as_str(), "json" | "rpc")
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if is_batch_flag(provider, &flag_lower) {
+                return true;
+            }
+            if flag_takes_value(provider, tok) || flag_takes_value(provider, &flag_lower) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !saw_positional {
+            saw_positional = true;
+            let lower = tok.to_ascii_lowercase();
+            if is_batch_subcommand(provider, &lower) {
+                return true;
+            }
+            // Without exact OS argv, a flattened prompt string (e.g. `claude 解释 -h 参数`)
+            // splits into multiple tokens; stop scanning once the first non-subcommand
+            // positional argument starts so prompt words cannot trigger flags.
+            if !exact_argv {
+                break;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 const PI_ARGS: &str = concat!(
@@ -193,7 +590,7 @@ fn score(ctx: &DetectContext, signatures: &[DetectSignature]) -> Option<DetectRe
             } else {
                 continue;
             };
-            if is_batch_invocation(sig.provider_id, &p.args) {
+            if is_batch_invocation(sig.provider_id, p) {
                 continue;
             }
             let points = base
@@ -221,6 +618,7 @@ mod tests {
             stat: "Ss+".into(),
             comm: comm.into(),
             args: args.into(),
+            argv: Vec::new(),
             holds_tty: None,
             tty_raw: None,
         }
@@ -412,6 +810,77 @@ mod tests {
                 hit.map(|h| h.provider_id),
                 Some(expected),
                 "expected interactive command to be detected: {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn positional_argv_batch_detection_ignores_prompt_text_and_catches_flagged_subcommands() {
+        let proc_argv = |pid: u32, comm: &str, argv: &[&str]| ProcNode {
+            pid,
+            ppid: pid - 1,
+            pgid: 1,
+            tty: "pts/1".into(),
+            stat: "Ss+".into(),
+            comm: comm.into(),
+            args: argv.join(" "),
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            holds_tty: None,
+            tty_raw: None,
+        };
+
+        // Prompts mentioning flags or subcommand words must remain interactive.
+        for (comm, argv, expected) in [
+            ("claude", &["claude", "解释 -h 参数"][..], Claude),
+            ("claude", &["claude", "-m", "sonnet", "解释 -p 参数"][..], Claude),
+            ("claude", &["claude", "--", "-p"][..], Claude),
+            ("codex", &["codex", "-m", "gpt-5", "help me write exec sql"][..], Codex),
+            ("codex", &["codex", "-p", "prod", "explain review"][..], Codex),
+            ("pi", &["pi", "--model", "sonnet", "explain --print flag"][..], Pi),
+            ("agy", &["agy", "-m", "neon", "explain --hub and run"][..], Agy),
+            ("opencode", &["opencode", "explain run command"][..], OpenCode),
+        ] {
+            let hit = detect_best_signature(&context(vec![proc_argv(1, comm, argv)]));
+            assert_eq!(
+                hit.map(|h| h.provider_id),
+                Some(expected),
+                "prompt text must not be treated as batch: {argv:?}"
+            );
+        }
+
+        // Flattened ps fallback without argv must also ignore flags inside prompt text.
+        assert_eq!(
+            detect_best_signature(&context(vec![proc(1, "claude", "claude 解释 -h 参数")]))
+                .map(|h| h.provider_id),
+            Some(Claude)
+        );
+        assert_eq!(
+            detect_best_signature(&context(vec![proc(1, "claude", "claude \"解释 -h 参数\"")]))
+                .map(|h| h.provider_id),
+            Some(Claude)
+        );
+
+        // Batch subcommands AFTER value-taking flags must be caught in both argv and fallback modes.
+        for (comm, argv) in [
+            ("codex", &["codex", "-m", "gpt-5", "exec", "fix bug"][..]),
+            ("codex", &["codex", "-c", "foo=bar", "review", "--uncommitted"][..]),
+            ("codex", &["codex", "--model=gpt-5", "exec", "hi"][..]),
+            ("opencode", &["opencode", "-m", "anthropic/claude", "run", "hi"][..]),
+            ("claude", &["claude", "-m", "sonnet", "-p", "summarize"][..]),
+            ("claude", &["claude", "-m", "sonnet", "mcp", "list"][..]),
+            ("pi", &["pi", "--provider", "google", "--mode", "json"][..]),
+            ("pi", &["pi", "--mode=rpc"][..]),
+            ("node", &["node", "--max-old-space-size=4096", "/opt/pi/rpc-entry.js"][..]),
+            ("agy", &["agy", "-m", "neon", "exec", "do thing"][..]),
+        ] {
+            assert!(
+                detect_best_signature(&context(vec![proc_argv(1, comm, argv)])).is_none(),
+                "expected batch argv to be excluded: {argv:?}"
+            );
+            let joined = argv.join(" ");
+            assert!(
+                detect_best_signature(&context(vec![proc(1, comm, &joined)])).is_none(),
+                "expected batch fallback args to be excluded: {joined}"
             );
         }
     }

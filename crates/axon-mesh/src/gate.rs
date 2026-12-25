@@ -579,15 +579,28 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
     if !sig.comm.is_match(&process.comm) {
         // Keep interpreter options through the script or package name.
         // Its own arguments may mention an unrelated provider.
-        let mut args = process.args.split_whitespace();
-        let mut prefix = args.next().unwrap_or_default().to_owned();
-        for arg in args {
-            prefix.push(' ');
-            prefix.push_str(arg);
-            if !arg.starts_with('-') {
-                break;
+        let prefix = if !process.argv.is_empty() {
+            let mut prefix = process.argv[0].clone();
+            for arg in &process.argv[1..] {
+                prefix.push(' ');
+                prefix.push_str(arg);
+                if !arg.starts_with('-') {
+                    break;
+                }
             }
-        }
+            prefix
+        } else {
+            let mut args = process.args.split_whitespace();
+            let mut prefix = args.next().unwrap_or_default().to_owned();
+            for arg in args {
+                prefix.push(' ');
+                prefix.push_str(arg);
+                if !arg.starts_with('-') {
+                    break;
+                }
+            }
+            prefix
+        };
         if !sig.args.is_match(&prefix) {
             return Unknown;
         }
@@ -719,6 +732,7 @@ mod tests {
             tty: "pts/1".into(),
             comm: comm.into(),
             args: comm.into(),
+            argv: Vec::new(),
             holds_tty: None,
             tty_raw: None,
         }

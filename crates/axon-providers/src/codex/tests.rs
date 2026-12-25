@@ -216,6 +216,7 @@ fn commands_detection_and_input() {
         stat: "S+".into(),
         comm: "node".into(),
         args: "node /bin/codex.js".into(),
+        argv: Vec::new(),
         holds_tty: None,
         tty_raw: None,
     };

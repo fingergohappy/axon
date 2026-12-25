@@ -40,6 +40,7 @@ fn interactive_only_and_command_precedence() {
             stat: "S+".into(),
             comm: "pi".into(),
             args: "pi".into(),
+            argv: Vec::new(),
             holds_tty: None,
             tty_raw: None,
         }],
