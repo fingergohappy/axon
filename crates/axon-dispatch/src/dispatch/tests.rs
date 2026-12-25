@@ -1375,3 +1375,31 @@ fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()
     assert!(svc.claim(&new_pane.pane_key, &new_idle_gate)?.is_some());
     Ok(())
 }
+
+#[test]
+fn prune_closed_records_pruned_target_ids_for_receipt_proof() -> Result<()> {
+    let store = Store::open(":memory:", "edge")?;
+    let svc = DispatchService::new(store.clone());
+    // Fresh DB has proven_since == 0 and no pruned hits.
+    assert_eq!(
+        svc.pruned_receipt_proof(&["d-done".into(), "d-never".into()])?,
+        (vec![], 0)
+    );
+
+    let g = gate(GateState::Idle);
+    let mut req = request("d-done");
+    req.target = "edge:p1".parse()?;
+    svc.submit(&req, Some(&g))?;
+    let c = svc.claim(&req.target, &g)?.unwrap();
+    svc.finish(&c, WriteOutcome::Delivered, 10)?;
+    svc.close_watch("d-done")?;
+
+    let pruned = svc.prune_closed(&HashMap::new(), &HashSet::new(), 100)?;
+    assert_eq!(pruned, vec!["d-done".to_owned()]);
+
+    // After pruning, pruned_receipt_proof reports d-done as pruned, NOT d-never.
+    let (hits, _proven_since) =
+        svc.pruned_receipt_proof(&["d-done".into(), "d-never".into()])?;
+    assert_eq!(hits, vec!["d-done".to_owned()]);
+    Ok(())
+}

@@ -519,6 +519,10 @@ pub(super) struct ReceiptQuery {
 }
 
 const HEADER_RECEIPTS_ALL_STATES: &str = "x-axon-receipts-all-states";
+const HEADER_RECEIPTS_PRUNED: &str = "x-axon-receipts-pruned";
+const HEADER_RECEIPTS_PROVEN_SINCE: &str = "x-axon-receipts-proven-since";
+const STALE_UNKNOWN_NOTIFY_MAX_AGE_SECS: i64 = 3600;
+const RECEIPT_PROOF_CLOCK_SKEW_SECS: i64 = 60;
 
 type Updates = Vec<(DispatchRequest, DispatchReceipt)>;
 pub(super) async fn receipts(
@@ -535,10 +539,15 @@ pub(super) async fn receipts(
             .collect()
     });
     let all_states = filter.is_some();
-    let list = m
+    let (list, pruned_hits, proven_since) = m
         .db(move |m| {
-            Ok(DispatchService::new(m.store.clone())
-                .settled_receipts_for_sender(&peer, filter.as_deref())?)
+            let svc = DispatchService::new(m.store.clone());
+            let list = svc.settled_receipts_for_sender(&peer, filter.as_deref())?;
+            let (pruned_hits, proven_since) = match &filter {
+                Some(ids) => svc.pruned_receipt_proof(ids)?,
+                None => (Vec::new(), 0),
+            };
+            Ok((list, pruned_hits, proven_since))
         })
         .await?;
     let mut headers = http::HeaderMap::new();
@@ -547,6 +556,14 @@ pub(super) async fn receipts(
             http::HeaderName::from_static(HEADER_RECEIPTS_ALL_STATES),
             http::HeaderValue::from_static("1"),
         );
+        if let Ok(val) = http::HeaderValue::from_str(&proven_since.to_string()) {
+            headers.insert(http::HeaderName::from_static(HEADER_RECEIPTS_PROVEN_SINCE), val);
+        }
+        if !pruned_hits.is_empty()
+            && let Ok(val) = http::HeaderValue::from_str(&pruned_hits.join(","))
+        {
+            headers.insert(http::HeaderName::from_static(HEADER_RECEIPTS_PRUNED), val);
+        }
     }
     Ok((headers, Json(list)))
 }
@@ -704,6 +721,46 @@ impl Mesh {
         }
     }
 
+    pub(crate) async fn notify_unconfirmed_missing_sender(&self, req: &DispatchRequest) {
+        if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
+            || req.sender_node_id != self.store.owner()
+        {
+            return;
+        }
+        let Some(sender) = &req.sender_pane_key else {
+            return;
+        };
+        if sender == &req.target || sender.node_id() != self.store.owner() {
+            return;
+        }
+        let digest = sha256_hex(format!("unconfirmed:{}", req.dispatch_id));
+        let notice = DispatchRequest {
+            dispatch_id: format!("reply-{}", &digest[..48]),
+            target: sender.clone(),
+            round: req.round,
+            channel_id: req.channel_id.clone(),
+            doc_path: None,
+            headline: format!(
+                "BLOCKED: [dispatch] unconfirmed dispatch={} target={} | 对端没有这条记录，可能没送达，也可能已做完并清理，重派前先确认",
+                req.dispatch_id, req.target
+            ),
+            delivery_mode: DispatchDeliveryMode::Queue,
+            stall_timeout_sec: 300,
+            max_timeout_sec: None,
+            idle_grace_sec: 30,
+            sender_node_id: req.target.node_id().to_owned(),
+            sender_pane_key: None,
+        };
+        if let Err(error) = self.submit(&notice).await {
+            tracing::debug!(
+                dispatch = %req.dispatch_id,
+                sender = %sender,
+                %error,
+                "failed to notify sender pane of unconfirmed missing dispatch"
+            );
+        }
+    }
+
     pub(super) async fn refresh_receipts(&self, node: &str) -> Result<()> {
         let in_flight_before = self.in_flight_dispatches.lock().unwrap().clone();
         let target = node.to_owned();
@@ -717,7 +774,9 @@ impl Mesh {
         }
         let mut updates: Vec<Value> = Vec::new();
         let mut returned_ids = std::collections::HashSet::new();
+        let mut pruned_ids = std::collections::HashSet::new();
         let mut all_states = true;
+        let mut proven_since: Option<i64> = Some(0);
         for chunk in pending_ids.chunks(100) {
             let path = format!("/peer/v1/receipts?ids={}", chunk.join(","));
             let (mut batch, headers): (Vec<Value>, _) = self.get_with_headers(node, &path).await?;
@@ -725,6 +784,26 @@ impl Mesh {
                 .get(HEADER_RECEIPTS_ALL_STATES)
                 .and_then(|v| v.to_str().ok())
                 == Some("1");
+            if let Some(raw_pruned) = headers
+                .get(HEADER_RECEIPTS_PRUNED)
+                .and_then(|v| v.to_str().ok())
+            {
+                for id in raw_pruned.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    pruned_ids.insert(id.to_owned());
+                }
+            }
+            match headers
+                .get(HEADER_RECEIPTS_PROVEN_SINCE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
+            {
+                Some(ts) => {
+                    proven_since = proven_since.map(|prev| prev.max(ts));
+                }
+                None => {
+                    proven_since = None;
+                }
+            }
             for item in &batch {
                 if let Some(id) = item
                     .get(0)
@@ -744,7 +823,7 @@ impl Mesh {
         let in_flight_after = self.in_flight_dispatches.lock().unwrap().clone();
         let queried_ids: std::collections::HashSet<String> = pending_ids.into_iter().collect();
         let node_owned = node.to_owned();
-        let (newly_unknown, newly_unreached) = self
+        let (newly_unknown, newly_unreached, newly_unconfirmed) = self
             .db(move |m| {
                 let newly_unknown = if updates.is_empty() {
                     Vec::new()
@@ -752,10 +831,11 @@ impl Mesh {
                     m.origins().reconcile(&node_owned, updates)
                 };
                 let mut newly_unreached = Vec::new();
+                let mut newly_unconfirmed = Vec::new();
                 if all_states {
                     let svc = DispatchService::new(m.store.clone());
                     let now = Utc::now().timestamp();
-                    for req in svc.unreached_unknown_remote_for_node(&node_owned)? {
+                    for (req, created_at) in svc.unreached_unknown_remote_for_node(&node_owned)? {
                         if !queried_ids.contains(&req.dispatch_id)
                             || returned_ids.contains(&req.dispatch_id)
                             || in_flight_before.contains(&req.dispatch_id)
@@ -763,15 +843,34 @@ impl Mesh {
                         {
                             continue;
                         }
-                        if let Some(marked) =
-                            svc.mark_unreached_remote_unknown(&req.dispatch_id, now)?
+                        let too_old =
+                            now.saturating_sub(created_at) > STALE_UNKNOWN_NOTIFY_MAX_AGE_SECS;
+                        let proven_never_arrived = !pruned_ids.contains(&req.dispatch_id)
+                            && proven_since.is_some_and(|ps| {
+                                ps == 0 || created_at >= ps + RECEIPT_PROOF_CLOCK_SKEW_SECS
+                            });
+                        if too_old {
+                            if let Some(closed) =
+                                svc.close_unconfirmed_remote_unknown(&req.dispatch_id, now)?
+                            {
+                                m.origins().remove(&closed.dispatch_id);
+                            }
+                        } else if proven_never_arrived {
+                            if let Some(marked) =
+                                svc.mark_unreached_remote_unknown(&req.dispatch_id, now)?
+                            {
+                                m.origins().remove(&marked.dispatch_id);
+                                newly_unreached.push(marked);
+                            }
+                        } else if let Some(closed) =
+                            svc.close_unconfirmed_remote_unknown(&req.dispatch_id, now)?
                         {
-                            m.origins().remove(&marked.dispatch_id);
-                            newly_unreached.push(marked);
+                            m.origins().remove(&closed.dispatch_id);
+                            newly_unconfirmed.push(closed);
                         }
                     }
                 }
-                Ok((newly_unknown, newly_unreached))
+                Ok((newly_unknown, newly_unreached, newly_unconfirmed))
             })
             .await?;
         for req in newly_unknown {
@@ -779,6 +878,9 @@ impl Mesh {
         }
         for req in newly_unreached {
             self.notify_unreached_sender(&req).await;
+        }
+        for req in newly_unconfirmed {
+            self.notify_unconfirmed_missing_sender(&req).await;
         }
         Ok(())
     }
@@ -1835,8 +1937,17 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
     };
     let req_queued = make_req("d-queued");
     let req_unreached = make_req("d-unreached");
+    let req_pruned = make_req("d-pruned");
+    let req_replied = make_req("d-replied");
+    let req_old = make_req("d-old");
     let req_inflight = make_req("d-inflight");
-    for req in [&req_queued, &req_unreached, &req_inflight] {
+    for req in [
+        &req_queued,
+        &req_unreached,
+        &req_pruned,
+        &req_replied,
+        &req_inflight,
+    ] {
         let pending = DispatchReceipt {
             dispatch_id: req.dispatch_id.clone(),
             status: Status::Unknown,
@@ -1853,6 +1964,19 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
         )?;
     }
 
+    // Mark d-replied as watch_closed=1 (already replied/closed) and record d-old 13 hours in the past.
+    DispatchService::new(mesh.store.clone()).close_watch("d-replied")?;
+    DispatchService::new(mesh.store.clone()).record_remote(
+        &req_old,
+        &DispatchReceipt {
+            dispatch_id: "d-old".into(),
+            status: Status::Unknown,
+            target_instance_id: None,
+            target_gate: None,
+        },
+        Utc::now().timestamp() - 46800,
+    )?;
+
     // Keep d-inflight marked in-flight during refresh_receipts.
     let _in_flight_guard = mesh.track_in_flight_dispatch("d-inflight".into());
 
@@ -1868,7 +1992,7 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
         let mut buf = [0u8; 4096];
         let _ = sock.read(&mut buf).await;
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{HEADER_RECEIPTS_ALL_STATES}: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{HEADER_RECEIPTS_ALL_STATES}: 1\r\n{HEADER_RECEIPTS_PROVEN_SINCE}: 0\r\n{HEADER_RECEIPTS_PRUNED}: d-pruned\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
             resp_body.len()
         );
         let _ = sock.write_all(resp.as_bytes()).await;
@@ -1886,8 +2010,8 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
         Some("inst-peer-1")
     );
 
-    // 2. Peer omitted d-unreached with x-axon-receipts-all-states: 1 ->
-    //    sender marks PeerOffline, removes origin journal, and notifies sender pane.
+    // 2. Genuinely never arrived (proven_since=0, not in pruned) ->
+    //    marked PeerOffline, origin journal removed, retryable notice sent.
     let rec_unreached = svc.receipt("d-unreached")?;
     assert_eq!(rec_unreached.status, Status::PeerOffline);
     assert!(
@@ -1896,11 +2020,62 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
             .exists(),
         "origin journal should be removed once marked peer_offline"
     );
-    let notice_id = format!("reply-{}", &sha256_hex("unreached:d-unreached")[..48]);
-    let notice_rec = svc.receipt(&notice_id)?;
-    assert_eq!(notice_rec.status, Status::Queued);
+    let unreached_notice_id = format!("reply-{}", &sha256_hex("unreached:d-unreached")[..48]);
+    let unreached_notice = svc.receipt(&unreached_notice_id)?;
+    assert_eq!(unreached_notice.status, Status::Queued);
 
-    // 3. d-inflight is still in-flight -> stays Unknown.
+    // 3. Completed & pruned on target (in x-axon-receipts-pruned) ->
+    //    MUST NOT become PeerOffline and MUST NOT say "safe to retry"!
+    let rec_pruned = svc.receipt("d-pruned")?;
+    assert_eq!(rec_pruned.status, Status::Unknown);
+    let pruned_notice_id = format!("reply-{}", &sha256_hex("unconfirmed:d-pruned")[..48]);
+    let sender_items = svc.pending(&sender_pane)?;
+    let pruned_headline = sender_items
+        .iter()
+        .find_map(|i| match &i.delivery {
+            axon_dispatch::dispatch::Delivery::Dispatch(r) if r.dispatch_id == pruned_notice_id => {
+                Some(r.headline.clone())
+            }
+            _ => None,
+        })
+        .expect("expected cautious unconfirmed notice for pruned dispatch");
+    assert!(pruned_headline.contains("对端没有这条记录，可能没送达，也可能已做完并清理，重派前先确认"));
+    assert!(!pruned_headline.contains("safe to retry"));
+    assert!(
+        svc.receipt(&format!("reply-{}", &sha256_hex("unreached:d-pruned")[..48]))
+            .is_err()
+    );
+
+    // 4. Already replied/closed (watch_closed=1) -> untouched, ZERO notice.
+    let rec_replied = svc.receipt("d-replied")?;
+    assert_eq!(rec_replied.status, Status::Unknown);
+    assert!(
+        svc.receipt(&format!("reply-{}", &sha256_hex("unreached:d-replied")[..48]))
+            .is_err()
+    );
+    assert!(
+        svc.receipt(&format!("reply-{}", &sha256_hex("unconfirmed:d-replied")[..48]))
+            .is_err()
+    );
+
+    // 5. Very old dispatch (13h ago) -> silently closed (watch_closed=1), ZERO notice.
+    let rec_old = svc.receipt("d-old")?;
+    assert_eq!(rec_old.status, Status::Unknown);
+    assert!(
+        !svc.unsettled_remote_ids_for_node("peer")?
+            .contains(&"d-old".to_owned()),
+        "old unconfirmed dispatch must be closed (watch_closed=1)"
+    );
+    assert!(
+        svc.receipt(&format!("reply-{}", &sha256_hex("unreached:d-old")[..48]))
+            .is_err()
+    );
+    assert!(
+        svc.receipt(&format!("reply-{}", &sha256_hex("unconfirmed:d-old")[..48]))
+            .is_err()
+    );
+
+    // 6. d-inflight is still in-flight -> stays Unknown.
     let rec_inflight = svc.receipt("d-inflight")?;
     assert_eq!(rec_inflight.status, Status::Unknown);
     Ok(())

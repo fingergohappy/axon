@@ -65,12 +65,21 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::persist::RESTORE_FAILURE_MIGRATION],
 ];
 
+const PRUNED_TARGET_MAX_ENTRIES: usize = 512;
+
+#[derive(Debug, Default)]
+pub(crate) struct PrunedTargetLog {
+    pub(crate) proven_since: i64,
+    pub(crate) entries: Vec<(String, i64)>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     owner: Arc<str>,
     conn: Arc<Mutex<Connection>>,
     wake: broadcast::Sender<()>,
     owner_wake: broadcast::Sender<()>,
+    pruned_target_log: Arc<Mutex<PrunedTargetLog>>,
 }
 
 enum TransactionKind {
@@ -155,12 +164,66 @@ impl Store {
             return Err(Error::Conflict("database belongs to another owner"));
         }
         tx.commit()?;
+        let has_history: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM events)", [], |r| r.get(0))?;
+        let initial_proven_since = if has_history {
+            Utc::now().timestamp()
+        } else {
+            0
+        };
         Ok(Self {
             owner: owner.into(),
             conn: Arc::new(Mutex::new(conn)),
             wake: broadcast::channel(256).0,
             owner_wake: broadcast::channel(256).0,
+            pruned_target_log: Arc::new(Mutex::new(PrunedTargetLog {
+                proven_since: initial_proven_since,
+                entries: Vec::new(),
+            })),
         })
+    }
+
+    pub(crate) fn record_pruned_targets(&self, ids: &[String], now: i64, retention_secs: i64) {
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(mut log) = self.pruned_target_log.lock() else {
+            return;
+        };
+        let cutoff = now.saturating_sub(retention_secs);
+        let mut proven_since = log.proven_since;
+        log.entries.retain(|(_, ts)| {
+            if *ts < cutoff {
+                proven_since = proven_since.max(*ts);
+                false
+            } else {
+                true
+            }
+        });
+        for id in ids {
+            if !log.entries.iter().any(|(existing, _)| existing == id) {
+                log.entries.push((id.clone(), now));
+            }
+        }
+        if log.entries.len() > PRUNED_TARGET_MAX_ENTRIES {
+            let overflow = log.entries.len() - PRUNED_TARGET_MAX_ENTRIES;
+            for (_, ts) in log.entries.drain(..overflow) {
+                proven_since = proven_since.max(ts);
+            }
+        }
+        log.proven_since = proven_since;
+    }
+
+    pub(crate) fn pruned_target_proof(&self, ids: &[String]) -> (Vec<String>, i64) {
+        let Ok(log) = self.pruned_target_log.lock() else {
+            return (Vec::new(), Utc::now().timestamp());
+        };
+        let hits = ids
+            .iter()
+            .filter(|id| log.entries.iter().any(|(existing, _)| existing == *id))
+            .cloned()
+            .collect();
+        (hits, log.proven_since)
     }
 
     pub fn owner(&self) -> &str {

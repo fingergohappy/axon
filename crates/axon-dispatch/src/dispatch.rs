@@ -509,6 +509,7 @@ impl DispatchService {
             };
 
             let mut deleted = Vec::new();
+            let mut pruned_target_ids = Vec::new();
             for row in rows {
                 if in_flight.contains(&row.dispatch_id) {
                     continue;
@@ -599,8 +600,18 @@ impl DispatchService {
                         "DELETE FROM dispatches WHERE dispatch_id=?1",
                         [&row.dispatch_id],
                     )?;
+                    if target_node == owner {
+                        pruned_target_ids.push(row.dispatch_id.clone());
+                    }
                     deleted.push(row.dispatch_id);
                 }
+            }
+            if !pruned_target_ids.is_empty() {
+                self.0.record_pruned_targets(
+                    &pruned_target_ids,
+                    now,
+                    DISPATCH_FALLBACK_RETENTION_SECS,
+                );
             }
 
             // Clean up reply-* dispatches whose parent dispatch is no longer present.
@@ -772,6 +783,14 @@ impl DispatchService {
         })
     }
 
+    /// Return `(pruned_hits, proven_since)` for the given queried `ids`, using
+    /// the bounded target-prune log on `Store`. `proven_since == 0` means no
+    /// untracked pruning has ever occurred on this database; otherwise pruning
+    /// is only completely tracked for dispatches created after `proven_since`.
+    pub fn pruned_receipt_proof(&self, ids: &[String]) -> Result<(Vec<String>, i64)> {
+        Ok(self.0.pruned_target_proof(ids))
+    }
+
     /// Dispatch IDs originated by this node for `target_node` that are still
     /// unsettled (`queued` or `unknown`) and therefore need receipt reconciliation.
     pub fn unsettled_remote_ids_for_node(&self, target_node: &str) -> Result<Vec<String>> {
@@ -783,6 +802,7 @@ impl DispatchService {
                    AND dispatch_id NOT LIKE 'reply-%'
                    AND dispatch_id NOT LIKE 'chconf-%'
                    AND dispatch_id NOT LIKE 'notice-%'
+                   AND watch_closed = 0
                    AND status IN ('queued','unknown')
                  ORDER BY created_at, dispatch_id",
             )?;
@@ -793,46 +813,62 @@ impl DispatchService {
     }
 
     /// Remote dispatches originated by this node for `target_node` that are
-    /// still `unknown` with no `target_instance_id` (i.e. peer never confirmed
-    /// receipt).
+    /// still open (`watch_closed = 0`, no stored reply) and `unknown` with no
+    /// `target_instance_id` (i.e. peer never confirmed receipt). Returns
+    /// `(request, created_at)`.
     pub fn unreached_unknown_remote_for_node(
         &self,
         target_node: &str,
-    ) -> Result<Vec<DispatchRequest>> {
+    ) -> Result<Vec<(DispatchRequest, i64)>> {
         let prefix = like_node_prefix(target_node);
         self.0.read(|tx| {
             let mut stmt = tx.prepare(
-                "SELECT request_json FROM dispatches
+                "SELECT request_json, created_at FROM dispatches
                  WHERE sender_node_id=?1 AND target_pane_key LIKE ?2 ESCAPE '\\'
                    AND dispatch_id NOT LIKE 'reply-%'
                    AND dispatch_id NOT LIKE 'chconf-%'
                    AND dispatch_id NOT LIKE 'notice-%'
+                   AND watch_closed = 0
                    AND status = 'unknown' AND target_instance_id IS NULL
+                   AND NOT EXISTS(
+                       SELECT 1 FROM watchdog_state ws
+                       WHERE ws.dispatch_id = dispatches.dispatch_id
+                         AND json_extract(ws.state_json, '$.report_stored') = 1
+                   )
                  ORDER BY created_at, dispatch_id",
             )?;
             stmt.query(params![self.0.owner(), prefix])?
-                .and_then(|r| -> Result<_> { Ok(serde_json::from_str(&r.get::<_, String>(0)?)?) })
+                .and_then(|r| -> Result<_> {
+                    Ok((serde_json::from_str(&r.get::<_, String>(0)?)?, r.get(1)?))
+                })
                 .collect()
         })
     }
 
-    /// Mark an `unknown` remote dispatch (with no `target_instance_id`) as
-    /// `peer_offline` once the target peer confirms it never received it.
+    /// Mark an `unknown` remote dispatch (with no `target_instance_id`, still open
+    /// and without a stored reply) as `peer_offline` once the target peer proves
+    /// it never received it.
     pub fn mark_unreached_remote_unknown(
         &self,
         dispatch_id: &str,
         now: i64,
     ) -> Result<Option<DispatchRequest>> {
         self.0.write(|tx| {
-            let row: Option<(String, String)> = tx
+            let row: Option<String> = tx
                 .query_row(
-                    "SELECT request_json, status FROM dispatches
-                     WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL",
+                    "SELECT request_json FROM dispatches
+                     WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL
+                       AND watch_closed = 0
+                       AND NOT EXISTS(
+                           SELECT 1 FROM watchdog_state ws
+                           WHERE ws.dispatch_id = dispatches.dispatch_id
+                             AND json_extract(ws.state_json, '$.report_stored') = 1
+                       )",
                     [dispatch_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.get(0),
                 )
                 .optional()?;
-            let Some((raw_req, _)) = row else {
+            let Some(raw_req) = row else {
                 return Ok(None);
             };
             let req: DispatchRequest = serde_json::from_str(&raw_req)?;
@@ -845,7 +881,8 @@ impl DispatchService {
             tx.execute(
                 "UPDATE dispatches
                  SET status='peer_offline', receipt_json=?2, watch_closed=1, updated_at=?3
-                 WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL",
+                 WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL
+                   AND watch_closed = 0",
                 params![dispatch_id, serde_json::to_string(&receipt)?, now],
             )?;
             emit(
@@ -854,6 +891,55 @@ impl DispatchService {
                 json!({
                     "dispatchId": req.dispatch_id,
                     "status": Status::PeerOffline,
+                    "targetPaneKey": req.target,
+                    "senderNodeId": req.sender_node_id,
+                    "watchClosed": true,
+                }),
+            )?;
+            Ok(Some(req))
+        })
+    }
+
+    /// Close supervision (`watch_closed = 1`) on an `unknown` remote dispatch
+    /// without marking it `peer_offline` when the peer cannot prove the dispatch
+    /// never arrived (e.g. already pruned on target, unproven window, or too old).
+    pub fn close_unconfirmed_remote_unknown(
+        &self,
+        dispatch_id: &str,
+        now: i64,
+    ) -> Result<Option<DispatchRequest>> {
+        self.0.write(|tx| {
+            let row: Option<String> = tx
+                .query_row(
+                    "SELECT request_json FROM dispatches
+                     WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL
+                       AND watch_closed = 0
+                       AND NOT EXISTS(
+                           SELECT 1 FROM watchdog_state ws
+                           WHERE ws.dispatch_id = dispatches.dispatch_id
+                             AND json_extract(ws.state_json, '$.report_stored') = 1
+                       )",
+                    [dispatch_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw_req) = row else {
+                return Ok(None);
+            };
+            let req: DispatchRequest = serde_json::from_str(&raw_req)?;
+            tx.execute(
+                "UPDATE dispatches
+                 SET watch_closed=1, updated_at=?2
+                 WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL
+                   AND watch_closed = 0",
+                params![dispatch_id, now],
+            )?;
+            emit(
+                tx,
+                "dispatch.status",
+                json!({
+                    "dispatchId": req.dispatch_id,
+                    "status": Status::Unknown,
                     "targetPaneKey": req.target,
                     "senderNodeId": req.sender_node_id,
                     "watchClosed": true,
