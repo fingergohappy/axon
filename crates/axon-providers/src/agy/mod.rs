@@ -52,10 +52,15 @@ fn string(value: &Value) -> &str {
 /// Hooks name the full log, but the session is read from the short one next to
 /// it. Two names for one session make the watcher start over at each change.
 fn followed_log(path: &str) -> String {
-    match path.strip_suffix("/transcript_full.jsonl") {
-        Some(logs) => format!("{logs}/transcript.jsonl"),
-        None => path.into(),
+    let Some(logs) = path.strip_suffix("/transcript_full.jsonl") else {
+        return path.into();
+    };
+    let short = format!("{logs}/transcript.jsonl");
+    // As in `transcript_path`, the full log serves if it is the only one.
+    if !Path::new(&short).is_file() && Path::new(path).is_file() {
+        return path.into();
     }
+    short
 }
 
 fn transcript_path(reference: &TranscriptRef, env: &EnvMap) -> Option<PathBuf> {

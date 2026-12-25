@@ -153,6 +153,13 @@ async fn native_session_by_open_lock() {
         .unwrap();
     assert_eq!(native.session_id, sid);
     assert_eq!(native.transcript_path, full.to_string_lossy());
+    let hook = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": sid,
+        "transcriptPath": full,
+    });
+    let reported = || p.normalize_hook(&hook).unwrap().transcript_path;
+    assert_eq!(reported(), native.transcript_path);
     let compact = logs.join("transcript.jsonl");
     fs::write(&compact, LOG).unwrap();
     let r = TranscriptRef {
@@ -162,18 +169,15 @@ async fn native_session_by_open_lock() {
     assert_eq!(transcript_path(&r, &env).unwrap(), compact);
     // Its hooks name the other log. Each change of the path would send the
     // whole conversation again.
-    let event = p
-        .normalize_hook(&json!({
-            "hookEventName": "PostToolUse",
-            "conversationId": sid,
-            "transcriptPath": full,
-        }))
-        .unwrap();
     let native = p
         .resolve_native_session("", 42, "", false, &env)
         .await
         .unwrap();
-    assert_eq!(event.transcript_path, native.transcript_path);
+    assert_eq!(reported(), native.transcript_path);
+    // Neither is there yet.
+    fs::remove_file(&full).unwrap();
+    fs::remove_file(&compact).unwrap();
+    assert_eq!(reported(), compact.to_string_lossy());
 }
 
 #[test]
