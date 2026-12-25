@@ -291,7 +291,10 @@ pub(super) async fn push(
                 }
                 if !verified {
                     let path = format!("/peer/v1/receipts?ids={}", push.alert.dispatch_id);
-                    if let Ok(list) = m.get::<Vec<(DispatchRequest, DispatchReceipt)>>(&node, &path).await {
+                    if let Ok(list) = m
+                        .get::<Vec<(DispatchRequest, DispatchReceipt)>>(&node, &path)
+                        .await
+                    {
                         verified = list.iter().any(|(req, rec)| {
                             req.dispatch_id == push.alert.dispatch_id
                                 && req.target == push.alert.pane_key
@@ -1766,7 +1769,8 @@ async fn remote_dispatch_persists_before_first_rpc_and_checks_all_attempts_for_o
 }
 
 #[tokio::test]
-async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_offline() -> Result<()> {
+async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_offline() -> Result<()>
+{
     use axon_dispatch::WorkspaceTreeService;
     use axon_proto::v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

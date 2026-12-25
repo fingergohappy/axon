@@ -302,7 +302,8 @@ impl Mesh {
         // or a post-power-loss seq regression on the same log_epoch; a normal
         // boot_id change with monotonic seq keeps pulling missed events while
         // evicting stale session/bootstrap caches.
-        let seq_regressed = expected.is_some_and(|c| c.log_epoch == next.log_epoch && next.seq < c.seq);
+        let seq_regressed =
+            expected.is_some_and(|c| c.log_epoch == next.log_epoch && next.seq < c.seq);
         let replace = resync
             || seq_regressed
             || expected.is_some_and(|c| c.log_epoch != next.log_epoch)
@@ -805,7 +806,10 @@ mod tests {
             },
             Some((42, owner_cursor)),
         )?;
-        assert!(rebooted, "cache_peer must accept boot_id change with regressed seq");
+        assert!(
+            rebooted,
+            "cache_peer must accept boot_id change with regressed seq"
+        );
         let cached = gw
             .store
             .peers()?
@@ -860,9 +864,9 @@ mod tests {
         let imported = gw.store.events_after(0, 200)?.events;
         for seq_tag in ["evt-43", "evt-44", "evt-45"] {
             assert!(
-                imported
-                    .iter()
-                    .any(|e| e.event_type == "dispatch.status" && e.payload["dispatchId"] == seq_tag),
+                imported.iter().any(
+                    |e| e.event_type == "dispatch.status" && e.payload["dispatchId"] == seq_tag
+                ),
                 "missing post-regression event {seq_tag}"
             );
         }

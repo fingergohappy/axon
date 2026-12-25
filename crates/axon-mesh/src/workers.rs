@@ -224,10 +224,9 @@ impl Mesh {
                     .db(move |m| Ok(DispatchService::new(m.store.clone()).pending(&pane)?))
                     .await?;
                 let now = Utc::now().timestamp();
-                let threshold = self
-                    .draft_defer_notify_secs
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    as i64;
+                let threshold =
+                    self.draft_defer_notify_secs
+                        .load(std::sync::atomic::Ordering::Relaxed) as i64;
                 let mut to_notify = Vec::new();
                 {
                     let mut since = self.draft_blocked_since.lock().unwrap();
@@ -774,7 +773,9 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
         f.flush()?;
         Ok(())
     };
-    write_screen("────────────────────────────────────────\n❯ user draft not sent\n────────────────────────────────────────\n")?;
+    write_screen(
+        "────────────────────────────────────────\n❯ user draft not sent\n────────────────────────────────────────\n",
+    )?;
     for _ in 0..40 {
         if mesh
             .mux
@@ -841,15 +842,15 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
         })
         .expect("sender pane must have queued draft-deferred notice");
     assert!(
-        notice_item
-            .headline
-            .contains("对方输入框里有没发出的内容"),
+        notice_item.headline.contains("对方输入框里有没发出的内容"),
         "unexpected notice: {}",
         notice_item.headline
     );
 
     // Clear the draft -> next deliver_pane delivers d-draft-55 normally.
-    write_screen("────────────────────────────────────────\n❯ \n────────────────────────────────────────\n")?;
+    write_screen(
+        "────────────────────────────────────────\n❯ \n────────────────────────────────────────\n",
+    )?;
     for _ in 0..40 {
         if !mesh
             .mux

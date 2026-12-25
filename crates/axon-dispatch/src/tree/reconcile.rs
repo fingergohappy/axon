@@ -197,11 +197,7 @@ fn accept_handshake(tx: &Transaction<'_>, h: &ShimHandshake) -> Result<Option<Pa
     Ok(Some(updated))
 }
 
-fn accept_exit(
-    tx: &Transaction<'_>,
-    exit: &ShimExitRecord,
-    current_boot_id: &str,
-) -> Result<bool> {
+fn accept_exit(tx: &Transaction<'_>, exit: &ShimExitRecord, current_boot_id: &str) -> Result<bool> {
     let Some(pane) = load_instance(tx, &exit.instance_id)? else {
         return Ok(false);
     };

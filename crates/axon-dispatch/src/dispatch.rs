@@ -795,7 +795,10 @@ impl DispatchService {
     /// Remote dispatches originated by this node for `target_node` that are
     /// still `unknown` with no `target_instance_id` (i.e. peer never confirmed
     /// receipt).
-    pub fn unreached_unknown_remote_for_node(&self, target_node: &str) -> Result<Vec<DispatchRequest>> {
+    pub fn unreached_unknown_remote_for_node(
+        &self,
+        target_node: &str,
+    ) -> Result<Vec<DispatchRequest>> {
         let prefix = like_node_prefix(target_node);
         self.0.read(|tx| {
             let mut stmt = tx.prepare(

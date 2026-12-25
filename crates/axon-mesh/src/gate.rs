@@ -132,7 +132,9 @@ impl Mesh {
         key: &PaneKey,
         instance: &InstanceId,
     ) -> (GateObservation, bool) {
-        let (gate, _busy, meta) = self.sample_gate(key, instance, DraftPolicy::BlockPaste).await;
+        let (gate, _busy, meta) = self
+            .sample_gate(key, instance, DraftPolicy::BlockPaste)
+            .await;
         (gate, meta.has_draft)
     }
 
@@ -643,7 +645,7 @@ impl ScreenMeta {
 }
 
 fn cut_in_allowed(state: GateState, meta: ScreenMeta) -> bool {
-    !(state == GateState::Running && meta.non_empty && !meta.has_prompt) && !meta.has_draft
+    !(meta.has_draft || (state == GateState::Running && meta.non_empty && !meta.has_prompt))
 }
 
 fn classify_detailed(

@@ -231,7 +231,8 @@ impl Mesh {
                             for (req, rec) in svc.queued_remote_for_node(&target_node)? {
                                 if let Some(old_inst) = &rec.target_instance_id
                                     && !all_live_instances.contains(old_inst.as_str())
-                                    && let Some(new_inst) = live_by_pane.get(&req.target.to_string())
+                                    && let Some(new_inst) =
+                                        live_by_pane.get(&req.target.to_string())
                                 {
                                     let _ = svc.migrate_remote_target_instance(
                                         &req.dispatch_id,
@@ -838,9 +839,9 @@ mod tests {
         use axon_dispatch::{PersistService, PersistedAgentRow, WorkspaceTreeService};
         use axon_proto::v1::ProviderId;
         use axon_proto::v2::{
-            DispatchRequest, DispatchStatus, GateObservation, GateState,
-            SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake, WatchdogAlert,
-            WatchdogAlertKind, WatchdogPushEvent,
+            DispatchRequest, DispatchStatus, GateObservation, GateState, SHIM_PROTOCOL_MAX_VERSION,
+            SHIM_PROTOCOL_VERSION, ShimHandshake, WatchdogAlert, WatchdogAlertKind,
+            WatchdogPushEvent,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -850,14 +851,8 @@ mod tests {
 
         // 1. Owner has a live persisted pane on boot-1 with a queued dispatch from gateway.
         let tree = WorkspaceTreeService::new(owner.store.clone());
-        let old_pane = tree.create_initial_window(
-            "s-1",
-            Some("work"),
-            "w-1",
-            "agent",
-            "p-restore",
-            (80, 24),
-        )?;
+        let old_pane =
+            tree.create_initial_window("s-1", Some("work"), "w-1", "agent", "p-restore", (80, 24))?;
         tree.mark_live(&ShimHandshake {
             min_protocol_version: SHIM_PROTOCOL_VERSION,
             max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
@@ -1021,7 +1016,10 @@ mod tests {
             gateway.heartbeat("owner").await?;
             let gw_rec = DispatchService::new(gateway.store.clone()).receipt("cross-restore-61")?;
             assert_eq!(gw_rec.status, DispatchStatus::Delivered);
-            assert_eq!(gw_rec.target_instance_id, Some(new_pane.instance_id.clone()));
+            assert_eq!(
+                gw_rec.target_instance_id,
+                Some(new_pane.instance_id.clone())
+            );
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {

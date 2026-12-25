@@ -512,7 +512,11 @@ mod tests {
 
         // 1. Missing path -> false.
         let missing = dir.path().join("missing.sock");
-        assert!(!NativePtyBackend::probe_stale_socket(&missing).await.unwrap());
+        assert!(
+            !NativePtyBackend::probe_stale_socket(&missing)
+                .await
+                .unwrap()
+        );
 
         // 2. Dead socket (listener dropped -> ECONNREFUSED) -> true.
         let dead = dir.path().join("dead.sock");
@@ -529,6 +533,10 @@ mod tests {
         // 4. Regular file -> rejected.
         let regular = dir.path().join("regular.sock");
         fs::write(&regular, b"not a socket").unwrap();
-        assert!(NativePtyBackend::probe_stale_socket(&regular).await.is_err());
+        assert!(
+            NativePtyBackend::probe_stale_socket(&regular)
+                .await
+                .is_err()
+        );
     }
 }

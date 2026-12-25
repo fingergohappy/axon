@@ -261,12 +261,7 @@ impl ApprovalService {
     ) -> Result<Option<(PromptState, PendingApproval)>> {
         self.0.read(|tx| get(tx, [session, run, permission]))
     }
-    pub fn has_recent_pending(
-        &self,
-        session: &str,
-        run: &str,
-        max_age_secs: i64,
-    ) -> Result<bool> {
+    pub fn has_recent_pending(&self, session: &str, run: &str, max_age_secs: i64) -> Result<bool> {
         let cutoff = Utc::now().timestamp().saturating_sub(max_age_secs);
         self.0.read(|tx| {
             let mut stmt = tx.prepare(

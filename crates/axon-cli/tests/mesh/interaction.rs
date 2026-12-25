@@ -843,8 +843,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
     });
 
     // 2. Real Claude `Notification(permission_prompt)` payload ALONE (no permId, no tool_input):
-    //    mismatched tool screen (`Edit`) rejects with 409; matching `Bash` screen succeeds.
-    fs::write(&input, b"").unwrap();
+    //    mismatched tool screen (`Edit`) rejects with 409 (no new byte written); matching `Bash` screen succeeds.
     hook(json!({
         "hook_event_name": "Notification",
         "session_id": "claude-sess-62",
@@ -864,7 +863,7 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_notif, "decision": "allow"}),
     );
     assert_eq!(wrong_tool.0, StatusCode::CONFLICT, "{wrong_tool:?}");
-    assert!(fs::read(&input).unwrap().is_empty());
+    assert_eq!(fs::read(&input).unwrap(), b"\r");
 
     show_screen(
         "Do you want to proceed?\nBash(ls -la)\n1. Yes\n2. No\n",
@@ -877,8 +876,8 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_notif, "decision": "allow"}),
     ));
     assert_eq!(ok_notif["approval"]["status"], "approved");
-    eventually("matching Notification approval wrote CR", || {
-        fs::read(&input).unwrap() == b"\r"
+    eventually("matching Notification approval wrote second CR", || {
+        fs::read(&input).unwrap() == b"\r\r"
     });
     owner.cli(None, &["kill", &key.to_string()]);
 }

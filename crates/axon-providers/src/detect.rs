@@ -19,8 +19,7 @@ static WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SHELL: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^-?(bash|zsh|fish|sh|dash|ksh|tcsh|csh|nu|pwsh)$"));
-static PI_RPC_ENTRY: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)^rpc-entry(?:\.[cm]?js)?$"));
+static PI_RPC_ENTRY: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^rpc-entry(?:\.[cm]?js)?$"));
 
 fn basename_lower(token: &str) -> String {
     token
@@ -832,13 +831,37 @@ mod tests {
         // Prompts mentioning flags or subcommand words must remain interactive.
         for (comm, argv, expected) in [
             ("claude", &["claude", "解释 -h 参数"][..], Claude),
-            ("claude", &["claude", "-m", "sonnet", "解释 -p 参数"][..], Claude),
+            (
+                "claude",
+                &["claude", "-m", "sonnet", "解释 -p 参数"][..],
+                Claude,
+            ),
             ("claude", &["claude", "--", "-p"][..], Claude),
-            ("codex", &["codex", "-m", "gpt-5", "help me write exec sql"][..], Codex),
-            ("codex", &["codex", "-p", "prod", "explain review"][..], Codex),
-            ("pi", &["pi", "--model", "sonnet", "explain --print flag"][..], Pi),
-            ("agy", &["agy", "-m", "neon", "explain --hub and run"][..], Agy),
-            ("opencode", &["opencode", "explain run command"][..], OpenCode),
+            (
+                "codex",
+                &["codex", "-m", "gpt-5", "help me write exec sql"][..],
+                Codex,
+            ),
+            (
+                "codex",
+                &["codex", "-p", "prod", "explain review"][..],
+                Codex,
+            ),
+            (
+                "pi",
+                &["pi", "--model", "sonnet", "explain --print flag"][..],
+                Pi,
+            ),
+            (
+                "agy",
+                &["agy", "-m", "neon", "explain --hub and run"][..],
+                Agy,
+            ),
+            (
+                "opencode",
+                &["opencode", "explain run command"][..],
+                OpenCode,
+            ),
         ] {
             let hit = detect_best_signature(&context(vec![proc_argv(1, comm, argv)]));
             assert_eq!(
@@ -863,14 +886,23 @@ mod tests {
         // Batch subcommands AFTER value-taking flags must be caught in both argv and fallback modes.
         for (comm, argv) in [
             ("codex", &["codex", "-m", "gpt-5", "exec", "fix bug"][..]),
-            ("codex", &["codex", "-c", "foo=bar", "review", "--uncommitted"][..]),
+            (
+                "codex",
+                &["codex", "-c", "foo=bar", "review", "--uncommitted"][..],
+            ),
             ("codex", &["codex", "--model=gpt-5", "exec", "hi"][..]),
-            ("opencode", &["opencode", "-m", "anthropic/claude", "run", "hi"][..]),
+            (
+                "opencode",
+                &["opencode", "-m", "anthropic/claude", "run", "hi"][..],
+            ),
             ("claude", &["claude", "-m", "sonnet", "-p", "summarize"][..]),
             ("claude", &["claude", "-m", "sonnet", "mcp", "list"][..]),
             ("pi", &["pi", "--provider", "google", "--mode", "json"][..]),
             ("pi", &["pi", "--mode=rpc"][..]),
-            ("node", &["node", "--max-old-space-size=4096", "/opt/pi/rpc-entry.js"][..]),
+            (
+                "node",
+                &["node", "--max-old-space-size=4096", "/opt/pi/rpc-entry.js"][..],
+            ),
             ("agy", &["agy", "-m", "neon", "exec", "do thing"][..]),
         ] {
             assert!(

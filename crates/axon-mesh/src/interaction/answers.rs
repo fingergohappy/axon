@@ -105,7 +105,9 @@ fn extract_notification_tool(text: &str) -> Option<String> {
     for marker in ["permission to use ", "permission to run "] {
         if let Some(rest) = lower.split(marker).nth(1) {
             let tool = rest
-                .split(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ':' | '!' | '?' | '(' | ')'))
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '.' | ',' | ':' | '!' | '?' | '(' | ')')
+                })
                 .find(|s| !s.is_empty())?;
             if tool.chars().count() >= 2 {
                 return Some(tool.to_owned());
@@ -141,7 +143,9 @@ fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
     let raw_cmd = approval.command.trim();
     let stripped_cmd = raw_cmd
         .split_once(": ")
-        .filter(|(prefix, _)| !prefix.is_empty() && prefix.chars().all(|c| is_word_char(c) || c == '-'))
+        .filter(|(prefix, _)| {
+            !prefix.is_empty() && prefix.chars().all(|c| is_word_char(c) || c == '-')
+        })
         .map_or(raw_cmd, |(_, rest)| rest.trim());
     let cmd_norm = normalize_ws(stripped_cmd);
     if cmd_norm.chars().count() >= 2

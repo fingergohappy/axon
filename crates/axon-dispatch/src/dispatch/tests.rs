@@ -1120,7 +1120,9 @@ fn settled_receipts_narrows_by_ids_and_escapes_underscore_in_node_names() -> Res
 fn clean_shutdown_prior_boot_preserves_persisted_agent_queue_while_same_boot_retires() -> Result<()>
 {
     use crate::{PersistService, PersistedAgentRow, WorkspaceTreeService};
-    use axon_proto::v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake};
+    use axon_proto::v2::{
+        SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake,
+    };
 
     let run_case = |current_boot: &str| -> Result<(Status, usize)> {
         let store = Store::open(":memory:", "edge")?;
@@ -1209,48 +1211,49 @@ fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()
     use axon_proto::v1::{AgentSession, ProviderId};
     use axon_proto::v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake};
 
-    let make_session = |id: &str, pane_key: &PaneKey, instance_id: &InstanceId, run_id: &str| -> SessionRecord {
-        let session: AgentSession = serde_json::from_value(json!({
-            "id": id,
-            "title": "agent",
-            "shortTitle": "agent",
-            "taskTitle": "",
-            "provider": "claude",
-            "machineId": "edge",
-            "branch": "",
-            "paneId": pane_key.pane_id(),
-            "paneCoord": "",
-            "cwd": "/tmp",
-            "modelId": "",
-            "modelLabel": "",
-            "modelShort": "",
-            "effort": "",
-            "ctxPct": 0,
-            "quotaText": "",
-            "quotaPct": 0,
-            "quotas": [],
-            "status": "idle",
-            "attached": true,
-            "pinned": false,
-            "muted": false,
-            "preview": "",
-            "unreadCount": 0,
-            "updatedAt": Utc::now().to_rfc3339(),
-            "queuePaused": false,
-            "queue": [],
-            "supportsSendNow": false
-        }))
-        .unwrap();
-        SessionRecord {
-            session,
-            pane_key: pane_key.to_string(),
-            instance_id: instance_id.as_str().into(),
-            run_id: run_id.into(),
-            native_session_id: "sess-paused".into(),
-            transcript_path: String::new(),
-            active: true,
-        }
-    };
+    let make_session =
+        |id: &str, pane_key: &PaneKey, instance_id: &InstanceId, run_id: &str| -> SessionRecord {
+            let session: AgentSession = serde_json::from_value(json!({
+                "id": id,
+                "title": "agent",
+                "shortTitle": "agent",
+                "taskTitle": "",
+                "provider": "claude",
+                "machineId": "edge",
+                "branch": "",
+                "paneId": pane_key.pane_id(),
+                "paneCoord": "",
+                "cwd": "/tmp",
+                "modelId": "",
+                "modelLabel": "",
+                "modelShort": "",
+                "effort": "",
+                "ctxPct": 0,
+                "quotaText": "",
+                "quotaPct": 0,
+                "quotas": [],
+                "status": "idle",
+                "attached": true,
+                "pinned": false,
+                "muted": false,
+                "preview": "",
+                "unreadCount": 0,
+                "updatedAt": Utc::now().to_rfc3339(),
+                "queuePaused": false,
+                "queue": [],
+                "supportsSendNow": false
+            }))
+            .unwrap();
+            SessionRecord {
+                session,
+                pane_key: pane_key.to_string(),
+                instance_id: instance_id.as_str().into(),
+                run_id: run_id.into(),
+                native_session_id: "sess-paused".into(),
+                transcript_path: String::new(),
+                active: true,
+            }
+        };
     let is_paused = |store: &Store, key: &PaneKey| -> Result<bool> {
         store.read(|tx| {
             Ok(tx.query_row(
@@ -1263,14 +1266,8 @@ fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()
 
     let store = Store::open(":memory:", "edge")?;
     let tree = WorkspaceTreeService::new(store.clone());
-    let old_pane = tree.create_initial_window(
-        "s-1",
-        Some("default"),
-        "w-1",
-        "agent",
-        "p-paused",
-        (80, 24),
-    )?;
+    let old_pane =
+        tree.create_initial_window("s-1", Some("default"), "w-1", "agent", "p-paused", (80, 24))?;
     tree.mark_live(&ShimHandshake {
         min_protocol_version: SHIM_PROTOCOL_VERSION,
         max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
