@@ -1068,6 +1068,98 @@ async fn a_menu_choice_is_not_unsent_text() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_message_counts_as_delivered_only_if_the_agent_reports_it() -> Result<()> {
+    use axon_proto::{v1::SessionStatus::*, v2::DispatchStatus};
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key) = (&f.mesh, &f.pane.pane_key);
+    let limit = |ms| {
+        mesh.prompt_report_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed)
+    };
+    let dispatches = DispatchService::new(mesh.store.clone());
+    let submit = async |id: &str| -> Result<()> {
+        mesh.submit(&f.dispatch(id, DispatchDeliveryMode::Safe)?)
+            .await?;
+        Ok(())
+    };
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    submit("seen").await?;
+    limit(20_000);
+    let agent = async {
+        let pointer = loop {
+            let text = f.received().await?;
+            if let Some(text) = text.strip_suffix("\x1b[201~\r") {
+                break text.trim_start_matches("\x1b[200~").to_owned();
+            }
+        };
+        // Another prompt is no evidence.
+        f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "hello"}))?;
+        assert_ne!(
+            dispatches.receipt("seen")?.status,
+            DispatchStatus::Delivered
+        );
+        f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": pointer}))
+    };
+    let (delivered, reported) = tokio::join!(mesh.deliver_pane(key, &[]), agent);
+    reported?;
+    assert!(delivered?);
+    assert_eq!(
+        dispatches.receipt("seen")?.status,
+        DispatchStatus::Delivered
+    );
+
+    f.report(Idle)?;
+    submit("lost").await?;
+    limit(300);
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(dispatches.receipt("lost")?.status, DispatchStatus::Unknown);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reports_correct_what_the_keys_suggest() -> Result<()> {
+    use axon_proto::v1::SessionStatus::*;
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let blocked = async || -> Result<bool> {
+        let draft = f.mesh.input_draft(&f.pane.instance_id).await?;
+        Ok(draft.has_text || draft.interrupted)
+    };
+    let prompt =
+        |text: &str| f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": text}));
+
+    // A command may open a menu until the agent starts a turn on its own words.
+    f.hook(json!({"hook_event_name": "SessionStart"}))?;
+    f.keys("/cost").await?;
+    f.keys("\r").await?;
+    prompt("<task-notification>done</task-notification>")?;
+    assert!(blocked().await?);
+    prompt("run it")?;
+    assert!(!blocked().await?);
+
+    // Esc may bring the prompt back, unless the agent had begun to answer.
+    f.report(Running)?;
+    f.keys("\x1b").await?;
+    assert!(blocked().await?);
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    let record = sessions
+        .by_instance(f.pane.instance_id.as_str())?
+        .expect("a session");
+    f.mesh.ingest_for_test(
+        &record,
+        axon_providers::ChatEntry {
+            role: axon_providers::INTERRUPT.into(),
+            ..Default::default()
+        },
+    )?;
+    assert!(!blocked().await?);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn silence_after_esc_ends_a_turn_that_nothing_reported() -> Result<()> {
     use axon_proto::v1::SessionStatus;
     let f = crate::agent_fixture::AgentFixture::new().await?;

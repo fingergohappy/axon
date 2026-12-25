@@ -669,7 +669,7 @@ impl Mesh {
             crate::workers::gate::DeferBlockKind::Draft => (
                 format!("draft-deferred:{}", req.dispatch_id),
                 format!(
-                    "WAIT: [dispatch] draft_deferred dispatch={} target={} | 对方输入框里有没发出的字，或刚按 Esc 打断；等对方发送或清空后自动投递",
+                    "WAIT: [dispatch] draft_deferred dispatch={} target={} | 对方输入框里有没发出的字、开着菜单，或刚按 Esc 打断；等对方发送、清空或关掉菜单后自动投递",
                     req.dispatch_id, req.target
                 ),
             ),

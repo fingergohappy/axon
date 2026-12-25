@@ -362,6 +362,36 @@ impl Mesh {
 }
 
 #[cfg(test)]
+impl Mesh {
+    pub(crate) fn ingest_for_test(
+        &self,
+        record: &SessionRecord,
+        entry: axon_providers::ChatEntry,
+    ) -> Result<()> {
+        self.ingest_entries(axon_providers::watcher::TranscriptUpdate::without_ack(
+            transcript::target(record),
+            vec![entry],
+            String::new(),
+        ))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn hook_from_agent(
+    mesh: &Mesh,
+    pane: &axon_dispatch::tree::PaneInstance,
+    payload: serde_json::Value,
+) -> Result<bool> {
+    let req = serde_json::from_value(serde_json::json!({
+        "provider": "claude",
+        "paneId": pane.pane_key.pane_id(),
+        "instanceId": pane.instance_id.as_str(),
+        "payload": payload,
+    }))?;
+    mesh.ingest_hook(req, None, None)
+}
+
+#[cfg(test)]
 pub(crate) fn fixture() -> SessionRecord {
     let providers = Providers {
         registry: Arc::new(default_registry()),

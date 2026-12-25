@@ -13,6 +13,12 @@ pub struct DraftTracker {
     /// Esc was the last thing that happened to an empty box. Agents may put
     /// the interrupted prompt back into it.
     escaped: bool,
+    /// The text in the box starts with a slash.
+    command: bool,
+    /// A menu may have the keyboard: the last submit was or may have been a
+    /// command, and no agent reports that a command opened a menu. Text sent
+    /// now could end up in it.
+    menu: bool,
     after_backslash: bool,
     in_paste: bool,
     /// An escape sequence that continues in the next chunk.
@@ -24,6 +30,8 @@ impl Default for DraftTracker {
         Self {
             typed: Some(0),
             escaped: false,
+            command: false,
+            menu: false,
             after_backslash: false,
             in_paste: false,
             pending: Vec::new(),
@@ -83,9 +91,16 @@ impl DraftTracker {
         }
     }
 
-    /// Whether the box may hold text that was not submitted.
+    /// Whether the box may hold text that was not submitted, or a menu may
+    /// cover it.
     pub fn has_text(&self) -> bool {
-        self.typed != Some(0)
+        self.typed != Some(0) || self.menu
+    }
+
+    /// The agent reported a new turn, a new session or the end of a command.
+    /// Whatever was submitted last left no menu open.
+    pub fn reported(&mut self) {
+        self.menu = false;
     }
 
     /// Whether Esc was pressed after the last submit, with nothing typed since.
@@ -125,6 +140,8 @@ impl DraftTracker {
     fn clear(&mut self) {
         self.typed = Some(0);
         self.escaped = false;
+        self.command = false;
+        self.menu = false;
         self.after_backslash = false;
     }
 
@@ -138,16 +155,32 @@ impl DraftTracker {
             self.typed = None;
             self.escaped = false;
         } else {
+            let unsure = self.menu || self.command || self.typed.is_none();
             self.clear();
+            self.menu = unsure;
+        }
+    }
+
+    fn esc(&mut self) {
+        if self.menu {
+            self.clear();
+        } else if self.escaped {
+            // A second Esc opens the list of earlier prompts.
+            self.escaped = false;
+            self.menu = true;
+        } else {
+            self.escaped = self.typed == Some(0);
         }
     }
 
     fn backspace(&mut self) {
         self.typed = self.typed.map(|n| n.saturating_sub(1));
+        self.command &= self.typed != Some(0);
         self.after_backslash = false;
     }
 
     fn byte(&mut self, b: u8) {
+        self.command |= b == b'/' && self.typed == Some(0);
         if self.in_paste {
             if !(0x80..0xc0).contains(&b) {
                 self.add();
@@ -161,6 +194,10 @@ impl DraftTracker {
             0x08 | 0x7f => self.backspace(),
             // Tab accepts a suggestion, Ctrl+P recalls, Ctrl+Y inserts.
             b'\t' | 0x10 | 0x19 => self.typed = None,
+            // Ctrl+O shows the transcript instead of the box, or hides it.
+            0x0f => self.menu = !self.menu,
+            // Ctrl+R searches the history, Ctrl+G opens an editor.
+            0x07 | 0x12 => self.typed = None,
             // Ctrl+A and Ctrl+B move the cursor.
             0x01 | 0x02 => self.moved(),
             0x00..=0x1f => {}
@@ -198,7 +235,7 @@ impl DraftTracker {
             Escape::Csi(b"200", b'~') => self.in_paste = true,
             Escape::Csi(b"201", b'~') => self.in_paste = false,
             _ if self.in_paste => {}
-            Escape::Key => self.escaped = self.typed == Some(0),
+            Escape::Key => self.esc(),
             Escape::Alt(b'\r' | b'\n') => self.add(),
             Escape::Alt(b'b' | b'B') => self.moved(),
             Escape::Alt(_) | Escape::Other => {}
@@ -260,6 +297,7 @@ impl DraftTracker {
             _ if mods == ctrl && (0x40..0x80).contains(&code) => self.byte(code as u8 & 0x1f),
             _ if mods & !shift != 0 => {}
             _ => {
+                self.command |= code == u32::from(b'/') && self.typed == Some(0);
                 self.add();
                 self.after_backslash = code == u32::from(b'\\');
             }
@@ -296,8 +334,13 @@ mod tests {
             &["a\x1b[13u"],
             &["a", "\x1b[99;5u"],
             &["\x1b[97u", "\x1b[127u"],
-            // Recalled, then submitted.
-            &["\x1b[A", "\r"],
+            // Not a command.
+            &["a/b", "\r"],
+            &["/", "\x7f", "a\r"],
+            // The menu of a command was closed.
+            &["/cost", "\r", "\x1b"],
+            &["/config", "\r", "search", "\x1b[27u"],
+            &["\x0f", "\x0f"],
         ] {
             assert!(!has_text(keys), "{keys:?}");
         }
@@ -327,6 +370,16 @@ mod tests {
             // Backspace at the start of the line deletes nothing.
             &["ab", "\x1b[D\x1b[D", "\x7f\x7f"],
             &["ab", "\x01", "\x7f\x7f"],
+            // A command may open a menu, and Enter need not close it.
+            &["/cost", "\r"],
+            &["\x1b[47u", "cost", "\r"],
+            &["\x1b[200~/config\x1b[201~", "\r", "\r"],
+            // Recalled or completed: this may be a command, too.
+            &["\x1b[A", "\r"],
+            &["\t", "\r"],
+            &["\x12", "\r"],
+            &["\x0f"],
+            &["\x1b", "\x1b"],
             // Going back to an earlier prompt puts it into the box.
             &["go\r", "\x1b", "\x1b", "\r"],
         ] {
@@ -354,7 +407,6 @@ mod tests {
             "\x1b[57441;2u",
             "\x1b[107;9u",
             "\x0c",
-            "\x0f",
             "\x1b",
         ] {
             assert!(!has_text(&[keys]), "{keys:?}");
@@ -368,6 +420,22 @@ mod tests {
         assert!(!has_text(&["\x1b[200", "~a\r", "b\x1b[20", "1~", "\r"]));
         assert!(has_text(&["\x1b[200~a", "\r"]));
         assert!(!has_text(&["\x1b]11;rgb:aa", "/bb/cc\x1b\\"]));
+    }
+
+    #[test]
+    fn a_report_ends_a_menu_but_not_a_draft() {
+        for (keys, left) in [
+            ("/compact\r", false),
+            ("\x1b[A\r", false),
+            ("/compact\rnext", true),
+            ("draft", true),
+        ] {
+            let mut t = DraftTracker::default();
+            t.feed(keys.as_bytes());
+            assert!(t.has_text(), "{keys:?}");
+            t.reported();
+            assert_eq!(t.has_text(), left, "{keys:?}");
+        }
     }
 
     #[test]

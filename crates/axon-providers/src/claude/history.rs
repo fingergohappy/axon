@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use super::{field, first_line, tools};
-use crate::{ChatEntry, INTERRUPT, clip_line, parse_ask_questions};
+use crate::{COMMAND_DONE, ChatEntry, INTERRUPT, clip_line, parse_ask_questions};
 use regex::Regex;
 use serde_json::Value;
 
@@ -188,7 +188,7 @@ fn assistant(rec: &Value, ts: &str, out: &mut Vec<ChatEntry>, previous: &str) ->
 
 pub(super) fn parse_indexed(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEntry> {
     let mut entries = parse_live(lines);
-    entries.retain(|e| e.role != INTERRUPT);
+    entries.retain(|e| e.role != INTERRUPT && e.role != COMMAND_DONE);
     entries
 }
 
@@ -243,6 +243,13 @@ pub(super) fn parse_live(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEnt
             "user" if rec["interruptedMessageId"].is_string() => {
                 previous.clear();
                 line_out.push(entry(INTERRUPT, String::new(), ts));
+            }
+            "user"
+                if rec["message"]["content"]
+                    .as_str()
+                    .is_some_and(|t| t.trim_start().starts_with("<local-command-std")) =>
+            {
+                line_out.push(entry(COMMAND_DONE, String::new(), ts));
             }
             "user" => {
                 previous.clear();

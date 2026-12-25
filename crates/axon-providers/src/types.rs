@@ -242,6 +242,8 @@ pub struct BackgroundTaskEvent {
 
 /// Role of an entry that only says that the user stopped the running turn.
 pub const INTERRUPT: &str = "interrupt";
+/// Role of an entry that marks the end of a command the agent ran by itself.
+pub const COMMAND_DONE: &str = "command_done";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

@@ -122,6 +122,15 @@ impl AgentFixture {
         Ok(sessions.upsert(&record)?)
     }
 
+    /// The agent runs its hook.
+    pub fn hook(&self, payload: serde_json::Value) -> Result<()> {
+        ensure!(
+            crate::runtime::hook_from_agent(&self.mesh, &self.pane, payload)?,
+            "the hook was ignored"
+        );
+        Ok(())
+    }
+
     pub fn status(&self) -> Result<SessionStatus> {
         Ok(SessionService::new(self.mesh.store.clone())
             .by_instance(self.pane.instance_id.as_str())?

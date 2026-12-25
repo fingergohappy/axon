@@ -376,8 +376,20 @@ impl Mesh {
         pointer: &str,
         mode: DispatchDeliveryMode,
     ) -> WriteOutcome {
-        self.inject_with_multiline(key, initial, pointer, mode, false)
-            .await
+        let instance = &initial.instance_id;
+        // Commands are not reported as prompts.
+        let confirm = !pointer.starts_with('/') && self.expect_prompt_report(instance);
+        let outcome = self
+            .inject_with_multiline(key, initial, pointer, mode, false)
+            .await;
+        if confirm
+            && outcome == WriteOutcome::Delivered
+            && !self.prompt_was_reported(instance, pointer).await
+        {
+            tracing::warn!(pane = %key, "the agent did not report the message that was sent to it");
+            return WriteOutcome::UnknownPartialWrite;
+        }
+        outcome
     }
 
     pub(crate) async fn inject_prompt(

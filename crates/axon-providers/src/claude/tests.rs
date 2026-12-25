@@ -354,7 +354,7 @@ async fn multi_edit_and_write_share_the_final_turn_summary() {
 }
 
 #[tokio::test]
-async fn interruption_is_reported_live_and_hidden_from_history() {
+async fn interruptions_and_commands_are_reported_live_and_hidden_from_history() {
     let (tmp, env) = isolated();
     let user = json!({"type":"user","message":{"role":"user","content":"go"}});
     let stop = json!({"type":"user","interruptedMessageId":"m1","message":{"role":"user",
@@ -368,13 +368,22 @@ async fn interruption_is_reported_live_and_hidden_from_history() {
         .poll_transcript(&r, None, &env)
         .await
         .unwrap();
-    write(tmp.path(), "demo.jsonl", &format!("{user}\n{stop}\n"));
+    let done = json!({"type":"user","message":{"role":"user",
+        "content":"<local-command-stdout>Set model</local-command-stdout>"}});
+    write(
+        tmp.path(),
+        "demo.jsonl",
+        &format!("{user}\n{stop}\n{done}\n"),
+    );
     let next = ClaudeProvider
         .poll_transcript(&r, first.next_cursor.as_ref(), &env)
         .await
         .unwrap();
     let roles = |e: &[crate::ChatEntry]| e.iter().map(|e| e.role.clone()).collect::<Vec<_>>();
-    assert_eq!(roles(&next.entries), [crate::INTERRUPT]);
+    assert_eq!(
+        roles(&next.entries),
+        [crate::INTERRUPT, crate::COMMAND_DONE]
+    );
     let (history, _) = ClaudeProvider.fetch_history(&r, 10, &env).await.unwrap();
     assert_eq!(roles(&history), ["user"]);
 }

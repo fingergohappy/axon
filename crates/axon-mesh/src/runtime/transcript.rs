@@ -253,8 +253,15 @@ impl Mesh {
         let session = &mut record.session;
         let mut completed = false;
         for entry in update.entries {
+            if entry.role == axon_providers::COMMAND_DONE {
+                self.settle_input(&pane.instance_id, |d| d.tracker.reported())?;
+                continue;
+            }
             record.state_known = true;
             if entry.role == axon_providers::INTERRUPT {
+                // Only a turn that had begun to answer leaves this entry. Its
+                // prompt does not return to the input box.
+                self.settle_input(&pane.instance_id, |d| d.interrupted = false)?;
                 // Also ends a question or an approval that was still open.
                 completed |= session.status != SessionStatus::Idle;
                 session.status = SessionStatus::Idle;
@@ -267,6 +274,7 @@ impl Mesh {
             if session.status != SessionStatus::Waiting {
                 match entry.role.as_str() {
                     "user" if starts_turn(&entry) => {
+                        self.settle_input(&pane.instance_id, |d| d.tracker.reported())?;
                         saw_activity_or_bg_finish = true;
                         completed = false;
                         session.status = SessionStatus::Running;

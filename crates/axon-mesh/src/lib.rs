@@ -65,7 +65,7 @@ impl DraftState {
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 use axon_mux::{Mux, NativePtyBackend};
-use axon_proto::v1::SessionStatus;
+use axon_proto::v1::{ProviderId, SessionStatus};
 use axon_proto::{
     address::ChannelId,
     config::{NodeConfig, PeerEntry, PeersConfig},
@@ -82,7 +82,7 @@ use axum::{
 use http::StatusCode;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     env, fs, io,
     ops::Deref,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
@@ -225,6 +225,11 @@ struct Inner {
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
     pane_output_activity: Mutex<HashMap<axon_proto::address::InstanceId, OutputActivity>>,
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
+    /// Prompts that agents reported since the last message was sent to them.
+    /// Has an entry only for launches whose hooks are known to work.
+    prompt_reports: Mutex<HashMap<axon_proto::address::InstanceId, Vec<String>>>,
+    prompt_reported: tokio::sync::Notify,
+    prompt_report_ms: std::sync::atomic::AtomicU64,
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
@@ -394,6 +399,10 @@ async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
         latest_seq: m.db(|m| Ok(m.store.cursor()?.seq)).await?,
     }))
 }
+fn without_space(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
 /// Keys that choose something in a menu at once. While an agent waits for an
 /// answer they go to its menu, not into its input box.
 fn is_menu_key(bytes: &[u8]) -> bool {
@@ -450,6 +459,9 @@ impl Mesh {
             ),
             pane_output_activity: Mutex::default(),
             drafts: Mutex::default(),
+            prompt_reports: Mutex::default(),
+            prompt_reported: tokio::sync::Notify::new(),
+            prompt_report_ms: std::sync::atomic::AtomicU64::new(8000),
             running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
             topologies: Mutex::default(),
@@ -521,6 +533,10 @@ impl Mesh {
             .lock()
             .unwrap()
             .retain(|id, _| live.contains_key(id));
+        self.prompt_reports
+            .lock()
+            .unwrap()
+            .retain(|id, _| live.contains_key(id));
     }
 
     /// Whether the input box of this launch holds unsent text.
@@ -547,6 +563,93 @@ impl Mesh {
 
     /// Call before the keys are written, so that no message can slip in
     /// behind text that is on its way.
+    /// Correct what the keys suggest by something the agent has reported.
+    fn settle_input(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        change: impl FnOnce(&mut DraftState),
+    ) -> Result<()> {
+        let drafts = DraftService::new(self.store.clone());
+        let mut states = self.drafts.lock().unwrap();
+        let state = match states.entry(instance.clone()) {
+            Entry::Occupied(state) => state.into_mut(),
+            Entry::Vacant(slot) => {
+                slot.insert(DraftState::restored(drafts.get(instance.as_str())?))
+            }
+        };
+        let before = state.summary();
+        change(state);
+        let after = state.summary();
+        if after != before {
+            drafts.set(instance.as_str(), after)?;
+        }
+        Ok(())
+    }
+
+    fn note_prompt_report(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        provider: ProviderId,
+        kind: axon_providers::NormalizedHookEventType,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        use axon_providers::NormalizedHookEventType::{SessionStart, UserPrompt};
+        let prompt = payload["prompt"].as_str().unwrap_or_default();
+        // The agent wakes itself with these, whatever the user has open.
+        let by_itself = prompt.trim_start().starts_with("<task-notification");
+        if matches!(kind, SessionStart | UserPrompt) && !by_itself {
+            self.settle_input(instance, |d| d.tracker.reported())?;
+        }
+        // The others were not seen to report prompts sent during a turn.
+        if provider == ProviderId::Claude {
+            let mut reports = self.prompt_reports.lock().unwrap();
+            let reports = reports.entry(instance.clone()).or_default();
+            if kind == UserPrompt {
+                reports.push(without_space(prompt));
+                self.prompt_reported.notify_waiters();
+            }
+        }
+        Ok(())
+    }
+
+    /// Call this before sending a message. False if the agent does not report
+    /// the prompts that it gets.
+    fn expect_prompt_report(&self, instance: &axon_proto::address::InstanceId) -> bool {
+        let mut reports = self.prompt_reports.lock().unwrap();
+        reports.get_mut(instance).map(Vec::clear).is_some()
+    }
+
+    async fn prompt_was_reported(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        prompt: &str,
+    ) -> bool {
+        let prompt = without_space(prompt);
+        let limit = Duration::from_millis(
+            self.prompt_report_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        tokio::time::timeout(limit, async {
+            loop {
+                let next = self.prompt_reported.notified();
+                tokio::pin!(next);
+                next.as_mut().enable();
+                if self
+                    .prompt_reports
+                    .lock()
+                    .unwrap()
+                    .get(instance)
+                    .is_some_and(|all| all.iter().any(|p| p.contains(&prompt)))
+                {
+                    return;
+                }
+                next.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     async fn reports(
         &self,
         instance: &axon_proto::address::InstanceId,
