@@ -816,14 +816,12 @@ fn notice_dispatch_prefixes_deliver_verbatim_without_task_wrapper() {
 async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> Result<()> {
     use axon_dispatch::WorkspaceTreeService;
     use axon_mux::{Mux, SpawnRequest};
-    use std::os::unix::fs::PermissionsExt;
 
     let axon_bin = crate::tests::axon_test_binary();
 
     let dir = tempfile::tempdir()?;
     let fake_claude = dir.path().join("claude");
-    std::fs::write(&fake_claude, std::fs::read("/bin/cat")?)?;
-    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755))?;
+    crate::tests::copy_cat(&fake_claude)?;
 
     let mut cfg: crate::NodeConfig = format!(
         "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
@@ -1129,14 +1127,12 @@ async fn draft_deferred_dispatch_notifies_sender_without_force_delivering() -> R
 async fn stale_spinner_recovers_after_quiet_and_quiet_running_notifies_once() -> Result<()> {
     use axon_dispatch::{SessionService, WorkspaceTreeService};
     use axon_mux::{Mux, SpawnRequest};
-    use std::os::unix::fs::PermissionsExt;
 
     let axon_bin = crate::tests::axon_test_binary();
 
     let dir = tempfile::tempdir()?;
     let fake_claude = dir.path().join("claude");
-    std::fs::write(&fake_claude, std::fs::read("/bin/cat")?)?;
-    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755))?;
+    crate::tests::copy_cat(&fake_claude)?;
 
     let mut cfg: crate::NodeConfig = format!(
         "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",

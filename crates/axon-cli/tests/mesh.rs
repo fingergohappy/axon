@@ -66,7 +66,12 @@ struct Node {
 }
 
 fn copy_cat(dst: &Path) {
-    fs::copy("/bin/cat", dst).unwrap();
+    copy_program("/bin/cat", dst);
+}
+
+/// macOS kills an unmodified copy of a system binary, so sign the copy again.
+fn copy_program(src: &str, dst: &Path) {
+    fs::copy(src, dst).unwrap();
     #[cfg(target_os = "macos")]
     {
         let status = Command::new("/usr/bin/codesign")

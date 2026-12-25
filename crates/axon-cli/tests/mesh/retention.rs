@@ -8,13 +8,19 @@ fn free_addr() -> SocketAddr {
         .unwrap()
 }
 
+/// macOS puts the temp directory behind the `/var` symlink. The daemon compares
+/// documents with canonical workspace roots, so use the real path throughout.
+fn real_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 fn db_rw(node: &Node) -> Connection {
     Connection::open(node.dir.join("axon.db")).unwrap()
 }
 
 #[test]
 fn dispatch_retention_and_reboot_restore_lifecycle() {
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let addr_a = free_addr();
     let addr_b = free_addr();
     let peers = format!(
@@ -276,7 +282,7 @@ fn dispatch_retention_and_reboot_restore_lifecycle() {
 
 #[test]
 fn unknown_delivery_notifies_sender_and_resolves_via_queue_api() {
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let addr_a = free_addr();
     let addr_b = free_addr();
     let peers = format!(
@@ -439,7 +445,7 @@ fn unknown_delivery_notifies_sender_and_resolves_via_queue_api() {
 
 #[test]
 fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let addr_a = free_addr();
     let addr_b = free_addr();
     let peers = format!(
@@ -634,7 +640,7 @@ fn alert_before_reply_and_local_close_deliver_done_without_process_exited() {
 
 #[test]
 fn external_channel_edit_notifies_sender_retries_and_succeeds_after_accept() {
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let addr_a = free_addr();
     let addr_b = free_addr();
     let peers = format!(
@@ -707,7 +713,7 @@ fn external_channel_edit_notifies_sender_retries_and_succeeds_after_accept() {
 
 #[test]
 fn direct_jsonl_timeline_survives_restart_and_prunes_legacy_rows() {
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let addr = free_addr();
     let peers = format!("[[peers]]\nid = \"a\"\nurl = \"http://{addr}\"\n");
     let mut a = Node::configure(root.path(), "a", addr, &peers);
@@ -860,7 +866,7 @@ fn direct_jsonl_timeline_survives_restart_and_prunes_legacy_rows() {
 
 #[test]
 fn idle_pi_receives_queued_dispatch() {
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let addr_a = free_addr();
     let peers = format!("[[peers]]\nid = \"a\"\nurl = \"http://{addr_a}\"\n");
     let mut a = Node::configure(root.path(), "a", addr_a, &peers);
@@ -947,7 +953,7 @@ fn idle_pi_receives_queued_dispatch() {
 fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_failure_reasons() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let root = tempfile::tempdir().unwrap();
+    let root = real_tempdir();
     let addr = free_addr();
     let mut node = Node::configure(root.path(), "a", addr, "");
 
@@ -960,18 +966,32 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
     let exit_flag = root.path().join("exit-claude-clean");
     let fail_flag = root.path().join("fail-agy-fast");
 
+    // macOS names a script's process after its interpreter. Give each stub an
+    // interpreter with the agent's name, or it looks like a bare shell.
+    let interpreter = |name: &str| -> PathBuf {
+        if cfg!(target_os = "macos") {
+            let dir = root.path().join("interpreters");
+            fs::create_dir_all(&dir).unwrap();
+            copy_program("/bin/bash", &dir.join(name));
+            dir.join(name)
+        } else {
+            "/bin/sh".into()
+        }
+    };
+
     // Stub `claude`: records argv, CLAUDE_CONFIG_DIR, and SECRET_TOKEN on each launch;
     // stays alive until `exit_flag` appears, then exits cleanly with code 0.
     let stub_claude = stub_bin.join("claude");
     fs::write(
         &stub_claude,
         format!(
-            "#!/bin/sh\n\
+            "#!{}\n\
              mode=initial\n\
              for a in \"$@\"; do [ \"$a\" = \"--resume\" ] && mode=restored; done\n\
              {{ printf 'ARGV=%s\\n' \"$*\"; printf 'CLAUDE_CONFIG_DIR=%s\\n' \"${{CLAUDE_CONFIG_DIR:-}}\"; printf 'SECRET_TOKEN=%s\\n' \"${{SECRET_TOKEN:-}}\"; }} > '{}/claude-'\"$mode\"'.txt'\n\
              while [ ! -f '{}' ]; do sleep 0.05; done\n\
              exit 0\n",
+            interpreter("claude").display(),
             capture_dir.display(),
             exit_flag.display()
         ),
@@ -985,7 +1005,7 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
     fs::write(
         &stub_agy,
         format!(
-            "#!/bin/sh\n\
+            "#!{}\n\
              mode=initial\n\
              sid=''\n\
              prev=''\n\
@@ -999,6 +1019,7 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
                if [ \"$sid\" = \"agy-fail-id\" ] && [ -f '{}' ]; then exit 42; fi\n\
              fi\n\
              while true; do sleep 0.1; done\n",
+            interpreter("agy").display(),
             capture_dir.display(),
             fail_flag.display()
         ),

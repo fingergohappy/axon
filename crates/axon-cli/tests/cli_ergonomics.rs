@@ -1954,6 +1954,19 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // Drain while the child runs: macOS discards unread PTY output once the
+        // last slave descriptor closes.
+        let reader = thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Linux reports EIO at the end, macOS reports EOF.
+            while let Ok(n) = master.read(&mut buf)
+                && n > 0
+            {
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
         let mut stderr = String::new();
         child
             .stderr
@@ -1963,22 +1976,7 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
             .unwrap();
         let status = child.wait().unwrap();
         assert!(status.success(), "status={status:?} stderr={stderr}");
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut p = libc::pollfd {
-                fd: master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut p, 1, 50) } <= 0 || (p.revents & libc::POLLIN) == 0 {
-                break;
-            }
-            match master.read(&mut buf) {
-                Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
-                _ => break,
-            }
-        }
+        let out = reader.join().unwrap();
         (String::from_utf8_lossy(&out).into_owned(), stderr)
     };
 

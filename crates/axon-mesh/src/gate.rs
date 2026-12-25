@@ -1559,13 +1559,10 @@ mod tests {
     -> anyhow::Result<()> {
         use axon_dispatch::WorkspaceTreeService;
         use axon_mux::{Mux, SpawnRequest};
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir()?;
         let fake_claude = dir.path().join("claude");
-        let cat = std::fs::read("/bin/cat")?;
-        std::fs::write(&fake_claude, cat)?;
-        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755))?;
+        crate::tests::copy_cat(&fake_claude)?;
 
         let mut cfg: crate::NodeConfig = format!(
             "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",

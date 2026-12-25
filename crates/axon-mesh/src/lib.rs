@@ -1013,6 +1013,26 @@ pub async fn serve(
 mod tests {
     use super::*;
 
+    /// Installs `cat` under an agent's name. macOS kills an unmodified copy of
+    /// a system binary, so the copy is signed again.
+    pub(crate) fn copy_cat(dst: &std::path::Path) -> Result<()> {
+        std::fs::copy("/bin/cat", dst)?;
+        #[cfg(target_os = "macos")]
+        {
+            let signed = std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(dst)
+                .status()?;
+            anyhow::ensure!(signed.success(), "codesign failed for {}", dst.display());
+            // The first launch of a new binary is slow.
+            let warm = std::process::Command::new(dst)
+                .stdin(std::process::Stdio::null())
+                .status()?;
+            anyhow::ensure!(warm.success(), "cannot run {}", dst.display());
+        }
+        Ok(())
+    }
+
     pub(super) fn search_fixture() -> Result<(tempfile::TempDir, Mesh)> {
         let dir = tempfile::tempdir()?;
         let config = NodeConfig {

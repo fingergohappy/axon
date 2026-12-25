@@ -847,7 +847,12 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         json!({"permId": perm_b, "decision": "allow"}),
     );
     assert_eq!(post_esc.0, StatusCode::CONFLICT, "{post_esc:?}");
-    assert_eq!(post_esc.1["error"]["code"], "prompt_not_waiting");
+    // The background scan may see the idle screen first and expire the approval.
+    let code = post_esc.1["error"]["code"].as_str();
+    assert!(
+        matches!(code, Some("prompt_not_waiting" | "conflict")),
+        "{post_esc:?}"
+    );
     assert!(fs::read(&input).unwrap().is_empty());
 
     // Matching short command screen `Bash(ls -la)` -> approving B succeeds and writes `\r`.
@@ -855,6 +860,14 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         "Do you want to proceed?\nBash(ls -la)\n1. Yes\n2. No\n",
         "ls -la",
     );
+    hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls -la"}
+    }));
+    let perm_b = latest_pending_perm_id();
     let matched = ok(request(
         gateway,
         Method::POST,
