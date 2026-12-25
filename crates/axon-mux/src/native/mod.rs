@@ -246,6 +246,20 @@ impl NativePtyBackend {
         }
     }
 
+    async fn probe_stale_socket(path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+            Ok(meta) if !meta.file_type().is_socket() => reject("unsafe shim socket"),
+            Ok(_) => match timeout(Duration::from_millis(500), UnixStream::connect(path)).await {
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(true),
+                Ok(Ok(_)) => reject("socket owned by another live shim"),
+                Ok(Err(e)) => Err(e.into()),
+                Err(elapsed) => Err(elapsed.into()),
+            },
+        }
+    }
+
     /// Fallback close path when `kill_pane_tree` has no controller.
     /// Reattaches if the shim is actually alive; reaps any matching orphaned
     /// child tree and cleans stale dead sockets if the shim is confirmed gone.
@@ -268,19 +282,7 @@ impl NativePtyBackend {
             return Ok(ForceCloseOutcome::Reaped(report));
         }
         let path = socket_path(&self.dir, pane)?;
-        let stale_socket = match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-            Ok(meta) if !meta.file_type().is_socket() => {
-                return reject("unsafe shim socket");
-            }
-            Ok(_) => match timeout(Duration::from_millis(500), UnixStream::connect(&path)).await {
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => true,
-                Ok(Ok(_)) => return reject("socket owned by another live shim"),
-                Ok(Err(e)) => return Err(e.into()),
-                Err(elapsed) => return Err(elapsed.into()),
-            },
-        };
+        let stale_socket = Self::probe_stale_socket(&path).await?;
         let mut report = ReapReport::default();
         if boot_id == Some(crate::boot_id().as_str())
             && let (Some(pid), Some(start)) = (child_pid, child_start_time)
@@ -307,8 +309,20 @@ impl NativePtyBackend {
 #[async_trait]
 impl Mux for NativePtyBackend {
     async fn spawn_pane(&self, request: SpawnRequest) -> Result<ShimHandshake> {
-        socket_path(&self.dir, &request.pane_id)?;
+        let sock_path = socket_path(&self.dir, &request.pane_id)?;
         crate::layout::size(request.cols, request.rows)?;
+        if self
+            .controls
+            .lock()
+            .unwrap()
+            .get(&request.pane_id)
+            .is_some_and(|(_, control)| connected(&control.0))
+        {
+            return reject("pane already has live controller");
+        }
+        if Self::probe_stale_socket(&sock_path).await? {
+            let _ = fs::remove_file(&sock_path);
+        }
         let config = ShimConfig {
             runtime_dir: self.dir.clone(),
             node_id: self.node.clone(),
@@ -484,5 +498,37 @@ impl Mux for NativePtyBackend {
                 gate,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    #[tokio::test]
+    async fn probe_stale_socket_distinguishes_dead_live_and_non_socket() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Missing path -> false.
+        let missing = dir.path().join("missing.sock");
+        assert!(!NativePtyBackend::probe_stale_socket(&missing).await.unwrap());
+
+        // 2. Dead socket (listener dropped -> ECONNREFUSED) -> true.
+        let dead = dir.path().join("dead.sock");
+        {
+            let _listener = StdUnixListener::bind(&dead).unwrap();
+        }
+        assert!(NativePtyBackend::probe_stale_socket(&dead).await.unwrap());
+
+        // 3. Live socket -> rejected.
+        let live = dir.path().join("live.sock");
+        let _active = StdUnixListener::bind(&live).unwrap();
+        assert!(NativePtyBackend::probe_stale_socket(&live).await.is_err());
+
+        // 4. Regular file -> rejected.
+        let regular = dir.path().join("regular.sock");
+        fs::write(&regular, b"not a socket").unwrap();
+        assert!(NativePtyBackend::probe_stale_socket(&regular).await.is_err());
     }
 }

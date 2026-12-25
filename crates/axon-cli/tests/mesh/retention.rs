@@ -170,18 +170,10 @@ fn dispatch_retention_and_reboot_restore_lifecycle() {
         .ppid;
 
     // Simulate a persisted agent snapshot on b and a machine reboot (previous boot_id, dead shim).
+    // Intentionally leave the dead shim `.sock` file on disk (#57): real crash/reboot leaves it.
     b.stop(true);
     let _ = unsafe { libc::kill(old_shim_pid as i32, libc::SIGKILL) };
     let _ = unsafe { libc::kill(old_pid as i32, libc::SIGKILL) };
-    let shims_dir = b.dir.join("shims");
-    if let Ok(entries) = fs::read_dir(&shims_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(worker3.pane_id()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
     {
         let conn = db_rw(&b);
         let (window_id, session_id, session_name, window_name, window_index, split_tree_json): (
