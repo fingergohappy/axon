@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
+use std::collections::HashMap;
+
 /// Cached per process. An empty value means the boot could not be identified.
 pub fn boot_id() -> String {
     static BOOT: OnceLock<String> = OnceLock::new();
@@ -236,16 +239,6 @@ pub struct ProcessSnapshot {
     children: BTreeMap<u32, Vec<u32>>,
 }
 
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn devname_r(
-        dev: libc::dev_t,
-        kind: libc::mode_t,
-        buf: *mut libc::c_char,
-        len: libc::c_int,
-    ) -> *mut libc::c_char;
-}
-
 #[cfg(any(target_os = "macos", test))]
 fn parse_procargs2_argv(raw: &[u8]) -> Option<Vec<String>> {
     if raw.len() < 4 {
@@ -432,30 +425,26 @@ fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Names of the character devices in `/dev`, keyed by device number.
+///
+/// Without a device database `devname_r` walks `/dev` on each call and stats
+/// nodes until one matches. One walk per snapshot serves all its processes.
+/// Device number 0 is left out: it is `/dev/console`, but on a process it means
+/// no terminal.
 #[cfg(target_os = "macos")]
-fn macos_tty_name(e_tdev: u32) -> String {
-    if e_tdev == 0 || e_tdev == u32::MAX {
-        return "??".into();
+fn macos_device_names() -> HashMap<u32, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let mut names = HashMap::new();
+    for entry in std::fs::read_dir("/dev").into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_char_device())
+            && let Ok(meta) = entry.metadata()
+            && let Ok(name) = entry.file_name().into_string()
+        {
+            names.entry(meta.rdev() as u32).or_insert(name);
+        }
     }
-    let mut buf = [0 as libc::c_char; 64];
-    // SAFETY: devname_r writes a NUL-terminated string into buf of length 64.
-    let ptr = unsafe {
-        devname_r(
-            e_tdev as libc::dev_t,
-            libc::S_IFCHR,
-            buf.as_mut_ptr(),
-            buf.len() as libc::c_int,
-        )
-    };
-    if ptr.is_null() {
-        return "??".into();
-    }
-    let name = c_char_buf_to_string(&buf);
-    if name.is_empty() || name == "??" {
-        "??".into()
-    } else {
-        name
-    }
+    names.remove(&0);
+    names
 }
 
 #[cfg(target_os = "macos")]
@@ -551,6 +540,7 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
         return Err(io::Error::last_os_error());
     }
     let n = (filled as usize).min(pids.len());
+    let device_names = macos_device_names();
     let mut snapshot = ProcessSnapshot::default();
     let bsd_size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
     for &raw_pid in &pids[..n] {
@@ -571,7 +561,10 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
         };
         if rc == bsd_size {
             let info = unsafe { buf.assume_init() };
-            let tty = macos_tty_name(info.e_tdev);
+            let tty = device_names
+                .get(&info.e_tdev)
+                .cloned()
+                .unwrap_or_else(|| "??".into());
             let has_tty = tty != "??";
             let mut stat = String::with_capacity(2);
             stat.push(match info.pbi_status {
@@ -1212,6 +1205,30 @@ mod tests {
         }
         assert!(process_ancestors(0).0.is_empty());
         assert!(process_ancestors(1).0.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn snapshot_names_the_terminal_of_a_process() {
+        let pty = portable_pty::native_pty_system()
+            .openpty(crate::layout::size(80, 24).unwrap())
+            .unwrap();
+        let tty = pty.master.tty_name().expect("tty name");
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sleep");
+        cmd.arg("30");
+        let mut child = pty.slave.spawn_command(cmd).unwrap();
+        let row = ProcessSnapshot::capture()
+            .unwrap()
+            .get(child.process_id().unwrap())
+            .cloned();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            Some(row.unwrap().tty.as_str()),
+            tty_name(tty.to_str().unwrap())
+        );
+        // `/dev/console` must not become the terminal of a process without one.
+        assert!(!macos_device_names().contains_key(&0));
     }
 
     #[test]
