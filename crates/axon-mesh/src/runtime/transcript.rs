@@ -252,14 +252,12 @@ impl Mesh {
         let deferred_before = record.deferred_done_at.is_some();
         let session = &mut record.session;
         let mut completed = false;
-        let mut auth_running_update: Option<bool> = None;
         for entry in update.entries {
             record.state_known = true;
             if entry.role == axon_providers::INTERRUPT {
                 // Also ends a question or an approval that was still open.
                 completed |= session.status != SessionStatus::Idle;
                 session.status = SessionStatus::Idle;
-                auth_running_update = Some(false);
                 continue;
             }
             if !entry.text.is_empty() {
@@ -272,7 +270,6 @@ impl Mesh {
                         saw_activity_or_bg_finish = true;
                         completed = false;
                         session.status = SessionStatus::Running;
-                        auth_running_update = Some(true);
                     }
                     "tool" | "thinking" | "tool_result" => {
                         saw_activity_or_bg_finish = true;
@@ -282,7 +279,6 @@ impl Mesh {
                             || (session.unread_count == 0
                                 && (!deferred_before || saw_activity_or_bg_finish));
                         session.status = SessionStatus::Idle;
-                        auth_running_update = Some(false);
                     }
                     _ => {}
                 }
@@ -308,11 +304,6 @@ impl Mesh {
             super::CompletionHint::Observed,
             Utc::now().timestamp(),
         );
-        if let Some(running) = auth_running_update
-            && let Ok(inst) = record.instance_id.parse()
-        {
-            self.set_authoritative_running(&inst, running.then_some(record.run_id.as_str()));
-        }
         let (rev, seq) = self.publish_session_ephemeral(&mut record, completed, &timeline)?;
         if completed {
             self.enqueue(&record, crate::push::Notice::Done(rev, seq));

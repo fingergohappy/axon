@@ -221,7 +221,30 @@ unix_socket = "{}/axon.sock"
                         .is_some_and(|rows| rows.iter().any(|p| p["comm"] == name))
                 })
         });
+        self.hook(&key, name, json!({"hook_event_name": "SessionStart"}));
         key
+    }
+
+    /// The agent in this pane reports something, as its installed hook would.
+    fn hook(&self, pane: &PaneKey, provider: &str, payload: Value) {
+        let hook = Client::builder()
+            .unix_socket(self.dir.join("axon.sock"))
+            .timeout(WAIT)
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post("http://localhost/internal/hook")
+            .json(&json!({
+                "provider": provider,
+                "paneId": pane.pane_id(),
+                "instanceId": self.pane(pane).0,
+                "payload": payload,
+            }))
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(hook["accepted"], true, "{payload}");
     }
 
     fn db(&self) -> Connection {

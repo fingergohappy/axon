@@ -1,6 +1,8 @@
 //! Owner-directed Phase 1 gateway. All database operations return owned data
 //! before a network or physical mux operation starts.
 mod adapter;
+#[cfg(test)]
+mod agent_fixture;
 mod auth;
 mod bus;
 mod compat;
@@ -221,9 +223,7 @@ struct Inner {
         Mutex<HashMap<(String, workers::gate::DeferBlockKind), axon_proto::address::PaneKey>>,
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
     pane_output_activity: Mutex<HashMap<axon_proto::address::InstanceId, OutputActivity>>,
-    authoritative_running: Mutex<HashMap<axon_proto::address::InstanceId, String>>,
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
-    stale_spinner_quiet_secs: std::sync::atomic::AtomicU64,
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
@@ -441,9 +441,7 @@ impl Mesh {
                     .unwrap_or(60),
             ),
             pane_output_activity: Mutex::default(),
-            authoritative_running: Mutex::default(),
             drafts: Mutex::default(),
-            stale_spinner_quiet_secs: std::sync::atomic::AtomicU64::new(60),
             running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
             topologies: Mutex::default(),
@@ -511,10 +509,6 @@ impl Mesh {
                 }
             }
         }
-        self.authoritative_running
-            .lock()
-            .unwrap()
-            .retain(|id, _| live.contains_key(id));
         self.drafts
             .lock()
             .unwrap()
@@ -585,34 +579,6 @@ impl Mesh {
             .await?;
         }
         Ok(())
-    }
-
-    pub(crate) fn set_authoritative_running(
-        &self,
-        instance_id: &axon_proto::address::InstanceId,
-        run_id: Option<&str>,
-    ) {
-        let mut map = self.authoritative_running.lock().unwrap();
-        match run_id {
-            Some(run) if !run.is_empty() => {
-                map.insert(instance_id.clone(), run.to_owned());
-            }
-            _ => {
-                map.remove(instance_id);
-            }
-        }
-    }
-
-    pub(crate) fn is_authoritatively_running(
-        &self,
-        instance_id: &axon_proto::address::InstanceId,
-        run_id: &str,
-    ) -> bool {
-        self.authoritative_running
-            .lock()
-            .unwrap()
-            .get(instance_id)
-            .is_some_and(|r| r == run_id)
     }
 
     pub(crate) fn wake_peer_feed(&self, node: &str) {

@@ -669,21 +669,21 @@ impl Mesh {
             crate::workers::gate::DeferBlockKind::Draft => (
                 format!("draft-deferred:{}", req.dispatch_id),
                 format!(
-                    "WAIT: [dispatch] draft_deferred dispatch={} target={} | 对方输入框里有没发出的内容，已暂缓投递（不会自动强投）",
+                    "WAIT: [dispatch] draft_deferred dispatch={} target={} | 对方输入框里有没发出的字，或刚按 Esc 打断；等对方发送或清空后自动投递",
                     req.dispatch_id, req.target
                 ),
             ),
-            crate::workers::gate::DeferBlockKind::PromptNotFound => (
-                format!("prompt-unrecognized:{}", req.dispatch_id),
+            crate::workers::gate::DeferBlockKind::StateUnknown => (
+                format!("state-unknown:{}", req.dispatch_id),
                 format!(
-                    "WAIT: [dispatch] prompt_unrecognized dispatch={} target={} | 认不出对方的输入框，已暂缓投递（不会自动强投）",
+                    "WAIT: [dispatch] state_unknown dispatch={} target={} | 对方还没有上报过状态（刚启动或没装 hook）；一上报空闲就自动投递",
                     req.dispatch_id, req.target
                 ),
             ),
             crate::workers::gate::DeferBlockKind::RunningQuiet => (
                 format!("running-quiet:{}", req.dispatch_id),
                 format!(
-                    "WAIT: [dispatch] running_quiet dispatch={} target={} | 对方显示运行中但持续无输出，派单仍在排队（不会自动强投）",
+                    "WAIT: [dispatch] running_quiet dispatch={} target={} | 对方在运行但一直没有输出；这一轮结束后自动投递",
                     req.dispatch_id, req.target
                 ),
             ),

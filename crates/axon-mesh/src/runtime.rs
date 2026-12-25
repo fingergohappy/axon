@@ -362,7 +362,7 @@ impl Mesh {
 }
 
 #[cfg(test)]
-fn fixture() -> SessionRecord {
+pub(crate) fn fixture() -> SessionRecord {
     let providers = Providers {
         registry: Arc::new(default_registry()),
         env: EnvMap::new(),
@@ -406,7 +406,6 @@ mod agy_background_done_tests {
     };
     use axon_providers::{BackgroundTaskEvent, ChatEntry, watcher::TranscriptUpdate};
     use serde_json::json;
-    use std::time::Duration;
 
     fn mesh_at(
         db_path: &std::path::Path,
@@ -638,43 +637,32 @@ mod agy_background_done_tests {
     }
 
     #[tokio::test]
-    async fn screen_path_defers_agy_running_to_idle_while_background_task_running() -> Result<()> {
+    async fn screen_contents_never_change_the_status() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let (mesh, mut push_worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
-        let mut before = mesh.providers.new_session(&pane, ProviderId::Agy)?;
-        before.session.status = SessionStatus::Running;
-        before.session.updated_at = Utc::now() - chrono::Duration::seconds(10);
-        before.session.background_tasks = vec![running_bg_task()];
-        SessionService::new(mesh.store.clone()).upsert(&before)?;
-        let before = SessionService::new(mesh.store.clone())
-            .by_instance(pane.instance_id.as_str())?
-            .unwrap();
-
-        let idle_screen = "────────────────────\n❯ \n────────────────────\n";
-        mesh.save_sample(
-            pane.clone(),
-            Some(before.clone()),
-            before,
-            Some((idle_screen.into(), false, Duration::from_secs(5))),
-        )
-        .await?;
-
-        let after = SessionService::new(mesh.store.clone())
-            .by_instance(pane.instance_id.as_str())?
-            .unwrap();
-        assert_eq!(after.session.status, SessionStatus::Idle);
-        assert!(after.deferred_done_at.is_some());
-        assert_eq!(
-            ReadStateService::new(mesh.store.clone())
-                .get(&pane.pane_key)?
-                .done_rev,
-            0
-        );
-        assert_eq!(
-            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
-            0
-        );
-        assert_eq!(push_worker.drain_done_pushes(), 0);
+        let (mesh, _worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let sessions = SessionService::new(mesh.store.clone());
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Claude)?;
+        for status in [
+            SessionStatus::Running,
+            SessionStatus::Waiting,
+            SessionStatus::Idle,
+        ] {
+            record.session.status = status;
+            record.session.updated_at = Utc::now() - chrono::Duration::seconds(60);
+            sessions.upsert(&record)?;
+            for screen in [
+                "────\n❯ \n────\n",
+                "✻ Thinking… (esc to interrupt)\n",
+                "Do you want to proceed?\n❯ 1. Yes\n",
+                "Interrupted by user\n",
+            ] {
+                let now = sessions.by_instance(pane.instance_id.as_str())?.unwrap();
+                mesh.save_sample(pane.clone(), Some(now.clone()), now, Some(screen.into()))
+                    .await?;
+                let after = sessions.by_instance(pane.instance_id.as_str())?.unwrap();
+                assert_eq!(after.session.status, status, "{screen}");
+            }
+        }
         Ok(())
     }
 
@@ -775,11 +763,7 @@ mod agy_background_done_tests {
             pane.clone(),
             Some(current.clone()),
             current,
-            Some((
-                "────────────────────\n❯ \n────────────────────\n".into(),
-                false,
-                Duration::from_secs(5),
-            )),
+            Some("────────────────────\n❯ \n────────────────────\n".into()),
         )
         .await?;
         assert_eq!(
@@ -857,7 +841,7 @@ mod agy_background_done_tests {
                 pane.clone(),
                 Some(loaded.clone()),
                 loaded,
-                Some((idle_screen.into(), false, Duration::from_secs(5))),
+                Some(idle_screen.into()),
             )
             .await?;
             assert_eq!(
@@ -882,7 +866,7 @@ mod agy_background_done_tests {
             pane.clone(),
             Some(loaded.clone()),
             loaded,
-            Some((idle_screen.into(), false, Duration::from_secs(5))),
+            Some(idle_screen.into()),
         )
         .await?;
         let after = SessionService::new(mesh.store.clone())
@@ -900,7 +884,7 @@ mod agy_background_done_tests {
             pane.clone(),
             Some(after.clone()),
             after,
-            Some((idle_screen.into(), false, Duration::from_secs(5))),
+            Some(idle_screen.into()),
         )
         .await?;
         assert_eq!(

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axon_dispatch::{
-    SessionService, WorkspaceTreeService,
+    SessionRecord, SessionService, WorkspaceTreeService,
     dispatch::{WriteOutcome, effective_gate},
 };
 use axon_mux::{DispatchWriteOutcome, InterruptKind, Mux, ProcessInfo};
@@ -12,13 +12,7 @@ use axon_proto::{
     v1::SessionStatus,
     v2::{DispatchDeliveryMode, GateObservation, GateState, PaneLifecycleState},
 };
-use axon_providers::{
-    DetectContext, DetectResult, detect_best_signature, is_bare_shell,
-    usage::{
-        InputBoxState, ScreenActivity, WorkingSignal, detect_screen_activity,
-        detect_screen_activity_detail, has_input_prompt, inspect_input_box,
-    },
-};
+use axon_providers::{DetectContext, DetectResult, detect_best_signature, is_bare_shell};
 use chrono::Utc;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -56,7 +50,7 @@ fn needs_tty_fd_fill(rows: &[ProcessInfo]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TransientBusy {
     run_id: String,
-    screen_state: GateState,
+    state: GateState,
 }
 
 fn same_run(initial: Option<&str>, current: Option<&str>, allow_initial_session: bool) -> bool {
@@ -126,7 +120,8 @@ enum DraftPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DeferBlockKind {
     Draft,
-    PromptNotFound,
+    /// The agent has not reported anything yet, or cannot.
+    StateUnknown,
     RunningQuiet,
 }
 
@@ -148,10 +143,8 @@ impl Mesh {
         let block_kind = if gate.state == GateState::Unknown && gate.run_id.is_some() {
             if meta.has_draft {
                 Some(DeferBlockKind::Draft)
-            } else if meta.activity != ScreenActivity::Waiting
-                && meta.input_box == InputBoxState::PromptNotFound
-            {
-                Some(DeferBlockKind::PromptNotFound)
+            } else if !meta.state_known {
+                Some(DeferBlockKind::StateUnknown)
             } else {
                 None
             }
@@ -186,7 +179,7 @@ impl Mesh {
             |gate, busy| {
                 self.observer.is_none()
                     && gate.state == GateState::Unknown
-                    && busy.is_some_and(|b| b.screen_state != GateState::Waiting)
+                    && busy.is_some_and(|b| b.state != GateState::Waiting)
             },
         )
         .await
@@ -200,7 +193,7 @@ impl Mesh {
     ) -> (
         GateObservation,
         Option<TransientBusy>,
-        ScreenMeta,
+        GateMeta,
         Option<std::time::Instant>,
     ) {
         let unknown = || GateObservation {
@@ -211,7 +204,7 @@ impl Mesh {
             observed_at: Utc::now(),
         };
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
-            return (unknown(), None, ScreenMeta::default(), None);
+            return (unknown(), None, GateMeta::default(), None);
         }
         let sample = async {
             let physical = self.mux.observe_gate(key.pane_id()).await.ok()?;
@@ -219,13 +212,8 @@ impl Mesh {
                 return None;
             }
             if let Some(observer) = &self.observer {
-                return Some((
-                    observer.observe(key, instance).await,
-                    None,
-                    ScreenMeta::default(),
-                    Duration::ZERO,
-                    None,
-                ));
+                let observed = observer.observe(key, instance).await;
+                return Some((observed, None, false, None));
             }
             let mut processes = self.mux.inspect_pane_processes(key.pane_id()).await.ok()?;
             if needs_tty_fd_fill(&processes) {
@@ -236,35 +224,30 @@ impl Mesh {
                 .await
                 .ok()?;
             }
-            let (screen, output_offset) = self
+            // Only the amount of output matters here, never what it says.
+            let (_, output_offset) = self
                 .mux
-                .capture_with_offset(key.pane_id(), 60, true)
+                .capture_with_offset(key.pane_id(), 1, false)
                 .await
                 .ok()?;
-            let (output_quiet, last_output_changed) =
-                self.record_pane_output(instance, output_offset);
-            let provider_label = match foreground(&processes) {
-                Foreground::Agent(agent) | Foreground::Busy(agent) => agent.label,
-                _ => String::new(),
-            };
-            let (source, state, run_id, busy) =
-                classify_detailed(&processes, &screen, draft_policy);
-            let screen_meta = ScreenMeta::from_screen(&screen, &provider_label);
+            let (_, last_output_changed) = self.record_pane_output(instance, output_offset);
+            let (source, run_id, busy) = classify(&processes);
+            let starting =
+                output_offset == 0 && processes.first().and_then(|r| r.tty_raw) == Some(false);
             Some((
                 GateObservation {
-                    state,
+                    state: GateState::Unknown,
                     run_id,
                     source: source.into(),
                     observed_at: Utc::now(),
                     ..physical
                 },
                 busy,
-                screen_meta,
-                output_quiet,
+                starting,
                 Some(last_output_changed),
             ))
         };
-        let (mut gate, mut busy, screen_meta, output_quiet, last_output_changed) =
+        let (mut gate, mut busy, starting, last_output_changed) =
             match timeout(Duration::from_secs(3), sample).await {
                 Ok(Some(tuple)) => tuple,
                 Ok(None) => {
@@ -273,7 +256,7 @@ impl Mesh {
                         instance = %instance,
                         "gate observation sample unavailable; returning unknown"
                     );
-                    return (unknown(), None, ScreenMeta::default(), None);
+                    return (unknown(), None, GateMeta::default(), None);
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -281,95 +264,36 @@ impl Mesh {
                         instance = %instance,
                         "gate observation timed out after 3s; returning unknown"
                     );
-                    return (unknown(), None, ScreenMeta::default(), None);
+                    return (unknown(), None, GateMeta::default(), None);
                 }
             };
+        if gate.instance_id != *instance {
+            return (unknown(), None, GateMeta::default(), None);
+        }
+        let observed = self.observer.is_some();
         // A close may have committed while process inspection was in progress.
         let id = instance.clone();
         let pane_key = key.clone();
-        if gate.instance_id != *instance {
-            return (unknown(), None, ScreenMeta::default(), None);
-        }
-        let observed = self.observer.is_some();
-        let stale_spinner_threshold = Duration::from_secs(
-            self.stale_spinner_quiet_secs
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        let candidate_stale_spinner = !observed
-            && screen_meta.activity == ScreenActivity::Working
-            && screen_meta.working_signal == Some(WorkingSignal::SpinnerOnly)
-            && screen_meta.input_box == InputBoxState::Empty
-            && output_quiet >= stale_spinner_threshold;
-        let (mut gate, busy) = match self
+        let record = self
             .db(move |m| {
                 let pane = WorkspaceTreeService::new(m.store.clone()).instance(&id)?;
                 anyhow::ensure!(
                     pane.pane_key == pane_key && pane.lifecycle_state == PaneLifecycleState::Live,
                     "stale instance"
                 );
-                // Hooks can veto an apparently safe screen, never authorize one.
-                if !observed {
-                    let record = SessionService::new(m.store.clone())
-                        .by_instance(id.as_str())?
-                        .filter(|r| r.active);
-                    let auth_running = record
-                        .as_ref()
-                        .is_some_and(|r| m.is_authoritatively_running(&id, &r.run_id));
-                    let stale_spinner = candidate_stale_spinner
-                        && !auth_running
-                        && busy.is_none()
-                        && gate.run_id.is_some();
-                    if stale_spinner && gate.state == GateState::Running {
-                        gate.state = GateState::Idle;
-                    }
-                    if let Some(record) = record {
-                        let db_age = Utc::now().timestamp() - record.session.updated_at.timestamp();
-                        let db_waiting_active = record.session.status == SessionStatus::Waiting
-                            && !screen_meta.dismisses_stale_waiting(db_age);
-                        let db_running_veto = record.session.status == SessionStatus::Running
-                            && (!stale_spinner || auth_running || db_age < 3);
-                        if let Some(run) = &mut gate.run_id {
-                            // A different agent can take the foreground on the same
-                            // launch before the next provider scan retires old work.
-                            anyhow::ensure!(
-                                run.starts_with(&format!("{:?}-", record.session.provider)),
-                                "foreground provider changed"
-                            );
-                            run.push(':');
-                            run.push_str(&record.run_id);
-                            gate.state = match (gate.state, record.session.status) {
-                                (_, SessionStatus::Waiting) if db_waiting_active => {
-                                    GateState::Waiting
-                                }
-                                (GateState::Idle, SessionStatus::Running) if db_running_veto => {
-                                    GateState::Running
-                                }
-                                (state, _) => state,
-                            };
-                        } else if let Some(b) = &mut busy {
-                            if !b
-                                .run_id
-                                .starts_with(&format!("{:?}-", record.session.provider))
-                            {
-                                busy = None;
-                            } else {
-                                b.run_id.push(':');
-                                b.run_id.push_str(&record.run_id);
-                                b.screen_state = match (b.screen_state, record.session.status) {
-                                    (_, SessionStatus::Waiting) if db_waiting_active => {
-                                        GateState::Waiting
-                                    }
-                                    (GateState::Idle, SessionStatus::Running) => GateState::Running,
-                                    (state, _) => state,
-                                };
-                            }
-                        }
-                    }
-                }
-                Ok((gate, busy))
+                Ok(SessionService::new(m.store.clone())
+                    .by_instance(id.as_str())?
+                    .filter(|r| r.active))
             })
-            .await
-        {
+            .await;
+        let evidence = match record {
+            Ok(record) => self
+                .input_draft(instance)
+                .await
+                .map(|draft| (record, draft)),
+            Err(error) => Err(error),
+        };
+        let (record, draft) = match evidence {
             Ok(pair) => pair,
             Err(error) => {
                 tracing::warn!(
@@ -378,11 +302,38 @@ impl Mesh {
                     %error,
                     "gate db verification failed; returning unknown"
                 );
-                return (unknown(), None, ScreenMeta::default(), None);
+                return (unknown(), None, GateMeta::default(), None);
             }
         };
+        let mut meta = GateMeta::default();
+        if !observed {
+            meta.has_draft = draft.has_text || draft.interrupted;
+            if let Some(record) = &record {
+                meta.state_known = record.state_known;
+                let provider = format!("{:?}-", record.session.provider);
+                if let Some(run) = gate
+                    .run_id
+                    .as_mut()
+                    .or(busy.as_mut().map(|b| &mut b.run_id))
+                {
+                    // A different agent can take the foreground on the same
+                    // launch before the next provider scan retires old work.
+                    if !run.starts_with(&provider) {
+                        return (unknown(), None, GateMeta::default(), None);
+                    }
+                    run.push(':');
+                    run.push_str(&record.run_id);
+                }
+            }
+            let state = agent_state(record.as_ref(), starting, meta, draft_policy);
+            if let Some(busy) = &mut busy {
+                busy.state = state;
+            } else if gate.run_id.is_some() {
+                gate.state = state;
+            }
+        }
         gate.state = effective_gate(&gate, Utc::now().timestamp());
-        (gate, busy, screen_meta, last_output_changed)
+        (gate, busy, meta, last_output_changed)
     }
 
     async fn observe_for_inject(
@@ -393,7 +344,7 @@ impl Mesh {
         draft_policy: DraftPolicy,
     ) -> (GateObservation, Option<TransientBusy>) {
         use DispatchDeliveryMode::{CutIn, Interrupt};
-        let (mut gate, busy, screen_meta, _) = self
+        let (mut gate, busy, _, _) = self
             .sample_gate(key, &initial.instance_id, draft_policy)
             .await;
         let matches_run = same_run(
@@ -401,11 +352,7 @@ impl Mesh {
             gate.run_id.as_deref(),
             self.observer.is_none(),
         );
-        if !matches_run
-            || (gate.state == GateState::Running && !matches!(mode, CutIn | Interrupt))
-            || (mode == CutIn
-                && self.observer.is_none()
-                && !cut_in_allowed(gate.state, screen_meta))
+        if !matches_run || (gate.state == GateState::Running && !matches!(mode, CutIn | Interrupt))
         {
             gate.state = GateState::Unknown;
         } else if gate.run_id != initial.run_id {
@@ -496,8 +443,8 @@ impl Mesh {
                             && gate.state == GateState::Unknown
                             && busy.is_some_and(|b| {
                                 same_run(initial.run_id.as_deref(), Some(b.run_id.as_str()), true)
-                                    && b.screen_state != GateState::Waiting
-                                    && (b.screen_state != GateState::Running
+                                    && b.state != GateState::Waiting
+                                    && (b.state != GateState::Running
                                         || matches!(mode, CutIn | Interrupt))
                             })
                     },
@@ -686,127 +633,54 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ScreenMeta {
-    activity: ScreenActivity,
-    working_signal: Option<WorkingSignal>,
-    input_box: InputBoxState,
-    has_prompt: bool,
+#[derive(Debug, Clone, Copy, Default)]
+struct GateMeta {
     has_draft: bool,
-    non_empty: bool,
+    state_known: bool,
 }
 
-impl Default for ScreenMeta {
-    fn default() -> Self {
-        Self {
-            activity: ScreenActivity::default(),
-            working_signal: None,
-            input_box: InputBoxState::Empty,
-            has_prompt: false,
-            has_draft: false,
-            non_empty: false,
-        }
-    }
-}
-
-impl ScreenMeta {
-    fn from_screen(screen: &str, provider: &str) -> Self {
-        let (raw, working_signal) = detect_screen_activity_detail(screen, provider);
-        let box_state = inspect_input_box(screen, provider);
-        Self {
-            activity: raw,
-            working_signal,
-            input_box: box_state,
-            has_prompt: has_input_prompt(screen, provider),
-            has_draft: raw != ScreenActivity::Waiting && box_state == InputBoxState::Draft,
-            non_empty: !axon_providers::usage::strip_ansi(screen).trim().is_empty(),
-        }
-    }
-
-    fn dismisses_stale_waiting(&self, db_age_secs: i64) -> bool {
-        if self.activity == ScreenActivity::Waiting {
-            return false;
-        }
-        self.activity == ScreenActivity::Interrupted
-            || self.has_draft
-            || (self.activity == ScreenActivity::Idle && self.has_prompt && db_age_secs >= 2)
-    }
-}
-
-fn cut_in_allowed(state: GateState, meta: ScreenMeta) -> bool {
-    !(meta.has_draft || (state == GateState::Running && meta.non_empty && !meta.has_prompt))
-}
-
-fn classify_detailed(
-    rows: &[ProcessInfo],
-    screen: &str,
+/// What the agent itself last reported. `starting` means that it has not
+/// taken over its terminal yet.
+fn agent_state(
+    record: Option<&SessionRecord>,
+    starting: bool,
+    meta: GateMeta,
     draft_policy: DraftPolicy,
-) -> (
-    &'static str,
-    GateState,
-    Option<String>,
-    Option<TransientBusy>,
-) {
+) -> GateState {
+    let reported = match record {
+        Some(r) if r.state_known => match r.session.status {
+            SessionStatus::Waiting => return GateState::Waiting,
+            _ if starting => GateState::Running,
+            SessionStatus::Running => GateState::Running,
+            SessionStatus::Idle => GateState::Idle,
+        },
+        _ => GateState::Unknown,
+    };
+    match draft_policy {
+        // Wait in the queue until the agent reports, or the box is empty.
+        DraftPolicy::DeferToRunning if meta.has_draft || reported == GateState::Unknown => {
+            GateState::Running
+        }
+        DraftPolicy::BlockPaste if meta.has_draft => GateState::Unknown,
+        _ => reported,
+    }
+}
+
+/// Who owns the terminal: evidence source, run and a transient child.
+fn classify(rows: &[ProcessInfo]) -> (&'static str, Option<String>, Option<TransientBusy>) {
+    let run = |agent: DetectResult| format!("{:?}-{}", agent.provider_id, agent.pid);
     match foreground(rows) {
-        Foreground::Unknown => ("process", GateState::Unknown, None, None),
-        Foreground::Shell => ("shell", GateState::Unknown, None, None),
+        Foreground::Unknown => ("process", None, None),
+        Foreground::Shell => ("shell", None, None),
+        Foreground::Agent(agent) => ("process", Some(run(agent)), None),
         Foreground::Busy(agent) => (
             "process",
-            GateState::Unknown,
             None,
             Some(TransientBusy {
-                run_id: format!("{:?}-{}", agent.provider_id, agent.pid),
-                screen_state: activity(screen, &agent.label),
+                run_id: run(agent),
+                state: GateState::Unknown,
             }),
         ),
-        Foreground::Agent(agent) => {
-            let mut state = activity(screen, &agent.label);
-            if state == GateState::Idle
-                && screen.trim().is_empty()
-                && rows.first().and_then(|r| r.tty_raw) == Some(false)
-            {
-                state = GateState::Running;
-            } else {
-                let box_state = inspect_input_box(screen, &agent.label);
-                if state == GateState::Idle
-                    && matches!(
-                        box_state,
-                        InputBoxState::Draft | InputBoxState::PromptNotFound
-                    )
-                {
-                    state = match draft_policy {
-                        DraftPolicy::DeferToRunning => GateState::Running,
-                        DraftPolicy::BlockPaste => GateState::Unknown,
-                        DraftPolicy::Ignore => GateState::Idle,
-                    };
-                } else if state == GateState::Running
-                    && box_state == InputBoxState::Draft
-                    && draft_policy == DraftPolicy::BlockPaste
-                {
-                    state = GateState::Unknown;
-                }
-            }
-            (
-                "process",
-                state,
-                Some(format!("{:?}-{}", agent.provider_id, agent.pid)),
-                None,
-            )
-        }
-    }
-}
-
-#[cfg(test)]
-fn classify(rows: &[ProcessInfo], screen: &str) -> (&'static str, GateState, Option<String>) {
-    let (source, state, run_id, _) = classify_detailed(rows, screen, DraftPolicy::BlockPaste);
-    (source, state, run_id)
-}
-
-pub(crate) fn activity(screen: &str, provider: &str) -> GateState {
-    match detect_screen_activity(screen, provider) {
-        ScreenActivity::Waiting => GateState::Waiting,
-        ScreenActivity::Working => GateState::Running,
-        ScreenActivity::Idle | ScreenActivity::Interrupted => GateState::Idle,
     }
 }
 
@@ -830,44 +704,25 @@ mod tests {
     }
     #[test]
     fn shell_and_unverified_jobs_never_grant_admission() {
-        assert_eq!(classify(&[], "").1, Unknown);
-        assert_eq!(classify(&[process("bash")], "").0, "shell");
+        assert_eq!(classify(&[]).1, None);
+        assert_eq!(classify(&[process("bash")]).0, "shell");
         for stat in ["T+", "S", "Z+"] {
             let mut stopped = process("codex");
             stopped.stat = stat.into();
-            assert_eq!(classify(&[stopped], "").1, Unknown);
+            assert_eq!(classify(&[stopped]).1, None);
         }
-        assert_eq!(
-            classify(&[process("bash")], "Waiting for approval").0,
-            "shell"
-        );
-        assert_eq!(classify(&[process("cat")], "").1, Unknown);
+        assert_eq!(classify(&[process("bash")]).0, "shell");
+        assert_eq!(classify(&[process("cat")]).1, None);
         for cmd in ["vim", "bash", "cargo"] {
             let mut child = process(cmd);
             child.ppid = 7;
             child.pid = 8;
-            assert_eq!(classify(&[process("codex"), child], "").1, Unknown);
+            assert_eq!(classify(&[process("codex"), child]).1, None);
         }
         let mut cat = process("cat");
         cat.args = "cat transcript".into();
-        assert_eq!(classify(&[cat], "").1, Unknown);
+        assert_eq!(classify(&[cat]).1, None);
     }
-    #[test]
-    fn only_direct_foreground_child_and_approval_takes_precedence() {
-        let mut jobs = [process("sh"), process("codex")];
-        jobs[1].pid = 8;
-        assert_eq!(classify(&jobs, "").1, Unknown);
-        jobs[1].ppid = 7;
-        assert_eq!(classify(&jobs, "").1, Idle);
-        assert_eq!(classify(&jobs, "Esc to interrupt").1, Running);
-        assert_eq!(
-            classify(&jobs, "Esc to interrupt\nAllow this action?").1,
-            Waiting
-        );
-        jobs[1].tty = "pts/2".into();
-        assert_eq!(classify(&jobs, "").1, Unknown);
-    }
-
     #[test]
     fn wrapper_signature_includes_options_and_stops_at_the_script() {
         use axon_providers::ProviderId;
@@ -896,32 +751,8 @@ mod tests {
         ] {
             let mut wrapper = process(comm);
             wrapper.args = args.into();
-            assert_eq!(classify(&[wrapper], "").1, Unknown, "{args}");
+            assert_eq!(classify(&[wrapper]).1, None, "{args}");
         }
-    }
-
-    #[test]
-    fn provider_signatures_and_overlay_keep_the_foreground_fence() {
-        for name in ["antigravity", "claude", "codex-linux", "pi", "opencode"] {
-            let job = process(name);
-            assert_eq!(classify(&[job], "✻ Thinking…").1, Running);
-        }
-        let mut wrapper = process("node");
-        wrapper.args = "node /usr/bin/codex.js".into();
-        assert_eq!(
-            classify(&[wrapper.clone()], "✻ Thinking…\nEnter to confirm").1,
-            Waiting
-        );
-        wrapper.stat = "S".into();
-        let mut child = process("sh");
-        child.pid = 8;
-        child.ppid = wrapper.pid;
-        assert_eq!(classify(&[wrapper.clone(), child.clone()], "").0, "process");
-        child.comm = "claude".into();
-        assert_eq!(classify(&[wrapper, child], "").1, Unknown);
-        let mut batch = process("pi");
-        batch.args = "pi --print something".into();
-        assert_eq!(classify(&[batch], "").1, Unknown);
     }
 
     fn observation(state: GateState, source: &str, run_id: Option<&str>) -> GateObservation {
@@ -934,57 +765,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn classify_detailed_reports_transient_busy_without_granting_gate() {
-        let mut child = process("jq");
-        child.pid = 8;
-        child.ppid = 7;
-
-        let (source, state, run_id, busy) = classify_detailed(
-            &[process("agy"), child.clone()],
-            "",
-            DraftPolicy::BlockPaste,
-        );
-        assert_eq!(source, "process");
-        assert_eq!(state, Unknown);
-        assert_eq!(run_id, None);
-        assert_eq!(
-            busy,
-            Some(TransientBusy {
-                run_id: "Agy-7".into(),
-                screen_state: Idle,
-            })
-        );
-
-        let (_, state, _, busy) = classify_detailed(
-            &[process("agy"), child],
-            "Waiting for approval",
-            DraftPolicy::BlockPaste,
-        );
-        assert_eq!(state, Unknown);
-        assert_eq!(
-            busy,
-            Some(TransientBusy {
-                run_id: "Agy-7".into(),
-                screen_state: Waiting,
-            })
-        );
-
-        let (source, state, run_id, busy) =
-            classify_detailed(&[process("bash")], "", DraftPolicy::BlockPaste);
-        assert_eq!(
-            (source, state, run_id, busy),
-            ("shell", Unknown, None, None)
-        );
-
-        let (source, state, run_id, busy) =
-            classify_detailed(&[process("agy")], "", DraftPolicy::BlockPaste);
-        assert_eq!(
-            (source, state, run_id, busy),
-            ("process", Idle, Some("Agy-7".into()), None)
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn settle_busy_recovers_after_transient_statusline_child() {
         let mut calls = 0usize;
@@ -993,14 +773,14 @@ mod tests {
                 observation(Unknown, "process", None),
                 Some(TransientBusy {
                     run_id: "Agy-7:run1".into(),
-                    screen_state: Idle,
+                    state: Idle,
                 }),
             ),
             (
                 observation(Unknown, "process", None),
                 Some(TransientBusy {
                     run_id: "Agy-7:run1".into(),
-                    screen_state: Idle,
+                    state: Idle,
                 }),
             ),
             (observation(Idle, "process", Some("Agy-7:run1")), None),
@@ -1015,7 +795,7 @@ mod tests {
             },
             |gate, busy| {
                 gate.state == Unknown
-                    && busy.is_some_and(|b| b.run_id == "Agy-7:run1" && b.screen_state != Waiting)
+                    && busy.is_some_and(|b| b.run_id == "Agy-7:run1" && b.state != Waiting)
             },
         )
         .await;
@@ -1035,7 +815,7 @@ mod tests {
                     observation(Unknown, "process", None),
                     Some(TransientBusy {
                         run_id: "Agy-7:run1".into(),
-                        screen_state: Waiting,
+                        state: Waiting,
                     }),
                 ),
             ),
@@ -1045,7 +825,7 @@ mod tests {
                     observation(Unknown, "process", None),
                     Some(TransientBusy {
                         run_id: "Agy-9:run2".into(),
-                        screen_state: Idle,
+                        state: Idle,
                     }),
                 ),
             ),
@@ -1060,8 +840,7 @@ mod tests {
                 },
                 |gate, busy| {
                     gate.state == Unknown
-                        && busy
-                            .is_some_and(|b| b.run_id == "Agy-7:run1" && b.screen_state != Waiting)
+                        && busy.is_some_and(|b| b.run_id == "Agy-7:run1" && b.state != Waiting)
                 },
             )
             .await;
@@ -1079,13 +858,13 @@ mod tests {
                     observation(Unknown, "process", None),
                     Some(TransientBusy {
                         run_id: "Agy-7:run1".into(),
-                        screen_state: Idle,
+                        state: Idle,
                     }),
                 ))
             },
             |gate, busy| {
                 gate.state == Unknown
-                    && busy.is_some_and(|b| b.run_id == "Agy-7:run1" && b.screen_state != Waiting)
+                    && busy.is_some_and(|b| b.run_id == "Agy-7:run1" && b.state != Waiting)
             },
         )
         .await;
@@ -1101,8 +880,8 @@ mod tests {
                 gate.state == Unknown
                     && busy.is_some_and(|b| {
                         b.run_id == "Agy-7:run1"
-                            && b.screen_state != Waiting
-                            && (b.screen_state != Running
+                            && b.state != Waiting
+                            && (b.state != Running
                                 || matches!(mode, CutIn | DispatchDeliveryMode::Interrupt))
                     })
             }
@@ -1118,7 +897,7 @@ mod tests {
                     observation(Unknown, "process", None),
                     Some(TransientBusy {
                         run_id: "Agy-7:run1".into(),
-                        screen_state: Running,
+                        state: Running,
                     }),
                 ))
             },
@@ -1134,7 +913,7 @@ mod tests {
                 observation(Unknown, "process", None),
                 Some(TransientBusy {
                     run_id: "Agy-7:run1".into(),
-                    screen_state: Running,
+                    state: Running,
                 }),
             ),
             (observation(Running, "process", Some("Agy-7:run1")), None),
@@ -1184,10 +963,8 @@ mod tests {
         statusline.pid = 8;
         statusline.ppid = 7;
         statusline.holds_tty = Some(false);
-        let (source, state, run_id, busy) =
-            classify_detailed(&[agy.clone(), statusline], "", DraftPolicy::BlockPaste);
+        let (source, run_id, busy) = classify(&[agy.clone(), statusline]);
         assert_eq!(source, "process");
-        assert_eq!(state, Idle);
         assert_eq!(run_id.as_deref(), Some("Agy-7"));
         assert_eq!(busy, None);
 
@@ -1196,74 +973,10 @@ mod tests {
             vim.pid = 9;
             vim.ppid = 7;
             vim.holds_tty = holds;
-            let (_, state, run_id, busy) =
-                classify_detailed(&[agy.clone(), vim], "", DraftPolicy::BlockPaste);
-            assert_eq!(state, Unknown, "holds={holds:?}");
+            let (_, run_id, busy) = classify(&[agy.clone(), vim]);
             assert_eq!(run_id, None, "holds={holds:?}");
             assert!(busy.is_some(), "holds={holds:?}");
         }
-    }
-
-    #[test]
-    fn startup_readiness_holds_until_raw_tui_and_prompt_ready() {
-        let mut agy = process("agy");
-        agy.tty_raw = Some(false);
-        assert_eq!(classify(&[agy.clone()], "").1, Running);
-
-        agy.tty_raw = Some(true);
-        assert_eq!(
-            classify(&[agy.clone()], "Antigravity CLI 1.6.4\nOrchestrator (Neon)").1,
-            Running
-        );
-        assert_eq!(
-            classify(
-                &[agy.clone()],
-                "You are currently not signed in\nPress Enter to sign in"
-            )
-            .1,
-            Waiting
-        );
-        assert_eq!(
-            classify(
-                &[agy],
-                "Antigravity CLI 1.6.4\n────────────────────\n> Auto mode\n────────────────────\nctx 0%"
-            )
-            .1,
-            Idle
-        );
-    }
-
-    #[test]
-    fn stale_approval_wording_in_completed_answer_does_not_block_idle_prompt() {
-        let claude = process("claude");
-        for prose in [
-            "The CLI prompts with (y/n) before deleting files.",
-            "Example: Do you want to proceed with the migration?",
-            "Users must click Allow this action in the modal.",
-            "Use [y/n] or waiting for approval in the docs.",
-        ] {
-            let screen = format!("{prose}\n────────────────────\n❯\n────────────────────\nctx 12%");
-            assert_eq!(
-                classify(std::slice::from_ref(&claude), &screen).1,
-                Idle,
-                "prose above idle prompt should be Idle: {prose}"
-            );
-        }
-        // Active approval/working prompts without a returning idle prompt still classify properly.
-        for waiting in [
-            "Allow this action?",
-            "Would you like to run cargo test",
-            "Do you want to proceed",
-            "Confirm [y/N]",
-            "Continue (y/n)",
-        ] {
-            assert_eq!(
-                classify(std::slice::from_ref(&claude), waiting).1,
-                Waiting,
-                "active prompt should be Waiting: {waiting}"
-            );
-        }
-        assert_eq!(classify(&[claude], "Working (Esc to stop)").1, Running);
     }
 
     #[test]
@@ -1287,417 +1000,109 @@ mod tests {
     }
 
     #[test]
-    fn screen_meta_dismisses_stale_waiting_on_esc_draft_or_aged_idle_prompt() {
-        let esc = ScreenMeta::from_screen(
-            "Interrupted by user\n────────────────────\n❯ \n────────────────────\n",
-            "Claude Code",
-        );
-        assert!(esc.dismisses_stale_waiting(0));
+    fn only_a_foreground_agent_gets_a_run() {
+        let mut jobs = [process("sh"), process("codex")];
+        jobs[1].pid = 8;
+        assert_eq!(classify(&jobs), ("process", None, None));
+        jobs[1].ppid = 7;
+        assert_eq!(classify(&jobs), ("process", Some("Codex-8".into()), None));
+        jobs[1].tty = "pts/2".into();
+        assert_eq!(classify(&jobs), ("shell", None, None));
 
-        let draft = ScreenMeta::from_screen(
-            "────────────────────\n❯ unfinished user text\n────────────────────\n",
-            "Claude Code",
-        );
-        assert!(draft.dismisses_stale_waiting(0));
+        for name in ["antigravity", "claude", "codex-linux", "pi", "opencode"] {
+            assert!(classify(&[process(name)]).1.is_some(), "{name}");
+        }
+        let mut batch = process("pi");
+        batch.args = "pi --print something".into();
+        assert_eq!(classify(&[batch]).1, None);
 
-        let idle_prompt = ScreenMeta::from_screen(
-            "────────────────────\n❯ \n────────────────────\n",
-            "Claude Code",
+        let mut child = process("jq");
+        child.pid = 8;
+        child.ppid = 7;
+        let busy = TransientBusy {
+            run_id: "Agy-7".into(),
+            state: Unknown,
+        };
+        assert_eq!(
+            classify(&[process("agy"), child]),
+            ("process", None, Some(busy))
         );
-        assert!(!idle_prompt.dismisses_stale_waiting(1));
-        assert!(idle_prompt.dismisses_stale_waiting(2));
-
-        let waiting = ScreenMeta::from_screen(
-            "Do you want to proceed?\nBash(cargo test)\n1. Yes\n2. No\n",
-            "Claude Code",
-        );
-        assert!(!waiting.dismisses_stale_waiting(30));
-
-        // #10: CutIn must refuse a non-empty Running screen when no input box is recognized.
-        let modal_no_prompt =
-            ScreenMeta::from_screen("⠋ Unknown modal dialog without prompt", "Claude Code");
-        assert!(!cut_in_allowed(Running, modal_no_prompt));
-        let running_with_prompt = ScreenMeta::from_screen(
-            "⠋ Thinking...\n────────────────────\n❯ \n────────────────────\n",
-            "Claude Code",
-        );
-        assert!(cut_in_allowed(Running, running_with_prompt));
-
-        // #63: Pi divider input box counts as a recognized prompt for CutIn and draft detection.
-        let pi_running = ScreenMeta::from_screen(
-            "⠋ Thinking...\n────────────────────────────────────────\n\n────────────────────────────────────────\n~/code/axon\n$0.000 (sub) 0.0%/1.0M (auto)",
-            "Pi",
-        );
-        assert!(pi_running.has_prompt);
-        assert!(!pi_running.has_draft);
-        assert!(cut_in_allowed(Running, pi_running));
-
-        let pi_no_box = ScreenMeta::from_screen("⠋ Working without divider box", "Pi");
-        assert!(!pi_no_box.has_prompt);
-        assert!(!cut_in_allowed(Running, pi_no_box));
     }
 
     #[test]
-    fn draft_policy_defers_admission_blocks_paste_and_allows_submit() {
-        let claude = process("claude");
-        let draft_screen =
-            "────────────────────\n❯ half typed draft\n────────────────────\nctx 12%";
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&claude),
-                draft_screen,
-                DraftPolicy::DeferToRunning
-            )
-            .1,
-            Running
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&claude),
-                draft_screen,
-                DraftPolicy::BlockPaste
-            )
-            .1,
-            Unknown
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&claude),
-                draft_screen,
-                DraftPolicy::Ignore
-            )
-            .1,
-            Idle
-        );
-
-        // #45: 20-line draft + bottom status bar (prompt visible AND prompt scrolled off).
-        let body20: String = (1..=20)
-            .map(|i| format!("  draft line {i}: editing a long prompt"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let footer =
-            "────────────────────────────────────────\n  ~/code/axon | main | Opus | ctx 48%";
-        for long_screen in [
-            format!("────────────────────────────────────────\n❯ line 0\n{body20}\n{footer}"),
-            format!("{body20}\n{footer}"),
+    fn state_comes_from_the_agent_and_drafts_hold_messages_back() {
+        use DraftPolicy::*;
+        use axon_proto::v1::SessionStatus as S;
+        let mut record = crate::runtime::fixture();
+        let known = |has_draft| GateMeta {
+            has_draft,
+            state_known: true,
+        };
+        for (status, starting, draft, expected) in [
+            // [admission, before the paste, before Enter]
+            (S::Idle, false, false, [Idle, Idle, Idle]),
+            (S::Running, false, false, [Running, Running, Running]),
+            (S::Waiting, false, false, [Waiting, Waiting, Waiting]),
+            (S::Idle, true, false, [Running, Running, Running]),
+            (S::Idle, false, true, [Running, Unknown, Idle]),
+            (S::Running, false, true, [Running, Unknown, Running]),
+            (S::Waiting, false, true, [Waiting, Waiting, Waiting]),
         ] {
-            assert_eq!(
-                classify_detailed(
-                    std::slice::from_ref(&claude),
-                    &long_screen,
-                    DraftPolicy::DeferToRunning
-                )
-                .1,
-                Running,
-                "long draft must defer admission: {long_screen}"
-            );
-            assert_eq!(
-                classify_detailed(
-                    std::slice::from_ref(&claude),
-                    &long_screen,
-                    DraftPolicy::BlockPaste
-                )
-                .1,
-                Unknown,
-                "long draft must block paste: {long_screen}"
-            );
+            record.session.status = status;
+            record.state_known = true;
+            let states = [DeferToRunning, BlockPaste, Ignore]
+                .map(|p| agent_state(Some(&record), starting, known(draft), p));
+            assert_eq!(states, expected, "{status:?} {starting} {draft}");
         }
-
-        // PromptNotFound must NOT falsely dismiss a stale DB Waiting hook.
-        let scrolled_meta = ScreenMeta::from_screen(&format!("{body20}\n{footer}"), "Claude Code");
-        assert!(!scrolled_meta.dismisses_stale_waiting(30));
-
-        // #63: Idle Pi and OpenCode must return Idle (NOT deferred to Running / Unknown),
-        // while drafts and unrecognizable screens still defer/block.
-        let pi = process("pi");
-        let pi_idle = concat!(
-            "────────────────────────────────────────\n",
-            "\x1b[7m\x1b[39m \x1b[0m\n",
-            "────────────────────────────────────────\n",
-            "~/some/dir\n",
-            "$0.000 (sub) 0.0%/1.0M (auto)   (google-ai-ultra) gemini-4-neon • high\n",
-        );
-        let pi_draft = concat!(
-            "────────────────────────────────────────\n",
-            "draft text not sent\n",
-            "────────────────────────────────────────\n",
-            "~/some/dir\n",
-            "$0.000 (sub) 0.0%/1.0M (auto)\n",
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&pi),
-                pi_idle,
-                DraftPolicy::DeferToRunning
-            )
-            .1,
-            Idle
-        );
-        assert_eq!(
-            classify_detailed(std::slice::from_ref(&pi), pi_idle, DraftPolicy::BlockPaste).1,
-            Idle
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&pi),
-                pi_draft,
-                DraftPolicy::DeferToRunning
-            )
-            .1,
-            Running
-        );
-        assert_eq!(
-            classify_detailed(std::slice::from_ref(&pi), pi_draft, DraftPolicy::BlockPaste).1,
-            Unknown
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&pi),
-                "unrecognized modal text",
-                DraftPolicy::DeferToRunning
-            )
-            .1,
-            Running
-        );
-
-        let opencode = process("opencode");
-        let oc_idle = concat!(
-            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m   \x1b[48;2;10;10;10m\n",
-            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;128;128;128mAsk anything... \"Fix broken tests\"\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m\n",
-            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m   \x1b[48;2;10;10;10m\n",
-            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mGLM-5.3\x1b[38;2;128;128;128m · \x1b[38;2;245;167;66mhigh\x1b[0m\n",
-            "             \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[38;2;255;255;255m\n",
-            "             tab agents  ctrl+p commands\n",
-        );
-        let oc_draft = concat!(
-            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m   \x1b[48;2;10;10;10m\n",
-            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;238;238;238mopencode draft text\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m\n",
-            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m   \x1b[48;2;10;10;10m\n",
-            "             \x1b[38;2;92;156;245m┃\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m · \x1b[38;2;238;238;238mGLM-5.3\x1b[38;2;128;128;128m · \x1b[38;2;245;167;66mhigh\x1b[0m\n",
-            "             \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[38;2;255;255;255m\n",
-            "             tab agents  ctrl+p commands\n",
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&opencode),
-                oc_idle,
-                DraftPolicy::DeferToRunning
-            )
-            .1,
-            Idle
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&opencode),
-                oc_idle,
-                DraftPolicy::BlockPaste
-            )
-            .1,
-            Idle
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&opencode),
-                oc_draft,
-                DraftPolicy::DeferToRunning
-            )
-            .1,
-            Running
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&opencode),
-                oc_draft,
-                DraftPolicy::BlockPaste
-            )
-            .1,
-            Unknown
-        );
-
-        // #54: Running agent with a user draft must be blocked BEFORE Esc or paste
-        // in both CutIn and Interrupt modes.
-        let claude_running_draft = concat!(
-            "✶ Working on refactor (esc to interrupt)\n",
-            "────────────────────────────────────────\n",
-            "❯ half typed follow-up question\n",
-            "────────────────────────────────────────\n",
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&claude),
-                claude_running_draft,
-                DraftPolicy::DeferToRunning
-            )
-            .1,
-            Running
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&claude),
-                claude_running_draft,
-                DraftPolicy::BlockPaste
-            )
-            .1,
-            Unknown
-        );
-        assert_eq!(
-            classify_detailed(
-                std::slice::from_ref(&claude),
-                claude_running_draft,
-                DraftPolicy::Ignore
-            )
-            .1,
-            Running
-        );
-        let running_draft_meta = ScreenMeta::from_screen(claude_running_draft, "Claude Code");
-        assert!(running_draft_meta.has_draft);
-        assert!(!cut_in_allowed(Running, running_draft_meta));
+        // Without a report the stored status is only a default.
+        record.session.status = S::Idle;
+        record.state_known = false;
+        for record in [Some(&record), None] {
+            let states = [DeferToRunning, BlockPaste, Ignore]
+                .map(|p| agent_state(record, false, GateMeta::default(), p));
+            assert_eq!(states, [Running, Unknown, Unknown]);
+        }
     }
 
     #[tokio::test]
-    async fn cut_in_and_interrupt_defer_with_zero_bytes_when_running_agent_has_draft()
-    -> anyhow::Result<()> {
-        use axon_dispatch::WorkspaceTreeService;
-        use axon_mux::{Mux, SpawnRequest};
-
-        let dir = tempfile::tempdir()?;
-        let fake_claude = dir.path().join("claude");
-        crate::tests::copy_cat(&fake_claude)?;
-
-        let mut cfg: crate::NodeConfig = format!(
-            "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
-            dir.path().display(),
-            dir.path().display(),
-            dir.path().display()
-        )
-        .parse()?;
-        cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
-        cfg.db_path = crate::expand(&cfg.db_path)?;
-        let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
-        let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
-        let axon_bin = crate::tests::axon_test_binary();
-        let mux = axon_mux::NativePtyBackend::new(
-            &cfg.node_id,
-            dir.path().join("shims"),
-            &cfg.unix_socket,
-            axon_bin.to_string_lossy().into_owned(),
-        )?;
-        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let (mesh, _worker) = Mesh::new(
-            cfg,
-            std::collections::HashMap::new(),
-            store,
-            channels,
-            mux,
-            stop_rx,
-            None,
-        )?;
-
-        let tty_file = dir.path().join("tty.txt");
-        let out_file = dir.path().join("in.bin");
-        let tree = WorkspaceTreeService::new(mesh.store.clone());
-        let pane = tree.create_initial_window(
-            "s-1",
-            Some("default"),
-            "w-1",
-            "draft-cutin",
-            "p-draft-cutin",
-            (80, 24),
-        )?;
-        let hello = mesh
-            .mux
-            .spawn_pane(SpawnRequest {
-                pane_id: "p-draft-cutin".into(),
-                instance_id: pane.instance_id.clone(),
-                argv: vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    format!(
-                        "tty > '{}'; stty raw -echo; exec '{}' > '{}'",
-                        tty_file.display(),
-                        fake_claude.display(),
-                        out_file.display()
-                    ),
-                ],
-                env: Default::default(),
-                cwd: Some(dir.path().to_path_buf()),
-                cols: 80,
-                rows: 24,
-            })
+    async fn cut_in_submits_to_a_running_agent_but_never_behind_a_draft() -> anyhow::Result<()> {
+        use DispatchDeliveryMode::{CutIn, Interrupt, Safe};
+        use axon_proto::v1::SessionStatus as S;
+        let f = crate::agent_fixture::AgentFixture::new().await?;
+        let (key, id) = (&f.pane.pane_key, &f.pane.instance_id);
+        // What the screen says must not matter.
+        f.draw("Do you want to proceed? (esc to interrupt)\n❯ not a draft\n")
             .await?;
-        tree.mark_live(&hello)?;
+        f.report(S::Running)?;
+        let gate = f.mesh.gate_settled(key, id).await;
+        assert_eq!(gate.state, Running);
 
-        // Wait until fake_claude is running and tty path is written.
-        let mut tty_path = String::new();
-        for _ in 0..50 {
-            if out_file.is_file()
-                && let Ok(t) = std::fs::read_to_string(&tty_file)
-                && !t.trim().is_empty()
-            {
-                tty_path = t.trim().to_owned();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        f.keys("my unsent text").await?;
+        for mode in [CutIn, Interrupt] {
+            let outcome = f.mesh.inject(key, &gate, "early", mode).await;
+            assert_eq!(outcome, WriteOutcome::ZeroWritten, "{mode:?}");
         }
-        assert!(!tty_path.is_empty(), "fixture tty not ready");
+        assert_eq!(f.received().await?, "");
 
-        // Render a Running Claude screen with an uncommitted user draft.
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().write(true).open(&tty_path)?;
-            write!(
-                f,
-                "\x1b[2J\x1b[H✶ Working on task (esc to interrupt)\r\n────────────────────────────────────────\r\n❯ my uncommitted draft\r\n────────────────────────────────────────\r\n"
-            )?;
-            f.flush()?;
-        }
-        for _ in 0..40 {
-            if mesh
-                .mux
-                .peek_capture("p-draft-cutin", 40, true)
-                .await
-                .unwrap_or_default()
-                .contains("my uncommitted draft")
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        let initial = mesh.gate_settled(&pane.pane_key, &pane.instance_id).await;
-        assert_eq!(initial.state, GateState::Running);
-
-        let cut_in = mesh
-            .inject(
-                &pane.pane_key,
-                &initial,
-                "cut-in payload",
-                DispatchDeliveryMode::CutIn,
-            )
-            .await;
-        assert_eq!(cut_in, WriteOutcome::ZeroWritten);
-
-        let interrupt = mesh
-            .inject(
-                &pane.pane_key,
-                &initial,
-                "interrupt payload",
-                DispatchDeliveryMode::Interrupt,
-            )
-            .await;
-        assert_eq!(interrupt, WriteOutcome::ZeroWritten);
-
-        // Give the PTY a moment, then assert ZERO bytes (no Esc, no paste) reached fake_claude.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            std::fs::read(&out_file)?.is_empty(),
-            "neither CutIn nor Interrupt may write Esc or paste bytes while draft is present"
+        f.keys("\r").await?;
+        assert_eq!(
+            f.mesh.inject(key, &gate, "early", Safe).await,
+            WriteOutcome::ZeroWritten
         );
+        assert_eq!(
+            f.mesh.inject(key, &gate, "now", CutIn).await,
+            WriteOutcome::Delivered
+        );
+        assert_eq!(f.received().await?, "\x1b[200~now\x1b[201~\r");
 
-        let _ = mesh
-            .mux
-            .kill_pane_tree("p-draft-cutin", &pane.instance_id, Duration::from_secs(2))
-            .await;
+        f.report(S::Waiting)?;
+        let waiting = f.mesh.gate_settled(key, id).await;
+        assert_eq!(waiting.state, Waiting);
+        assert_eq!(
+            f.mesh.inject(key, &gate, "no", CutIn).await,
+            WriteOutcome::ZeroWritten
+        );
+        f.close().await;
         Ok(())
     }
 }

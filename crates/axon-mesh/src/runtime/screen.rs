@@ -8,14 +8,8 @@ use axon_dispatch::{
     PersistService, SessionRecord, SessionService, WorkspaceTreeService, tree::PaneInstance,
 };
 use axon_mux::{Mux, ProcessInfo, ProcessSnapshot, boot_id, read_start_time};
-use axon_proto::{
-    v1::SessionStatus,
-    v2::{GateState, PaneLifecycleState},
-};
-use axon_providers::{
-    ModelStateSnapshot, NativeSession,
-    usage::{self, ScreenActivity},
-};
+use axon_proto::{v1::SessionStatus, v2::PaneLifecycleState};
+use axon_providers::{ModelStateSnapshot, NativeSession, usage};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use tokio::{
@@ -31,6 +25,9 @@ use crate::{
 };
 
 const MIN_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+/// Silence after Esc that proves a turn stopped. Agents redraw a running
+/// clock at least once a second.
+const STOPPED_QUIET: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct ScanCadence {
@@ -222,9 +219,7 @@ impl Mesh {
             Some(rows) => rows,
             None => self.mux.inspect_pane_processes(name).await?,
         };
-        let foreground = gate::foreground(&processes);
-        let busy = matches!(foreground, Foreground::Busy(_));
-        let mut record = match foreground {
+        let mut record = match gate::foreground(&processes) {
             Foreground::Unknown => return Ok(()),
             Foreground::Shell => {
                 let Some(mut old) = before.clone() else {
@@ -318,8 +313,15 @@ impl Mesh {
         {
             update_model(&mut record, model);
         }
-        self.save_sample(pane, before, record, Some((screen, busy, output_quiet)))
-            .await
+        // Right after a stopped turn without a report from the agent, silence
+        // means that it really stopped: a working agent keeps drawing.
+        let stopped = record.session.status == SessionStatus::Running
+            && output_quiet >= STOPPED_QUIET
+            && self.input_draft(&pane.instance_id).await?.interrupted;
+        if stopped {
+            record.session.status = SessionStatus::Idle;
+        }
+        self.save_sample(pane, before, record, Some(screen)).await
     }
 
     pub(super) async fn save_sample(
@@ -327,7 +329,7 @@ impl Mesh {
         pane: PaneInstance,
         before: Option<SessionRecord>,
         mut record: SessionRecord,
-        screen: Option<(String, bool, Duration)>,
+        screen: Option<String>,
     ) -> Result<()> {
         self.db(move |m| {
             let sessions = SessionService::new(m.store.clone());
@@ -344,75 +346,13 @@ impl Mesh {
                 return Ok(());
             }
             let mut done = false;
-            if let Some((screen, busy, output_quiet)) = screen {
+            if let Some(screen) = screen {
                 let id = provider(record.session.provider).as_str();
-                let previous = record.session.status;
-                let locked = previous == SessionStatus::Waiting
-                    && sessions.has_pending(&record.session.id, &record.run_id)?;
-                let age = Utc::now().timestamp() - record.session.updated_at.timestamp();
-                let clean = usage::strip_ansi(&screen);
-                let (raw_activity, working_signal) =
-                    usage::detect_screen_activity_detail(&clean, id);
-                let input_box = usage::inspect_input_box(&screen, id);
-                let has_prompt = usage::has_input_prompt(&clean, id);
-                let stale_spinner_threshold = Duration::from_secs(
-                    m.stale_spinner_quiet_secs
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                );
-                let stale_spinner = raw_activity == ScreenActivity::Working
-                    && working_signal == Some(usage::WorkingSignal::SpinnerOnly)
-                    && !busy
-                    && input_box == usage::InputBoxState::Empty
-                    && output_quiet >= stale_spinner_threshold
-                    && !m.is_authoritatively_running(&pane.instance_id, &record.run_id);
-                let activity = if stale_spinner {
-                    GateState::Idle
-                } else {
-                    match raw_activity {
-                        ScreenActivity::Waiting => GateState::Waiting,
-                        ScreenActivity::Working => GateState::Running,
-                        ScreenActivity::Idle | ScreenActivity::Interrupted if busy => {
-                            GateState::Running
-                        }
-                        ScreenActivity::Idle | ScreenActivity::Interrupted => GateState::Idle,
-                    }
-                };
-                let dismissed_on_screen = raw_activity == ScreenActivity::Interrupted
-                    || (raw_activity == ScreenActivity::Idle && !busy && has_prompt);
-                record.session.status = merge_activity(
-                    previous,
-                    activity,
-                    locked,
-                    age,
-                    dismissed_on_screen,
-                    raw_activity == ScreenActivity::Interrupted,
-                );
-                if !stale_spinner
-                    && matches!(
-                        raw_activity,
-                        ScreenActivity::Interrupted | ScreenActivity::Idle
-                    )
-                    && !busy
-                    && record.session.status == SessionStatus::Idle
-                {
-                    m.set_authoritative_running(&pane.instance_id, None);
-                }
                 update_usage(&mut record, &screen, id);
-                let background = usage::detect_screen_background_tasks(&screen, id);
                 let now = Utc::now();
-                m.providers.track_tasks(&mut record, |tracker| {
-                    tracker.reconcile_screen(&background, now);
-                });
-                let same_run = before
-                    .as_ref()
-                    .is_none_or(|old| old.run_id == record.run_id);
-                let candidate_done = same_run
-                    && previous == SessionStatus::Running
-                    && record.session.status == SessionStatus::Idle
-                    && !stale_spinner;
                 done = super::resolve_turn_completion(
                     &mut record,
-                    candidate_done,
+                    false,
                     super::CompletionHint::Observed,
                     now.timestamp(),
                 );
@@ -450,6 +390,7 @@ fn apply_native_session(record: &mut SessionRecord, native: NativeSession) {
         return;
     }
     record.run_id = super::fresh_id();
+    record.state_known = false;
     record.native_session_id = native.session_id;
     record.transcript_path = native.transcript_path;
     record.session.background_tasks.clear();
@@ -457,29 +398,6 @@ fn apply_native_session(record: &mut SessionRecord, native: NativeSession) {
     record.session.preview.clear();
     if record.session.status != SessionStatus::Waiting {
         record.session.status = SessionStatus::Idle;
-    }
-}
-
-fn merge_activity(
-    previous: SessionStatus,
-    activity: GateState,
-    pending: bool,
-    age_secs: i64,
-    dismissed_on_screen: bool,
-    interrupted: bool,
-) -> SessionStatus {
-    // A missing spinner is weak evidence. Give a fresh hook a few frames
-    // and never retire an approval by absence of text alone. Positive evidence
-    // (Esc interruption or an active idle input prompt after >= 2s) unlocks
-    // stale Waiting so post-Esc drafts are never submitted and dispatches resume.
-    match activity {
-        GateState::Waiting => SessionStatus::Waiting,
-        _ if interrupted && previous == SessionStatus::Waiting => SessionStatus::Idle,
-        _ if pending && dismissed_on_screen && age_secs >= 2 => SessionStatus::Idle,
-        _ if pending => SessionStatus::Waiting,
-        GateState::Running => SessionStatus::Running,
-        GateState::Idle if age_secs >= 3 => SessionStatus::Idle,
-        _ => previous,
     }
 }
 
@@ -646,43 +564,6 @@ mod tests {
         cadence.wait(Some(SessionStatus::Idle), &mut wake).await;
         assert_eq!(start.elapsed(), Duration::from_secs(1));
         assert!(wake.is_empty());
-    }
-
-    #[test]
-    fn screen_cannot_dismiss_pending_prompts_or_recent_activity() {
-        use SessionStatus::*;
-        assert_eq!(
-            merge_activity(Waiting, GateState::Idle, true, 30, false, false),
-            Waiting
-        );
-        assert_eq!(
-            merge_activity(Waiting, GateState::Running, true, 30, false, false),
-            Waiting
-        );
-        assert_eq!(
-            merge_activity(Waiting, GateState::Idle, true, 1, true, false),
-            Waiting
-        );
-        assert_eq!(
-            merge_activity(Waiting, GateState::Idle, true, 2, true, false),
-            Idle
-        );
-        assert_eq!(
-            merge_activity(Waiting, GateState::Idle, true, 0, true, true),
-            Idle
-        );
-        assert_eq!(
-            merge_activity(Waiting, GateState::Idle, false, 30, false, false),
-            Idle
-        );
-        assert_eq!(
-            merge_activity(Running, GateState::Idle, false, 1, false, false),
-            Running
-        );
-        assert_eq!(
-            merge_activity(Running, GateState::Waiting, false, 1, false, false),
-            Waiting
-        );
     }
 
     #[test]

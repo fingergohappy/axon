@@ -265,11 +265,6 @@ impl Mesh {
         let kind = event.event_type;
         record.state_known = true;
         let done = apply_hook(&mut record, &event);
-        self.set_authoritative_running(
-            &instance_id,
-            (record.active && record.session.status == SessionStatus::Running)
-                .then_some(record.run_id.as_str()),
-        );
         let prompt = request_id
             .map(|id| Self::request_input(&record, event, &payload, id, popup_snapshot))
             .transpose()?;

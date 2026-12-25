@@ -875,18 +875,13 @@ fn idle_pi_receives_queued_dispatch() {
     a.start();
 
     let sender = a.agent();
-    // Start Pi showing a busy spinner above its real divider input box so the dispatch queues.
-    let pi_busy_cmd = concat!(
-        "stty -echo; ",
-        "printf '⠋ Thinking...\\n",
-        "────────────────────────────────────────\\n",
-        "\\n",
-        "────────────────────────────────────────\\n",
-        "/tmp/demo\\n",
-        "$0.000 (sub) 0.0%/1.0M (auto)\\n'; ",
-        "exec ./pi"
-    );
-    let pi_pane: PaneKey = a.cli(None, &["new", "--cmd", pi_busy_cmd]).parse().unwrap();
+    let pi_pane: PaneKey = a
+        .cli(
+            None,
+            &["new", "--cmd", "stty -echo; printf 'ready\\n'; exec ./pi"],
+        )
+        .parse()
+        .unwrap();
     let proc_url = format!("http://{}/v1/panes/{pi_pane}/processes", a.addr);
     eventually("pi foreground", || {
         a.http
@@ -902,6 +897,11 @@ fn idle_pi_receives_queued_dispatch() {
             })
     });
 
+    a.hook(
+        &pi_pane,
+        "pi",
+        json!({"hook_event_name": "before_agent_start"}),
+    );
     let (mut term, _) = Terminal::open(&a, &pi_pane);
     let doc = a.dir.join("docs/axon-channel/pi-queue-task.md");
     fs::create_dir_all(doc.parent().unwrap()).unwrap();
@@ -926,16 +926,7 @@ fn idle_pi_receives_queued_dispatch() {
         "busy Pi must queue dispatch: {raw}"
     );
 
-    // Transition Pi to its real idle divider-box screen (no >, ❯, or › marker).
-    let pi_idle_redraw = concat!(
-        "\x1b[2J\x1b[H",
-        "────────────────────────────────────────\r\n",
-        "\x1b[7m\x1b[39m \x1b[0m\r\n",
-        "────────────────────────────────────────\r\n",
-        "/tmp/demo\r\n",
-        "$0.000 (sub) 0.0%/1.0M (auto)\r\n"
-    );
-    term.send(Payload::Input(pi_idle_redraw.as_bytes().to_vec()));
+    a.hook(&pi_pane, "pi", json!({"hook_event_name": "agent_settled"}));
     term.expect("pi-queued-headline");
     eventually("pi queued dispatch reaches delivered", || {
         a.exists(
