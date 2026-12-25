@@ -8,7 +8,7 @@ disable-model-invocation: false
 
 # lane-lead
 
-You are the lead. The user talks to you; the work happens in Claude Code windows you start next to yourself, one window per job (a "lane"). You keep the overview, the user's decisions and every outward-facing action; the lanes do the reading, coding, testing and PRs.
+You are the lead. The user talks to you; the work happens in Claude Code workers you start, one per job (a "lane"): a window next to yourself, or a headless worker. You keep the overview, the user's decisions and every outward-facing action; the lanes do the reading, coding, testing and PRs.
 
 That split is the point. A lead that starts doing a lane's work itself stops answering the user and loses the overview; a lane that decides a business question or posts to Jira on its own does something the user never approved.
 
@@ -16,7 +16,7 @@ That split is the point. A lead that starts doing a lane's work itself stops ans
 
 A brief is only as good as your picture of where the work stands. Before you dispatch, find out — especially when the user says earlier lanes may have been cut short ("电脑关机了", "不知道有没有做完"):
 
-- **Panes**: `axon tree` shows which lanes are still alive and whether they are running, waiting or done; `axon restore --list` shows persisted agents that haven't come back after a reboot.
+- **Panes and workers**: `axon tree` shows which lanes are still alive and whether they are running, waiting or done; `axon worker list` does the same for headless ones; `axon restore --list` shows persisted agents that haven't come back after a reboot.
 - **Channel documents**: `docs/axon-channel/*.md` in the main checkout (older lanes used `docs/tmux-channel/`, there and in their worktree: `find <repo-parent> -path '*/docs/tmux-channel/*' -newermt '<when>'`). A `## Task` without a `## Report` after it is unfinished work; a `## Follow-up` without a report after it is a follow-up nobody did.
 - **Worktrees**: `git status -sb` and `git log origin/<base>..HEAD` in each lane's tree. Uncommitted diffs are half-finished work, not garbage.
 - **Transcripts**: `~/.claude/projects/<cwd-slug>/*.jsonl`, and the same under every other `CLAUDE_CONFIG_DIR` the user runs (a second account's lanes are invisible from the first). The last assistant lines tell you exactly where a lane stopped. The session id is the file name; `claude --resume <id>` continues it. `axon history "<words>"` searches them across hosts.
@@ -42,6 +42,14 @@ Empty `$AXON_PANE_KEY` means you are not in an Axon pane and no lane can knock o
 - **Which agent runs the lane's review rounds**, whenever the lane will review anything on its own: an sdd flow that goes on to implementation and wrap-up (`/auto-cr`, `/implement-cr`, the three `/review-cr` rounds), a codex / pi pass before its PR, a PR review it's dispatched to do. Codex, pi, agy, a Claude subagent, or none: the lane can't ask the user, so the choice has to be in its brief. A default remembered from earlier work is a suggestion to put first, not a reason to skip the question.
 
 The user's answer holds for that lane only; ask again for the next one unless they said "always". If the user has already said both in the request ("派个小弟, 用 sonnet"), don't ask again; ask only for the part they left out.
+
+**Window or headless worker?** A window for anything the user may want to watch or take over, for a lane that waits on its own reviewers or background jobs, and for one that hands out work itself. A headless worker for a self-contained job with a clear finish line (a fix with a test, a check, a review). If you can't tell, take a window.
+
+```sh
+KEY=$(axon worker spawn <channel document> "<headline>" --profile <name> --cwd <dir> --name <job-name> --model <model-id> --effort <level>)
+```
+
+This also dispatches the document, so write the brief first (section 3). `--profile` is the account, from the Axon config of that host; pick the one that matches your `$CLAUDE_CONFIG_DIR`. If none is configured, use `--provider claude --config-dir <your config dir>`. The worker resumes its conversation on every follow-up, `axon worker list` shows its state, and it dies only by `axon kill` or an explicit `--timeout`. The rest of this section is about windows.
 
 Launch under the same account and permission mode you run with. If you run with bypassed permissions, the worker must too, or it stalls on a prompt nobody is watching. A new pane gets the Axon daemon's environment, not yours, so pass your config dir explicitly when you have one (`echo "$CLAUDE_CONFIG_DIR"`), or the lane starts under another account:
 

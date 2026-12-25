@@ -69,6 +69,20 @@ KEY=$(axon new --host <host> --session <session> --window <name> --cwd <abs-dir>
 axon dispatch "$KEY" "$ROOT/docs/axon-channel/<name>.md" "<headline>"
 ```
 
+**No pane needed?** `axon worker spawn` creates a headless worker for the document and dispatches it in one step. It is an agent CLI without a terminal, one process per turn:
+
+```bash
+W=$(axon worker spawn "$ROOT/docs/axon-channel/<name>.md" "<headline>" --profile <name> [--host <host> --cwd <abs-dir>])
+```
+
+Use `--provider <claude|codex|agy|pi>` instead of `--profile` for the tool's default account; one of the two is required. The brief and the reply work as with a pane, with these differences:
+
+- Axon writes the `## Report` from its last message. Don't ask it to run `axon reply`.
+- It serves this one document. For the next round append and dispatch the same document to `$W`; it resumes its conversation and reads only what is new. Another task needs another worker.
+- `cut_in` and `interrupt` are refused; a dispatch to a busy worker waits for its turn.
+- It cannot dispatch or start workers itself, so don't hand it work that needs that.
+- `WAIT: [worker] quiet ...` is only a reminder that it printed nothing for a while. `axon peek $W` shows its steps. Only `--timeout <seconds>` ends it.
+
 Read the receipt before you report success:
 
 | `status` | Meaning |

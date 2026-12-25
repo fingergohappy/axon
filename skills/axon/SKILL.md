@@ -78,6 +78,22 @@ axon interrupt <target> [--kind esc|ctrl_c]
 axon kill <target>
 ```
 
+## Headless workers
+
+An agent without a pane: the official CLI in JSON stream mode, one process per turn, always tied to one task document. Good for work nobody needs to watch. `axon tree` does not list it.
+
+```bash
+axon worker spawn <doc.md> "<headline>" (--profile <name> | --provider claude|codex|agy|pi [--config-dir <dir>]) \
+  [--host <host>] [--cwd <abs-dir>] [--name <n>] [--model <id>] [--effort <level>] [--timeout <seconds>]   # prints the key, w-...
+axon worker list [--host <host>]     # state: running, idle_cold (done), waiting_lead, failed, stopped
+axon peek <worker>                   # its steps
+axon dispatch <worker> <same doc.md> "<headline>"   # next turn, resumes the conversation
+axon kill <worker>
+```
+
+- `--profile` is an account from `[worker_profiles.<name>]` in the `config.toml` of the **target** host; an unknown name fails and lists the known ones. There is no default account.
+- The writing rules for the document and the follow-up are in the `axon-dispatch` skill.
+
 ## Opt-in Agent persistence (reboot auto-restore)
 
 Only Agent panes (`claude`, `codex`, `agy`, `pi`, `opencode`) can be persisted; bare shell panes return `409 Conflict`.

@@ -71,12 +71,22 @@ def catalog():
     return models, (dm, de), ""
 
 
+def model_id(model, effort):
+    if not effort:
+        effort = catalog()[0].get(model, {}).get("default_effort", "")
+    return model + "-" + effort if effort not in ("", "none") else model
+
+
+def headless(model, effort):
+    if model:
+        return ["--model", model_id(model, effort)]
+    return ["--effort", effort] if effort else []
+
+
 def launch(model, effort):
     cmd = "exec agy --dangerously-skip-permissions"
     if model:
-        if not effort:
-            effort = catalog()[0].get(model, {}).get("default_effort", "")
-        cmd += " --model " + (model + "-" + effort if effort not in ("", "none") else model)
+        cmd += " --model " + model_id(model, effort)
     elif effort:
         cmd += " --effort " + effort  # on the default model alone, --effort does work
     cmd += ' --settings "{\\"trustedWorkspaces\\":[\\"$PWD\\"]}"'

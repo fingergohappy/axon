@@ -11,6 +11,7 @@ Usage:
     crew-models.py catalog [<tool>...]      menu: each tool's default and every model with its efforts
     crew-models.py check <pick>...          validate picks; exit 1 if any is unusable
     crew-models.py launch <pick>            print the command for `axon new --cmd`
+    crew-models.py headless <pick>          print the options for `axon worker spawn`
     crew-models.py assign <n> <pick>...     give n windows a pick each: drop unusable picks, rotate
                                             the rest; if none is usable fall back to the default tools
     (`-` in place of the picks reads them from stdin, one per line, `#` comments allowed.)
@@ -23,6 +24,8 @@ Tools are not listed here. Each is one adapter file, tools/<name>.py next to thi
     FOOTER, CONFIG                              strings shown by `tools`
     BIN                                         optional, the executable when it isn't <name>
     UNSUPPORTED                                 optional, why the tool can't be crewed; never picked
+    headless(model, effort) -> argv list        optional, model options for `axon worker spawn` when
+                                                they aren't `--model <model> --effort <effort>`
 An empty efforts list means the tool can't tell, and the effort is not validated.
 
 Default tools (the lineup when nothing more specific is given) come from
@@ -43,6 +46,7 @@ sys.dont_write_bytecode = True  # adapters are loaded from the skill directory; 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 USER_DIR = os.path.expanduser("~/.config/agent-crew")
+HEADLESS = ("claude", "codex", "agy", "pi")  # what `axon worker spawn --provider` accepts
 
 
 def die(msg):
@@ -145,6 +149,16 @@ def launch(pick):
     return " ".join(shlex.quote(a) for a in TOOLS[tool].launch(model, effort))
 
 
+def headless(pick):
+    tool, model, effort = parse(pick)
+    custom = getattr(TOOLS[tool], "headless", None)
+    if custom:
+        options = custom(model, effort)
+    else:
+        options = (["--model", model] if model else []) + (["--effort", effort] if effort else [])
+    return " ".join(shlex.quote(a) for a in ["--provider", tool] + options)
+
+
 def read_picks(args):
     if args == ["-"]:
         args = sys.stdin.read().splitlines()
@@ -231,6 +245,17 @@ def cmd_launch(args):
     print(launch(args[0]))
 
 
+def cmd_headless(args):
+    if len(args) != 1:
+        die("headless: exactly one pick")
+    why = problem(args[0])
+    if not why and parse(args[0])[0] not in HEADLESS:
+        why = "axon has no headless driver for it; use launch and a window"
+    if why:
+        die("headless %s: %s" % (args[0], why))
+    print(headless(args[0]))
+
+
 def cmd_assign(args):
     if not args or not args[0].isdigit() or int(args[0]) < 1:
         die("assign: first argument is the number of windows")
@@ -260,7 +285,7 @@ def main():
         return
     cmd, args = sys.argv[1], sys.argv[2:]
     fn = {"tools": cmd_tools, "catalog": cmd_catalog, "check": cmd_check, "launch": cmd_launch,
-          "assign": cmd_assign}.get(cmd)
+          "headless": cmd_headless, "assign": cmd_assign}.get(cmd)
     if not fn:
         die("unknown command " + cmd)
     fn(args)
