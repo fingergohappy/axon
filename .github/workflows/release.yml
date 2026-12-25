@@ -83,8 +83,9 @@ jobs:
               "$BIN" --version
             fi
             STAGE="dist/axon-${VERSION}-${TARGET}"
-            mkdir -p "$STAGE"
+            mkdir -p "$STAGE/completions"
             install -m 0755 "$BIN" "${STAGE}/axon"
+            cp completions/_axon "${STAGE}/completions/_axon"
             cp README.md README.zh-CN.md LICENSE "$STAGE/"
             tar -C dist -czf "dist/axon-${VERSION}-${TARGET}.tar.gz" "axon-${VERSION}-${TARGET}"
             rm -rf "$STAGE"

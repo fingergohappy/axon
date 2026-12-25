@@ -102,6 +102,20 @@ cargo build --release --features quic -p axon-cli
 install -m 755 target/release/axon ~/.local/bin/axon
 ```
 
+### 命令行补全（Zsh）
+
+仓库内提供 [completions/_axon](./completions/_axon)，支持全部子命令、参数选项以及实时补全主机名、Pane 目标与会话名（Fedora `.rpm` 安装包会自动安装到 `/usr/share/zsh/site-functions/_axon`）：
+
+```bash
+# 将 `_axon` 软链到 `$fpath` 中的目录（如 ~/.local/share/zsh/site-functions 或 ~/.local/share/zinit/completions）
+mkdir -p ~/.local/share/zsh/site-functions
+ln -sfn "$(pwd)/completions/_axon" ~/.local/share/zsh/site-functions/_axon
+
+# 若该目录尚未在 $fpath 中，请在 ~/.zshrc 的 `compinit` 前添加：
+#   fpath=(~/.local/share/zsh/site-functions $fpath)
+rm -f ~/.zcompdump* && exec zsh
+```
+
 ## 快速上手
 
 ### 1. 启动守护进程与开机自启

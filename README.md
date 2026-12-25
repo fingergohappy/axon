@@ -102,6 +102,20 @@ cargo build --release --features quic -p axon-cli
 install -m 755 target/release/axon ~/.local/bin/axon
 ```
 
+### Shell Completion (Zsh)
+
+The repository provides [completions/_axon](./completions/_axon) with subcommand, option, and live host/pane/session completion (installed automatically to `/usr/share/zsh/site-functions/_axon` by the Fedora `.rpm`):
+
+```bash
+# Put `_axon` in a directory on your $fpath (e.g. ~/.local/share/zsh/site-functions or ~/.local/share/zinit/completions)
+mkdir -p ~/.local/share/zsh/site-functions
+ln -sfn "$(pwd)/completions/_axon" ~/.local/share/zsh/site-functions/_axon
+
+# Add to ~/.zshrc before `compinit` if not already in $fpath:
+#   fpath=(~/.local/share/zsh/site-functions $fpath)
+rm -f ~/.zcompdump* && exec zsh
+```
+
 ## Quick Start
 
 ### 1. Start the Daemon & User Service

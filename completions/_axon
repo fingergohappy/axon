@@ -1,0 +1,641 @@
+#compdef axon
+
+# Zsh completion for axon (Native PTY host and peer dispatch)
+#
+# Install:
+#   Place this file in any directory on your $fpath as `_axon`, e.g.:
+#     mkdir -p ~/.local/share/zsh/site-functions
+#     ln -sfn /path/to/axon/completions/_axon ~/.local/share/zsh/site-functions/_axon
+#     # Ensure ~/.local/share/zsh/site-functions is in $fpath before `compinit`
+#   Or with zinit:
+#     ln -sfn /path/to/axon/completions/_axon ~/.local/share/zinit/completions/_axon
+#   Then rebuild completion cache:
+#     rm -f ~/.zcompdump* && compinit
+
+(( $+functions[_axon_collect_global_opts] )) ||
+_axon_collect_global_opts() {
+  local reply_var=$1
+  local -a opts=()
+  local i=2 w
+  while (( i <= ${#words} )); do
+    w=${words[i]}
+    case $w in
+      --config|--url|--token|--quic-addr)
+        if (( i + 1 <= ${#words} )); then
+          opts+=($w "${words[i+1]}")
+          (( i += 2 ))
+          continue
+        fi
+        ;;
+      --config=*|--url=*|--token=*|--quic-addr=*)
+        opts+=("$w")
+        ;;
+    esac
+    (( i++ ))
+  done
+  set -A "$reply_var" "${opts[@]}"
+}
+
+(( $+functions[_axon_selected_host] )) ||
+_axon_selected_host() {
+  local reply_var=$1
+  local found=""
+  local i=2 w
+  while (( i <= ${#words} )); do
+    w=${words[i]}
+    case $w in
+      --host)
+        if (( i + 1 <= ${#words} )); then
+          found=${words[i+1]}
+          (( i += 2 ))
+          continue
+        fi
+        ;;
+      --host=*)
+        found=${w#--host=}
+        ;;
+    esac
+    (( i++ ))
+  done
+  typeset -g "$reply_var=$found"
+}
+
+(( $+functions[_axon_tree_output] )) ||
+_axon_tree_output() {
+  local -a opts=()
+  _axon_collect_global_opts opts
+  local bin=${words[1]:-axon}
+  "$bin" "${opts[@]}" tree 2>/dev/null
+}
+
+(( $+functions[_axon_hosts] )) ||
+_axon_hosts() {
+  local -a lines hosts
+  local line host desc
+  lines=("${(@f)$(_axon_tree_output)}")
+  for line in "${lines[@]}"; do
+    [[ -z $line || $line == "(no hosts)" ]] && continue
+    if [[ $line =~ '^([^[:space:]├└│]+) \[(.*)\]$' ]]; then
+      host=${match[1]}
+      desc=${match[2]}
+      hosts+=("${host//:/\\:}:${desc}")
+    fi
+  done
+  (( ${#hosts} )) && _describe -t hosts 'host' hosts
+}
+
+(( $+functions[_axon_panes] )) ||
+_axon_panes() {
+  local include_dash=0
+  [[ $1 == "-d" ]] && include_dash=1
+
+  local -a lines panes alias_keys alias_descs
+  local -A alias_counts
+  local line host="" session="" window="" pane_id="" rest="" key desc akey
+  local idx
+
+  lines=("${(@f)$(_axon_tree_output)}")
+  for line in "${lines[@]}"; do
+    [[ -z $line || $line == "(no hosts)" ]] && continue
+    if [[ $line =~ '^([^[:space:]├└│]+) \[(.*)\]$' ]]; then
+      host=${match[1]}
+      session=""
+      window=""
+    elif [[ $line =~ '^(├── |└── )(.+)$' ]]; then
+      session=${match[2]}
+      window=""
+      if [[ $session == "(orphaned panes)" || $session == "(no sessions)" ]]; then
+        session=""
+      else
+        session=${session% \(*\)}
+      fi
+    elif [[ $line =~ '^(│   |    )(├── |└── )\[[0-9]+\] (.+)$' ]]; then
+      window=${match[3]}
+    elif [[ $line =~ '^(│   |    )+(├── |└── )(p-[0-9a-fA-F]+|local:[^[:space:]]+)[[:space:]]*(.*)$' ]]; then
+      pane_id=${match[3]}
+      rest=${match[4]}
+      rest=${rest//  / }
+      key="${host}:${pane_id}"
+      if [[ -n $session && -n $window ]]; then
+        desc="[${session}/${window}] ${rest}"
+      elif [[ -n $session ]]; then
+        desc="[${session}] ${rest}"
+      else
+        desc="${rest}"
+      fi
+      panes+=("${key//:/\\:}:${desc}")
+      if [[ -n $host && -n $session && -n $window && $session != *[[:space:]]* && $window != *[[:space:]]* ]]; then
+        akey="${host}:${session}/${window}"
+        alias_counts[$akey]=$(( ${alias_counts[$akey]:-0} + 1 ))
+        alias_keys+=("$akey")
+        alias_descs+=("${pane_id} ${rest}")
+      fi
+    fi
+  done
+
+  for (( idx = 1; idx <= ${#alias_keys}; idx++ )); do
+    akey=${alias_keys[idx]}
+    if (( alias_counts[$akey] == 1 )); then
+      panes+=("${akey//:/\\:}:${alias_descs[idx]}")
+    fi
+  done
+
+  if (( include_dash )); then
+    panes+=("-:unmanaged sender (no target pane)")
+  fi
+
+  (( ${#panes} )) && _describe -t panes 'pane' panes
+}
+
+(( $+functions[_axon_sessions] )) ||
+_axon_sessions() {
+  local prefer_prefixed=0
+  [[ $1 == "-p" ]] && prefer_prefixed=1
+
+  local filter_host=""
+  _axon_selected_host filter_host
+
+  local -a lines sessions
+  local -A seen
+  local line host="" sess="" key desc
+
+  lines=("${(@f)$(_axon_tree_output)}")
+  for line in "${lines[@]}"; do
+    [[ -z $line || $line == "(no hosts)" ]] && continue
+    if [[ $line =~ '^([^[:space:]├└│]+) \[(.*)\]$' ]]; then
+      host=${match[1]}
+    elif [[ $line =~ '^(├── |└── )(.+)$' ]]; then
+      sess=${match[2]}
+      [[ $sess == "(orphaned panes)" || $sess == "(no sessions)" ]] && continue
+      sess=${sess% \(*\)}
+      [[ -n $filter_host && $host != $filter_host ]] && continue
+      if (( prefer_prefixed )) && [[ -z $filter_host ]]; then
+        key="${host}:${sess}"
+        desc="session on ${host}"
+      else
+        key="${sess}"
+        desc="session on ${host}"
+      fi
+      if [[ -z ${seen[$key]} ]]; then
+        seen[$key]=1
+        sessions+=("${key//:/\\:}:${desc}")
+      fi
+    fi
+  done
+
+  (( ${#sessions} )) && _describe -t sessions 'session' sessions
+}
+
+(( $+functions[_axon_detach_keys] )) ||
+_axon_detach_keys() {
+  local -a keys=(
+    'ctrl-\]:Ctrl+] (default)'
+    'ctrl-\\:Ctrl+\'
+    'ctrl-q:Ctrl+Q'
+    'none:Disable detach key'
+  )
+  _describe -t detach-keys 'detach key' keys
+}
+
+(( $+functions[_axon_subcommands] )) ||
+_axon_subcommands() {
+  local -a commands=(
+    'join:Add a running agent to the SiliGo workbench'
+    'leave:Leave the workbench and keep the pane running'
+    'rename:Set or clear a pane display name or workbench title'
+    'send:Publish a message and optional files to the SiliGo timeline'
+    'daemon:Run the axon peer daemon in the foreground'
+    'service:Manage the user service for this daemon'
+    'pair:Print a credential-bearing pairing URI'
+    'hook:Forward a provider hook from stdin over the private daemon socket'
+    'setup:Install or remove agent hooks without contacting the daemon'
+    'peers:List connected peer nodes and latency'
+    'panes:List active panes across hosts'
+    'tree:Show the Host -> Session -> Window -> Pane hierarchy as a tree'
+    'grep:Search pane metadata, terminal output and agent conversations across hosts'
+    'search:Alias for grep'
+    'history:Browse recent agent sessions or search their history across hosts'
+    'new:Create a pane on the local or a remote --host node'
+    'run:Create a pane on the local or a remote --host node and attach to it'
+    'wrap:Create and attach to a pane, inferring names from tmux or cwd'
+    'split:Split an existing pane horizontally or vertically'
+    'attach:Attach interactively to a pane'
+    'kill:Kill a pane and its process tree'
+    'peek:Read recent terminal output from a pane'
+    'interrupt:Send an interrupt key (esc or ctrl_c) to a pane'
+    'rename-pane:Set or clear a pane display name'
+    'rename-session:Rename a workspace session'
+    'rename-window:Rename the workspace window containing a pane'
+    'persist:Enable or disable opt-in Agent persistence for a pane across reboots'
+    'restore:List or restore persisted Agents across hosts'
+    'queue:List or resolve quarantined deliveries blocking a pane'
+    'dispatch:Dispatch a Markdown task document to a target pane'
+    'reply:Append a report section and notify the dispatching pane'
+    'channel:Manage shared Markdown dispatch channels'
+    'help:Print help for axon or a subcommand'
+  )
+  _describe -t commands 'axon command' commands
+}
+
+(( $+functions[_axon_service] )) ||
+_axon_service() {
+  local -a global_opts=("$@")
+  local -a subcmds=(
+    'install:Install and start this executable as the user service'
+    'uninstall:Stop and remove the managed service'
+    'start:Start the managed user service'
+    'stop:Stop the managed user service'
+    'restart:Restart the managed user service'
+    'status:Show managed user service status'
+    'help:Print help for a service subcommand'
+  )
+  local context state state_descr line
+  typeset -A opt_args
+  _arguments -s -S \
+    "${global_opts[@]}" \
+    '1:service action:->action' \
+    '*::arg:->args' && return 0
+
+  case $state in
+    action)
+      _describe -t commands 'service action' subcmds
+      ;;
+    args)
+      case $line[1] in
+        help)
+          _describe -t commands 'service action' subcmds
+          ;;
+        *)
+          _arguments -s -S "${global_opts[@]}"
+          ;;
+      esac
+      ;;
+  esac
+}
+
+(( $+functions[_axon_queue] )) ||
+_axon_queue() {
+  local -a global_opts=("$@")
+  local -a subcmds=(
+    'list:List quarantined (unknown / in_flight) items blocking a pane'
+    'resolve:Resolve quarantined deliveries on a pane as delivered or discarded'
+    'help:Print help for a queue subcommand'
+  )
+  local context state state_descr line
+  typeset -A opt_args
+  _arguments -s -S \
+    "${global_opts[@]}" \
+    '1:queue action:->action' \
+    '*::arg:->args' && return 0
+
+  case $state in
+    action)
+      _describe -t commands 'queue action' subcmds
+      ;;
+    args)
+      case $line[1] in
+        list)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--json[Output raw JSON response]' \
+            '1:target pane:_axon_panes'
+          ;;
+        resolve)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '(--discard)--delivered[Mark matching quarantined item(s) as delivered]' \
+            '(--delivered)--discard[Discard matching quarantined item(s) without claiming delivery]' \
+            '(--dispatch-id --all)--item-id=[Resolve a specific delivery_queue item ID]:item id:' \
+            '(--item-id --all)--dispatch-id=[Resolve a specific dispatch ID]:dispatch id:' \
+            '--alert-kind=[Narrow resolution to a specific watchdog alert kind]:alert kind:(processExited idleWithoutReport waitingTimeout stalled peerOffline)' \
+            '(--item-id --dispatch-id)--all[Resolve all quarantined items/alerts on this pane]' \
+            '--json[Output raw JSON response]' \
+            '1:target pane:_axon_panes'
+          ;;
+        help)
+          _describe -t commands 'queue action' subcmds
+          ;;
+      esac
+      ;;
+  esac
+}
+
+(( $+functions[_axon_channel] )) ||
+_axon_channel() {
+  local -a global_opts=("$@")
+  local -a subcmds=(
+    'create:Register an existing document or create it from a Markdown task'
+    'read:Read a channel document'
+    'append:Append a section to a channel document'
+    'accept:Adopt external on-disk edits to a channel document'
+    'help:Print help for a channel subcommand'
+  )
+  local context state state_descr line
+  typeset -A opt_args
+  _arguments -s -S \
+    "${global_opts[@]}" \
+    '1:channel action:->action' \
+    '*::arg:->args' && return 0
+
+  case $state in
+    action)
+      _describe -t commands 'channel action' subcmds
+      ;;
+    args)
+      case $line[1] in
+        create)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--task=[Markdown task content to write]:task markdown:' \
+            '1:document path:_files'
+          ;;
+        read)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '1:channel id (<owner>/<id>):'
+          ;;
+        append)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--status=[Report status prefix]:status:(DONE BLOCKED QUESTION)' \
+            '--section-id=[Idempotency section ID]:section id:' \
+            '1:channel id (<owner>/<id>):' \
+            '2:body:'
+          ;;
+        accept)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '1:channel id or document path:_files'
+          ;;
+        help)
+          _describe -t commands 'channel action' subcmds
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_axon() {
+  local context state state_descr line
+  typeset -A opt_args
+
+  local -a global_opts=(
+    '--config=[Path to config.toml]:config file:_files -g "*.toml"'
+    '--url=[Direct remote daemon URL or pairing URL]:url:'
+    '--token=[Bearer token for direct remote daemon mode]:token:'
+    '--quic-addr=[Optional QUIC UDP address (host:port)]:addr:'
+    '(-h --help)'{-h,--help}'[Print help]'
+  )
+
+  local -a create_opts=(
+    '--host=[Target host node ID]:host:_axon_hosts'
+    '--session=[Target session name]:session:_axon_sessions'
+    '--window=[Target window name]:window name:'
+    '--cwd=[Working directory]:directory:_directories'
+    '--name=[Pane display name]:pane name:'
+    '(--standalone --no-parent)--parent=[Parent pane key or target]:parent pane:_axon_panes'
+    '(--parent --no-parent)--standalone[Do not inherit parentPaneKey from environment]'
+    '(--parent --standalone)--no-parent[Alias for --standalone]'
+  )
+
+  _arguments -C -s -S \
+    "${global_opts[@]}" \
+    '(-V --version)'{-V,--version}'[Print version]' \
+    '1:command:->cmd' \
+    '*::arg:->args' && return 0
+
+  case $state in
+    cmd)
+      _axon_subcommands
+      ;;
+    args)
+      case $line[1] in
+        join)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--pane=[Native pane target]:pane:_axon_panes' \
+            '--name=[Session display name]:name:' \
+            '--task=[Task title]:task:' \
+            '--pin[Pin session in workbench]' \
+            '--json[Output raw JSON response]'
+          ;;
+        leave)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--pane=[Native pane target]:pane:_axon_panes' \
+            '--json[Output raw JSON response]'
+          ;;
+        rename)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--clear[Clear the custom pane name]' \
+            '--task=[Rename SiliGo workbench task title]:task:' \
+            '--pane=[Native pane target (workbench mode)]:pane:_axon_panes' \
+            '--json[Output raw JSON response]' \
+            '1:target pane or title:_axon_panes' \
+            '2::new name:'
+          ;;
+        send)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--text=[Message text]:text:' \
+            '--name=[Session display name]:name:' \
+            '--title=[Message title]:title:' \
+            '--task=[Task title]:task:' \
+            '--silent[Do not send push notification]' \
+            '--no-attach[Do not auto-attach session]' \
+            '--pane=[Native pane target]:pane:_axon_panes' \
+            '--json[Output raw JSON response]' \
+            '*:file:_files'
+          ;;
+        daemon)
+          _arguments -s -S "${global_opts[@]}"
+          ;;
+        service)
+          _axon_service "${global_opts[@]}"
+          ;;
+        pair)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--name=[Display label for pairing URI]:name:' \
+            '--json[Output raw JSON response]'
+          ;;
+        hook)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--provider=[Agent provider]:provider:(agy claude codex pi opencode)'
+          ;;
+        setup)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--provider=[Target agent provider]:provider:(all agy claude codex pi opencode)' \
+            '--uninstall[Remove managed agent hooks]' \
+            '--hook-script=[Custom hook wrapper script path]:path:_files'
+          ;;
+        peers)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--json[Output raw JSON response]'
+          ;;
+        panes|tree)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--host=[Filter by host node ID]:host:_axon_hosts' \
+            '--json[Output raw JSON response]'
+          ;;
+        grep|search)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--host=[Restrict search to one node]:host:_axon_hosts' \
+            '--scope=[Search scope]:scope:(all screen timeline meta)' \
+            '(-E --regex)'{-E,--regex}'[Treat query as a regular expression]' \
+            '(-s --case-sensitive)'{-s,--case-sensitive}'[Case-sensitive search]' \
+            '(-C --context)'{-C,--context}'=[Lines of context around screen match (0..=5)]:lines:(0 1 2 3 4 5)' \
+            '(-n --limit)'{-n,--limit}'=[Maximum number of results (1..=200)]:limit:' \
+            '--include-closed[Include closed sessions metadata and Axon-authored items]' \
+            '--json[Output raw JSON response]' \
+            '1:query:'
+          ;;
+        history)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--host=[Restrict results to one node]:host:_axon_hosts' \
+            '--provider=[Filter by agent provider]:provider:(claude codex agy pi opencode)' \
+            '(-n --limit)'{-n,--limit}'=[Maximum number of sessions (1..=100)]:limit:' \
+            '--tail=[Messages to preview per session (0..=10)]:count:(0 1 2 3 5 10)' \
+            '--json[Output raw JSON response]' \
+            '1::query:'
+          ;;
+        new)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            "${create_opts[@]}" \
+            '--cmd=[Command to run in the pane]:command:'
+          ;;
+        run)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            "${create_opts[@]}" \
+            '--detach-key=[Detach key sequence]:detach key:_axon_detach_keys' \
+            '1:command:_command_names -e' \
+            '*::command args:_normal'
+          ;;
+        wrap)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            "${create_opts[@]}" \
+            '--no-name[Leave the pane display name unset]' \
+            '--detach-key=[Detach key sequence]:detach key:_axon_detach_keys' \
+            '--force[Allow nesting inside an existing Axon pane]' \
+            '--fallback[Exec command directly if local daemon is unavailable]' \
+            '1::command:_command_names -e' \
+            '*::command args:_normal'
+          ;;
+        split)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--axis=[Split direction]:axis:(horizontal vertical)' \
+            '--cwd=[Working directory]:directory:_directories' \
+            '--cmd=[Command to run in the new pane]:command:' \
+            '(--standalone --no-parent)--parent=[Parent pane key or target]:parent pane:_axon_panes' \
+            '(--parent --no-parent)--standalone[Do not inherit parentPaneKey from environment]' \
+            '(--parent --standalone)--no-parent[Alias for --standalone]' \
+            '1:target pane:_axon_panes'
+          ;;
+        attach)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--read-only[Observe output without sending input or resizing]' \
+            '--detach-key=[Detach key sequence]:detach key:_axon_detach_keys' \
+            '1:target pane:_axon_panes'
+          ;;
+        kill)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '1:target pane:_axon_panes'
+          ;;
+        peek)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--lines=[Number of lines to capture (1..=2000)]:lines:' \
+            '--ansi[Preserve ANSI escape sequences]' \
+            '1:target pane:_axon_panes'
+          ;;
+        interrupt)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--kind=[Interrupt signal kind]:kind:(esc ctrl_c)' \
+            '1:target pane:_axon_panes'
+          ;;
+        rename-pane)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--clear[Clear the custom pane name]' \
+            '1:target pane:_axon_panes' \
+            '2::new name:'
+          ;;
+        rename-session)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--host=[Host node ID]:host:_axon_hosts' \
+            '1:session:{_axon_sessions -p}' \
+            '2:new name:'
+          ;;
+        rename-window)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '1:target pane:_axon_panes' \
+            '2:new name:'
+          ;;
+        persist)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--off[Disable persistence for this pane]' \
+            '--json[Output raw JSON response]' \
+            '1:target pane:_axon_panes'
+          ;;
+        restore)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--host=[Restrict restore to a single host node ID]:host:_axon_hosts' \
+            '--list[List persisted Agents instead of triggering restore]' \
+            '--json[Output raw JSON response]'
+          ;;
+        queue)
+          _axon_queue "${global_opts[@]}"
+          ;;
+        dispatch)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--mode=[Delivery mode]:mode:(safe auto queue cut_in interrupt)' \
+            '--stall-timeout=[Stall watchdog timeout in seconds]:seconds:' \
+            '--timeout=[Overall watchdog timeout in seconds]:seconds:' \
+            '--idle-grace=[Idle-without-report grace period in seconds]:seconds:' \
+            '--dispatch-id=[Preserve this UUID on a transport retry]:uuid:' \
+            '1:target pane:_axon_panes' \
+            '2:document path:_files' \
+            '3::headline:'
+          ;;
+        reply)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--section-id=[Idempotency section ID]:section id:' \
+            '--body=[Optional report body]:body:' \
+            '--dispatch-id=[Associated dispatch ID]:dispatch id:' \
+            '1:sender pane:{_axon_panes -d}' \
+            '2:channel id or path:_files' \
+            '3:status:(DONE BLOCKED QUESTION)'
+          ;;
+        channel)
+          _axon_channel "${global_opts[@]}"
+          ;;
+        help)
+          _arguments -s -S \
+            '1::subcommand:_axon_subcommands'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_axon "$@"

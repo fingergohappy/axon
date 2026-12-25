@@ -15,15 +15,18 @@ opt-in reboot persistence.
 
 %install
 mkdir -p %{buildroot}%{_bindir}
+mkdir -p %{buildroot}%{_datadir}/zsh/site-functions
 mkdir -p %{buildroot}%{_docdir}/%{name}
 mkdir -p %{buildroot}%{_licensedir}/%{name}
 install -m 0755 %{bin_path} %{buildroot}%{_bindir}/axon
+install -m 0644 %{src_dir}/completions/_axon %{buildroot}%{_datadir}/zsh/site-functions/_axon
 install -m 0644 %{src_dir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 install -m 0644 %{src_dir}/README.zh-CN.md %{buildroot}%{_docdir}/%{name}/README.zh-CN.md
 install -m 0644 %{src_dir}/LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
 
 %files
 %{_bindir}/axon
+%{_datadir}/zsh/site-functions/_axon
 %doc %{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/README.zh-CN.md
 %license %{_licensedir}/%{name}/LICENSE
