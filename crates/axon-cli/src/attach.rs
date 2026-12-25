@@ -1544,9 +1544,32 @@ mod tests {
         });
     }
 
+    fn is_fd_raw(fd: RawFd) -> bool {
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr reads terminal attributes for an open PTY fd.
+        if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: tcgetattr succeeded and initialized `termios`.
+        let termios = unsafe { termios.assume_init() };
+        (termios.c_lflag & libc::ICANON) == 0
+    }
+
+    fn wait_fd_raw(fd: RawFd, limit: Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        while !is_fd_raw(fd) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for PTY fd {fd} to leave canonical mode (ICANON=0)"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn extended_keys_detach_during_active_and_reconnect_sessions() {
         use axon_proto::term_frame::StreamState;
+        use std::sync::mpsc;
         use tokio::net::UnixListener;
 
         const CHILD: &str = "AXON_TEST_EXTENDED_DETACH_CHILD";
@@ -1580,12 +1603,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            // Case 1: Active session — standalone Esc forwards quickly (<100ms), then
+            // Case 1: Active session — standalone Esc forwards quickly (<500ms), then
             // split CSI u (`\x1b[` + `93;5u`) detaches cleanly without forwarding detach bytes.
+            assert!(
+                !is_fd_raw(libc::STDIN_FILENO),
+                "stdin must start in canonical mode before active session"
+            );
             let sock1 = dir.path().join("active.sock");
             let listener1 = UnixListener::bind(&sock1).unwrap();
             let key: PaneKey = "a:p-22222222".parse().unwrap();
             let server_key = key.clone();
+            let (connected_tx, connected_rx) = mpsc::channel::<()>();
+            let (esc_seen_tx, esc_seen_rx) = mpsc::channel::<()>();
             let server1 = tokio::spawn(async move {
                 let (mut stream, _) = listener1.accept().await.unwrap();
                 let mut req = Vec::new();
@@ -1616,8 +1645,10 @@ mod tests {
                     }),
                 };
                 stream.write_all(&ack.encode().unwrap()).await.unwrap();
+                let _ = connected_tx.send(());
 
                 let mut received = Vec::new();
+                let mut notified_esc = false;
                 loop {
                     let mut hdr = [0u8; HEADER_LEN];
                     if stream.read_exact(&mut hdr).await.is_err() {
@@ -1630,7 +1661,13 @@ mod tests {
                     full.extend_from_slice(&body);
                     let frame = TermFrame::decode(&full).unwrap();
                     match frame.payload {
-                        Payload::Input(bytes) => received.extend_from_slice(&bytes),
+                        Payload::Input(bytes) => {
+                            received.extend_from_slice(&bytes);
+                            if !notified_esc && received.contains(&0x1b) {
+                                notified_esc = true;
+                                let _ = esc_seen_tx.send(());
+                            }
+                        }
                         Payload::Pause => {
                             let paused = TermFrame {
                                 stream_id: STREAM,
@@ -1654,15 +1691,20 @@ mod tests {
             });
 
             let writer = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(60));
+                connected_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("server1 must send Connected ack");
+                wait_fd_raw(libc::STDIN_FILENO, Duration::from_secs(2));
                 // Standalone Esc must be forwarded without perceptible delay.
                 master.write_all(b"\x1b").unwrap();
                 master.flush().unwrap();
-                std::thread::sleep(Duration::from_millis(80));
-                // Split CSI u Ctrl+]: `\x1b[` then `93;5u`.
+                esc_seen_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("standalone Esc must be forwarded promptly");
+                // Split CSI u Ctrl+]: two separate writes without a voluntary sleep that
+                // could oversleep past ESC_SEQUENCE_TIMEOUT (20ms) on contended CI VMs.
                 master.write_all(b"hi\x1b[").unwrap();
                 master.flush().unwrap();
-                std::thread::sleep(Duration::from_millis(5));
                 master.write_all(b"93;5u").unwrap();
                 master.flush().unwrap();
                 master
@@ -1686,6 +1728,10 @@ mod tests {
             .expect("split CSI u Ctrl+] must detach active session promptly")
             .unwrap();
             assert!(matches!(end1, AttachEnd::Detached));
+            assert!(
+                !is_fd_raw(libc::STDIN_FILENO),
+                "RawTerminal must restore canonical mode after active session"
+            );
             let received = server1.await.unwrap();
             assert_eq!(
                 received, b"\x1bhi",
@@ -1698,9 +1744,14 @@ mod tests {
                 ("csi-u", b"\x1b[93" as &[u8], b";5u" as &[u8]),
                 ("xterm", b"\x1b[27;5" as &[u8], b";93~" as &[u8]),
             ] {
+                assert!(
+                    !is_fd_raw(libc::STDIN_FILENO),
+                    "stdin must be canonical before reconnect case {label}"
+                );
                 let sock = dir.path().join(format!("rec-{label}.sock"));
                 let listener = UnixListener::bind(&sock).unwrap();
                 let server_key = key.clone();
+                let (reconnecting_tx, reconnecting_rx) = mpsc::channel::<()>();
                 let server = tokio::spawn(async move {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut req = Vec::new();
@@ -1731,6 +1782,7 @@ mod tests {
                         }),
                     };
                     stream.write_all(&rec.encode().unwrap()).await.unwrap();
+                    let _ = reconnecting_tx.send(());
                     drop(stream);
                     drop(listener);
                 });
@@ -1738,10 +1790,13 @@ mod tests {
                 let p1 = part1.to_vec();
                 let p2 = part2.to_vec();
                 let writer = std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(80));
+                    reconnecting_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("server must send Reconnecting state");
+                    // RawTerminal was dropped and restored between cases; re-wait for ICANON=0.
+                    wait_fd_raw(libc::STDIN_FILENO, Duration::from_secs(2));
                     master.write_all(&p1).unwrap();
                     master.flush().unwrap();
-                    std::thread::sleep(Duration::from_millis(5));
                     master.write_all(&p2).unwrap();
                     master.flush().unwrap();
                     master
@@ -1764,6 +1819,10 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{label} must detach during reconnect wait"))
                 .unwrap();
                 assert!(matches!(end, AttachEnd::Detached), "{label}");
+                assert!(
+                    !is_fd_raw(libc::STDIN_FILENO),
+                    "RawTerminal must restore canonical mode after reconnect case {label}"
+                );
                 server.await.unwrap();
                 master = writer.join().unwrap();
             }
