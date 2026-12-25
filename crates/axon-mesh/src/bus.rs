@@ -438,12 +438,14 @@ pub(super) struct ReceiptQuery {
     ids: Option<String>,
 }
 
+const HEADER_RECEIPTS_ALL_STATES: &str = "x-axon-receipts-all-states";
+
 type Updates = Vec<(DispatchRequest, DispatchReceipt)>;
 pub(super) async fn receipts(
     State(m): State<Mesh>,
     Extension(Sender(peer)): Extension<Sender>,
     axum::extract::Query(query): axum::extract::Query<ReceiptQuery>,
-) -> Api<Updates> {
+) -> std::result::Result<(http::HeaderMap, Json<Updates>), crate::ApiError> {
     let filter: Option<Vec<String>> = query.ids.map(|raw| {
         raw.split(',')
             .map(str::trim)
@@ -452,13 +454,21 @@ pub(super) async fn receipts(
             .map(str::to_owned)
             .collect()
     });
-    Ok(Json(
-        m.db(move |m| {
+    let all_states = filter.is_some();
+    let list = m
+        .db(move |m| {
             Ok(DispatchService::new(m.store.clone())
                 .settled_receipts_for_sender(&peer, filter.as_deref())?)
         })
-        .await?,
-    ))
+        .await?;
+    let mut headers = http::HeaderMap::new();
+    if all_states {
+        headers.insert(
+            http::HeaderName::from_static(HEADER_RECEIPTS_ALL_STATES),
+            http::HeaderValue::from_static("1"),
+        );
+    }
+    Ok((headers, Json(list)))
 }
 impl Mesh {
     pub(crate) async fn notify_unknown_sender(&self, req: &DispatchRequest) {
@@ -501,7 +511,48 @@ impl Mesh {
         }
     }
 
+    pub(crate) async fn notify_unreached_sender(&self, req: &DispatchRequest) {
+        if axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
+            || req.sender_node_id != self.store.owner()
+        {
+            return;
+        }
+        let Some(sender) = &req.sender_pane_key else {
+            return;
+        };
+        if sender == &req.target || sender.node_id() != self.store.owner() {
+            return;
+        }
+        let digest = sha256_hex(format!("unreached:{}", req.dispatch_id));
+        let notice = DispatchRequest {
+            dispatch_id: format!("reply-{}", &digest[..48]),
+            target: sender.clone(),
+            round: req.round,
+            channel_id: req.channel_id.clone(),
+            doc_path: None,
+            headline: format!(
+                "BLOCKED: [dispatch] peer_offline dispatch={} target={} | peer confirmed dispatch never arrived; safe to retry",
+                req.dispatch_id, req.target
+            ),
+            delivery_mode: DispatchDeliveryMode::Queue,
+            stall_timeout_sec: 300,
+            max_timeout_sec: None,
+            idle_grace_sec: 30,
+            sender_node_id: req.target.node_id().to_owned(),
+            sender_pane_key: None,
+        };
+        if let Err(error) = self.submit(&notice).await {
+            tracing::debug!(
+                dispatch = %req.dispatch_id,
+                sender = %sender,
+                %error,
+                "failed to notify sender pane of unreached dispatch"
+            );
+        }
+    }
+
     pub(super) async fn refresh_receipts(&self, node: &str) -> Result<()> {
+        let in_flight_before = self.in_flight_dispatches.lock().unwrap().clone();
         let target = node.to_owned();
         let pending_ids = self
             .db(move |m| {
@@ -512,20 +563,69 @@ impl Mesh {
             return Ok(());
         }
         let mut updates: Vec<Value> = Vec::new();
+        let mut returned_ids = std::collections::HashSet::new();
+        let mut all_states = true;
         for chunk in pending_ids.chunks(100) {
             let path = format!("/peer/v1/receipts?ids={}", chunk.join(","));
-            let mut batch: Vec<Value> = self.get(node, &path).await?;
+            let (mut batch, headers): (Vec<Value>, _) = self.get_with_headers(node, &path).await?;
+            all_states &= headers
+                .get(HEADER_RECEIPTS_ALL_STATES)
+                .and_then(|v| v.to_str().ok())
+                == Some("1");
+            for item in &batch {
+                if let Some(id) = item
+                    .get(0)
+                    .and_then(|req| req.get("dispatchId"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        item.get(1)
+                            .and_then(|rec| rec.get("dispatchId"))
+                            .and_then(Value::as_str)
+                    })
+                {
+                    returned_ids.insert(id.to_owned());
+                }
+            }
             updates.append(&mut batch);
         }
-        if updates.is_empty() {
-            return Ok(());
-        }
-        let node = node.to_owned();
-        let newly_unknown = self
-            .db(move |m| Ok(m.origins().reconcile(&node, updates)))
+        let in_flight_after = self.in_flight_dispatches.lock().unwrap().clone();
+        let queried_ids: std::collections::HashSet<String> = pending_ids.into_iter().collect();
+        let node_owned = node.to_owned();
+        let (newly_unknown, newly_unreached) = self
+            .db(move |m| {
+                let newly_unknown = if updates.is_empty() {
+                    Vec::new()
+                } else {
+                    m.origins().reconcile(&node_owned, updates)
+                };
+                let mut newly_unreached = Vec::new();
+                if all_states {
+                    let svc = DispatchService::new(m.store.clone());
+                    let now = Utc::now().timestamp();
+                    for req in svc.unreached_unknown_remote_for_node(&node_owned)? {
+                        if !queried_ids.contains(&req.dispatch_id)
+                            || returned_ids.contains(&req.dispatch_id)
+                            || in_flight_before.contains(&req.dispatch_id)
+                            || in_flight_after.contains(&req.dispatch_id)
+                        {
+                            continue;
+                        }
+                        if let Some(marked) =
+                            svc.mark_unreached_remote_unknown(&req.dispatch_id, now)?
+                        {
+                            m.origins().remove(&marked.dispatch_id);
+                            newly_unreached.push(marked);
+                        }
+                    }
+                }
+                Ok((newly_unknown, newly_unreached))
+            })
             .await?;
         for req in newly_unknown {
             self.notify_unknown_sender(&req).await;
+        }
+        for req in newly_unreached {
+            self.notify_unreached_sender(&req).await;
         }
         Ok(())
     }
@@ -1512,5 +1612,142 @@ async fn remote_dispatch_persists_before_first_rpc_and_checks_all_attempts_for_o
         DispatchService::new(mesh.store.clone()).receipt("d-all-offline"),
         Err(Error::NotFound)
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_offline() -> Result<()> {
+    use axon_dispatch::WorkspaceTreeService;
+    use axon_proto::v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let peer_addr = listener.local_addr()?;
+
+    let mut cfg: crate::NodeConfig = format!(
+        "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{}\"]\ndb_path = \"{}/axon.db\"\nunix_socket = \"{}/axon.sock\"\n",
+        dir.path().display(),
+        dir.path().display(),
+        dir.path().display()
+    )
+    .parse()?;
+    cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
+    cfg.db_path = crate::expand(&cfg.db_path)?;
+    let peers: crate::PeersConfig =
+        format!("[[peers]]\nid = \"peer\"\nurl = \"http://{peer_addr}\"\n").parse()?;
+    let peer_map = peers.peers.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
+    let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+    let mux = axon_mux::NativePtyBackend::new(
+        &cfg.node_id,
+        dir.path().join("shims"),
+        &cfg.unix_socket,
+        "/bin/true",
+    )?;
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (mesh, _worker) = Mesh::new(cfg, peer_map, store, channels, mux, stop_rx, None)?;
+
+    // Register a live local sender pane so unreached notification can queue to it.
+    let tree = WorkspaceTreeService::new(mesh.store.clone());
+    let created =
+        tree.create_initial_window("s-1", Some("default"), "w-1", "sender", "sender", (80, 24))?;
+    tree.mark_live(&ShimHandshake {
+        min_protocol_version: SHIM_PROTOCOL_VERSION,
+        max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+        boot_id: axon_mux::boot_id(),
+        pane_id: "sender".into(),
+        instance_id: created.instance_id.clone(),
+        child_pid: 1234,
+        child_start_time: 1,
+        control_gen: 1,
+        output_offset: 0,
+    })?;
+    let sender_pane = created.pane_key.clone();
+
+    let make_req = |id: &str| DispatchRequest {
+        dispatch_id: id.into(),
+        target: "peer:p-target".parse().unwrap(),
+        round: Some(1),
+        channel_id: Some("origin/ch-53".parse().unwrap()),
+        doc_path: None,
+        headline: format!("task {id}"),
+        delivery_mode: DispatchDeliveryMode::Queue,
+        stall_timeout_sec: 300,
+        max_timeout_sec: None,
+        idle_grace_sec: 30,
+        sender_node_id: "origin".into(),
+        sender_pane_key: Some(sender_pane.clone()),
+    };
+    let req_queued = make_req("d-queued");
+    let req_unreached = make_req("d-unreached");
+    let req_inflight = make_req("d-inflight");
+    for req in [&req_queued, &req_unreached, &req_inflight] {
+        let pending = DispatchReceipt {
+            dispatch_id: req.dispatch_id.clone(),
+            status: Status::Unknown,
+            target_instance_id: None,
+            target_gate: None,
+        };
+        mesh.origins().record(
+            req,
+            &pending,
+            Some(Origin {
+                sender: Some(created.instance_id.clone()),
+                boot_id: String::new(),
+            }),
+        )?;
+    }
+
+    // Keep d-inflight marked in-flight during refresh_receipts.
+    let _in_flight_guard = mesh.track_in_flight_dispatch("d-inflight".into());
+
+    let peer_queued_receipt = DispatchReceipt {
+        dispatch_id: "d-queued".into(),
+        status: Status::Queued,
+        target_instance_id: Some("inst-peer-1".parse()?),
+        target_gate: None,
+    };
+    let resp_body = serde_json::to_string(&vec![(req_queued.clone(), peer_queued_receipt)])?;
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{HEADER_RECEIPTS_ALL_STATES}: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    mesh.refresh_receipts("peer").await?;
+    server.await.unwrap();
+
+    let svc = DispatchService::new(mesh.store.clone());
+    // 1. Peer had d-queued in queued state -> sender advances Unknown -> Queued.
+    let rec_queued = svc.receipt("d-queued")?;
+    assert_eq!(rec_queued.status, Status::Queued);
+    assert_eq!(
+        rec_queued.target_instance_id.as_ref().map(|i| i.as_str()),
+        Some("inst-peer-1")
+    );
+
+    // 2. Peer omitted d-unreached with x-axon-receipts-all-states: 1 ->
+    //    sender marks PeerOffline, removes origin journal, and notifies sender pane.
+    let rec_unreached = svc.receipt("d-unreached")?;
+    assert_eq!(rec_unreached.status, Status::PeerOffline);
+    assert!(
+        !dir.path()
+            .join(format!("origin-{}.json", sha256_hex("d-unreached")))
+            .exists(),
+        "origin journal should be removed once marked peer_offline"
+    );
+    let notice_id = format!("reply-{}", &sha256_hex("unreached:d-unreached")[..48]);
+    let notice_rec = svc.receipt(&notice_id)?;
+    assert_eq!(notice_rec.status, Status::Queued);
+
+    // 3. d-inflight is still in-flight -> stays Unknown.
+    let rec_inflight = svc.receipt("d-inflight")?;
+    assert_eq!(rec_inflight.status, Status::Unknown);
     Ok(())
 }

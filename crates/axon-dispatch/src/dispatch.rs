@@ -676,7 +676,9 @@ impl DispatchService {
                     "SELECT request_json, receipt_json FROM dispatches
                      WHERE sender_node_id=?1 AND target_pane_key LIKE ?2 ESCAPE '\\'
                        AND dispatch_id NOT LIKE 'reply-%'
-                       AND status IN ('delivered','pane_not_found','blocked_waiting','unknown')
+                       AND dispatch_id NOT LIKE 'chconf-%'
+                       AND dispatch_id NOT LIKE 'notice-%'
+                       AND status IN ('queued','delivered','pane_not_found','blocked_waiting','rejected_self','unknown')
                        AND dispatch_id IN ({placeholders})
                      ORDER BY updated_at DESC, dispatch_id DESC"
                 );
@@ -726,12 +728,82 @@ impl DispatchService {
                 "SELECT dispatch_id FROM dispatches
                  WHERE sender_node_id=?1 AND target_pane_key LIKE ?2 ESCAPE '\\'
                    AND dispatch_id NOT LIKE 'reply-%'
+                   AND dispatch_id NOT LIKE 'chconf-%'
+                   AND dispatch_id NOT LIKE 'notice-%'
                    AND status IN ('queued','unknown')
                  ORDER BY created_at, dispatch_id",
             )?;
             stmt.query(params![self.0.owner(), prefix])?
                 .and_then(|r| Ok(r.get::<_, String>(0)?))
                 .collect()
+        })
+    }
+
+    /// Remote dispatches originated by this node for `target_node` that are
+    /// still `unknown` with no `target_instance_id` (i.e. peer never confirmed
+    /// receipt).
+    pub fn unreached_unknown_remote_for_node(&self, target_node: &str) -> Result<Vec<DispatchRequest>> {
+        let prefix = like_node_prefix(target_node);
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT request_json FROM dispatches
+                 WHERE sender_node_id=?1 AND target_pane_key LIKE ?2 ESCAPE '\\'
+                   AND dispatch_id NOT LIKE 'reply-%'
+                   AND dispatch_id NOT LIKE 'chconf-%'
+                   AND dispatch_id NOT LIKE 'notice-%'
+                   AND status = 'unknown' AND target_instance_id IS NULL
+                 ORDER BY created_at, dispatch_id",
+            )?;
+            stmt.query(params![self.0.owner(), prefix])?
+                .and_then(|r| -> Result<_> { Ok(serde_json::from_str(&r.get::<_, String>(0)?)?) })
+                .collect()
+        })
+    }
+
+    /// Mark an `unknown` remote dispatch (with no `target_instance_id`) as
+    /// `peer_offline` once the target peer confirms it never received it.
+    pub fn mark_unreached_remote_unknown(
+        &self,
+        dispatch_id: &str,
+        now: i64,
+    ) -> Result<Option<DispatchRequest>> {
+        self.0.write(|tx| {
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT request_json, status FROM dispatches
+                     WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL",
+                    [dispatch_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((raw_req, _)) = row else {
+                return Ok(None);
+            };
+            let req: DispatchRequest = serde_json::from_str(&raw_req)?;
+            let receipt = DispatchReceipt {
+                dispatch_id: req.dispatch_id.clone(),
+                status: Status::PeerOffline,
+                target_instance_id: None,
+                target_gate: None,
+            };
+            tx.execute(
+                "UPDATE dispatches
+                 SET status='peer_offline', receipt_json=?2, watch_closed=1, updated_at=?3
+                 WHERE dispatch_id=?1 AND status='unknown' AND target_instance_id IS NULL",
+                params![dispatch_id, serde_json::to_string(&receipt)?, now],
+            )?;
+            emit(
+                tx,
+                "dispatch.status",
+                json!({
+                    "dispatchId": req.dispatch_id,
+                    "status": Status::PeerOffline,
+                    "targetPaneKey": req.target,
+                    "senderNodeId": req.sender_node_id,
+                    "watchClosed": true,
+                }),
+            )?;
+            Ok(Some(req))
         })
     }
 

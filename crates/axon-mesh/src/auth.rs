@@ -240,6 +240,24 @@ impl Mesh {
     pub(crate) async fn get<T: DeserializeOwned>(&self, node: &str, path: &str) -> Result<T> {
         self.rpc(node, Method::GET, path, vec![]).await
     }
+    pub(crate) async fn get_with_headers<T: DeserializeOwned>(
+        &self,
+        node: &str,
+        path: &str,
+    ) -> Result<(T, HeaderMap)> {
+        send_json_with_headers_and_get_retry(
+            &self.http,
+            Method::GET,
+            node,
+            path,
+            RPC_TIMEOUT,
+            || {
+                let (url, headers) = self.signed_request(node, Method::GET, path, &[])?;
+                Ok((url, headers, Vec::new()))
+            },
+        )
+        .await
+    }
     pub(crate) async fn get_with_timeout<T: DeserializeOwned>(
         &self,
         node: &str,
@@ -308,8 +326,26 @@ async fn send_json_with_get_retry<T, F>(
     node: &str,
     path: &str,
     req_timeout: Duration,
-    mut build: F,
+    build: F,
 ) -> Result<T>
+where
+    T: DeserializeOwned,
+    F: FnMut() -> Result<(String, HeaderMap, Vec<u8>)>,
+{
+    let (value, _headers) =
+        send_json_with_headers_and_get_retry(client, method, node, path, req_timeout, build)
+            .await?;
+    Ok(value)
+}
+
+async fn send_json_with_headers_and_get_retry<T, F>(
+    client: &reqwest::Client,
+    method: Method,
+    node: &str,
+    path: &str,
+    req_timeout: Duration,
+    mut build: F,
+) -> Result<(T, HeaderMap)>
 where
     T: DeserializeOwned,
     F: FnMut() -> Result<(String, HeaderMap, Vec<u8>)>,
@@ -332,6 +368,7 @@ where
                 .send()
                 .await?;
             let status = resp.status();
+            let resp_headers = resp.headers().clone();
             if !status.is_success() {
                 let mut err_bytes = Vec::new();
                 while let Ok(Some(chunk)) = resp.chunk().await {
@@ -352,7 +389,7 @@ where
                 );
                 bytes.extend_from_slice(&chunk);
             }
-            Ok::<_, anyhow::Error>(serde_json::from_slice::<T>(&bytes)?)
+            Ok::<_, anyhow::Error>((serde_json::from_slice::<T>(&bytes)?, resp_headers))
         }
         .await;
         match res {
