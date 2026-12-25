@@ -586,12 +586,34 @@ async fn desktop_presence_suppresses_done_delays_waiting_and_syncs_across_peers(
         assert_eq!(res["desktopActive"], true);
         assert_eq!(res["activeClients"], 1);
 
-        timeout(Duration::from_secs(3), async {
-            while !owner.desktop_presence.is_active() {
-                sleep(Duration::from_millis(15)).await;
+        let wait_presence_updated = |after_seq: i64, expected_active: bool| {
+            let owner = owner.clone();
+            async move {
+                timeout(Duration::from_secs(3), async {
+                    loop {
+                        if owner.desktop_presence.is_active() == expected_active {
+                            let events: Vec<_> = owner
+                                .store
+                                .events_after(after_seq, 50)?
+                                .events
+                                .into_iter()
+                                .filter(|e| e.event_type == "presence.updated")
+                                .collect();
+                            if !events.is_empty() {
+                                return Ok::<_, anyhow::Error>(events);
+                            }
+                        }
+                        sleep(Duration::from_millis(15)).await;
+                    }
+                })
+                .await?
             }
-        })
-        .await?;
+        };
+
+        let presence_events = wait_presence_updated(cursor_before, true).await?;
+        assert_eq!(presence_events.len(), 1);
+        assert_eq!(presence_events[0].payload["desktopActive"], true);
+
         let owner_status: Value = client
             .get(format!("http://{a}/v1/presence"))
             .bearer_auth("token")
@@ -680,14 +702,16 @@ async fn desktop_presence_suppresses_done_delays_waiting_and_syncs_across_peers(
         questions.create(&record.run_id, &q1)?;
         owner.enqueue(&record, Notice::Question("q1", owner.store.cursor()?.seq));
         let q1_job = worker.jobs.try_recv()?;
+        let before_deliver = std::time::Instant::now();
         owner.deliver_push(&worker.client, &q1_job).await?;
         let (path, _) = timeout(Duration::from_secs(1), requests.recv())
             .await?
             .unwrap();
         assert_eq!(path, "/3/device/tok-always");
-        // Not delivered to muted device yet at 30ms.
-        sleep(Duration::from_millis(30)).await;
-        assert!(requests.try_recv().is_err());
+        // Not delivered to muted device immediately (before the 120ms fallback elapses).
+        if before_deliver.elapsed() < Duration::from_millis(100) {
+            assert!(requests.try_recv().is_err());
+        }
         // Delivered to both phone-muted and bark once 120ms fallback elapses.
         let mut fallback_paths = vec![];
         for _ in 0..2 {
@@ -696,6 +720,10 @@ async fn desktop_presence_suppresses_done_delays_waiting_and_syncs_across_peers(
                 .unwrap();
             fallback_paths.push(p);
         }
+        assert!(
+            before_deliver.elapsed() >= Duration::from_millis(120),
+            "fallback pushes must wait for the configured delay"
+        );
         fallback_paths.sort();
         assert_eq!(fallback_paths, ["/3/device/tok-muted", "/bark"]);
 
@@ -708,19 +736,7 @@ async fn desktop_presence_suppresses_done_delays_waiting_and_syncs_across_peers(
             .send()
             .await?
             .error_for_status()?;
-        timeout(Duration::from_secs(3), async {
-            while owner.desktop_presence.is_active() {
-                sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await?;
-        let revoke_events: Vec<_> = owner
-            .store
-            .events_after(cursor_before_revoke, 50)?
-            .events
-            .into_iter()
-            .filter(|e| e.event_type == "presence.updated")
-            .collect();
+        let revoke_events = wait_presence_updated(cursor_before_revoke, false).await?;
         assert_eq!(revoke_events.len(), 1);
         assert_eq!(revoke_events[0].payload["desktopActive"], false);
         stop.send_replace(true);
