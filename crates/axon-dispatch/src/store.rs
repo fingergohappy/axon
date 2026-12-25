@@ -449,8 +449,10 @@ impl Store {
                     error=excluded.error,updated_at=excluded.updated_at
                  WHERE updated_at<=excluded.updated_at AND
                     (NOT excluded.snapshot_complete OR excluded.log_epoch>log_epoch
-                     OR (excluded.log_epoch=log_epoch AND excluded.latest_seq>=latest_seq
-                         AND (excluded.snapshot_rev>=snapshot_rev OR (excluded.boot_id<>'' AND excluded.boot_id<>boot_id))))",
+                     OR (excluded.log_epoch=log_epoch AND (
+                         (excluded.boot_id<>'' AND boot_id<>'' AND excluded.boot_id<>boot_id)
+                         OR (excluded.latest_seq>=latest_seq AND excluded.snapshot_rev>=snapshot_rev)
+                     )))",
                 params![
                     health.node_id,
                     health.online,

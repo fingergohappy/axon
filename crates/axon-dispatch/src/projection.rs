@@ -86,7 +86,7 @@ impl Store {
         next: HostCursor,
         events: &[EventEnvelope],
     ) -> Result<()> {
-        self.commit_peer(node, expected, next, |tx, mut previous| {
+        self.commit_peer(node, expected, next, false, |tx, mut previous| {
             for e in events {
                 if e.seq <= previous || e.seq > next.seq {
                     return Err(Error::Invalid("event order"));
@@ -100,6 +100,9 @@ impl Store {
 
     /// A snapshot is not a row in the owner's log. A new epoch may still
     /// be empty, and rebooting need not advance the owner's sequence.
+    /// After a power loss (`synchronous=NORMAL`), a peer may reboot on the same
+    /// `log_epoch` with a slightly smaller `seq`; snapshot replacement resets
+    /// the projection watermark downward so reused sequence numbers are never skipped.
     pub fn project_peer_snapshot(
         &self,
         node: &str,
@@ -114,7 +117,9 @@ impl Store {
             session_id: None,
             payload: serde_json::to_value(delta)?,
         };
-        self.commit_peer(node, expected, next, |tx, _| import_event(tx, node, &event))
+        self.commit_peer(node, expected, next, true, |tx, _| {
+            import_event(tx, node, &event)
+        })
     }
 
     fn commit_peer(
@@ -122,6 +127,7 @@ impl Store {
         node: &str,
         expected: Option<HostCursor>,
         next: HostCursor,
+        allow_seq_regression: bool,
         import: impl FnOnce(&Transaction<'_>, i64) -> Result<()>,
     ) -> Result<()> {
         validate_node_name(node)?;
@@ -135,7 +141,9 @@ impl Store {
             let previous = expected
                 .filter(|c| c.log_epoch == next.log_epoch)
                 .map_or(0, |c| c.seq);
-            if next.seq < previous || expected.is_some_and(|c| c.log_epoch > next.log_epoch) {
+            if (!allow_seq_regression && next.seq < previous)
+                || expected.is_some_and(|c| c.log_epoch > next.log_epoch)
+            {
                 return Err(Error::Invalid("cursor regression"));
             }
             import(tx, previous)?;

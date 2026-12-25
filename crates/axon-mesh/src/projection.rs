@@ -298,10 +298,13 @@ impl Mesh {
         }
         let next = view.cursors[node];
         let old = feed.baseline.as_ref();
-        // Only replace the projection cursor on log_epoch change or explicit resync;
-        // a boot_id change with the same log_epoch keeps pulling missed events
-        // while evicting stale session/bootstrap caches.
+        // Only replace the projection cursor on log_epoch change, explicit resync,
+        // or a post-power-loss seq regression on the same log_epoch; a normal
+        // boot_id change with monotonic seq keeps pulling missed events while
+        // evicting stale session/bootstrap caches.
+        let seq_regressed = expected.is_some_and(|c| c.log_epoch == next.log_epoch && next.seq < c.seq);
         let replace = resync
+            || seq_regressed
             || expected.is_some_and(|c| c.log_epoch != next.log_epoch)
             || old.is_some_and(|prev| epoch_changed(prev, &view));
         let rebooted = old.is_some_and(|prev| boot_changed(prev, &view));
@@ -682,6 +685,187 @@ mod tests {
             "log_epoch change must trigger snapshot replacement"
         );
         assert_eq!(gw.store.projected_cursor("owner")?, Some(rebuilt));
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_power_loss_seq_regression_resets_cursor_and_misses_zero_new_events() -> Result<()>
+    {
+        use crate::{ChannelService, NativePtyBackend, NodeConfig, PeerEntry, Store};
+        use std::future::IntoFuture as _;
+        use tokio::net::TcpListener;
+
+        let owner_dir = tempfile::tempdir()?;
+        let owner_store = Store::open(":memory:", "owner")?;
+        let (_owner_stop_tx, owner_stop_rx) = tokio::sync::watch::channel(false);
+        let (owner, _) = Mesh::new(
+            NodeConfig {
+                node_id: "owner".into(),
+                cluster_secret: "test-secret".into(),
+                ..Default::default()
+            },
+            [(
+                "gw".into(),
+                PeerEntry {
+                    id: "gw".into(),
+                    url: "http://127.0.0.1:0".into(),
+                    quic_addr: String::new(),
+                },
+            )]
+            .into(),
+            owner_store.clone(),
+            ChannelService::new_unrestricted(owner_store.clone())?,
+            NativePtyBackend::new(
+                "owner",
+                owner_dir.path().join("shims"),
+                owner_dir.path().join("socket"),
+                "unused",
+            )?,
+            owner_stop_rx,
+            None,
+        )?;
+        // Simulate owner having lost tail commits after power loss: seq rolled back to 42 on same log_epoch.
+        for i in 1..=42 {
+            owner.store.append_event(
+                "pane.read",
+                None,
+                serde_json::json!({"paneKey": "owner:p0", "readThrough": i}),
+            )?;
+        }
+        let owner_cursor = owner.store.cursor()?;
+        assert_eq!(owner_cursor.seq, 42);
+        let epoch = owner_cursor.log_epoch;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(axum::serve(listener, owner.routes(false)).into_future());
+
+        let gw_dir = tempfile::tempdir()?;
+        let gw_store = Store::open(":memory:", "gw")?;
+        let (_gw_stop_tx, gw_stop_rx) = tokio::sync::watch::channel(false);
+        let (gw, _) = Mesh::new(
+            NodeConfig {
+                node_id: "gw".into(),
+                cluster_secret: "test-secret".into(),
+                ..Default::default()
+            },
+            [(
+                "owner".into(),
+                PeerEntry {
+                    id: "owner".into(),
+                    url: format!("http://{addr}"),
+                    quic_addr: String::new(),
+                },
+            )]
+            .into(),
+            gw_store.clone(),
+            ChannelService::new_unrestricted(gw_store.clone())?,
+            NativePtyBackend::new(
+                "gw",
+                gw_dir.path().join("shims"),
+                gw_dir.path().join("socket"),
+                "unused",
+            )?,
+            gw_stop_rx,
+            None,
+        )?;
+
+        // Gateway previously saw owner at boot-1 with seq=50 on the same log_epoch.
+        let old_cursor = HostCursor {
+            log_epoch: epoch,
+            seq: 50,
+        };
+        gw.store.project_peer("owner", None, old_cursor, &[])?;
+        let now = chrono::Utc::now();
+        gw.store.cache_peer(
+            &axon_proto::v2::PeerHealth {
+                node_id: "owner".into(),
+                online: true,
+                rtt_ms: 1,
+                boot_id: "boot-before-power-loss".into(),
+                version: "0.1.0".into(),
+                updated_at: now,
+                error: String::new(),
+            },
+            Some((50, old_cursor)),
+        )?;
+
+        // cache_peer must accept the rebooted peer's regressed seq=42 on the same log_epoch.
+        let rebooted = gw.store.cache_peer(
+            &axon_proto::v2::PeerHealth {
+                node_id: "owner".into(),
+                online: true,
+                rtt_ms: 1,
+                boot_id: axon_mux::boot_id(),
+                version: "0.1.0".into(),
+                updated_at: now + chrono::Duration::seconds(1),
+                error: String::new(),
+            },
+            Some((42, owner_cursor)),
+        )?;
+        assert!(rebooted, "cache_peer must accept boot_id change with regressed seq");
+        let cached = gw
+            .store
+            .peers()?
+            .into_iter()
+            .find(|p| p.id == "owner")
+            .unwrap();
+        assert_eq!(cached.latest_seq, 42);
+
+        let mut old_view = owner.local_topology().await?;
+        old_view.hosts[0].boot_id = "boot-before-power-loss".into();
+        old_view.hosts[0].latest_seq = 50;
+        old_view.latest_seq = 50;
+        old_view.cursors.insert("owner".into(), old_cursor);
+        let mut feed = PeerFeed {
+            last: Some(old_view.hosts[0].clone()),
+            baseline: Some(old_view),
+            retry: true,
+        };
+
+        // Refresh detects seq regression (42 < 50) and resets projected cursor to 42 via snapshot.
+        let incremental = gw
+            .refresh("owner", &mut feed, Some(old_cursor), false)
+            .await?;
+        assert!(!incremental, "seq regression must trigger snapshot reset");
+        assert_eq!(gw.store.projected_cursor("owner")?, Some(owner_cursor));
+
+        // Now owner emits new events at reused seqs 43, 44, 45 — gateway must receive ALL of them.
+        for seq_tag in ["evt-43", "evt-44", "evt-45"] {
+            owner.store.append_event(
+                "dispatch.status",
+                None,
+                serde_json::json!({
+                    "dispatchId": seq_tag,
+                    "status": "delivered",
+                    "senderNodeId": "gw",
+                    "targetPaneKey": "owner:p1"
+                }),
+            )?;
+        }
+        let page = gw.pull("owner", epoch, 42).await?;
+        assert!(!page.resync_required);
+        assert_eq!(page.events.len(), 3);
+        gw.apply_page("owner", &mut feed, Some(owner_cursor), page, Duration::ZERO)
+            .await?;
+        assert_eq!(
+            gw.store.projected_cursor("owner")?,
+            Some(HostCursor {
+                log_epoch: epoch,
+                seq: 45
+            })
+        );
+        let imported = gw.store.events_after(0, 200)?.events;
+        for seq_tag in ["evt-43", "evt-44", "evt-45"] {
+            assert!(
+                imported
+                    .iter()
+                    .any(|e| e.event_type == "dispatch.status" && e.payload["dispatchId"] == seq_tag),
+                "missing post-regression event {seq_tag}"
+            );
+        }
 
         server.abort();
         Ok(())
