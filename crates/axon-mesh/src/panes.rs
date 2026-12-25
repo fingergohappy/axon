@@ -1,5 +1,5 @@
 use crate::{Api, Mesh, auth::Sender};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axon_dispatch::{
     Error, ReadStateService, WorkspaceTreeService,
     read_state::PaneMeta,
@@ -128,6 +128,19 @@ impl Create {
     }
 }
 
+/// A blank command means the default shell. `sh -c ""` would exit at once and
+/// close the new window.
+fn launch_argv(argv: Option<Vec<String>>, command: Option<String>) -> Result<Vec<String>> {
+    match (argv, command.filter(|cmd| !cmd.trim().is_empty())) {
+        (Some(args), None) if !args.is_empty() => Ok(args),
+        (None, Some(cmd)) => Ok(vec!["/bin/sh".into(), "-c".into(), cmd]),
+        (None, None) => Ok(vec![
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+        ]),
+        _ => bail!("choose argv or command"),
+    }
+}
+
 pub(super) fn trimmed_name(raw: &str) -> Result<&str> {
     // Check the original input so trimming cannot hide a tab or newline.
     ensure!(!raw.chars().any(char::is_control), "invalid workspace name");
@@ -238,12 +251,7 @@ impl Mesh {
         let display_name = req.display_name().map_err(not_created)?;
         let parent_pane_key = req.parent_pane_key;
         let window_name = req.window.or_else(|| display_name.clone());
-        let argv = match (req.argv, req.command) {
-            (Some(args), None) if !args.is_empty() => args,
-            (None, Some(cmd)) => vec!["/bin/sh".into(), "-c".into(), cmd],
-            (None, None) => vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())],
-            _ => return Err(not_created(anyhow::anyhow!("choose argv or command"))),
-        };
+        let argv = launch_argv(req.argv, req.command).map_err(not_created)?;
         if argv[0].is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
             return Err(not_created(anyhow::anyhow!("invalid argv")));
         }
@@ -743,6 +751,23 @@ mod tests {
             let req: Create = serde_json::from_value(json!({"name": invalid})).unwrap();
             assert!(req.display_name().is_err());
         }
+    }
+
+    #[test]
+    fn blank_command_launches_default_shell() {
+        let shell = launch_argv(None, None).unwrap();
+        assert_eq!(shell.len(), 1);
+        for blank in ["", "  ", "\n"] {
+            assert_eq!(launch_argv(None, Some(blank.into())).unwrap(), shell);
+        }
+        assert_eq!(
+            launch_argv(None, Some("echo hi".into())).unwrap(),
+            ["/bin/sh", "-c", "echo hi"]
+        );
+        let argv = vec!["agy".to_owned()];
+        assert_eq!(launch_argv(Some(argv.clone()), None).unwrap(), argv);
+        assert!(launch_argv(Some(argv), Some("echo hi".into())).is_err());
+        assert!(launch_argv(Some(vec![]), None).is_err());
     }
 
     fn sample_instance(
