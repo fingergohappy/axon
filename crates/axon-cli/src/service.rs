@@ -41,11 +41,13 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
     let home = PathBuf::from(env::var("HOME")?);
     ensure!(home.is_absolute(), "service requires an absolute HOME");
     let config = config.or_else(axon_mesh::config_from_env);
+    let current_path = env::var("PATH").ok();
     manager.apply(
         action,
         &home,
         &env::current_exe()?,
         config.as_deref(),
+        current_path.as_deref(),
         std::thread::sleep,
         execute,
     )
@@ -98,7 +100,62 @@ impl Manager {
         }
     }
 
-    fn render(self, home: &Path, binary: &Path, config: Option<&Path>) -> Result<String> {
+    fn service_path(self, binary: &Path, current_path: Option<&str>) -> Result<String> {
+        let mut entries: Vec<String> = Vec::new();
+        let mut push_dir = |raw: &str| {
+            let trimmed = if raw.len() > 1 {
+                raw.trim_end_matches('/')
+            } else {
+                raw
+            };
+            if trimmed.is_empty()
+                || !trimmed.starts_with('/')
+                || trimmed.chars().any(char::is_control)
+            {
+                return;
+            }
+            if !entries.iter().any(|existing| existing == trimmed) {
+                entries.push(trimmed.to_owned());
+            }
+        };
+
+        for dir in current_path.unwrap_or("").split(':') {
+            push_dir(dir);
+        }
+
+        let expanded_binary = axon_mesh::expand(binary.to_str().context("invalid service path")?)?;
+        ensure!(
+            !expanded_binary.contains(char::is_control),
+            "control character in service path"
+        );
+        if let Some(parent) = Path::new(&expanded_binary).parent().and_then(Path::to_str) {
+            push_dir(parent);
+        }
+
+        let fallbacks: &[&str] = match self {
+            Self::Launchd(_) => &[
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ],
+            Self::Systemd => &["/usr/local/bin", "/usr/bin", "/bin"],
+        };
+        for dir in fallbacks {
+            push_dir(dir);
+        }
+        Ok(entries.join(":"))
+    }
+
+    fn render(
+        self,
+        home: &Path,
+        binary: &Path,
+        config: Option<&Path>,
+        current_path: Option<&str>,
+    ) -> Result<String> {
         let path = |p: &Path| -> Result<String> {
             let s = axon_mesh::expand(p.to_str().context("invalid service path")?)?;
             ensure!(
@@ -111,6 +168,7 @@ impl Manager {
         if let Some(config) = config {
             argv.extend(["--config".into(), path(config)?]);
         }
+        let svc_path = self.service_path(binary, current_path)?;
 
         // Keep the deployable examples and the installed services in sync.
         Ok(match self {
@@ -127,7 +185,16 @@ impl Manager {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
+                // systemd Environment= expands % specifiers and C/quote escapes, not $VAR.
+                let escaped_path = svc_path
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('%', "%%");
                 include_str!("../../../deploy/axon.service")
+                    .replace(
+                        "Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\"",
+                        &format!("Environment=\"PATH={escaped_path}\""),
+                    )
                     .replace("\"/usr/local/bin/axon\"", &quoted)
             }
             Self::Launchd(_) => {
@@ -148,6 +215,10 @@ impl Manager {
                     .join("\n    ");
                 include_str!("../../../deploy/com.axon.daemon.plist")
                     .replace(
+                        "<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
+                        &xml(&svc_path),
+                    )
+                    .replace(
                         "<string>/Users/example/.local/state/axon/daemon.log</string>",
                         &xml(&log),
                     )
@@ -156,12 +227,14 @@ impl Manager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         self,
         action: Action,
         home: &Path,
         binary: &Path,
         config: Option<&Path>,
+        current_path: Option<&str>,
         mut sleep: impl FnMut(Duration),
         mut exec: impl FnMut(&str, &[&str], Option<Instant>) -> Result<i32>,
     ) -> Result<()> {
@@ -181,7 +254,7 @@ impl Manager {
             Err(e) => return Err(e.into()),
         };
         if action == Install {
-            let body = self.render(home, binary, config)?;
+            let body = self.render(home, binary, config, current_path)?;
             if matches!(self, Self::Launchd(_)) {
                 fs::DirBuilder::new()
                     .recursive(true)
@@ -299,10 +372,12 @@ mod tests {
                 Path::new("/home/example"),
                 Path::new(r#"/opt/a b/"c\d%h/axon"#),
                 Some(Path::new("/data/$HOME %n.toml")),
+                Some("/home/example/.asdf/shims:/opt/tools/$bin %u:/usr/bin/"),
             )
             .unwrap();
         for line in [
             "# axon managed service",
+            r#"Environment="PATH=/home/example/.asdf/shims:/opt/tools/$bin %%u:/usr/bin:/opt/a b/\"c\\d%%h:/usr/local/bin:/bin""#,
             r#"ExecStart="/opt/a b/\"c\\d%%h/axon" "--config" "/data/$$HOME %%n.toml" daemon"#,
             "KillMode=process",
             "OOMScoreAdjust=0",
@@ -317,7 +392,8 @@ mod tests {
                 .render(
                     Path::new("/home/example"),
                     Path::new("/a\nExecStart=/bin/sh"),
-                    None
+                    None,
+                    None,
                 )
                 .is_err()
         );
@@ -330,6 +406,7 @@ mod tests {
                 Path::new("/Users/A&B"),
                 Path::new("/opt/it's <here>/axon"),
                 Some(Path::new("/data/a&b\".toml")),
+                Some("/Users/A&B/.asdf/shims:/Users/A&B/.local/bin:/usr/bin"),
             )
             .unwrap();
         for fragment in [
@@ -338,6 +415,7 @@ mod tests {
             "<string>--config</string>",
             "<string>/data/a&amp;b&quot;.toml</string>",
             "<string>daemon</string>",
+            "<key>PATH</key>\n    <string>/Users/A&amp;B/.asdf/shims:/Users/A&amp;B/.local/bin:/usr/bin:/opt/it&apos;s &lt;here&gt;:/opt/homebrew/bin:/usr/local/bin:/bin:/usr/sbin:/sbin</string>",
             "<key>RunAtLoad</key><true/>",
             "<key>KeepAlive</key><true/>",
             "<key>AbandonProcessGroup</key><true/>",
@@ -346,6 +424,38 @@ mod tests {
         ] {
             assert!(plist.contains(fragment), "{plist}");
         }
+    }
+
+    #[test]
+    fn service_path_filters_invalid_dedups_and_falls_back() {
+        let path = Manager::Launchd(501)
+            .service_path(
+                Path::new("/Users/example/.local/bin/axon"),
+                Some(
+                    ":.:relative/bin:/bad\n/dir:/Users/example/.local/bin/:/Users/example/.asdf/shims:/Users/example/.asdf/shims:/usr/bin",
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            path,
+            "/Users/example/.local/bin:/Users/example/.asdf/shims:/usr/bin:/opt/homebrew/bin:/usr/local/bin:/bin:/usr/sbin:/sbin"
+        );
+
+        let systemd_fallback = Manager::Systemd
+            .service_path(Path::new("/home/example/.local/bin/axon"), None)
+            .unwrap();
+        assert_eq!(
+            systemd_fallback,
+            "/home/example/.local/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+
+        let launchd_fallback = Manager::Launchd(501)
+            .service_path(Path::new("/usr/local/bin/axon"), None)
+            .unwrap();
+        assert_eq!(
+            launchd_fallback,
+            "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
     }
 
     #[test]
@@ -370,6 +480,7 @@ mod tests {
                     action,
                     home.path(),
                     Path::new("/bin/axon"),
+                    None,
                     None,
                     |_| panic!("unexpected wait"),
                     |program, args, _| {
@@ -437,6 +548,7 @@ mod tests {
             home.path(),
             binary,
             None,
+            None,
             |_| panic!(),
             |_, _, _| Ok(0),
         )?;
@@ -448,6 +560,7 @@ mod tests {
             Install,
             home.path(),
             binary,
+            None,
             None,
             |delay| delays.push(delay),
             |program, args, _| {
@@ -480,6 +593,7 @@ mod tests {
             home.path(),
             binary,
             None,
+            None,
             |_| panic!(),
             |_, _, _| Ok(0),
         )?;
@@ -493,6 +607,7 @@ mod tests {
                     Install,
                     home.path(),
                     binary,
+                    None,
                     None,
                     |delay| elapsed += delay,
                     |_, args, _| match args[0] {
@@ -525,6 +640,7 @@ mod tests {
                             home.path(),
                             binary,
                             None,
+                            None,
                             |_| panic!(),
                             |_, _, _| panic!()
                         )
@@ -543,6 +659,7 @@ mod tests {
                         home.path(),
                         binary,
                         None,
+                        None,
                         |_| panic!(),
                         |_, _, _| panic!()
                     )
@@ -555,6 +672,7 @@ mod tests {
                 home.path(),
                 binary,
                 None,
+                None,
                 |_| panic!(),
                 |_, _, _| Ok(0),
             )?;
@@ -564,6 +682,7 @@ mod tests {
                         Uninstall,
                         home.path(),
                         binary,
+                        None,
                         None,
                         |_| panic!(),
                         |_, _, _| Ok(1)

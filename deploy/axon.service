@@ -5,6 +5,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
 ExecStart="/usr/local/bin/axon" daemon
 KillMode=process
 OOMScoreAdjust=0
