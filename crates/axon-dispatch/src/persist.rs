@@ -87,6 +87,7 @@ pub struct ReconcilePersistReport {
     pub pending_restore: usize,
     pub dropped_empty_session: usize,
     pub dropped_same_boot_exit: usize,
+    pub adopted_restores: Vec<(PaneKey, String, PaneKey, axon_proto::address::InstanceId)>,
 }
 
 #[derive(Clone)]
@@ -234,6 +235,11 @@ impl PersistService {
         unverified: &[PaneInstance],
     ) -> Result<ReconcilePersistReport> {
         let live_ids: HashSet<&str> = live.iter().map(|h| h.instance_id.as_str()).collect();
+        let live_by_pane_id: std::collections::HashMap<&str, &ShimHandshake> = live
+            .iter()
+            .filter(|h| current_boot_id.is_empty() || h.boot_id == current_boot_id)
+            .map(|h| (h.pane_id.as_str(), h))
+            .collect();
         let unverified_ids: HashSet<&str> =
             unverified.iter().map(|p| p.instance_id.as_str()).collect();
         let exit_by_id: std::collections::HashMap<&str, &ShimExitRecord> = ack_exits
@@ -247,8 +253,7 @@ impl PersistService {
                             window_id, window_name, window_index, split_tree_json,
                             display_name, pinned, provider, native_session_id, cwd,
                             pending_restore, updated_at, restored_at, restore_failed
-                     FROM persisted_agents
-                     WHERE pending_restore = 0",
+                     FROM persisted_agents",
                 )?;
                 stmt.query([])?
                     .and_then(decode_row)
@@ -256,6 +261,87 @@ impl PersistService {
             };
             let mut report = ReconcilePersistReport::default();
             for row in rows {
+                if row.pending_restore {
+                    if live_ids.contains(row.instance_id.as_str()) {
+                        tx.execute(
+                            "UPDATE persisted_agents
+                             SET pending_restore=0, restore_failed=0, updated_at=unixepoch()
+                             WHERE pane_key=?1",
+                            [row.pane_key.to_string()],
+                        )?;
+                        report.kept_live += 1;
+                        continue;
+                    }
+                    if let Some(h) = live_by_pane_id.get(row.pane_key.pane_id()) {
+                        let live_meta: Option<(String, String, String, String, String, u32, String)> = tx
+                            .query_row(
+                                "SELECT p.pane_key, w.session_id, s.name, w.window_id, w.window_name,
+                                        w.window_index, w.split_tree_json
+                                 FROM pane_instances p
+                                 JOIN windows w ON w.window_id = p.window_id
+                                 JOIN workspace_sessions s ON s.session_id = w.session_id
+                                 WHERE p.instance_id = ?1 AND p.lifecycle_state <> 'exited'",
+                                [h.instance_id.as_str()],
+                                |r| {
+                                    Ok((
+                                        r.get(0)?,
+                                        r.get(1)?,
+                                        r.get(2)?,
+                                        r.get(3)?,
+                                        r.get(4)?,
+                                        r.get(5)?,
+                                        r.get(6)?,
+                                    ))
+                                },
+                            )
+                            .optional()?;
+                        if let Some((
+                            pane_key_raw,
+                            session_id,
+                            session_name,
+                            window_id,
+                            window_name,
+                            window_index,
+                            split_tree_json,
+                        )) = live_meta
+                        {
+                            let new_pane_key: PaneKey = pane_key_raw.parse()?;
+                            let mut new_row = row.clone();
+                            new_row.pane_key = new_pane_key.clone();
+                            new_row.instance_id = h.instance_id.as_str().to_owned();
+                            new_row.boot_id = if current_boot_id.is_empty() {
+                                h.boot_id.clone()
+                            } else {
+                                current_boot_id.to_owned()
+                            };
+                            new_row.session_id = session_id;
+                            new_row.session_name = session_name;
+                            new_row.window_id = window_id;
+                            new_row.window_name = window_name;
+                            new_row.window_index = window_index;
+                            new_row.split_tree_json = split_tree_json;
+                            new_row.pending_restore = false;
+                            new_row.restored_at = chrono::Utc::now().timestamp();
+                            new_row.restore_failed = false;
+                            complete_restore_in_tx(tx, &row.pane_key, &new_row)?;
+                            report.adopted_restores.push((
+                                row.pane_key.clone(),
+                                row.instance_id.clone(),
+                                new_pane_key,
+                                h.instance_id.clone(),
+                            ));
+                            report.kept_live += 1;
+                            continue;
+                        }
+                    }
+                    if row.native_session_id.trim().is_empty() {
+                        clear_for_pane_in_tx(tx, &row.pane_key)?;
+                        report.dropped_empty_session += 1;
+                        continue;
+                    }
+                    report.pending_restore += 1;
+                    continue;
+                }
                 if row.restore_failed {
                     // On a new machine reboot, allow a fresh restore attempt;
                     // on the same boot, keep restore_failed=1 so daemon restarts
@@ -366,55 +452,62 @@ impl PersistService {
         new_row: &PersistedAgentRow,
     ) -> Result<()> {
         self.check(&new_row.pane_key)?;
-        self.0.write(|tx| {
-            let old_instance_id: Option<String> = tx
-                .query_row(
-                    "SELECT instance_id FROM persisted_agents WHERE pane_key=?1",
-                    [old_pane_key.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if old_pane_key != &new_row.pane_key {
-                clear_for_pane_in_tx(tx, old_pane_key)?;
-            }
-            let mut restored_row = new_row.clone();
-            if restored_row.restored_at == 0 {
-                restored_row.restored_at = chrono::Utc::now().timestamp();
-            }
-            restored_row.restore_failed = false;
-            upsert_in_tx(tx, &restored_row)?;
-            migrate_restored_pane_in_tx(
-                tx,
-                old_pane_key,
-                old_instance_id.as_deref(),
-                &new_row.pane_key,
-                &new_row.instance_id,
-            )?;
-            let current = crate::read_state::load_in_tx(tx, &new_row.pane_key)?;
-            let desired_name =
-                (!new_row.display_name.trim().is_empty()).then(|| new_row.display_name.clone());
-            let patch = MetaPatch {
-                pinned: (new_row.pinned && !current.pinned).then_some(Change {
-                    expected_version: current.pin_version,
-                    value: true,
-                }),
-                custom_name: desired_name
-                    .filter(|name| current.custom_name.as_deref() != Some(name.as_str()))
-                    .map(|name| Change {
-                        expected_version: current.name_version,
-                        value: Some(name),
-                    }),
-                persisted: (!current.persisted).then_some(Change {
-                    expected_version: current.persist_version,
-                    value: true,
-                }),
-            };
-            if patch.pinned.is_some() || patch.custom_name.is_some() || patch.persisted.is_some() {
-                crate::read_state::patch_in_tx(tx, &new_row.pane_key, patch)?;
-            }
-            Ok(())
-        })
+        self.0
+            .write(|tx| complete_restore_in_tx(tx, old_pane_key, new_row))
     }
+}
+
+fn complete_restore_in_tx(
+    tx: &Transaction<'_>,
+    old_pane_key: &PaneKey,
+    new_row: &PersistedAgentRow,
+) -> Result<()> {
+    let old_instance_id: Option<String> = tx
+        .query_row(
+            "SELECT instance_id FROM persisted_agents WHERE pane_key=?1",
+            [old_pane_key.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if old_pane_key != &new_row.pane_key {
+        clear_for_pane_in_tx(tx, old_pane_key)?;
+    }
+    let mut restored_row = new_row.clone();
+    if restored_row.restored_at == 0 {
+        restored_row.restored_at = chrono::Utc::now().timestamp();
+    }
+    restored_row.restore_failed = false;
+    upsert_in_tx(tx, &restored_row)?;
+    migrate_restored_pane_in_tx(
+        tx,
+        old_pane_key,
+        old_instance_id.as_deref(),
+        &new_row.pane_key,
+        &new_row.instance_id,
+    )?;
+    let current = crate::read_state::load_in_tx(tx, &new_row.pane_key)?;
+    let desired_name =
+        (!new_row.display_name.trim().is_empty()).then(|| new_row.display_name.clone());
+    let patch = MetaPatch {
+        pinned: (new_row.pinned && !current.pinned).then_some(Change {
+            expected_version: current.pin_version,
+            value: true,
+        }),
+        custom_name: desired_name
+            .filter(|name| current.custom_name.as_deref() != Some(name.as_str()))
+            .map(|name| Change {
+                expected_version: current.name_version,
+                value: Some(name),
+            }),
+        persisted: (!current.persisted).then_some(Change {
+            expected_version: current.persist_version,
+            value: true,
+        }),
+    };
+    if patch.pinned.is_some() || patch.custom_name.is_some() || patch.persisted.is_some() {
+        crate::read_state::patch_in_tx(tx, &new_row.pane_key, patch)?;
+    }
+    Ok(())
 }
 
 fn migrate_restored_pane_in_tx(
@@ -1181,6 +1274,71 @@ mod tests {
         assert_eq!(report.pending_restore, 0);
         assert!(persist.pending_restore()?.is_empty());
         assert_eq!(persist.list()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_startup_resumes_incomplete_pending_restore_and_adopts_spawned_shim() -> Result<()>
+    {
+        use crate::WorkspaceTreeService;
+        use axon_proto::v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION};
+
+        let store = Store::open(":memory:", "ffl")?;
+        let persist = PersistService::new(store.clone());
+
+        // Row 1: still pending_restore=1 from an interrupted previous startup (no live shim).
+        let mut r_unrestored = sample_row("ffl:p-rem", "i-old-rem", "boot-1", "sess-rem");
+        r_unrestored.pending_restore = true;
+        persist.upsert(&r_unrestored)?;
+
+        // Row 2: pending_restore=1, but spawn + mark_live already succeeded on boot-2 before crash!
+        let mut r_spawned = sample_row("ffl:p-dup", "i-old-dup", "boot-1", "sess-dup");
+        r_spawned.pending_restore = true;
+        persist.upsert(&r_spawned)?;
+
+        let tree = WorkspaceTreeService::new(store.clone());
+        let created = tree.create_initial_window(
+            "s-2",
+            Some("work"),
+            "w-2",
+            "restored-win",
+            "p-dup",
+            (80, 24),
+        )?;
+        let live_h = ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+            boot_id: "boot-2".into(),
+            pane_id: "p-dup".into(),
+            instance_id: created.instance_id.clone(),
+            child_pid: 4321,
+            child_start_time: 99,
+            control_gen: 1,
+            output_offset: 0,
+        };
+        tree.mark_live(&live_h)?;
+
+        let report = persist.reconcile_startup("boot-2", &[live_h], &[], &[])?;
+        // Row 1 remains pending_restore and is counted in report.pending_restore so startup resumes it.
+        assert_eq!(report.pending_restore, 1);
+        // Row 2 is adopted as live without spawning a duplicate.
+        assert_eq!(report.kept_live, 1);
+        assert_eq!(report.adopted_restores.len(), 1);
+        assert_eq!(report.adopted_restores[0].1, "i-old-dup");
+        assert_eq!(report.adopted_restores[0].3, created.instance_id);
+
+        let pending = persist.pending_restore()?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].pane_key.pane_id(), "p-rem");
+
+        let all = persist.list()?;
+        let adopted = all
+            .iter()
+            .find(|r| r.pane_key.pane_id() == "p-dup")
+            .unwrap();
+        assert!(!adopted.pending_restore);
+        assert_eq!(adopted.instance_id, created.instance_id.as_str());
+        assert_eq!(adopted.boot_id, "boot-2");
         Ok(())
     }
 }

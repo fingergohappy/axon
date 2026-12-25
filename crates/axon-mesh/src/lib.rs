@@ -554,14 +554,18 @@ impl Mesh {
         let unverified_panes = actions.unverified;
         match self
             .db(move |m| {
-                Ok(
-                    axon_dispatch::PersistService::new(m.store.clone()).reconcile_startup(
+                let report = axon_dispatch::PersistService::new(m.store.clone())
+                    .reconcile_startup(
                         &current_boot,
                         &live_handshakes,
                         &ack_exits,
                         &unverified_panes,
-                    )?,
-                )
+                    )?;
+                for (old_key, old_inst, new_key, new_inst) in &report.adopted_restores {
+                    m.origins()
+                        .migrate_sender(old_key, old_inst, new_key, new_inst);
+                }
+                Ok(report)
             })
             .await
         {
