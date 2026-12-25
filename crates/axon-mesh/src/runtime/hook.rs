@@ -46,6 +46,20 @@ pub(crate) async fn hook(
     Json(request): Json<Hook>,
 ) -> Api<Value> {
     let caller_pid = peer.and_then(|Extension(c)| c.0.pid);
+    let target_pane = match request.pane_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(pane_id) => Some(pane_id.to_owned()),
+        None => match caller_pid {
+            Some(pid) => mesh
+                .db(move |m| {
+                    Ok(m.caller_pane_sync(pid, true)?
+                        .map(|p| p.pane_key.pane_id().to_owned()))
+                })
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        },
+    };
     let caller = if let Some(pid) = caller_pid {
         let ancestors = tokio::task::spawn_blocking(move || {
             axon_mux::process_ancestors(pid)
@@ -56,19 +70,8 @@ pub(crate) async fn hook(
         })
         .await
         .unwrap_or_default();
-        let target_pane = match request.pane_id.as_deref().filter(|s| !s.is_empty()) {
-            Some(pane_id) => Some(pane_id.to_owned()),
-            None => mesh
-                .db(move |m| {
-                    Ok(m.caller_pane_sync(pid, true)?
-                        .map(|p| p.pane_key.pane_id().to_owned()))
-                })
-                .await
-                .ok()
-                .flatten(),
-        };
-        let pane_processes = match target_pane {
-            Some(pane_id) => mesh.mux.inspect_pane_processes(&pane_id).await.ok(),
+        let pane_processes = match target_pane.as_deref() {
+            Some(pane_id) => mesh.mux.inspect_pane_processes(pane_id).await.ok(),
             None => None,
         };
         Some(HookCaller {
@@ -79,7 +82,31 @@ pub(crate) async fn hook(
     } else {
         None
     };
-    let accepted = mesh.db(move |m| m.ingest_hook(request, caller)).await?;
+    let hook_event_name = request
+        .fields
+        .get("payload")
+        .and_then(|p| p.get("hook_event_name"))
+        .or_else(|| request.fields.get("hook_event_name"))
+        .and_then(Value::as_str);
+    let popup_snapshot = if matches!(hook_event_name, Some("Notification" | "PermissionRequest"))
+        && let Some(pane_id) = target_pane.as_deref()
+        && let Ok(raw_screen) = mesh.mux.peek_capture(pane_id, 40, true).await
+    {
+        let clean = axon_providers::usage::strip_ansi(&raw_screen);
+        let provider_hint = format!("{:?}", request.provider).to_ascii_lowercase();
+        if axon_providers::usage::detect_screen_activity(&clean, &provider_hint)
+            == axon_providers::usage::ScreenActivity::Waiting
+        {
+            crate::interaction::extract_approval_popup(&clean).map(|p| p.body_fingerprint)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let accepted = mesh
+        .db(move |m| m.ingest_hook(request, caller, popup_snapshot))
+        .await?;
     if accepted {
         mesh.sync_targets(true).await?;
     }
@@ -87,7 +114,12 @@ pub(crate) async fn hook(
 }
 
 impl Mesh {
-    fn ingest_hook(&self, mut req: Hook, caller: Option<HookCaller>) -> Result<bool> {
+    fn ingest_hook(
+        &self,
+        mut req: Hook,
+        caller: Option<HookCaller>,
+        popup_snapshot: Option<String>,
+    ) -> Result<bool> {
         let caller_pid = caller.as_ref().map(|c| c.pid);
         // The CLI envelopes the provider payload. Also accept SiliGo's flat
         // provider fields, with the same mandatory native launch fence.
@@ -232,7 +264,7 @@ impl Mesh {
         let kind = event.event_type;
         let done = apply_hook(&mut record, &event);
         let prompt = request_id
-            .map(|id| Self::request_input(&record, event, &payload, id))
+            .map(|id| Self::request_input(&record, event, &payload, id, popup_snapshot))
             .transpose()?;
         let (rev, seq) = self.publish_session(&mut record, done, prompt.as_slice())?;
         use crate::push::Notice;
@@ -253,6 +285,7 @@ impl Mesh {
         event: NormalizedHookEvent,
         raw: &Value,
         id: String,
+        popup_snapshot: Option<String>,
     ) -> Result<TimelineItem> {
         let session_id = &record.session.id;
         let now = Utc::now();
@@ -273,6 +306,7 @@ impl Mesh {
                 session_id: session_id.clone(),
                 command,
                 summary: event.summary,
+                screen_tail: popup_snapshot.unwrap_or_default(),
                 created_at: now,
                 ..Default::default()
             };

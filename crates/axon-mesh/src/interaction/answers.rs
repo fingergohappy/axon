@@ -117,6 +117,219 @@ fn extract_notification_tool(text: &str) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApprovalPopup {
+    pub(crate) body_fingerprint: String,
+    pub(crate) tool_name: Option<String>,
+    pub(crate) commands: Vec<String>,
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let rule_chars = trimmed
+        .chars()
+        .filter(|&c| matches!(c, '─' | '━' | '═' | '-' | '▀' | '▄'))
+        .count();
+    rule_chars >= 8 && rule_chars * 2 >= trimmed.chars().count()
+}
+
+fn is_choice_option_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let rest = trimmed
+        .strip_prefix('❯')
+        .or_else(|| trimmed.strip_prefix('›'))
+        .or_else(|| trimmed.strip_prefix('>'))
+        .unwrap_or(trimmed)
+        .trim_start();
+    let mut chars = rest.chars();
+    matches!(chars.next(), Some('1'..='9'))
+        && chars.next() == Some('.')
+        && chars.next().is_some_and(char::is_whitespace)
+}
+
+fn is_footer_hint_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.starts_with("esc to cancel")
+        || lower.starts_with("enter to confirm")
+        || lower.starts_with("tab to ")
+        || lower.starts_with("↑/↓")
+}
+
+fn is_confirmation_question_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.contains("do you want to proceed")
+        || lower.contains("would you like to run")
+        || lower.contains("do you want to allow")
+        || lower.contains("allow once")
+        || lower.contains("allow always")
+        || lower.starts_with("allow ")
+        || lower.starts_with("approve ")
+        || lower.starts_with("confirm ")
+        || lower.contains("permission to use ")
+        || lower.contains("permission to run ")
+}
+
+fn strip_box_chrome(line: &str) -> &str {
+    line.trim()
+        .trim_start_matches(['│', '┃', '║', '❯', '›'])
+        .trim_end_matches(['│', '┃', '║'])
+        .trim()
+}
+
+fn parse_tool_call_line(line: &str) -> Option<(String, String)> {
+    let open = line.find('(')?;
+    let prefix = line[..open].trim();
+    if prefix.is_empty()
+        || !prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return None;
+    }
+    let after = &line[open + 1..];
+    let arg = match after.rfind(')') {
+        Some(close) if after[close + 1..].trim().is_empty() => &after[..close],
+        _ => after,
+    };
+    let arg_norm = normalize_ws(arg);
+    if arg_norm.is_empty() {
+        return None;
+    }
+    Some((prefix.to_ascii_lowercase(), arg_norm))
+}
+
+fn parse_tool_header(line: &str) -> Option<String> {
+    let lower = normalize_ws(line);
+    for suffix in [" command", " file", " tool"] {
+        if let Some(tool) = lower.strip_suffix(suffix)
+            && !tool.is_empty()
+            && tool
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Some(tool.to_owned());
+        }
+    }
+    None
+}
+
+/// Isolate the currently active approval popup at the bottom of `clean` (ANSI-stripped)
+/// and extract its normalized body fingerprint, tool name, and displayed command(s).
+/// Excludes history above dividers and excludes numbered choice option lines (e.g.
+/// `2. Yes, and don't ask again for git push commands`).
+pub(crate) fn extract_approval_popup(clean: &str) -> Option<ApprovalPopup> {
+    let all_lines: Vec<&str> = clean.lines().collect();
+    let start_scan = all_lines.len().saturating_sub(40);
+    let tail = &all_lines[start_scan..];
+
+    // Find the bottom-most anchor (numbered option line or confirmation question).
+    let mut last_option = None;
+    let mut last_question = None;
+    for (idx, line) in tail.iter().enumerate() {
+        let stripped = strip_box_chrome(line);
+        if stripped.is_empty() || is_footer_hint_line(stripped) {
+            continue;
+        }
+        if is_choice_option_line(line) {
+            last_option = Some(idx);
+        } else if is_confirmation_question_line(stripped) {
+            last_question = Some(idx);
+        }
+    }
+    let anchor_end = last_option.or(last_question)?;
+
+    // Walk up from `anchor_end` to find the start of this popup.
+    let min_start = anchor_end.saturating_sub(20);
+    let mut popup_start = anchor_end;
+    let mut idx = anchor_end;
+    while idx > min_start {
+        idx -= 1;
+        let line = tail[idx];
+        let trimmed = line.trim();
+        if is_horizontal_rule(trimmed) {
+            break;
+        }
+        if trimmed.starts_with('●') || trimmed.starts_with('⏺') {
+            break;
+        }
+        popup_start = idx;
+    }
+
+    let mut content_lines: Vec<String> = Vec::new();
+    let mut tool_name: Option<String> = None;
+    let mut commands: Vec<String> = Vec::new();
+    let mut raw_cmd_lines: Vec<String> = Vec::new();
+
+    for line in &tail[popup_start..=anchor_end] {
+        let stripped = strip_box_chrome(line);
+        if stripped.is_empty()
+            || is_horizontal_rule(stripped)
+            || is_choice_option_line(line)
+            || is_footer_hint_line(stripped)
+        {
+            continue;
+        }
+        let norm = normalize_ws(stripped);
+        if norm.is_empty() {
+            continue;
+        }
+        content_lines.push(norm.clone());
+        if is_confirmation_question_line(stripped) {
+            continue;
+        }
+        if let Some((tool, arg)) = parse_tool_call_line(stripped) {
+            if tool_name.is_none() {
+                tool_name = Some(tool);
+            }
+            commands.push(arg);
+            continue;
+        }
+        if let Some(tool) = parse_tool_header(stripped) {
+            if tool_name.is_none() {
+                tool_name = Some(tool);
+            }
+            continue;
+        }
+        let cmd_candidate = stripped.strip_prefix("$ ").unwrap_or(stripped).trim();
+        if !cmd_candidate.is_empty() {
+            let candidate_norm = normalize_ws(cmd_candidate);
+            commands.push(candidate_norm.clone());
+            raw_cmd_lines.push(candidate_norm);
+        }
+    }
+    if raw_cmd_lines.len() >= 2 {
+        commands.push(raw_cmd_lines.join(" "));
+    }
+    if content_lines.is_empty() {
+        return None;
+    }
+    Some(ApprovalPopup {
+        body_fingerprint: content_lines.join("\n"),
+        tool_name,
+        commands,
+    })
+}
+
+fn command_matches_displayed(card_cmd: &str, displayed: &str) -> bool {
+    if displayed == card_cmd {
+        return true;
+    }
+    let truncated_prefix = displayed
+        .strip_suffix('…')
+        .or_else(|| displayed.strip_suffix("..."))
+        .map(str::trim);
+    if let Some(prefix) = truncated_prefix
+        && prefix.chars().count() >= 6
+        && card_cmd.starts_with(prefix)
+    {
+        return true;
+    }
+    false
+}
+
 fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
     const GENERIC_EXACT: &[&str] = &[
         "等待授权",
@@ -135,11 +348,25 @@ fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
         "tool",
         "command",
     ];
-    let screen_lower = clean.to_ascii_lowercase();
-    let screen_norm = normalize_ws(clean);
+    let Some(popup) = extract_approval_popup(clean) else {
+        return false;
+    };
 
-    // 1. Direct bounded command match (handles short commands like `ls -la`, `pwd`, `id`
-    //    that have no >=3-char distinctive tokens, while still rejecting substring collisions).
+    // 1. Real Claude `Notification(permission_prompt)` carries only a tool name
+    //    (e.g. `"Claude needs your permission to use Bash"`) without `tool_input`.
+    //    Require BOTH tool match AND exact popup identity match against the
+    //    `screen_tail` fingerprint captured when the Notification hook arrived (#68).
+    if let Some(tool) = extract_notification_tool(&approval.command)
+        .or_else(|| extract_notification_tool(&approval.summary))
+    {
+        let tool_ok = popup.tool_name.as_deref() == Some(tool.as_str())
+            || contains_bounded(&popup.body_fingerprint, &tool);
+        let expected_fp = approval.screen_tail.trim();
+        return tool_ok && !expected_fp.is_empty() && popup.body_fingerprint == expected_fp;
+    }
+
+    // 2. Explicit command / path approval (`PermissionRequest`, Codex `exec_command`, etc.):
+    //    compare strictly against the command(s) extracted from the CURRENT popup only.
     let raw_cmd = approval.command.trim();
     let stripped_cmd = raw_cmd
         .split_once(": ")
@@ -148,32 +375,13 @@ fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
         })
         .map_or(raw_cmd, |(_, rest)| rest.trim());
     let cmd_norm = normalize_ws(stripped_cmd);
-    if cmd_norm.chars().count() >= 2
-        && !GENERIC_EXACT.contains(&cmd_norm.as_str())
-        && contains_bounded(&screen_norm, &cmd_norm)
-    {
-        return true;
-    }
-
-    // 2. Real Claude `Notification(permission_prompt)` carries no `tool_input`, only a
-    //    message like `"Claude needs your permission to use Bash"`. Verify the named tool
-    //    actually appears on the waiting screen (and reject mismatched tools / generic text).
-    if let Some(tool) = extract_notification_tool(&approval.command)
-        .or_else(|| extract_notification_tool(&approval.summary))
-    {
-        return contains_bounded(&screen_lower, &tool);
-    }
-
-    // 3. Distinctive token match for longer commands / summaries.
-    let mut tokens = distinctive_tokens(&approval.command);
-    if tokens.is_empty() {
-        tokens = distinctive_tokens(&approval.summary);
-    }
-    if tokens.is_empty() {
+    if cmd_norm.chars().count() < 2 || GENERIC_EXACT.contains(&cmd_norm.as_str()) {
         return false;
     }
-    tokens.truncate(6);
-    tokens.iter().all(|t| screen_lower.contains(t))
+    popup
+        .commands
+        .iter()
+        .any(|disp| command_matches_displayed(&cmd_norm, disp))
 }
 
 fn question_matches_screen(clean: &str, question: &PendingQuestion) -> bool {
@@ -755,17 +963,89 @@ mod tests {
             &short_id
         ));
 
-        // #62: Real Claude `Notification(permission_prompt)` without tool_input.
+        // #68: Substring command attacks must ALL be rejected (exact popup command equality).
+        for (card_cmd, screen) in [
+            (
+                "git push",
+                "Do you want to proceed?\nBash(git push --force origin main)\n1. Yes\n2. No\n",
+            ),
+            (
+                "git push",
+                "────────────────────────────────────────\n Bash command\n\n   git push --force origin main\n   Push changes\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for git push commands\n   3. No\n",
+            ),
+            (
+                "ls",
+                "Do you want to proceed?\nBash(ls; rm -rf x)\n1. Yes\n2. No\n",
+            ),
+            (
+                "rm build",
+                "Do you want to proceed?\nBash(rm build -rf ../src)\n1. Yes\n2. No\n",
+            ),
+            // History above popup divider must NOT satisfy a different current popup.
+            (
+                "ls -la",
+                "● Ran Bash(ls -la)\n────────────────────────────────────────\nDo you want to proceed?\nBash(rm -rf /tmp/x)\n1. Yes\n2. No\n",
+            ),
+        ] {
+            let card = PendingApproval {
+                perm_id: "attack".into(),
+                session_id: "node:s".into(),
+                command: card_cmd.into(),
+                summary: format!("Bash: {card_cmd}"),
+                ..Default::default()
+            };
+            assert!(
+                !approval_matches_screen(screen, &card),
+                "must reject mismatched command {card_cmd:?} against screen:\n{screen}"
+            );
+        }
+
+        // #68: Explicit ellipsis truncation matches long command when prefix >= 6 chars,
+        // while rejecting shorter card commands and too-short prefixes.
+        let long_push = PendingApproval {
+            perm_id: "lp".into(),
+            session_id: "node:s".into(),
+            command: "git push --force origin main".into(),
+            summary: "Bash: git push --force origin main".into(),
+            ..Default::default()
+        };
+        let short_push = PendingApproval {
+            perm_id: "sp".into(),
+            session_id: "node:s".into(),
+            command: "git push".into(),
+            summary: "Bash: git push".into(),
+            ..Default::default()
+        };
+        let trunc_screen = "Do you want to proceed?\nBash(git push --force…)\n1. Yes\n2. No\n";
+        assert!(approval_matches_screen(trunc_screen, &long_push));
+        assert!(!approval_matches_screen(trunc_screen, &short_push));
+        assert!(!approval_matches_screen(
+            "Do you want to proceed?\nBash(git…)\n1. Yes\n2. No\n",
+            &long_push
+        ));
+
+        // #62 & #68: Real Claude `Notification(permission_prompt)` without tool_input
+        // requires BOTH tool match AND exact popup identity (`screen_tail`).
+        let ls_fp = extract_approval_popup(screen_ls).unwrap().body_fingerprint;
         let claude_notif_bash = PendingApproval {
             perm_id: "n-bash".into(),
             session_id: "node:s".into(),
             command: "Claude needs your permission to use Bash".into(),
             summary: "Claude needs your permission to use Bash".into(),
+            screen_tail: ls_fp,
             ..Default::default()
         };
+        let screen_other_bash = "Do you want to proceed?\nBash(rm -rf /tmp/x)\n1. Yes\n2. No\n";
         let screen_edit = "Do you want to proceed?\nEdit(src/main.rs)\n1. Yes\n2. No\n";
         assert!(approval_matches_screen(screen_ls, &claude_notif_bash));
+        assert!(!approval_matches_screen(screen_other_bash, &claude_notif_bash));
         assert!(!approval_matches_screen(screen_edit, &claude_notif_bash));
+        // Empty screen_tail (couldn't verify popup identity at hook time) -> fail closed!
+        let unverified_notif = PendingApproval {
+            screen_tail: String::new(),
+            ..claude_notif_bash
+        };
+        assert!(!approval_matches_screen(screen_ls, &unverified_notif));
     }
 
     #[tokio::test]

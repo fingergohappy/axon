@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::time::sleep;
 
+pub(crate) use answers::extract_approval_popup;
 pub(crate) use queue::{checked_paste, deliver};
 
 fn provider(m: &Mesh, r: &SessionRecord) -> Result<Arc<dyn AgentProvider>> {

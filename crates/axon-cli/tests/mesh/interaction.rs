@@ -773,9 +773,32 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
     assert_eq!(stale.0, StatusCode::CONFLICT, "{stale:?}");
     assert!(fs::read(&input).unwrap().is_empty());
 
+    // 1b. #68: Prefix/substring command attack (`git push` card while screen asks
+    //     `git push --force origin main`) must return 409 Conflict with 0 bytes written.
+    show_screen(
+        "Do you want to proceed?\nBash(git push --force origin main)\n1. Yes\n2. No\n",
+        "git push --force origin main",
+    );
+    hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "tool_name": "Bash",
+        "tool_input": {"command": "git push"}
+    }));
+    let perm_push = latest_pending_perm_id();
+    let force_attack = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_push, "decision": "allow"}),
+    );
+    assert_eq!(force_attack.0, StatusCode::CONFLICT, "{force_attack:?}");
+    assert!(fs::read(&input).unwrap().is_empty());
+
     // Ingesting approval B (`ls -la`, short command with no >=3-char distinctive tokens)
-    // expires A, AND a trailing bare Claude `Notification(permission_prompt)` must NOT
-    // overwrite the richer `PermissionRequest` card.
+    // expires previous pending approvals, AND a trailing bare Claude `Notification(permission_prompt)`
+    // must NOT overwrite the richer `PermissionRequest` card.
     hook(json!({
         "hook_event_name": "PermissionRequest",
         "session_id": "claude-sess-62",
@@ -843,7 +866,13 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
     });
 
     // 2. Real Claude `Notification(permission_prompt)` payload ALONE (no permId, no tool_input):
-    //    mismatched tool screen (`Edit`) rejects with 409 (no new byte written); matching `Bash` screen succeeds.
+    //    Claude fires Notification while the dialog (`Bash(ls -la)`) is ALREADY on screen.
+    //    Approving against a DIFFERENT Bash command (`Bash(rm -rf /tmp/danger)`) or different
+    //    tool (`Edit`) must return 409; approving against the ORIGINAL `Bash(ls -la)` succeeds.
+    show_screen(
+        "Do you want to proceed?\nBash(ls -la)\n1. Yes\n2. No\n",
+        "Bash(ls -la)",
+    );
     hook(json!({
         "hook_event_name": "Notification",
         "session_id": "claude-sess-62",
@@ -852,6 +881,19 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         "message": "Claude needs your permission to use Bash"
     }));
     let perm_notif = latest_pending_perm_id();
+    show_screen(
+        "Do you want to proceed?\nBash(rm -rf /tmp/danger)\n1. Yes\n2. No\n",
+        "rm -rf /tmp/danger",
+    );
+    let other_bash = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_notif, "decision": "allow"}),
+    );
+    assert_eq!(other_bash.0, StatusCode::CONFLICT, "{other_bash:?}");
+    assert_eq!(fs::read(&input).unwrap(), b"\r");
+
     show_screen(
         "Do you want to proceed?\nEdit(src/main.rs)\n1. Yes\n2. No\n",
         "Edit(src/main.rs)",
@@ -879,5 +921,32 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
     eventually("matching Notification approval wrote second CR", || {
         fs::read(&input).unwrap() == b"\r\r"
     });
+
+    // 3. Bare `Notification(permission_prompt)` fired when NO waiting dialog is on screen
+    //    (cannot bind popup identity) must fail closed even if a Bash prompt appears later.
+    show_screen(
+        "────────────────────────────────────────\n❯ \n────────────────────────────────────────\n",
+        "❯",
+    );
+    hook(json!({
+        "hook_event_name": "Notification",
+        "session_id": "claude-sess-62",
+        "cwd": owner.dir,
+        "notification_type": "permission_prompt",
+        "message": "Claude needs your permission to use Bash"
+    }));
+    let perm_unverified = latest_pending_perm_id();
+    show_screen(
+        "Do you want to proceed?\nBash(ls -la)\n1. Yes\n2. No\n",
+        "Bash(ls -la)",
+    );
+    let unverified_resp = request(
+        gateway,
+        Method::POST,
+        &format!("sessions/{id}/approve"),
+        json!({"permId": perm_unverified, "decision": "allow"}),
+    );
+    assert_eq!(unverified_resp.0, StatusCode::CONFLICT, "{unverified_resp:?}");
+    assert_eq!(fs::read(&input).unwrap(), b"\r\r");
     owner.cli(None, &["kill", &key.to_string()]);
 }
