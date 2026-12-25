@@ -7,7 +7,7 @@ pub(crate) mod transcript;
 pub(crate) use hook::hook;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -69,6 +69,7 @@ pub(crate) struct Providers {
     ready: tokio::sync::Notify,
     bindings: tokio::sync::Mutex<Option<transcript::Bindings>>,
     trackers: Mutex<HashMap<String, BackgroundTaskTracker>>,
+    echoed_prompts: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl Default for Providers {
@@ -81,6 +82,7 @@ impl Default for Providers {
             ready: Default::default(),
             bindings: Default::default(),
             trackers: Default::default(),
+            echoed_prompts: Default::default(),
         }
     }
 }
@@ -177,6 +179,27 @@ impl Mesh {
         done: bool,
         items: &[axon_proto::v1::TimelineItem],
     ) -> Result<(u64, i64)> {
+        self.publish_session_with_persist(record, done, items, true)
+    }
+
+    /// Like `publish_session`, but emits `timeline.append` live events without
+    /// inserting JSONL-derived items into `timeline_items`.
+    pub(crate) fn publish_session_ephemeral(
+        &self,
+        record: &mut SessionRecord,
+        done: bool,
+        items: &[axon_proto::v1::TimelineItem],
+    ) -> Result<(u64, i64)> {
+        self.publish_session_with_persist(record, done, items, false)
+    }
+
+    fn publish_session_with_persist(
+        &self,
+        record: &mut SessionRecord,
+        done: bool,
+        items: &[axon_proto::v1::TimelineItem],
+        persist_items: bool,
+    ) -> Result<(u64, i64)> {
         let key: PaneKey = record.pane_key.parse()?;
         let read = ReadStateService::new(self.store.clone());
         let meta = read.get(&key)?;
@@ -211,7 +234,7 @@ impl Mesh {
             updated_at: session.updated_at,
         };
         let sessions = SessionService::new(self.store.clone());
-        let seq = sessions.ingest(record, &event, done, items)?;
+        let seq = sessions.ingest_with_options(record, &event, done, items, persist_items)?;
         self.notify.notify_one();
         Ok((meta.done_rev + u64::from(done), seq))
     }
@@ -224,6 +247,7 @@ fn fixture() -> SessionRecord {
         env: EnvMap::new(),
         bindings: Default::default(),
         trackers: Default::default(),
+        echoed_prompts: Default::default(),
         ready: Default::default(),
     };
     providers

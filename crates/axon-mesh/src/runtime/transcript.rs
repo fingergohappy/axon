@@ -1,16 +1,16 @@
 use std::{collections::HashMap, path::Path, time::Duration};
 
 use anyhow::Result;
-use axon_dispatch::{SessionRecord, SessionService, WorkspaceTreeService};
+use axon_dispatch::{SessionRecord, SessionService, TimelineService, WorkspaceTreeService};
 use axon_proto::{
     v1::{SessionStatus, StepItem, TimelineItem, TimelineItemType},
     v2::PaneLifecycleState,
 };
 use axon_providers::{
-    ChatEntry, TranscriptRef, TranscriptWatcher, clip_line,
+    ChatEntry, HistoryCursor, TranscriptRef, TranscriptWatcher, clip_line,
     watcher::{TranscriptUpdate, WatchOptions, WatchTarget},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
@@ -166,6 +166,7 @@ impl Mesh {
                         record.active = false;
                         record.session.attached = false;
                         record.session.status = SessionStatus::Idle;
+                        record.session.updated_at = Utc::now();
                         sessions.upsert(&record)?;
                     } else {
                         active.push(record);
@@ -176,6 +177,11 @@ impl Mesh {
                     .lock()
                     .unwrap()
                     .retain(|run, _| active.iter().any(|r| &r.run_id == run));
+                m.providers
+                    .echoed_prompts
+                    .lock()
+                    .unwrap()
+                    .retain(|sid, _| active.iter().any(|r| &r.session.id == sid));
                 Ok(active)
             })
             .await?;
@@ -235,6 +241,9 @@ impl Mesh {
                 tasks.apply(event, Utc::now());
             }
         });
+        let phone_prompts =
+            TimelineService::new(self.store.clone()).list_phone_prompts(&record.session.id, 64)?;
+        let session_id = record.session.id.clone();
         let session = &mut record.session;
         let mut completed = false;
         for entry in update.entries {
@@ -256,9 +265,22 @@ impl Mesh {
                     _ => {}
                 }
             }
-            timeline.push(timeline_item(entry)?);
+            let item = timeline_item(&session_id, entry)?;
+            if item.item_type == TimelineItemType::User && !phone_prompts.is_empty() {
+                let mut echoed = self.providers.echoed_prompts.lock().unwrap();
+                let seen = echoed.entry(session_id.clone()).or_default();
+                if let Some(matched) = phone_prompts
+                    .iter()
+                    .filter(|db| !seen.contains(&db.id) && phone_prompt_matches_jsonl(db, &item))
+                    .min_by_key(|db| (item.ts.timestamp() - db.ts.timestamp()).abs())
+                {
+                    seen.insert(matched.id.clone());
+                    continue;
+                }
+            }
+            timeline.push(item);
         }
-        let (rev, seq) = self.publish_session(&mut record, completed, &timeline)?;
+        let (rev, seq) = self.publish_session_ephemeral(&mut record, completed, &timeline)?;
         if completed {
             self.enqueue(&record, crate::push::Notice::Done(rev, seq));
         }
@@ -266,10 +288,96 @@ impl Mesh {
     }
 }
 
-pub(crate) fn timeline_item(entry: ChatEntry) -> Result<TimelineItem> {
+pub(crate) fn jsonl_item_id(session_id: &str, source_id: &str) -> String {
+    if source_id.is_empty() {
+        fresh_id()
+    } else {
+        format!("jsonl:{session_id}:{source_id}")
+    }
+}
+
+pub(crate) fn parse_jsonl_cursor(session_id: &str, item_id: &str) -> Option<HistoryCursor> {
+    let prefix = format!("jsonl:{session_id}:");
+    let raw = item_id.strip_prefix(&prefix)?;
+    HistoryCursor::parse_source_id(raw)
+}
+
+fn normalize_for_dedup(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn phone_prompt_matches_jsonl(db: &TimelineItem, jsonl: &TimelineItem) -> bool {
+    if db.item_type != TimelineItemType::User
+        || db.origin.is_empty()
+        || db.origin == "terminal"
+        || jsonl.item_type != TimelineItemType::User
+    {
+        return false;
+    }
+    if (jsonl.ts.timestamp() - db.ts.timestamp()).abs() > 120 {
+        return false;
+    }
+    let j = normalize_for_dedup(&jsonl.text);
+    if j.is_empty() {
+        return false;
+    }
+    if db.attachments.is_empty() {
+        j == normalize_for_dedup(&db.text)
+    } else {
+        let with_text =
+            normalize_for_dedup(&crate::files::injected_text(&db.text, &db.attachments));
+        let only_atts = normalize_for_dedup(&crate::files::injected_text("", &db.attachments));
+        j == with_text || j == only_atts || j == normalize_for_dedup(&db.text)
+    }
+}
+
+/// Drop JSONL user echoes that correspond 1-to-1 with persisted phone-origin prompts.
+pub(crate) fn dedup_jsonl_against_phone_prompts(
+    jsonl: Vec<TimelineItem>,
+    phone_prompts: &[TimelineItem],
+) -> Vec<TimelineItem> {
+    if phone_prompts.is_empty() || jsonl.is_empty() {
+        return jsonl;
+    }
+    let mut pairs: Vec<(i64, usize, usize)> = Vec::new();
+    for (ji, j) in jsonl.iter().enumerate() {
+        if j.item_type != TimelineItemType::User {
+            continue;
+        }
+        for (di, d) in phone_prompts.iter().enumerate() {
+            if phone_prompt_matches_jsonl(d, j) {
+                pairs.push(((j.ts.timestamp() - d.ts.timestamp()).abs(), ji, di));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let mut used_db = vec![false; phone_prompts.len()];
+    let mut drop_jsonl = vec![false; jsonl.len()];
+    for (_, ji, di) in pairs {
+        if !used_db[di] && !drop_jsonl[ji] {
+            used_db[di] = true;
+            drop_jsonl[ji] = true;
+        }
+    }
+    jsonl
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| (!drop_jsonl[i]).then_some(item))
+        .collect()
+}
+
+pub(crate) fn timeline_item(session_id: &str, entry: ChatEntry) -> Result<TimelineItem> {
+    timeline_item_at(session_id, entry, Utc::now())
+}
+
+pub(crate) fn timeline_item_at(
+    session_id: &str,
+    entry: ChatEntry,
+    fallback_ts: DateTime<Utc>,
+) -> Result<TimelineItem> {
     let mut item = TimelineItem {
-        id: fresh_id(),
-        ts: entry.ts.parse().unwrap_or_else(|_| Utc::now()),
+        id: jsonl_item_id(session_id, &entry.source_id),
+        ts: entry.ts.parse().unwrap_or(fallback_ts),
         is_final: entry.is_final,
         questions: serde_json::from_value(json!(entry.questions))?,
         tool_diffs: serde_json::from_value(json!(entry.tool_diffs))?,
@@ -351,31 +459,36 @@ mod tests {
 
     #[test]
     fn preserves_structured_transcript_data_and_whole_seconds() {
-        let item = timeline_item(ChatEntry {
-            role: "assistant".into(),
-            ts: "2026-01-02T03:04:05.123Z".into(),
-            is_final: Some(true),
-            text: "done".into(),
-            diff_summary: Some(DiffSummary {
-                file_count: 1,
+        let item = timeline_item(
+            "node:s1",
+            ChatEntry {
+                role: "assistant".into(),
+                ts: "2026-01-02T03:04:05.123Z".into(),
+                is_final: Some(true),
+                text: "done".into(),
+                source_id: "o42:0".into(),
+                diff_summary: Some(DiffSummary {
+                    file_count: 1,
+                    ..Default::default()
+                }),
+                tool_diffs: vec![DiffFile {
+                    path: "test.rs".into(),
+                    ..Default::default()
+                }],
+                questions: vec![PromptQuestion {
+                    question: "Proceed?".into(),
+                    ..Default::default()
+                }],
+                background_events: vec![BackgroundTaskEvent {
+                    action: "start".into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }),
-            tool_diffs: vec![DiffFile {
-                path: "test.rs".into(),
-                ..Default::default()
-            }],
-            questions: vec![PromptQuestion {
-                question: "Proceed?".into(),
-                ..Default::default()
-            }],
-            background_events: vec![BackgroundTaskEvent {
-                action: "start".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        })
+            },
+        )
         .unwrap();
         let wire = json!(item);
+        assert_eq!(wire["id"], "jsonl:node:s1:o42:0");
         assert_eq!(wire["ts"], "2026-01-02T03:04:05Z");
         assert_eq!(wire["type"], "assistant");
         assert_eq!(wire["markdown"], "done");

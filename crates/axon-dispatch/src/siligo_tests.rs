@@ -490,29 +490,196 @@ fn failed_observation_rolls_back_done_prompt_timeline_and_cursor() -> Result<()>
 }
 
 #[test]
-fn cold_seed_is_silent_and_live_appends_still_publish() -> Result<()> {
+fn ephemeral_ingest_emits_timeline_append_without_persisting_jsonl_rows() -> Result<()> {
     let store = Store::open(":memory:", "node")?;
-    let id = session(&store)?.session.id;
+    let mut record = session(&store)?;
+    let sessions = SessionService::new(store.clone());
     let timeline = TimelineService::new(store.clone());
-    let history: Vec<_> = (0..1000)
-        .map(|n| TimelineItem {
-            id: n.to_string(),
-            ..Default::default()
-        })
-        .collect();
     let cursor = store.cursor()?;
-    timeline.seed(&id, &history)?;
-    let live = TimelineItem {
-        id: "live".into(),
+    let jsonl_item = TimelineItem {
+        id: format!("jsonl:{}:o0:0", record.session.id),
+        item_type: TimelineItemType::Assistant,
+        markdown: "from jsonl".into(),
         ..Default::default()
     };
-    timeline.seed(&id, std::slice::from_ref(&live))?;
-    assert_eq!(timeline.list(&id, None, 1001)?, history);
-    assert_eq!(store.cursor()?, cursor);
-    assert!(timeline.append(&id, &live)?);
-    let events = store.events_after(cursor.seq, 10)?.events;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].event_type, "timeline.append");
+    let approval_item = TimelineItem {
+        id: "approval-item".into(),
+        item_type: TimelineItemType::Approval,
+        approval: Some(PendingApproval {
+            perm_id: "perm-1".into(),
+            session_id: record.session.id.clone(),
+            summary: "Run ls".into(),
+            command: "ls".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    record.session.status = SessionStatus::Waiting;
+    let state = axon_proto::topology::PaneStateEvent {
+        pane_key: record.pane_key.parse()?,
+        provider: axon_proto::topology::AgentProvider::Claude,
+        state: axon_proto::topology::AgentState::Waiting,
+        unread_done: false,
+        hook_msg: String::new(),
+        updated_at: chrono::Utc::now(),
+    };
+    sessions.ingest_with_options(
+        &record,
+        &state,
+        false,
+        &[jsonl_item.clone(), approval_item.clone()],
+        false,
+    )?;
+    let stored = timeline.list(&record.session.id, None, 100)?;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, "approval-item");
+    let events = store.events_after(cursor.seq, 20)?.events;
+    let appended: Vec<&str> = events
+        .iter()
+        .filter(|e| e.event_type == "timeline.append")
+        .filter_map(|e| e.payload["item"]["id"].as_str())
+        .collect();
+    assert_eq!(
+        appended,
+        vec![jsonl_item.id.as_str(), approval_item.id.as_str()]
+    );
+    Ok(())
+}
+
+#[test]
+fn prune_jsonl_and_closed_removes_legacy_jsonl_and_expired_closed_sessions() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let open = session(&store)?;
+    let sessions = SessionService::new(store.clone());
+    let timeline = TimelineService::new(store.clone());
+    let now = chrono::Utc::now();
+
+    let mut recent_closed = open.clone();
+    recent_closed.session.id = "node:closed-recent".into();
+    recent_closed.active = false;
+    recent_closed.session.updated_at = now - chrono::Duration::days(2);
+    sessions.upsert(&recent_closed)?;
+
+    let mut old_closed = open.clone();
+    old_closed.session.id = "node:closed-old".into();
+    old_closed.active = false;
+    old_closed.session.updated_at = now - chrono::Duration::days(10);
+    sessions.upsert(&old_closed)?;
+
+    for item in [
+        TimelineItem {
+            id: format!("jsonl:{}:o10:0", open.session.id),
+            item_type: TimelineItemType::Assistant,
+            markdown: "jsonl prefix".into(),
+            ..Default::default()
+        },
+        TimelineItem {
+            id: "legacy-steps".into(),
+            item_type: TimelineItemType::Steps,
+            summary: "Read file".into(),
+            ..Default::default()
+        },
+        TimelineItem {
+            id: "legacy-term-user".into(),
+            item_type: TimelineItemType::User,
+            origin: "terminal".into(),
+            text: "typed".into(),
+            ..Default::default()
+        },
+        TimelineItem {
+            id: "legacy-assistant".into(),
+            item_type: TimelineItemType::Assistant,
+            markdown: "old cached reply".into(),
+            ..Default::default()
+        },
+        TimelineItem {
+            id: "keep-axon-send".into(),
+            item_type: TimelineItemType::Assistant,
+            origin: "axon_send".into(),
+            markdown: "sent via axon send".into(),
+            ..Default::default()
+        },
+        TimelineItem {
+            id: "keep-attached-assistant".into(),
+            item_type: TimelineItemType::Assistant,
+            markdown: "legacy send with file".into(),
+            attachments: vec![axon_proto::v1::Attachment {
+                id: "node:m1".into(),
+                kind: axon_proto::v1::AttachmentKind::Image,
+                name: "a.png".into(),
+                mime_type: "image/png".into(),
+                size: 1,
+                url: "/v1/media/node:m1".into(),
+                local_path: String::new(),
+                width: None,
+                height: None,
+                created_at: now,
+            }],
+            ..Default::default()
+        },
+        TimelineItem {
+            id: "keep-phone-user".into(),
+            item_type: TimelineItemType::User,
+            origin: "iphone".into(),
+            text: "from phone".into(),
+            ..Default::default()
+        },
+        TimelineItem {
+            id: "keep-approval".into(),
+            item_type: TimelineItemType::Approval,
+            ..Default::default()
+        },
+        TimelineItem {
+            id: "keep-question".into(),
+            item_type: TimelineItemType::Question,
+            ..Default::default()
+        },
+    ] {
+        timeline.append(&open.session.id, &item)?;
+    }
+
+    let kept_recent = TimelineItem {
+        id: "recent-closed-phone".into(),
+        item_type: TimelineItemType::User,
+        origin: "iphone".into(),
+        text: "recent".into(),
+        ..Default::default()
+    };
+    timeline.append(&recent_closed.session.id, &kept_recent)?;
+
+    let pruned_old = TimelineItem {
+        id: "old-closed-phone".into(),
+        item_type: TimelineItemType::User,
+        origin: "iphone".into(),
+        text: "old".into(),
+        ..Default::default()
+    };
+    timeline.append(&old_closed.session.id, &pruned_old)?;
+
+    let removed =
+        timeline.prune_jsonl_and_closed(now.timestamp() - AXON_TIMELINE_RETENTION_SECS)?;
+    assert_eq!(removed, 5);
+
+    let open_ids: Vec<String> = timeline
+        .list(&open.session.id, None, 100)?
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(
+        open_ids,
+        vec![
+            "keep-axon-send",
+            "keep-attached-assistant",
+            "keep-phone-user",
+            "keep-approval",
+            "keep-question",
+        ]
+    );
+    assert_eq!(
+        timeline.list(&recent_closed.session.id, None, 100)?.len(),
+        1
+    );
+    assert!(timeline.list(&old_closed.session.id, None, 100)?.is_empty());
     Ok(())
 }
 

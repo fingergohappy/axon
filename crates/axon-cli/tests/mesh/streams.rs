@@ -237,6 +237,7 @@ fn hooks(n: &Node, key: &PaneKey) {
     ));
     fs::write(&transcript,concat!(r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":"answer from file"}}"#,"\n")).unwrap();
     let mut flags = [false; 3];
+    let mut live_item_id = String::new();
     let since = Instant::now();
     while flags.contains(&false) {
         let e = event(&mut ws);
@@ -249,16 +250,54 @@ fn hooks(n: &Node, key: &PaneKey) {
             }
             "session.upsert" if e["payload"]["session"]["provider"] == "claude" => flags[1] = true,
             "timeline.append" if e["payload"].to_string().contains("answer from file") => {
+                live_item_id = e["payload"]["item"]["id"].as_str().unwrap_or("").to_owned();
                 flags[2] = true
             }
             _ => {}
         }
         assert!(since.elapsed() < WAIT, "missing hook events {flags:?}");
     }
-    assert!(n.exists(
-        "SELECT 1 FROM timeline_items WHERE item_json LIKE ?",
-        "%answer from file%"
-    ));
+    assert!(
+        !live_item_id.is_empty(),
+        "live timeline.append must carry deterministic id"
+    );
+    assert!(
+        !n.exists(
+            "SELECT 1 FROM timeline_items WHERE item_json LIKE ?",
+            "%answer from file%"
+        ),
+        "JSONL transcript entries must not be persisted to timeline_items"
+    );
+    let session_id: String = n
+        .db()
+        .query_row(
+            "SELECT id FROM sessions WHERE active=1 AND instance_id=?",
+            [&instance],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let timeline: Value = n
+        .http
+        .get(format!(
+            "http://{}/v1/sessions/{session_id}/timeline",
+            n.addr
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let history_item = timeline["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["markdown"] == "answer from file")
+        .expect("timeline must return JSONL entry directly from file");
+    assert_eq!(
+        history_item["id"].as_str().unwrap(),
+        live_item_id,
+        "live timeline.append and GET /timeline must produce identical deterministic IDs"
+    );
     run_hook(
         n,
         key,

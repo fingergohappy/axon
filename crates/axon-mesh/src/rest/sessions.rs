@@ -260,55 +260,350 @@ struct Page {
     limit: Option<usize>,
     before: Option<String>,
 }
+
 pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Result<Response> {
     let page = axum::extract::Query::<Page>::try_from_uri(uri)?.0;
     let limit = page.limit.unwrap_or(50).min(1000);
     ensure!(limit > 0, "invalid limit");
     let id = r.session.id.clone();
-    let key = id.clone();
     let before = page.before.filter(|v| !v.is_empty());
-    let first = before.is_none();
-    let mut items = m
+    let jsonl_before = before
+        .as_deref()
+        .and_then(|b| transcript::parse_jsonl_cursor(&id, b));
+
+    // Read Axon-authored DB items and phone prompts in one short DB turn,
+    // releasing the DB permit before any JSONL file I/O.
+    let key = id.clone();
+    let before_db = before.clone();
+    let is_jsonl_cursor = jsonl_before.is_some();
+    let (anchor_db, mut db_rows, db_has_more, phone_prompts) = m
         .db(move |m| {
-            Ok(TimelineService::new(m.store.clone()).list(&key, before.as_deref(), limit + 1)?)
+            let tl = TimelineService::new(m.store.clone());
+            let phone_prompts = tl.list_phone_prompts(&key, 500)?;
+            if let Some(before_id) = before_db.as_deref()
+                && !is_jsonl_cursor
+            {
+                let Some((anchor_ord, anchor_item)) = tl.get_with_ordinal(&key, before_id)? else {
+                    return Ok((None, Vec::new(), false, phone_prompts));
+                };
+                let rows = tl.list_with_ordinals(&key, Some(anchor_ord), limit + 1)?;
+                let has_more = rows.len() > limit;
+                Ok((
+                    Some((anchor_ord, anchor_item)),
+                    rows,
+                    has_more,
+                    phone_prompts,
+                ))
+            } else {
+                let rows = tl.list_with_ordinals(&key, None, 5001)?;
+                let has_more = rows.len() > 5000;
+                Ok((None, rows, has_more, phone_prompts))
+            }
         })
         .await?;
-    if first
-        && items.is_empty()
-        && (!r.transcript_path.is_empty() || !r.native_session_id.is_empty())
-    {
+
+    // Unknown or cross-session cursor returns an empty page.
+    if before.is_some() && jsonl_before.is_none() && anchor_db.is_none() {
+        return Ok(Json(json!({"sessionId":id,"items":[],"hasMore":false})).into_response());
+    }
+
+    let mut jsonl_items: Vec<TimelineItem> = Vec::new();
+    let mut jsonl_has_more = false;
+    let mut jsonl_anchor_ts: Option<i64> = None;
+
+    if !r.transcript_path.is_empty() || !r.native_session_id.is_empty() {
         let target = transcript::target(&r);
         let provider = m
             .providers
             .registry
             .get(target.provider_id)
             .context("unknown provider")?;
-        // The adapters already offload file reads. Keep the DB permit free
-        // and recheck the run after fetching history.
-        if let Ok((entries, _)) = provider
-            .fetch_history(&target.transcript, 1000, &m.providers.env)
-            .await
-            && !entries.is_empty()
-        {
-            let history = entries
-                .into_iter()
-                .map(transcript::timeline_item)
-                .collect::<Result<Vec<_>>>()?;
-            let key = id.clone();
-            items = m
-                .db(move |m| {
-                    let current = active(m, &key)?;
-                    ensure!(transcript::target(&current) == target, "stale run");
-                    let timeline = TimelineService::new(m.store.clone());
-                    timeline.seed(&key, &history)?;
-                    Ok(timeline.list(&key, None, limit + 1)?)
+        let cursor = if let Some(c) = jsonl_before.clone() {
+            Some(c)
+        } else {
+            anchor_db
+                .as_ref()
+                .map(|(_, item)| axon_providers::HistoryCursor::Timestamp {
+                    ts: item.ts.timestamp().saturating_sub(1),
+                    before_id: item.id.clone(),
                 })
-                .await?;
+        };
+        let dedup_slack = phone_prompts.len().min(200);
+        let jsonl_limit = (limit + 1 + dedup_slack).min(1500);
+        if let Ok(history) = provider
+            .fetch_history_page(
+                &target.transcript,
+                cursor.as_ref(),
+                jsonl_limit,
+                &m.providers.env,
+            )
+            .await
+        {
+            jsonl_has_more = history.has_more;
+            jsonl_anchor_ts = history.anchor_ts;
+            let fallback_ts = if history.source.is_empty() {
+                r.session.updated_at
+            } else {
+                tokio::fs::metadata(&history.source)
+                    .await
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .map(chrono::DateTime::<Utc>::from)
+                    .unwrap_or(r.session.updated_at)
+            };
+            let converted = history
+                .entries
+                .into_iter()
+                .map(|e| transcript::timeline_item_at(&id, e, fallback_ts))
+                .collect::<Result<Vec<_>>>()?;
+            jsonl_items = transcript::dedup_jsonl_against_phone_prompts(converted, &phone_prompts);
+            if let Some((_, anchor)) = &anchor_db {
+                let anchor_ts = anchor.ts.timestamp();
+                jsonl_items.retain(|item| item.ts.timestamp() < anchor_ts);
+            }
         }
     }
-    let more = items.len() > limit;
-    if more {
-        items.remove(0);
+
+    // Filter DB items strictly before the cursor under the shared total order:
+    // (eff_ts, kind_rank [0=DB, 1=JSONL], ord_or_idx).
+    if let Some((anchor_ord, anchor)) = &anchor_db {
+        let anchor_ts = anchor.ts.timestamp();
+        db_rows.retain(|(ord, item)| (item.ts.timestamp(), *ord) < (anchor_ts, *anchor_ord));
+    } else if jsonl_before.is_some() {
+        let eff_anchor_ts =
+            jsonl_anchor_ts.or_else(|| jsonl_items.last().map(|item| item.ts.timestamp()));
+        if let Some(ts) = eff_anchor_ts {
+            db_rows.retain(|(_, item)| item.ts.timestamp() <= ts);
+        } else {
+            db_rows.clear();
+        }
     }
-    Ok(Json(json!({"sessionId":id,"items":items,"hasMore":more})).into_response())
+
+    // Merge DB and JSONL items chronologically while preserving intra-JSONL file order.
+    let mut merged: Vec<((i64, u8, i64), TimelineItem)> =
+        Vec::with_capacity(db_rows.len() + jsonl_items.len());
+    for (ord, item) in db_rows {
+        merged.push(((item.ts.timestamp(), 0u8, ord), item));
+    }
+    let mut prev_eff = i64::MIN;
+    for (idx, item) in jsonl_items.into_iter().enumerate() {
+        let eff_ts = prev_eff.max(item.ts.timestamp());
+        prev_eff = eff_ts;
+        merged.push(((eff_ts, 1u8, idx as i64), item));
+    }
+    merged.sort_by_key(|(key, _)| *key);
+
+    let has_more = merged.len() > limit || jsonl_has_more || db_has_more;
+    if merged.len() > limit {
+        let drop_count = merged.len() - limit;
+        merged.drain(..drop_count);
+    }
+    let items: Vec<TimelineItem> = merged.into_iter().map(|(_, item)| item).collect();
+    Ok(Json(json!({"sessionId":id,"items":items,"hasMore":has_more})).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::search_fixture;
+    use axon_dispatch::tree::PaneInstance;
+    use axon_proto::v2::PaneLifecycleState;
+    use std::io::Write;
+
+    async fn fetch_page(
+        mesh: &Mesh,
+        record: &SessionRecord,
+        qs: &str,
+    ) -> Result<(Vec<TimelineItem>, bool)> {
+        let uri: http::Uri = format!("/v1/sessions/{}/timeline?{qs}", record.session.id).parse()?;
+        let resp = timeline(mesh, record.clone(), &uri).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 << 20).await?;
+        let val: Value = serde_json::from_slice(&bytes)?;
+        let items: Vec<TimelineItem> = serde_json::from_value(val["items"].clone())?;
+        let has_more = val["hasMore"].as_bool().unwrap();
+        Ok((items, has_more))
+    }
+
+    #[tokio::test]
+    async fn timeline_merges_chronologically_dedups_phone_prompt_and_pages_cleanly() -> Result<()> {
+        let (tmp, mesh) = search_fixture()?;
+        let path = tmp.path().join("merge.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"term-1"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"ans-1"}],"stop_reason":"end_turn"}}"#,
+                "\n",
+                r#"{"type":"user","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"from phone"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:06Z","message":{"role":"assistant","content":[{"type":"text","text":"ans-2"}],"stop_reason":"end_turn"}}"#,
+                "\n"
+            ),
+        )?;
+        let mut record = mesh.providers.new_session(
+            &PaneInstance {
+                pane_key: "a:p1".parse()?,
+                instance_id: "i1".parse()?,
+                window_id: "w1".into(),
+                pane_index: 1,
+                lifecycle_state: PaneLifecycleState::Live,
+                operation_id: "op".into(),
+                boot_id: None,
+                child_pid: None,
+                child_start_time: None,
+                control_gen: None,
+                exit_code: None,
+                exit_reason: None,
+                final_offset: None,
+                exited_at: None,
+            },
+            ProviderId::Claude,
+        )?;
+        record.transcript_path = path.display().to_string();
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let tl = TimelineService::new(mesh.store.clone());
+        // Phone prompt at 00:00:03Z (echoed in JSONL at 00:00:04Z) + axon_send at 00:00:05Z.
+        tl.append(
+            &record.session.id,
+            &TimelineItem {
+                id: "db-phone-1".into(),
+                item_type: TimelineItemType::User,
+                origin: "iphone".into(),
+                text: "from phone".into(),
+                ts: "2026-01-01T00:00:03Z".parse()?,
+                ..Default::default()
+            },
+        )?;
+        tl.append(
+            &record.session.id,
+            &TimelineItem {
+                id: "db-send-1".into(),
+                item_type: TimelineItemType::Assistant,
+                origin: "axon_send".into(),
+                markdown: "sent to phone".into(),
+                ts: "2026-01-01T00:00:05Z".parse()?,
+                ..Default::default()
+            },
+        )?;
+
+        // Full view: 5 unique items (phone echo dropped), strictly chronological.
+        let (full, has_more) = fetch_page(&mesh, &record, "limit=20").await?;
+        assert!(!has_more);
+        let summary: Vec<(&str, &str)> = full
+            .iter()
+            .map(|i| {
+                (
+                    i.origin.as_str(),
+                    if !i.text.is_empty() {
+                        i.text.as_str()
+                    } else {
+                        i.markdown.as_str()
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("terminal", "term-1"),
+                ("", "ans-1"),
+                ("iphone", "from phone"),
+                ("axon_send", "sent to phone"),
+                ("", "ans-2"),
+            ]
+        );
+
+        // Paginate backward with limit=2 across DB and JSONL cursor boundaries.
+        let mut collected: Vec<TimelineItem> = Vec::new();
+        let mut before: Option<String> = None;
+        loop {
+            let qs = match &before {
+                Some(b) => format!(
+                    "limit=2&before={}",
+                    url::form_urlencoded::byte_serialize(b.as_bytes()).collect::<String>()
+                ),
+                None => "limit=2".into(),
+            };
+            let (page, more) = fetch_page(&mesh, &record, &qs).await?;
+            assert!(!page.is_empty());
+            before = Some(page[0].id.clone());
+            let mut next = page;
+            next.extend(collected);
+            collected = next;
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(
+            collected.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            full.iter().map(|i| i.id.as_str()).collect::<Vec<_>>()
+        );
+
+        // Unknown cursor returns empty page.
+        let (empty, more) = fetch_page(&mesh, &record, "limit=10&before=nonexistent-id").await?;
+        assert!(empty.is_empty() && !more);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timeline_paginates_past_32mb_window_via_rest_handler() -> Result<()> {
+        let (tmp, mesh) = search_fixture()?;
+        let path = tmp.path().join("huge.jsonl");
+        let mut f = std::fs::File::create(&path)?;
+        writeln!(
+            f,
+            r#"{{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{{"role":"user","content":"very-first"}}}}"#
+        )?;
+        let pad = "p".repeat(1 << 20);
+        for i in 0..34 {
+            writeln!(
+                f,
+                r#"{{"type":"progress","timestamp":"2026-01-01T00:01:{:02}Z","payload":"{pad}"}}"#,
+                i % 60
+            )?;
+        }
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-01-01T01:00:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"very-last"}}],"stop_reason":"end_turn"}}}}"#
+        )?;
+        drop(f);
+        assert!(std::fs::metadata(&path)?.len() > (34 << 20));
+
+        let mut record = mesh.providers.new_session(
+            &PaneInstance {
+                pane_key: "a:p2".parse()?,
+                instance_id: "i2".parse()?,
+                window_id: "w2".into(),
+                pane_index: 1,
+                lifecycle_state: PaneLifecycleState::Live,
+                operation_id: "op".into(),
+                boot_id: None,
+                child_pid: None,
+                child_start_time: None,
+                control_gen: None,
+                exit_code: None,
+                exit_reason: None,
+                final_offset: None,
+                exited_at: None,
+            },
+            ProviderId::Claude,
+        )?;
+        record.transcript_path = path.display().to_string();
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let (p1, more1) = fetch_page(&mesh, &record, "limit=1").await?;
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].markdown, "very-last");
+        assert!(more1);
+
+        let cursor = url::form_urlencoded::byte_serialize(p1[0].id.as_bytes()).collect::<String>();
+        let (p2, more2) = fetch_page(&mesh, &record, &format!("limit=1&before={cursor}")).await?;
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].text, "very-first");
+        assert!(!more2);
+        Ok(())
+    }
 }

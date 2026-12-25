@@ -219,6 +219,7 @@ pub(super) async fn run(m: &Mesh, req: Request, send: bool) -> Result<Response> 
             let item = TimelineItem {
                 id: Uuid::new_v4().to_string(),
                 item_type: TimelineItemType::Assistant,
+                origin: "axon_send".into(),
                 markdown,
                 attachments,
                 is_final: Some(true),

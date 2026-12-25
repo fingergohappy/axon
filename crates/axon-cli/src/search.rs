@@ -38,7 +38,7 @@ pub(crate) struct Grep {
         value_parser = clap::value_parser!(u8).range(1..=200)
     )]
     limit: u8,
-    /// Search closed agent sessions as well.
+    /// Include closed sessions' metadata and Axon-authored items (use `axon history` to search past transcripts).
     #[arg(long)]
     include_closed: bool,
     #[arg(long)]

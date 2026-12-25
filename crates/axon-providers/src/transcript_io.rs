@@ -940,4 +940,77 @@ mod tests {
             "early.rs"
         );
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_real_large_jsonl() {
+        use crate::{EnvMap, HistoryCursor, ProviderId, TranscriptRef};
+        use std::collections::HashSet;
+        use std::time::Instant;
+
+        let path = std::env::var("AXON_BENCH_JSONL")
+            .expect("set AXON_BENCH_JSONL to a >100 MB Claude JSONL path");
+        let size = fs::metadata(&path).unwrap().len();
+        assert!(size > 100_000_000, "expected >100 MB file, got {size}");
+
+        let claude = crate::default_registry().get(ProviderId::Claude).unwrap();
+        let tref = TranscriptRef {
+            transcript_path: path.clone(),
+            cwd: "/".into(),
+            ..Default::default()
+        };
+        let env = EnvMap::new();
+
+        let t0 = Instant::now();
+        let p1 = claude
+            .fetch_history_page(&tref, None, 50, &env)
+            .await
+            .unwrap();
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!p1.entries.is_empty());
+
+        let mut seen: HashSet<String> = HashSet::new();
+        for e in &p1.entries {
+            assert!(
+                seen.insert(e.source_id.clone()),
+                "duplicate source_id {}",
+                e.source_id
+            );
+        }
+
+        let mut cursor = HistoryCursor::parse_source_id(&p1.entries[0].source_id).unwrap();
+        let mut has_more = p1.has_more;
+        let mut page_ms = Vec::new();
+        for _ in 0..10 {
+            if !has_more {
+                break;
+            }
+            let start = Instant::now();
+            let page = claude
+                .fetch_history_page(&tref, Some(&cursor), 50, &env)
+                .await
+                .unwrap();
+            page_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert!(!page.entries.is_empty());
+            for e in &page.entries {
+                assert!(
+                    seen.insert(e.source_id.clone()),
+                    "duplicate source_id {}",
+                    e.source_id
+                );
+            }
+            cursor = HistoryCursor::parse_source_id(&page.entries[0].source_id).unwrap();
+            has_more = page.has_more;
+        }
+        let avg_ms = page_ms.iter().sum::<f64>() / page_ms.len().max(1) as f64;
+        let min_ms = page_ms.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_ms = page_ms.iter().copied().fold(0.0_f64, f64::max);
+        eprintln!(
+            "BENCH file_bytes={size} ({:.1} MiB) page1_entries={} page1_ms={first_ms:.2} back_pages={} back_avg_ms={avg_ms:.2} back_min_ms={min_ms:.2} back_max_ms={max_ms:.2} unique_ids={}",
+            size as f64 / (1024.0 * 1024.0),
+            p1.entries.len(),
+            page_ms.len(),
+            seen.len()
+        );
+    }
 }

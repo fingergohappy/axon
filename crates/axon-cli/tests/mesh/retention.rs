@@ -691,3 +691,156 @@ fn external_channel_edit_notifies_sender_retries_and_succeeds_after_accept() {
     a.stop(false);
     b.stop(false);
 }
+
+#[test]
+fn direct_jsonl_timeline_survives_restart_and_prunes_legacy_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let addr = free_addr();
+    let peers = format!("[[peers]]\nid = \"a\"\nurl = \"http://{addr}\"\n");
+    let mut a = Node::configure(root.path(), "a", addr, &peers);
+    a.start();
+
+    let pane = a.agent();
+    let instance = a.pane(&pane).0;
+    let transcript = a.dir.join("session-history.jsonl");
+    fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"old question"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"old answer"}],"stop_reason":"end_turn"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let uds = Client::builder()
+        .unix_socket(a.dir.join("axon.sock"))
+        .timeout(WAIT)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let hook = uds
+        .post("http://localhost/internal/hook")
+        .json(&json!({
+            "provider": "claude",
+            "paneId": pane.pane_id(),
+            "instanceId": instance,
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": "resume-native-1",
+                "transcript_path": transcript,
+                "cwd": a.dir
+            }
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(hook.json::<Value>().unwrap()["accepted"], true);
+
+    let session_id: String = a
+        .db()
+        .query_row(
+            "SELECT id FROM sessions WHERE active=1 AND pane_key=?",
+            [pane.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Inject an Axon-authored `axon send` message BEFORE reading timeline,
+    // verifying resumed/existing JSONL history is still fully returned.
+    let send_resp = uds
+        .post("http://localhost/internal/send")
+        .json(&json!({
+            "sessionId": session_id,
+            "text": "axon send notice",
+            "silent": true
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(send_resp.status(), StatusCode::CREATED);
+    let send_id = send_resp.json::<Value>().unwrap()["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let page_before: Value = a
+        .http
+        .get(format!(
+            "http://{}/v1/sessions/{session_id}/timeline?limit=20",
+            a.addr
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let ids_before: Vec<String> = page_before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids_before.len(), 3, "{page_before}");
+    assert!(ids_before[0].starts_with("jsonl:"));
+    assert!(ids_before[1].starts_with("jsonl:"));
+    assert_eq!(ids_before[2], send_id);
+
+    // Pre-populate legacy JSONL rows into SQLite before daemon restart to verify
+    // startup pruning cleans legacy rows while keeping Axon-authored `axon_send`.
+    {
+        let conn = db_rw(&a);
+        conn.execute(
+            "INSERT INTO timeline_items(session_id,item_id,item_json) VALUES
+             (?1,'legacy-steps','{\"id\":\"legacy-steps\",\"type\":\"steps\",\"ts\":\"2026-01-01T00:00:01Z\"}'),
+             (?1,'legacy-user','{\"id\":\"legacy-user\",\"type\":\"user\",\"origin\":\"terminal\",\"text\":\"old\",\"ts\":\"2026-01-01T00:00:01Z\"}'),
+             (?1,'legacy-asst','{\"id\":\"legacy-asst\",\"type\":\"assistant\",\"markdown\":\"old\",\"ts\":\"2026-01-01T00:00:02Z\"}')",
+            [&session_id],
+        )
+        .unwrap();
+    }
+
+    // Restart daemon and verify:
+    // 1. Legacy JSONL rows were pruned at startup while `axon_send` survived.
+    // 2. Same timeline page returns identical deterministic IDs after restart.
+    a.stop(false);
+    a.start();
+
+    let db_count: i64 = a
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM timeline_items WHERE session_id=?",
+            [&session_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        db_count, 1,
+        "only axon_send row should remain in timeline_items"
+    );
+    assert!(a.exists("SELECT 1 FROM timeline_items WHERE item_id=?", &send_id));
+
+    let page_after: Value = a
+        .http
+        .get(format!(
+            "http://{}/v1/sessions/{session_id}/timeline?limit=20",
+            a.addr
+        ))
+        .bearer_auth(TOKEN)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let ids_after: Vec<String> = page_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        ids_after, ids_before,
+        "timeline IDs must remain identical across daemon restarts"
+    );
+
+    a.cli(None, &["kill", &pane.to_string()]);
+    a.stop(false);
+}

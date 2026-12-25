@@ -33,7 +33,8 @@ pub use workers::Observer;
 
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
-    ChannelService, DispatchService, EVENT_RETENTION_SECS, Store, WorkspaceTreeService,
+    AXON_TIMELINE_RETENTION_SECS, ChannelService, DispatchService, EVENT_RETENTION_SECS, Store,
+    TimelineService, WorkspaceTreeService,
 };
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -554,18 +555,21 @@ impl Mesh {
                 tracing::warn!(%error, "startup channel recovery query failed");
             }
         }
-        let (pruned_events, pruned_dispatches) = self
+        let (pruned_events, pruned_dispatches, pruned_timeline) = self
             .db(|m| {
                 let now = chrono::Utc::now().timestamp();
                 let pruned_events = m.store.prune_events_before(now - EVENT_RETENTION_SECS)?;
                 let pruned_dispatches = m.prune_dispatches_in_db()?;
-                Ok((pruned_events, pruned_dispatches))
+                let pruned_timeline = TimelineService::new(m.store.clone())
+                    .prune_jsonl_and_closed(now - AXON_TIMELINE_RETENTION_SECS)?;
+                Ok((pruned_events, pruned_dispatches, pruned_timeline))
             })
             .await?;
-        if pruned_events > 0 || pruned_dispatches > 0 {
+        if pruned_events > 0 || pruned_dispatches > 0 || pruned_timeline > 0 {
             tracing::info!(
                 pruned_events,
                 pruned_dispatches,
+                pruned_timeline,
                 "startup retention cleanup"
             );
         }
@@ -644,11 +648,18 @@ impl Mesh {
                     let retired =
                         DispatchService::new(m.store.clone()).retire_exited_instances(now)?;
                     let pruned_dispatches = m.prune_dispatches_in_db()?;
-                    if pruned_events > 0 || retired > 0 || pruned_dispatches > 0 {
+                    let pruned_timeline = TimelineService::new(m.store.clone())
+                        .prune_jsonl_and_closed(now - AXON_TIMELINE_RETENTION_SECS)?;
+                    if pruned_events > 0
+                        || retired > 0
+                        || pruned_dispatches > 0
+                        || pruned_timeline > 0
+                    {
                         tracing::info!(
                             pruned_events,
                             retired,
                             pruned_dispatches,
+                            pruned_timeline,
                             "periodic retention cleanup"
                         );
                     }

@@ -23,7 +23,7 @@
   - 本机 loopback HMAC 内部入口：`POST /internal/hook`、`POST /internal/send`、`POST /internal/session`
   - 集群通道：`GET /ws/node`（将被 `axon` Peer Mesh 取代）
 - **SQLite WAL 持久化**（`internal/store/sqlite.go`，单连接消除 `SQLITE_BUSY`）：
-  - 7 张核心表：`events`（自增 `seq`）、`sessions`、`timeline_items`、`approvals`、`questions`、`devices`、`media`
+  - 7 张核心表：`events`（自增 `seq`，按连续前缀保留最近 24 小时）、`sessions`、`timeline_items`（仅存 Axon 自产条目：`axon send`、手机端带 `origin`/附件的输入、审批与提问，会话关闭 7 天后由 `AXON_TIMELINE_RETENTION_SECS` 清理；Agent 对话正文直接按确定性 ID `jsonl:<sessionId>:<sourceId>` 分块逆向读各 provider JSONL，不落库）、`approvals`、`questions`、`devices`、`media`
 - **多路复用抽象**（`internal/mux/`）：
   - `Multiplexer` + 可选 `Capturer` / `RichTextSender` / `RawInputSender` / `TerminalSnapshotter` / `PaneResizer` / `PaneResizeRestorer` / `TmuxAdmin`
   - `tmux` 控制模式（`control.go`, 556 LOC）、完整进程树回收（`reap*.go`）、OS `boot_id` 重启检测清脏（`internal/proc/`）
@@ -266,7 +266,7 @@ url = "http://100.z.z.z:7420"
 | `internal/mux` + `internal/mux/tmux` | `axon-mux` | 重构为纯原生 `NativePtyBackend` (`axon-shim`)；不自动接管用户 `tmux` |
 | `internal/proc` | `axon-mux` | 进程树快照、PID 复用防护、Linux/macOS `boot_id` |
 | `internal/provider/*` + `internal/watcher` + `internal/usage` | `axon-providers` | 统一 `AgentProvider` trait，并入 `opencode` 与进程树打分 |
-| `internal/store` | `axon-dispatch`（WAL 核心） | 原 7 表外新增 `workspace_sessions`、`windows`（含 `SplitTree`）、`channels`、`dispatches`（含 Watchdog 字段）、`delivery_queue`、`peers_cache`、`pane_meta`（`unreadDone`/`pin`/`customName`） |
+| `internal/store` | `axon-dispatch`（WAL 核心） | 原 7 表外新增 `workspace_sessions`、`windows`（含 `SplitTree`）、`channels`、`dispatches`（含 Watchdog 字段，目标窗口关闭且回报/告警送完后自动清理，失联兜底 7 天）、`delivery_queue`、`peers_cache`、`pane_meta`（`unreadDone`/`pin`/`customName`）；`events` 保留 24 小时，`timeline_items` 仅留 Axon 自产条目（会话关闭 7 天后清理），对话历史直读 JSONL |
 | *(新增)* | `axon-dispatch` | 通道文档托管/校验、状态感知投递队列、回执 |
 | `internal/cluster` + `internal/hub/{hub,runtime}.go` | `axon-mesh` | 废除 Hub/Node 拆分，改为 Owner-Authoritative Peer Mesh |
 | `internal/api` + `internal/gitdiff` + `internal/filepreview` + `internal/hub/media.go` | `axon-mesh` | `axum` REST + `/v1/ws` + `/v1/ws/term` 二进制终端流 + Range |

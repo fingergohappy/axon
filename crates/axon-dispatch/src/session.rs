@@ -52,6 +52,8 @@ pub struct SessionRecord {
     pub active: bool,
 }
 
+pub const AXON_TIMELINE_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+
 #[derive(Clone)]
 pub struct SessionService(Store);
 
@@ -367,6 +369,17 @@ impl SessionService {
         done: bool,
         items: &[TimelineItem],
     ) -> Result<i64> {
+        self.ingest_with_options(record, state, done, items, true)
+    }
+
+    pub fn ingest_with_options(
+        &self,
+        record: &SessionRecord,
+        state: &PaneStateEvent,
+        done: bool,
+        items: &[TimelineItem],
+        persist_items: bool,
+    ) -> Result<i64> {
         let id = &record.session.id;
         let run = &record.run_id;
         if state.pane_key.to_string() != record.pane_key {
@@ -410,7 +423,11 @@ impl SessionService {
                 if item.approval.is_some() || item.question.is_some() {
                     seq = cursor(tx)?.seq; // approval.requested or question.requested
                 }
-                TimelineService::insert(tx, id, item)?;
+                if persist_items || item.approval.is_some() || item.question.is_some() {
+                    TimelineService::insert(tx, id, item)?;
+                } else {
+                    TimelineService::emit_only(tx, id, item)?;
+                }
             }
             emit_session(tx, "pane.state", Some(id), serde_json::to_value(state)?)?;
             Ok(seq)
@@ -469,7 +486,12 @@ impl SessionService {
                 prompts::expire(tx, &old.session.id, &old.run_id)?;
             }
             if old.session.id != s.id {
-                tx.execute("UPDATE sessions SET active=0 WHERE id=?", [&old.session.id])?;
+                let closed_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                tx.execute(
+                    "UPDATE sessions SET active=0, session_json=json_set(session_json,'$.updatedAt',?2) WHERE id=?1",
+                    params![&old.session.id, closed_at],
+                )?;
                 emit_remove(tx, &old.session.id)?;
             }
         }
@@ -531,6 +553,22 @@ impl TimelineService {
         Ok(inserted)
     }
 
+    pub(crate) fn emit_only(
+        tx: &Transaction<'_>,
+        session_id: &str,
+        item: &TimelineItem,
+    ) -> Result<()> {
+        if item.id.is_empty() {
+            return Err(Error::Invalid("timeline item id"));
+        }
+        emit_session(
+            tx,
+            "timeline.append",
+            Some(session_id),
+            json!({"item": item}),
+        )
+    }
+
     fn insert_row(tx: &Transaction<'_>, session_id: &str, item: &TimelineItem) -> Result<bool> {
         if item.id.is_empty() {
             return Err(Error::Invalid("timeline item id"));
@@ -543,20 +581,93 @@ impl TimelineService {
         Ok(inserted != 0)
     }
 
-    /// A history fetch races live updates and concurrent cold reads. Only
-    /// the first observer may populate an empty timeline.
-    pub fn seed(&self, session_id: &str, items: &[TimelineItem]) -> Result<()> {
+    pub fn get_with_ordinal(
+        &self,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<Option<(i64, TimelineItem)>> {
+        self.0.read(|tx| {
+            tx.query_row(
+                "SELECT ordinal, item_json FROM timeline_items WHERE session_id=?1 AND item_id=?2",
+                params![session_id, item_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(ord, raw)| Ok((ord, serde_json::from_str(&raw)?)))
+            .transpose()
+        })
+    }
+
+    /// Axon-authored items in ascending ordinal order, optionally strictly before `before_ordinal`.
+    pub fn list_with_ordinals(
+        &self,
+        session_id: &str,
+        before_ordinal: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, TimelineItem)>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT ordinal, item_json FROM timeline_items
+                 WHERE session_id=?1 AND (?2 IS NULL OR ordinal<?2)
+                 ORDER BY ordinal DESC LIMIT ?3",
+            )?;
+            let mut items = stmt
+                .query(params![session_id, before_ordinal, limit.clamp(1, 5001)])?
+                .and_then(|r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        serde_json::from_str(&r.get::<_, String>(1)?)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            items.reverse();
+            Ok(items)
+        })
+    }
+
+    /// Newest phone/client-origin user prompts persisted for a session, used to
+    /// deduplicate echoed user entries read back from provider JSONL files.
+    pub fn list_phone_prompts(&self, session_id: &str, limit: usize) -> Result<Vec<TimelineItem>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT item_json FROM timeline_items
+                 WHERE session_id=?1
+                   AND json_valid(item_json)
+                   AND (item_json ->> 'type') = 'user'
+                   AND coalesce(item_json ->> 'origin', '') NOT IN ('', 'terminal')
+                 ORDER BY ordinal DESC LIMIT ?2",
+            )?;
+            let mut items = stmt
+                .query(params![session_id, limit.clamp(1, 500)])?
+                .and_then(|r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?))
+                .collect::<Result<Vec<_>>>()?;
+            items.reverse();
+            Ok(items)
+        })
+    }
+
+    /// Purge legacy JSONL-derived rows and closed sessions' Axon-authored rows
+    /// older than `closed_cutoff_ts` (Unix seconds).
+    pub fn prune_jsonl_and_closed(&self, closed_cutoff_ts: i64) -> Result<usize> {
         self.0.write(|tx| {
-            if !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM timeline_items WHERE session_id=?)",
-                [session_id],
-                |r| r.get::<_, bool>(0),
-            )? {
-                for item in items {
-                    Self::insert_row(tx, session_id, item)?;
-                }
-            }
-            Ok(())
+            Ok(tx.execute(
+                "DELETE FROM timeline_items
+                 WHERE item_id LIKE 'jsonl:%'
+                    OR (json_valid(item_json) AND (
+                           (item_json ->> 'type') = 'steps'
+                        OR ((item_json ->> 'type') = 'user' AND coalesce(item_json ->> 'origin', '') = 'terminal')
+                        OR ((item_json ->> 'type') = 'assistant'
+                            AND coalesce(item_json ->> 'origin', '') = ''
+                            AND coalesce(json_array_length(item_json -> 'attachments'), 0) = 0)
+                    ))
+                    OR session_id IN (
+                        SELECT id FROM sessions
+                        WHERE active = 0
+                          AND unixepoch(updated_at) IS NOT NULL
+                          AND unixepoch(updated_at) <= ?1
+                    )",
+                [closed_cutoff_ts],
+            )?)
         })
     }
 

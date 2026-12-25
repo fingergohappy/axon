@@ -26,6 +26,9 @@ use tokio::time::timeout;
 
 const PER_SOURCE: usize = 5;
 const SNIPPET: usize = 240;
+const JSONL_SEARCH_PER_SESSION: usize = 500;
+const JSONL_SEARCH_MAX_ITEMS: usize = 5000;
+const JSONL_SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -485,10 +488,83 @@ impl Mesh {
             let rows = self
                 .db(move |m| Ok(SessionService::new(m.store.clone()).scan_search(closed)?))
                 .await?;
+            // Read recent JSONL entries for active sessions outside the DB permit.
+            let mut active_with_jsonl: Vec<(
+                String,
+                axon_providers::watcher::WatchTarget,
+                chrono::DateTime<chrono::Utc>,
+            )> = rows
+                .sessions
+                .values()
+                .filter(|r| {
+                    r.active && (!r.transcript_path.is_empty() || !r.native_session_id.is_empty())
+                })
+                .map(|r| {
+                    (
+                        r.session.id.clone(),
+                        crate::runtime::transcript::target(r),
+                        r.session.updated_at,
+                    )
+                })
+                .collect();
+            active_with_jsonl
+                .sort_by(|a, b| Reverse(a.2).cmp(&Reverse(b.2)).then_with(|| a.0.cmp(&b.0)));
+
+            let mut jsonl_by_session: Vec<(String, Vec<TimelineItem>)> = Vec::new();
+            let mut jsonl_timed_out = false;
+            if !active_with_jsonl.is_empty() {
+                let fetches = stream::iter(active_with_jsonl)
+                    .map(|(sid, target, updated_at)| async move {
+                        let provider = self.providers.registry.get(target.provider_id)?;
+                        let page = provider
+                            .fetch_history_page(
+                                &target.transcript,
+                                None,
+                                JSONL_SEARCH_PER_SESSION,
+                                &self.providers.env,
+                            )
+                            .await
+                            .ok()?;
+                        let fallback_ts = if page.source.is_empty() {
+                            updated_at
+                        } else {
+                            tokio::fs::metadata(&page.source)
+                                .await
+                                .ok()
+                                .and_then(|meta| meta.modified().ok())
+                                .map(chrono::DateTime::<chrono::Utc>::from)
+                                .unwrap_or(updated_at)
+                        };
+                        let items = page
+                            .entries
+                            .into_iter()
+                            .filter_map(|e| {
+                                crate::runtime::transcript::timeline_item_at(&sid, e, fallback_ts)
+                                    .ok()
+                            })
+                            .collect::<Vec<_>>();
+                        Some((sid, items))
+                    })
+                    .buffer_unordered(4);
+                let collected = timeout(JSONL_SEARCH_TIMEOUT, fetches.collect::<Vec<_>>()).await;
+                match collected {
+                    Ok(results) => {
+                        for entry in results.into_iter().flatten() {
+                            if !entry.1.is_empty() {
+                                jsonl_by_session.push(entry);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        jsonl_timed_out = true;
+                    }
+                }
+            }
+
             let timeline = tokio::task::spawn_blocking(move || -> Result<TimelineMatches> {
                 let panes = panes.into_iter().map(|p| (p.key.to_string(), p)).collect();
                 let mut result = TimelineMatches {
-                    truncated: rows.truncated,
+                    truncated: rows.truncated || jsonl_timed_out,
                     ..Default::default()
                 };
                 let mut visit = |record: &SessionRecord, item: Option<&TimelineItem>| {
@@ -497,15 +573,51 @@ impl Mesh {
                         result.truncated |= rank(&mut result.hits, limit);
                     }
                 };
+                let mut phone_prompts_by_session: HashMap<String, Vec<TimelineItem>> =
+                    HashMap::new();
                 for (id, raw) in rows.items {
                     // An old closed session may be outside the session budget.
                     if let Some(record) = rows.sessions.get(&id) {
-                        visit(record, Some(&serde_json::from_str(&raw)?));
+                        let item: TimelineItem = serde_json::from_str(&raw)?;
+                        if item.item_type == axon_proto::v1::TimelineItemType::User
+                            && !item.origin.is_empty()
+                            && item.origin != "terminal"
+                        {
+                            phone_prompts_by_session
+                                .entry(id.clone())
+                                .or_default()
+                                .push(item.clone());
+                        }
+                        visit(record, Some(&item));
+                    }
+                }
+                let mut scanned_jsonl = 0usize;
+                let mut jsonl_truncated = false;
+                for (id, items) in jsonl_by_session {
+                    let Some(record) = rows.sessions.get(&id) else {
+                        continue;
+                    };
+                    let deduped = match phone_prompts_by_session.get(&id) {
+                        Some(prompts) => {
+                            crate::runtime::transcript::dedup_jsonl_against_phone_prompts(
+                                items, prompts,
+                            )
+                        }
+                        None => items,
+                    };
+                    for item in deduped.into_iter().rev() {
+                        if scanned_jsonl >= JSONL_SEARCH_MAX_ITEMS {
+                            jsonl_truncated = true;
+                            break;
+                        }
+                        scanned_jsonl += 1;
+                        visit(record, Some(&item));
                     }
                 }
                 for record in rows.sessions.values() {
                     visit(record, None);
                 }
+                result.truncated |= jsonl_truncated;
                 Ok(result)
             })
             .await??;
@@ -903,7 +1015,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        service.seed(&record.session.id, &items)?;
+        for item in &items {
+            service.append(&record.session.id, item)?;
+        }
         let p = params("q=needle&scope=timeline");
         let result = mesh.local_search(&p, p.matcher()?).await?;
         assert_eq!(result.hits.len(), 5);
@@ -927,6 +1041,62 @@ mod tests {
         let result = mesh.local_search(&oldest, oldest.matcher()?).await?;
         assert!(result.hits.is_empty());
         assert!(result.truncated && result.hosts[0].truncated);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_session_search_reads_jsonl_without_db_rows_and_respects_caps() -> Result<()> {
+        let (tmp, mesh) = fixture()?;
+        let transcript = tmp.path().join("active-claude.jsonl");
+        let mut lines = String::new();
+        for i in 0..8 {
+            lines.push_str(&format!(
+                r#"{{"type":"assistant","timestamp":"2026-01-01T00:00:{:02}Z","message":{{"role":"assistant","content":[{{"type":"text","text":"jsonl-needle-{i}"}}],"stop_reason":"end_turn"}}}}"#,
+                i + 1
+            ));
+            lines.push('\n');
+        }
+        std::fs::write(&transcript, lines)?;
+
+        let mut record = mesh.providers.new_session(
+            &PaneInstance {
+                pane_key: "a:p".parse()?,
+                instance_id: "launch".parse()?,
+                window_id: "w".into(),
+                pane_index: 1,
+                lifecycle_state: PaneLifecycleState::Live,
+                operation_id: "spawn".into(),
+                boot_id: None,
+                child_pid: None,
+                child_start_time: None,
+                control_gen: None,
+                exit_code: None,
+                exit_reason: None,
+                final_offset: None,
+                exited_at: None,
+            },
+            ProviderId::Claude,
+        )?;
+        record.transcript_path = transcript.display().to_string();
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        // Confirm zero rows in timeline_items, yet active session search finds JSONL hits
+        // newest-first up to PER_SOURCE (5).
+        let tl = TimelineService::new(mesh.store.clone());
+        assert!(tl.list(&record.session.id, None, 10)?.is_empty());
+        let p = params("q=jsonl-needle&scope=timeline");
+        let result = mesh.local_search(&p, p.matcher()?).await?;
+        assert_eq!(result.hits.len(), PER_SOURCE);
+        assert!(result.truncated);
+        assert!(result.hits[0].snippet.contains("jsonl-needle-7"));
+        assert!(result.hits[0].item_id.starts_with("jsonl:"));
+
+        // Closed session JSONL is not searched even with includeClosed=true.
+        record.active = false;
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+        let closed_p = params("q=jsonl-needle&scope=timeline&includeClosed=true");
+        let closed_res = mesh.local_search(&closed_p, closed_p.matcher()?).await?;
+        assert!(closed_res.hits.is_empty());
         Ok(())
     }
 }
