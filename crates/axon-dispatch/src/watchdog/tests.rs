@@ -916,3 +916,34 @@ fn process_exited_suppressed_while_reply_outbox_has_pending_reply() -> Result<()
     assert_eq!(tick(&svc, 11, Exited, false)?, [Kind::ProcessExited]);
     Ok(())
 }
+
+#[test]
+fn report_stored_suppresses_stalled_and_all_progress_alerts() -> Result<()> {
+    let svc = target()?;
+    // Agent ran, then stored its report while notification delivery is still pending.
+    assert!(tick(&svc, 1, Gate(Running), true)?.is_empty());
+    svc.confirm_reply(
+        "d1",
+        &"targetInstance".parse()?,
+        Some(2),
+        ReplyConfirmation::ReportStored,
+    )?;
+
+    // Even well past stall_timeout_sec (300), idle_grace_sec (30), WAITING_TIMEOUT_SEC (180),
+    // SHELL_CONFIRM_SEC (5), and max_timeout_sec (600), NO progress/stall alerts may fire.
+    for (offset, state) in [
+        (400, Gate(Idle)),
+        (500, Gate(Done)),
+        (700, Gate(Running)),
+        (800, Gate(Waiting)),
+        (900, Shell),
+    ] {
+        let alerts = tick(&svc, offset, state, false)?;
+        assert!(
+            alerts.is_empty(),
+            "expected no alerts after report_stored at +{offset}s ({state:?}), got {alerts:?}"
+        );
+    }
+    assert!(svc.pending()?.is_empty());
+    Ok(())
+}

@@ -273,6 +273,11 @@ impl Task {
                 state.exited = true;
                 return vec![Kind::ProcessExited];
             }
+            _ if state.report_stored => {
+                // Report is already persisted; suppress Stalled, IdleWithoutReport,
+                // WaitingTimeout, BackToShell, and MaxTimeout while awaiting notification ACK.
+                return Vec::new();
+            }
             TargetState::Shell => {
                 if elapsed(*state.shell_since.get_or_insert(now), SHELL_CONFIRM_SEC) {
                     alerts.push(Kind::BackToShell);
