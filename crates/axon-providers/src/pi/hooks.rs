@@ -75,6 +75,7 @@ pub(super) fn normalize(raw: &Value) -> Option<NormalizedHookEvent> {
         event_type: kind,
         summary: clip_line(summary, 120),
         questions,
+        fully_idle: None,
         ts: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
     })
 }

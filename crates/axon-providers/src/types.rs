@@ -140,6 +140,8 @@ pub struct NormalizedHookEvent {
     pub event_type: NormalizedHookEventType,
     pub summary: String,
     pub questions: Vec<PromptQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fully_idle: Option<bool>,
     pub ts: String,
 }
 

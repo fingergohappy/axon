@@ -150,6 +150,7 @@ impl AgentProvider for ClaudeProvider {
             event_type,
             summary,
             questions,
+            fully_idle: None,
             provider_id: self.id(),
             pane_id: field(raw, "paneId").into(),
             session_id: field(raw, "session_id").into(),

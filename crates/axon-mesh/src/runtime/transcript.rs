@@ -209,7 +209,7 @@ impl Mesh {
         Ok(())
     }
 
-    fn ingest_entries(&self, update: TranscriptUpdate) -> Result<()> {
+    pub(super) fn ingest_entries(&self, update: TranscriptUpdate) -> Result<()> {
         let key = axon_proto::address::PaneKey::new(
             self.store.owner(),
             axon_proto::address::PaneBackend::Native,
@@ -232,12 +232,16 @@ impl Mesh {
             return Ok(());
         }
         let mut timeline = Vec::with_capacity(update.entries.len());
+        let mut saw_activity_or_bg_finish = record.session.status == SessionStatus::Running;
         self.providers.track_tasks(&mut record, |tasks| {
             for event in update
                 .entries
                 .iter()
                 .flat_map(|entry| &entry.background_events)
             {
+                if event.action == "finish" {
+                    saw_activity_or_bg_finish = true;
+                }
                 tasks.apply(event, Utc::now());
             }
         });
@@ -245,6 +249,7 @@ impl Mesh {
             TimelineService::new(self.store.clone()).list_phone_prompts(&record.session.id, 64)?;
         let session_id = record.session.id.clone();
         let conv_tag = conversation_tag(&record, &update.source);
+        let deferred_before = record.deferred_done_at.is_some();
         let session = &mut record.session;
         let mut completed = false;
         let mut auth_running_update: Option<bool> = None;
@@ -256,13 +261,18 @@ impl Mesh {
             if session.status != SessionStatus::Waiting {
                 match entry.role.as_str() {
                     "user" => {
+                        saw_activity_or_bg_finish = true;
                         completed = false;
                         session.status = SessionStatus::Running;
                         auth_running_update = Some(true);
                     }
+                    "tool" | "thinking" | "tool_result" => {
+                        saw_activity_or_bg_finish = true;
+                    }
                     "assistant" if entry.is_final == Some(true) => {
-                        completed |=
-                            session.status == SessionStatus::Running || session.unread_count == 0;
+                        completed |= session.status == SessionStatus::Running
+                            || (session.unread_count == 0
+                                && (!deferred_before || saw_activity_or_bg_finish));
                         session.status = SessionStatus::Idle;
                         auth_running_update = Some(false);
                     }
@@ -284,6 +294,12 @@ impl Mesh {
             }
             timeline.push(item);
         }
+        let completed = super::resolve_turn_completion(
+            &mut record,
+            completed,
+            super::CompletionHint::Observed,
+            Utc::now().timestamp(),
+        );
         if let Some(running) = auth_running_update
             && let Ok(inst) = record.instance_id.parse()
         {

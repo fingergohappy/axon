@@ -1409,6 +1409,7 @@ mod tests {
             run_id: "run-1".into(),
             native_session_id: "nat-1".into(),
             active: true,
+            deferred_done_at: None,
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",
@@ -1515,6 +1516,7 @@ mod tests {
             run_id: "run-1".into(),
             native_session_id: "nat-1".into(),
             active: true,
+            deferred_done_at: None,
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",

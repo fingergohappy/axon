@@ -256,7 +256,7 @@ impl Mesh {
             .await
     }
 
-    async fn save_sample(
+    pub(super) async fn save_sample(
         &self,
         pane: PaneInstance,
         before: Option<SessionRecord>,
@@ -331,18 +331,25 @@ impl Mesh {
                 {
                     m.set_authoritative_running(&pane.instance_id, None);
                 }
+                update_usage(&mut record, &screen, id);
+                let background = usage::detect_screen_background_tasks(&screen, id);
+                let now = Utc::now();
+                m.providers.track_tasks(&mut record, |tracker| {
+                    tracker.reconcile_screen(&background, now);
+                });
                 let same_run = before
                     .as_ref()
                     .is_none_or(|old| old.run_id == record.run_id);
-                done = same_run
+                let candidate_done = same_run
                     && previous == SessionStatus::Running
                     && record.session.status == SessionStatus::Idle
                     && !stale_spinner;
-                update_usage(&mut record, &screen, id);
-                let background = usage::detect_screen_background_tasks(&screen, id);
-                m.providers.track_tasks(&mut record, |tracker| {
-                    tracker.reconcile_screen(&background, Utc::now());
-                });
+                done = super::resolve_turn_completion(
+                    &mut record,
+                    candidate_done,
+                    super::CompletionHint::Observed,
+                    now.timestamp(),
+                );
             }
             if before.as_ref() != Some(&record) {
                 let (rev, seq) = m.publish_session(&mut record, done, &[])?;
@@ -380,6 +387,7 @@ fn apply_native_session(record: &mut SessionRecord, native: NativeSession) {
     record.native_session_id = native.session_id;
     record.transcript_path = native.transcript_path;
     record.session.background_tasks.clear();
+    record.deferred_done_at = None;
     record.session.preview.clear();
     if record.session.status != SessionStatus::Waiting {
         record.session.status = SessionStatus::Idle;

@@ -60,6 +60,15 @@ pub struct TranscriptUpdate {
 }
 
 impl TranscriptUpdate {
+    pub fn without_ack(target: WatchTarget, entries: Vec<ChatEntry>, source: String) -> Self {
+        Self {
+            target,
+            entries,
+            source,
+            ack: None,
+        }
+    }
+
     pub fn take_ack(&mut self) -> Option<TranscriptAck> {
         self.ack.take()
     }

@@ -56,6 +56,19 @@ pub(super) struct Worker {
     jobs: mpsc::Receiver<Job>,
 }
 
+#[cfg(test)]
+impl Worker {
+    pub(crate) fn drain_done_pushes(&mut self) -> usize {
+        let mut count = 0;
+        while let Ok(job) = self.jobs.try_recv() {
+            if job.kind == PushKind::Done {
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
 pub(super) fn setup(config: &NodeConfig) -> Result<(Option<Queue>, Option<Worker>)> {
     if [
         &config.apns_key_path,

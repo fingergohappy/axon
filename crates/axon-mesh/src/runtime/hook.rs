@@ -34,7 +34,7 @@ pub(crate) struct Hook {
     fields: serde_json::Map<String, Value>,
 }
 
-struct HookCaller {
+pub(super) struct HookCaller {
     pid: u32,
     ancestors: Vec<u32>,
     pane_processes: Option<Vec<ProcessInfo>>,
@@ -114,7 +114,7 @@ pub(crate) async fn hook(
 }
 
 impl Mesh {
-    fn ingest_hook(
+    pub(super) fn ingest_hook(
         &self,
         mut req: Hook,
         caller: Option<HookCaller>,
@@ -211,6 +211,7 @@ impl Mesh {
                     old.run_id = fresh_id();
                     old.transcript_path.clear();
                     old.session.background_tasks.clear();
+                    old.deferred_done_at = None;
                 }
                 old
             }
@@ -357,13 +358,12 @@ fn prompt_id(raw: &Value) -> Option<&str> {
 
 fn apply_hook(record: &mut SessionRecord, event: &NormalizedHookEvent) -> bool {
     use Event::*;
-    let session = &mut record.session;
-    let previous = session.status;
-    session.status = match event.event_type {
+    let previous = record.session.status;
+    record.session.status = match event.event_type {
         UserPrompt | ToolUse => SessionStatus::Running,
         Waiting | Permission | Question => {
             if previous != SessionStatus::Waiting {
-                session.unread_count += 1;
+                record.session.unread_count += 1;
             }
             SessionStatus::Waiting
         }
@@ -374,10 +374,22 @@ fn apply_hook(record: &mut SessionRecord, event: &NormalizedHookEvent) -> bool {
         TurnDone | Error | SessionStart => SessionStatus::Idle,
     };
     if !event.summary.is_empty() {
-        session.preview = clip_line(&event.summary, 160);
+        record.session.preview = clip_line(&event.summary, 160);
     }
-    matches!(event.event_type, TurnDone | Error)
-        && (previous != SessionStatus::Idle || session.unread_count == 0)
+    let candidate_done = matches!(event.event_type, TurnDone | Error)
+        && (previous != SessionStatus::Idle || record.session.unread_count == 0);
+    let immediate = event.event_type == Error
+        || event.summary.eq_ignore_ascii_case("USER_CANCELED")
+        || event.summary.eq_ignore_ascii_case("USER_CANCELLED");
+    super::resolve_turn_completion(
+        record,
+        candidate_done,
+        super::CompletionHint::Hook {
+            fully_idle: event.fully_idle,
+            immediate,
+        },
+        Utc::now().timestamp(),
+    )
 }
 
 fn is_agent_process(proc: &ProcessInfo) -> bool {

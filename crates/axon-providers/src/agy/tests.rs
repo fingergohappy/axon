@@ -208,6 +208,46 @@ fn hooks_commands_and_immediate_input() {
         .unwrap();
     assert_eq!(error.event_type, Event::Error);
     assert_eq!(error.summary, "bad");
+    assert_eq!(error.fully_idle, None);
+
+    let bg_stop = p
+        .normalize_hook(&json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false
+        }))
+        .unwrap();
+    assert_eq!(bg_stop.event_type, Event::TurnDone);
+    assert_eq!(bg_stop.fully_idle, Some(false));
+
+    let full_stop = p
+        .normalize_hook(&json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))
+        .unwrap();
+    assert_eq!(full_stop.event_type, Event::TurnDone);
+    assert_eq!(full_stop.fully_idle, Some(true));
+
+    let legacy_stop = p
+        .normalize_hook(&json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL"
+        }))
+        .unwrap();
+    assert_eq!(legacy_stop.event_type, Event::TurnDone);
+    assert_eq!(legacy_stop.fully_idle, None);
+
+    let cancel_stop = p
+        .normalize_hook(&json!({
+            "hookEventName": "Stop",
+            "terminationReason": "USER_CANCELED",
+            "fullyIdle": false
+        }))
+        .unwrap();
+    assert_eq!(cancel_stop.event_type, Event::TurnDone);
+    assert_eq!(cancel_stop.fully_idle, Some(true));
 }
 
 #[tokio::test]

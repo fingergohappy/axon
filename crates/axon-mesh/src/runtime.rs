@@ -16,7 +16,7 @@ use axon_dispatch::{ReadStateService, SessionRecord, SessionService, tree::PaneI
 use axon_proto::{
     address::PaneKey,
     topology::{AgentProvider, AgentState, PaneStateEvent},
-    v1::{AgentSession, ProviderId, SessionStatus},
+    v1::{AgentSession, BackgroundTaskStatus, ProviderId, SessionStatus},
 };
 use axon_providers::{BackgroundTaskTracker, EnvMap, Registry, default_registry};
 use chrono::Utc;
@@ -106,6 +106,83 @@ pub(crate) fn state(status: SessionStatus, unread_done: bool) -> AgentState {
     }
 }
 
+/// Fallback timeout (10 minutes) for Agy sessions stopped with ongoing
+/// background tasks (e.g. a dev server) and no subsequent activity.
+pub(crate) const AGY_BG_DONE_FALLBACK_SECS: i64 = 10 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompletionHint {
+    /// Hook event carrying optional `fullyIdle` and whether termination must
+    /// complete immediately (error or user cancellation).
+    Hook {
+        fully_idle: Option<bool>,
+        immediate: bool,
+    },
+    /// Transcript `is_final` or screen `Running -> Idle` observation.
+    Observed,
+}
+
+/// Single source of truth for deciding whether a turn completion fires `done`
+/// now or is deferred while Agy still has running background tasks.
+///
+/// Only `ProviderId::Agy` defers completion; all other providers pass through
+/// `candidate_done` unchanged and never populate `deferred_done_at`.
+pub(crate) fn resolve_turn_completion(
+    record: &mut SessionRecord,
+    candidate_done: bool,
+    hint: CompletionHint,
+    now_ts: i64,
+) -> bool {
+    if !record.active || record.session.status != SessionStatus::Idle {
+        record.deferred_done_at = None;
+        return candidate_done;
+    }
+    if record.session.provider != ProviderId::Agy {
+        record.deferred_done_at = None;
+        return candidate_done;
+    }
+
+    let has_running_bg = record
+        .session
+        .background_tasks
+        .iter()
+        .any(|t| t.status == BackgroundTaskStatus::Running);
+
+    if candidate_done {
+        let defer = match hint {
+            CompletionHint::Hook {
+                immediate: true, ..
+            } => false,
+            CompletionHint::Hook {
+                fully_idle: Some(false),
+                ..
+            } => true,
+            CompletionHint::Hook {
+                fully_idle: Some(true),
+                ..
+            } => false,
+            CompletionHint::Hook {
+                fully_idle: None, ..
+            } => false,
+            CompletionHint::Observed => has_running_bg,
+        };
+        if defer {
+            record.deferred_done_at.get_or_insert(now_ts);
+            return false;
+        }
+        record.deferred_done_at = None;
+        return true;
+    }
+
+    if let Some(since) = record.deferred_done_at
+        && now_ts.saturating_sub(since) >= AGY_BG_DONE_FALLBACK_SECS
+    {
+        record.deferred_done_at = None;
+        return true;
+    }
+    false
+}
+
 fn fresh_id() -> String {
     Uuid::new_v4().to_string()
 }
@@ -121,6 +198,7 @@ impl Providers {
             transcript_path: String::new(),
             run_id: fresh_id(),
             active: true,
+            deferred_done_at: None,
             session: AgentSession {
                 id: format!("{}:{}", key.node_id(), fresh_id()),
                 machine_id: key.node_id().to_owned(),
@@ -271,4 +349,523 @@ fn fixture() -> SessionRecord {
             ProviderId::Claude,
         )
         .unwrap()
+}
+
+#[cfg(test)]
+mod agy_background_done_tests {
+    use super::*;
+    use axon_dispatch::{ChannelService, Store, WorkspaceTreeService};
+    use axon_mux::NativePtyBackend;
+    use axon_proto::{
+        config::NodeConfig,
+        v1::{BackgroundTaskItem, BackgroundTaskKind, BackgroundTaskStatus},
+    };
+    use axon_providers::{BackgroundTaskEvent, ChatEntry, watcher::TranscriptUpdate};
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn mesh_at(
+        db_path: &std::path::Path,
+        dir: &std::path::Path,
+    ) -> Result<(Mesh, crate::push::Worker, PaneInstance)> {
+        let cfg = NodeConfig {
+            node_id: "node".into(),
+            db_path: db_path.display().to_string(),
+            unix_socket: dir.join("axon.sock").display().to_string(),
+            bark_url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        let store = Store::open(&cfg.db_path, "node")?;
+        let channels = ChannelService::new_unrestricted(store.clone())?;
+        let mux = NativePtyBackend::new(
+            "node",
+            dir.join("shims"),
+            dir.join("axon.sock"),
+            std::env::current_exe()?,
+        )?;
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (mesh, worker) = Mesh::new(
+            cfg,
+            Default::default(),
+            store.clone(),
+            channels,
+            mux,
+            stop_rx,
+            None,
+        )?;
+        let tree = WorkspaceTreeService::new(store);
+        let pane = match tree.snapshot()?.pane_instances.into_iter().next() {
+            Some(existing) => existing,
+            None => {
+                tree.create_session("s1", "main")?;
+                let created = tree.create_window("s1", "w1", "W1", "p1")?;
+                tree.mark_live(&axon_proto::v2::ShimHandshake {
+                    min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+                    max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_MAX_VERSION,
+                    boot_id: "boot-1".into(),
+                    pane_id: created.pane_key.pane_id().into(),
+                    instance_id: created.instance_id.clone(),
+                    child_pid: 42,
+                    child_start_time: 100,
+                    output_offset: 0,
+                    control_gen: 1,
+                })?
+            }
+        };
+        Ok((mesh, worker.expect("push worker enabled"), pane))
+    }
+
+    fn running_bg_task() -> BackgroundTaskItem {
+        BackgroundTaskItem {
+            id: "task-1".into(),
+            kind: BackgroundTaskKind::Shell,
+            title: "cargo test".into(),
+            subtitle: None,
+            status: BackgroundTaskStatus::Running,
+            started_at: None,
+            finished_at: None,
+            log_path: None,
+            detail: None,
+        }
+    }
+
+    fn count_pane_done_events(store: &Store, pane_key: &str) -> usize {
+        store
+            .events_after(0, 500)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|e| e.event_type == "pane.done" && e.payload["paneKey"] == pane_key)
+            .count()
+    }
+
+    #[test]
+    fn hook_path_defers_agy_stop_when_fully_idle_false_and_preserves_error_cancel_and_legacy()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mesh, mut push_worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+        record.session.status = SessionStatus::Running;
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let send_hook = |payload: serde_json::Value| -> Result<bool> {
+            let req: hook::Hook = serde_json::from_value(json!({
+                "provider": "agy",
+                "paneId": pane.pane_key.pane_id(),
+                "instanceId": pane.instance_id.as_str(),
+                "payload": payload,
+            }))?;
+            mesh.ingest_hook(req, None, None)
+        };
+
+        // 1. Stop(fullyIdle: false) -> Idle, NOT done, no pane.done, no push, deferred_done_at set.
+        assert!(send_hook(json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false
+        }))?);
+        let after_bg = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+        assert_eq!(after_bg.session.status, SessionStatus::Idle);
+        assert!(after_bg.deferred_done_at.is_some());
+        assert_eq!(
+            ReadStateService::new(mesh.store.clone())
+                .get(&pane.pane_key)?
+                .done_rev,
+            0
+        );
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            0
+        );
+        assert_eq!(push_worker.drain_done_pushes(), 0);
+
+        // 2. Stop(fullyIdle: true) -> completes once.
+        assert!(send_hook(json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))?);
+        let after_full = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+        assert_eq!(after_full.deferred_done_at, None);
+        assert_eq!(
+            ReadStateService::new(mesh.store.clone())
+                .get(&pane.pane_key)?
+                .done_rev,
+            1
+        );
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            1
+        );
+        assert_eq!(push_worker.drain_done_pushes(), 1);
+
+        // 3. Stop without `fullyIdle` -> legacy behavior (completes immediately).
+        assert!(send_hook(json!({"hookEventName": "PreInvocation"}))?);
+        assert!(send_hook(json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL"
+        }))?);
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            2
+        );
+
+        // 4. USER_CANCELED and ERROR with fullyIdle: false -> immediate completion.
+        assert!(send_hook(json!({"hookEventName": "PreInvocation"}))?);
+        assert!(send_hook(json!({
+            "hookEventName": "Stop",
+            "terminationReason": "USER_CANCELED",
+            "fullyIdle": false
+        }))?);
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            3
+        );
+        assert!(send_hook(json!({"hookEventName": "PreInvocation"}))?);
+        assert!(send_hook(json!({
+            "hookEventName": "Stop",
+            "terminationReason": "ERROR",
+            "error": "boom",
+            "fullyIdle": false
+        }))?);
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            4
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_path_defers_agy_is_final_while_background_task_running() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mesh, mut push_worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+        record.session.status = SessionStatus::Running;
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let update = TranscriptUpdate::without_ack(
+            transcript::target(&record),
+            vec![
+                ChatEntry {
+                    role: "bg_event".into(),
+                    text: "Tool is running as a background task".into(),
+                    background_events: vec![BackgroundTaskEvent {
+                        action: "start".into(),
+                        id: "task-1".into(),
+                        kind: Some(BackgroundTaskKind::Shell),
+                        title: "sleep 10".into(),
+                        status: Some(BackgroundTaskStatus::Running),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ChatEntry {
+                    role: "assistant".into(),
+                    text: "Running in background...".into(),
+                    is_final: Some(true),
+                    ..Default::default()
+                },
+            ],
+            String::new(),
+        );
+        mesh.ingest_entries(update)?;
+
+        let after = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+        assert_eq!(after.session.status, SessionStatus::Idle);
+        assert!(after.deferred_done_at.is_some());
+        assert_eq!(
+            ReadStateService::new(mesh.store.clone())
+                .get(&pane.pane_key)?
+                .done_rev,
+            0
+        );
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            0
+        );
+        assert_eq!(push_worker.drain_done_pushes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn screen_path_defers_agy_running_to_idle_while_background_task_running() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mesh, mut push_worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let mut before = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+        before.session.status = SessionStatus::Running;
+        before.session.updated_at = Utc::now() - chrono::Duration::seconds(10);
+        before.session.background_tasks = vec![running_bg_task()];
+        SessionService::new(mesh.store.clone()).upsert(&before)?;
+        let before = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+
+        let idle_screen = "────────────────────\n❯ \n────────────────────\n";
+        mesh.save_sample(
+            pane.clone(),
+            Some(before.clone()),
+            before,
+            Some((idle_screen.into(), false, Duration::from_secs(5))),
+        )
+        .await?;
+
+        let after = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+        assert_eq!(after.session.status, SessionStatus::Idle);
+        assert!(after.deferred_done_at.is_some());
+        assert_eq!(
+            ReadStateService::new(mesh.store.clone())
+                .get(&pane.pane_key)?
+                .done_rev,
+            0
+        );
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            0
+        );
+        assert_eq!(push_worker.drain_done_pushes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_agy_background_lifecycle_emits_exactly_one_done_and_one_push() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mesh, mut push_worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+        record.session.status = SessionStatus::Running;
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let send_hook = |payload: serde_json::Value| -> Result<bool> {
+            let req: hook::Hook = serde_json::from_value(json!({
+                "provider": "agy",
+                "paneId": pane.pane_key.pane_id(),
+                "instanceId": pane.instance_id.as_str(),
+                "payload": payload,
+            }))?;
+            mesh.ingest_hook(req, None, None)
+        };
+
+        // 1. Background task starts in transcript + Agy emits Stop(fullyIdle: false).
+        mesh.ingest_entries(TranscriptUpdate::without_ack(
+            transcript::target(&record),
+            vec![ChatEntry {
+                role: "bg_event".into(),
+                text: "Tool is running as a background task".into(),
+                background_events: vec![BackgroundTaskEvent {
+                    action: "start".into(),
+                    id: "task-1".into(),
+                    kind: Some(BackgroundTaskKind::Shell),
+                    title: "cargo test".into(),
+                    status: Some(BackgroundTaskStatus::Running),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            String::new(),
+        ))?;
+        assert!(send_hook(json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false
+        }))?);
+
+        // 2. Trailing assistant(is_final=true) and screen idle scan must NOT emit done.
+        mesh.ingest_entries(TranscriptUpdate::without_ack(
+            transcript::target(&record),
+            vec![ChatEntry {
+                role: "assistant".into(),
+                text: "Waiting for background command...".into(),
+                is_final: Some(true),
+                ..Default::default()
+            }],
+            String::new(),
+        ))?;
+        let current = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+        mesh.save_sample(
+            pane.clone(),
+            Some(current.clone()),
+            current,
+            Some((
+                "────────────────────\n❯ \n────────────────────\n".into(),
+                false,
+                Duration::from_secs(5),
+            )),
+        )
+        .await?;
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            0
+        );
+        assert_eq!(push_worker.drain_done_pushes(), 0);
+
+        // 3. Background task finishes, Agy resumes (PostToolUse), then emits Stop(fullyIdle: true).
+        mesh.ingest_entries(TranscriptUpdate::without_ack(
+            transcript::target(&record),
+            vec![ChatEntry {
+                role: "bg_event".into(),
+                text: "Task finished".into(),
+                background_events: vec![BackgroundTaskEvent {
+                    action: "finish".into(),
+                    id: "task-1".into(),
+                    kind: Some(BackgroundTaskKind::Shell),
+                    status: Some(BackgroundTaskStatus::Done),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            String::new(),
+        ))?;
+        assert!(send_hook(json!({
+            "hookEventName": "PostToolUse",
+            "toolCall": {"name": "read_file"}
+        }))?);
+        assert!(send_hook(json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }))?);
+
+        assert_eq!(
+            ReadStateService::new(mesh.store.clone())
+                .get(&pane.pane_key)?
+                .done_rev,
+            1
+        );
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            1
+        );
+        assert_eq!(push_worker.drain_done_pushes(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agy_ten_minute_fallback_fires_once_and_survives_daemon_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("axon.db");
+        let now = Utc::now().timestamp();
+        let pane = {
+            let (mesh, _push_worker, pane) = mesh_at(&db_path, dir.path())?;
+            let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+            record.session.status = SessionStatus::Idle;
+            record.session.background_tasks = vec![running_bg_task()];
+            record.deferred_done_at = Some(now - (AGY_BG_DONE_FALLBACK_SECS - 5));
+            SessionService::new(mesh.store.clone()).upsert(&record)?;
+            pane
+        };
+
+        // Simulate daemon restart #1: 595s elapsed (< 600s) -> must NOT fire yet.
+        let idle_screen = "────────────────────\n❯ \n────────────────────\n";
+        {
+            let (mesh, mut push_worker, pane2) = mesh_at(&db_path, dir.path())?;
+            assert_eq!(pane2.instance_id, pane.instance_id);
+            let loaded = SessionService::new(mesh.store.clone())
+                .by_instance(pane.instance_id.as_str())?
+                .unwrap();
+            assert!(loaded.deferred_done_at.is_some());
+            mesh.save_sample(
+                pane.clone(),
+                Some(loaded.clone()),
+                loaded,
+                Some((idle_screen.into(), false, Duration::from_secs(5))),
+            )
+            .await?;
+            assert_eq!(
+                count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+                0
+            );
+            assert_eq!(push_worker.drain_done_pushes(), 0);
+            // Advance deferred_done_at past the 10-minute threshold and drop Mesh (restart #2).
+            let mut aged = SessionService::new(mesh.store.clone())
+                .by_instance(pane.instance_id.as_str())?
+                .unwrap();
+            aged.deferred_done_at = Some(now - AGY_BG_DONE_FALLBACK_SECS - 1);
+            SessionService::new(mesh.store.clone()).upsert(&aged)?;
+        }
+
+        // Simulate daemon restart #2: >= 600s elapsed -> fires ONCE and clears deferred_done_at.
+        let (mesh, mut push_worker, _) = mesh_at(&db_path, dir.path())?;
+        let loaded = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+        mesh.save_sample(
+            pane.clone(),
+            Some(loaded.clone()),
+            loaded,
+            Some((idle_screen.into(), false, Duration::from_secs(5))),
+        )
+        .await?;
+        let after = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+        assert_eq!(after.deferred_done_at, None);
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            1
+        );
+        assert_eq!(push_worker.drain_done_pushes(), 1);
+
+        // Next scan must NOT fire a second time.
+        mesh.save_sample(
+            pane.clone(),
+            Some(after.clone()),
+            after,
+            Some((idle_screen.into(), false, Duration::from_secs(5))),
+        )
+        .await?;
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_agy_providers_complete_immediately_even_with_running_background_tasks() {
+        for provider in [
+            ProviderId::Claude,
+            ProviderId::Codex,
+            ProviderId::Pi,
+            ProviderId::OpenCode,
+        ] {
+            let mut record = fixture();
+            record.session.provider = provider;
+            record.session.status = SessionStatus::Idle;
+            record.session.background_tasks = vec![running_bg_task()];
+
+            assert!(
+                resolve_turn_completion(
+                    &mut record,
+                    true,
+                    CompletionHint::Observed,
+                    Utc::now().timestamp()
+                ),
+                "{provider:?} must not defer Observed completion"
+            );
+            assert_eq!(record.deferred_done_at, None);
+
+            assert!(
+                resolve_turn_completion(
+                    &mut record,
+                    true,
+                    CompletionHint::Hook {
+                        fully_idle: Some(false),
+                        immediate: false,
+                    },
+                    Utc::now().timestamp()
+                ),
+                "{provider:?} must not defer Hook completion"
+            );
+            assert_eq!(record.deferred_done_at, None);
+        }
+    }
 }

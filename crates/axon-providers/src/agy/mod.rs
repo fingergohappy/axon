@@ -139,13 +139,19 @@ impl AgentProvider for AgyProvider {
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         let reason = string(&raw["terminationReason"]);
         let error = string(&raw["error"]);
-        let (event_type, summary) = match string(&raw["hookEventName"]) {
-            "SessionStart" => (Event::SessionStart, ""),
-            "PreInvocation" => (Event::UserPrompt, ""),
-            "PostToolUse" => (Event::ToolUse, string(&raw["toolCall"]["name"])),
-            "Stop" if !error.is_empty() => (Event::Error, error),
-            "Stop" if reason == "ERROR" => (Event::Error, reason),
-            "Stop" => (Event::TurnDone, reason),
+        let (event_type, summary, fully_idle) = match string(&raw["hookEventName"]) {
+            "SessionStart" => (Event::SessionStart, "", None),
+            "PreInvocation" => (Event::UserPrompt, "", None),
+            "PostToolUse" => (Event::ToolUse, string(&raw["toolCall"]["name"]), None),
+            "Stop" if !error.is_empty() => (Event::Error, error, None),
+            "Stop" if reason.eq_ignore_ascii_case("ERROR") => (Event::Error, reason, None),
+            "Stop"
+                if reason.eq_ignore_ascii_case("USER_CANCELED")
+                    || reason.eq_ignore_ascii_case("USER_CANCELLED") =>
+            {
+                (Event::TurnDone, reason, Some(true))
+            }
+            "Stop" => (Event::TurnDone, reason, raw["fullyIdle"].as_bool()),
             _ => return None,
         };
         Some(NormalizedHookEvent {
@@ -157,6 +163,7 @@ impl AgentProvider for AgyProvider {
             event_type,
             summary: summary.into(),
             questions: vec![],
+            fully_idle,
             ts: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         })
     }
