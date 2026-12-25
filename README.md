@@ -102,6 +102,8 @@ cargo build --release --features quic -p axon-cli
 install -m 755 target/release/axon ~/.local/bin/axon
 ```
 
+On macOS, prefer `./scripts/install-macos.sh`: it builds, signs a staged copy with a stable `com.axon.daemon` identifier (using an Apple Development certificate when available, falling back to ad-hoc), atomically replaces `~/.local/bin/axon` after backing it up to `axon.bak`, and restarts `axon service` so macOS permissions persist across rebuilds.
+
 ### Shell Completion (Zsh)
 
 The repository provides [completions/_axon](./completions/_axon) with subcommand, option, and live host/pane/session completion (installed automatically to `/usr/share/zsh/site-functions/_axon` by the Fedora `.rpm`):

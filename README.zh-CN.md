@@ -102,6 +102,8 @@ cargo build --release --features quic -p axon-cli
 install -m 755 target/release/axon ~/.local/bin/axon
 ```
 
+在 macOS 上建议使用 `./scripts/install-macos.sh`：它会完成编译、使用固定的 `com.axon.daemon` 标识符对临时副本签名（可用时自动选用唯一的 Apple Development 证书，否则退回 ad-hoc）、备份旧版为 `axon.bak` 并原子替换 `~/.local/bin/axon`，最后通过 `axon service` 重启，避免每次重编后重复触发 macOS 授权弹窗。
+
 ### 命令行补全（Zsh）
 
 仓库内提供 [completions/_axon](./completions/_axon)，支持全部子命令、参数选项以及实时补全主机名、Pane 目标与会话名（Fedora `.rpm` 安装包会自动安装到 `/usr/share/zsh/site-functions/_axon`）：
