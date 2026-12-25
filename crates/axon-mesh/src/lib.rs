@@ -730,8 +730,8 @@ impl Mesh {
                 .db(|m| {
                     let now = chrono::Utc::now().timestamp();
                     let pruned_events = m.store.prune_events_before(now - EVENT_RETENTION_SECS)?;
-                    let retired =
-                        DispatchService::new(m.store.clone()).retire_exited_instances(now)?;
+                    let retired = DispatchService::new(m.store.clone())
+                        .retire_exited_instances_for_boot(&axon_mux::boot_id(), now)?;
                     let pruned_dispatches = m.prune_dispatches_in_db()?;
                     let pruned_timeline = TimelineService::new(m.store.clone())
                         .prune_jsonl_and_closed(now - AXON_TIMELINE_RETENTION_SECS)?;

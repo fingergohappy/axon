@@ -346,7 +346,16 @@ impl DispatchService {
     }
 
     pub fn retire_exited_instances(&self, now: i64) -> Result<usize> {
-        self.0.write(|tx| queue::retire_exited_instances(tx, now))
+        self.retire_exited_instances_for_boot("", now)
+    }
+
+    pub fn retire_exited_instances_for_boot(
+        &self,
+        current_boot_id: &str,
+        now: i64,
+    ) -> Result<usize> {
+        self.0
+            .write(|tx| queue::retire_exited_instances(tx, current_boot_id, now))
     }
 
     /// Mark a dispatch row's watchdog supervision as closed (used for

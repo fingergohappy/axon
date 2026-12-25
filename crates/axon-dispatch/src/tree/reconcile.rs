@@ -41,7 +41,7 @@ impl WorkspaceTreeService {
     /// Safe to ACK the mux record after success, including an exact replay.
     pub fn record_exit(&self, record: &ShimExitRecord) -> Result<()> {
         self.store.write(|tx| {
-            if !accept_exit(tx, record)? {
+            if !accept_exit(tx, record, "")? {
                 return Err(Error::Conflict("unmatched shim exit"));
             }
             Ok(())
@@ -87,13 +87,17 @@ impl WorkspaceTreeService {
             // Removing a leaf can renumber surviving panes. Compute the actions
             // to return to the caller against the resulting layout.
             for exit in exit_records {
-                if counts[&exit.instance_id] == 1 && accept_exit(tx, exit)? {
+                if counts[&exit.instance_id] == 1 && accept_exit(tx, exit, current_boot_id)? {
                     report.ack_exits.push(exit.clone());
                 } else {
                     report.unmatched_exits.push(exit.clone());
                 }
             }
-            crate::dispatch::retire_exited_instances(tx, chrono::Utc::now().timestamp())?;
+            crate::dispatch::retire_exited_instances(
+                tx,
+                current_boot_id,
+                chrono::Utc::now().timestamp(),
+            )?;
             let mut verified = HashSet::new();
             for h in live_handshakes {
                 if counts[&h.instance_id] == 1
@@ -139,7 +143,7 @@ impl WorkspaceTreeService {
                         final_offset: 0,
                         exited_at: chrono::Utc::now(),
                     };
-                    if accept_exit(tx, &synthetic)? {
+                    if accept_exit(tx, &synthetic, current_boot_id)? {
                         let exited = load_instance(tx, &pane.instance_id)?.unwrap_or(pane);
                         report.reboot_exited.push(exited);
                         continue;
@@ -193,7 +197,11 @@ fn accept_handshake(tx: &Transaction<'_>, h: &ShimHandshake) -> Result<Option<Pa
     Ok(Some(updated))
 }
 
-fn accept_exit(tx: &Transaction<'_>, exit: &ShimExitRecord) -> Result<bool> {
+fn accept_exit(
+    tx: &Transaction<'_>,
+    exit: &ShimExitRecord,
+    current_boot_id: &str,
+) -> Result<bool> {
     let Some(pane) = load_instance(tx, &exit.instance_id)? else {
         return Ok(false);
     };
@@ -227,6 +235,7 @@ fn accept_exit(tx: &Transaction<'_>, exit: &ShimExitRecord) -> Result<bool> {
         tx,
         &pane.pane_key.to_string(),
         exit.instance_id.as_str(),
+        current_boot_id,
         exit.exited_at.timestamp(),
     )?;
 

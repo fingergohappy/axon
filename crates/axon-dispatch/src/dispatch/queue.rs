@@ -525,10 +525,12 @@ pub(crate) fn retire_exited_instance(
     tx: &Transaction<'_>,
     pane: &str,
     instance: &str,
+    current_boot_id: &str,
     now: i64,
 ) -> Result<usize> {
     // Do not discard queued dispatches or alerts for a reboot-exited persisted
-    // agent that is about to be restored (Item #22).
+    // agent that is about to be restored (Item #22, #59 — including clean-shutdown
+    // SIGTERM/eof exits from a previous boot before PersistService::reconcile_startup runs).
     let awaiting_restore: bool = tx.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM persisted_agents pa
@@ -538,11 +540,14 @@ pub(crate) fn retire_exited_instance(
                   pa.pending_restore = 1
                   OR (
                       pa.native_session_id <> ''
-                      AND p.exit_reason IN ('host_rebooted', 'reboot_restore')
+                      AND (
+                          p.exit_reason IN ('host_rebooted', 'reboot_restore')
+                          OR (?2 <> '' AND pa.boot_id <> ?2)
+                      )
                   )
               )
         )",
-        [instance],
+        params![instance, current_boot_id],
         |r| r.get(0),
     )?;
     if awaiting_restore {
@@ -615,7 +620,11 @@ pub(crate) fn retire_exited_instance(
     Ok(retired)
 }
 
-pub(crate) fn retire_exited_instances(tx: &Transaction<'_>, now: i64) -> Result<usize> {
+pub(crate) fn retire_exited_instances(
+    tx: &Transaction<'_>,
+    current_boot_id: &str,
+    now: i64,
+) -> Result<usize> {
     let pairs: Vec<(String, String)> = {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT q.pane_key, q.instance_id
@@ -634,7 +643,7 @@ pub(crate) fn retire_exited_instances(tx: &Transaction<'_>, now: i64) -> Result<
     };
     let mut total = 0;
     for (pane, instance) in pairs {
-        total += retire_exited_instance(tx, &pane, &instance, now)?;
+        total += retire_exited_instance(tx, &pane, &instance, current_boot_id, now)?;
     }
     Ok(total)
 }

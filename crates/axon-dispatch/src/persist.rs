@@ -424,7 +424,11 @@ impl PersistService {
                    AND (boot_id IS NULL OR boot_id <> ?2)",
                 params![window_id, current_boot_id],
             )?;
-            crate::dispatch::retire_exited_instances(tx, chrono::Utc::now().timestamp())?;
+            crate::dispatch::retire_exited_instances(
+                tx,
+                current_boot_id,
+                chrono::Utc::now().timestamp(),
+            )?;
             let remaining: i64 = tx.query_row(
                 "SELECT count(*) FROM pane_instances
                  WHERE window_id=?1 AND lifecycle_state <> 'exited'",

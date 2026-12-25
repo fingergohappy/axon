@@ -1115,3 +1115,88 @@ fn settled_receipts_narrows_by_ids_and_escapes_underscore_in_node_names() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn clean_shutdown_prior_boot_preserves_persisted_agent_queue_while_same_boot_retires() -> Result<()>
+{
+    use crate::{PersistService, PersistedAgentRow, WorkspaceTreeService};
+    use axon_proto::v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimExitRecord, ShimHandshake};
+
+    let run_case = |current_boot: &str| -> Result<(Status, usize)> {
+        let store = Store::open(":memory:", "edge")?;
+        let tree = WorkspaceTreeService::new(store.clone());
+        let pane = tree.create_initial_window(
+            "s-1",
+            Some("default"),
+            "w-1",
+            "agent",
+            "p-persist",
+            (80, 24),
+        )?;
+        tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+            boot_id: "boot-1".into(),
+            pane_id: "p-persist".into(),
+            instance_id: pane.instance_id.clone(),
+            child_pid: 2000,
+            child_start_time: 10,
+            control_gen: 1,
+            output_offset: 0,
+        })?;
+        PersistService::new(store.clone()).upsert(&PersistedAgentRow {
+            pane_key: pane.pane_key.clone(),
+            instance_id: pane.instance_id.as_str().into(),
+            boot_id: "boot-1".into(),
+            session_id: "s-1".into(),
+            session_name: "default".into(),
+            window_id: "w-1".into(),
+            window_name: "agent".into(),
+            window_index: 0,
+            split_tree_json: r#"{"type":"leaf","paneId":"p-persist"}"#.into(),
+            display_name: "agent".into(),
+            pinned: false,
+            provider: axon_proto::v1::ProviderId::Claude,
+            native_session_id: "sess-123".into(),
+            cwd: "/tmp".into(),
+            pending_restore: false,
+            updated_at: 1,
+            restored_at: 0,
+            restore_failed: false,
+        })?;
+
+        let svc = DispatchService::new(store.clone());
+        let mut req = request("d-reboot-clean");
+        req.target = pane.pane_key.clone();
+        req.delivery_mode = DispatchDeliveryMode::Queue;
+        let g = GateObservation {
+            instance_id: pane.instance_id.clone(),
+            run_id: Some("Claude-2000".into()),
+            state: GateState::Running,
+            source: "process".into(),
+            observed_at: Utc::now(),
+        };
+        let rec = svc.submit(&req, Some(&g))?;
+        assert_eq!(rec.status, Status::Queued);
+
+        // Clean shutdown writes a normal signal exit record before reboot.
+        let exit = ShimExitRecord {
+            pane_id: "p-persist".into(),
+            instance_id: pane.instance_id.clone(),
+            exit_code: Some(143),
+            exit_reason: "signal".into(),
+            exited_at: Utc::now(),
+            final_offset: 0,
+        };
+        tree.reconcile_startup_for_boot(current_boot, &[], &[exit])?;
+        let status = svc.receipt("d-reboot-clean")?.status;
+        let pending = svc.pending(&pane.pane_key)?.len();
+        Ok((status, pending))
+    };
+
+    // Across reboot (boot-1 -> boot-2): clean shutdown exit preserves queued dispatch until restore.
+    assert_eq!(run_case("boot-2")?, (Status::Queued, 1));
+    // Same boot (boot-1 -> boot-1): clean exit retires queued dispatch to PaneNotFound.
+    assert_eq!(run_case("boot-1")?, (Status::PaneNotFound, 0));
+    Ok(())
+}
