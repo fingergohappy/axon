@@ -124,7 +124,10 @@ pub(crate) async fn hook(
                 tracing::warn!(%error, "cannot follow the transcripts");
             }
         });
-        let ask = mesh.asker(caller_pid, id).await?;
+        let ask = mesh.asker(caller_pid, id.clone()).await?;
+        if ask.is_none() {
+            mesh.askers.forget(&id);
+        }
         return Ok(Json(json!({"ok":true,"accepted":true,"ask":ask})));
     }
     if accepted {

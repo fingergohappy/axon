@@ -50,6 +50,11 @@ impl Askers {
         expected.push(((instance.clone(), id.into()), Instant::now()));
     }
 
+    /// No process will wait for this answer after all.
+    pub(crate) fn forget(&self, id: &str) {
+        self.1.lock().unwrap().retain(|((_, i), _)| i != id);
+    }
+
     fn wait(&self, instance: &InstanceId, id: &str) -> oneshot::Receiver<Reply> {
         let (sender, receiver) = oneshot::channel();
         let key = (instance.clone(), id.to_owned());
@@ -199,6 +204,9 @@ mod tests {
         assert!(askers.of(&one) == ["b"] && askers.of(&two).is_empty() && !askers.has(&one, "b"));
 
         drop(askers.wait(&one, "b"));
+        assert!(askers.of(&one).is_empty());
+        askers.expect(&one, "c");
+        askers.forget("c");
         assert!(askers.of(&one).is_empty());
 
         // Its process has ended.
