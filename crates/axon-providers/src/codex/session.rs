@@ -146,20 +146,38 @@ pub(super) fn held(files: &[PathBuf]) -> Vec<String> {
     held
 }
 
+fn file_of<'a>(files: &'a [PathBuf], id: &str) -> Option<&'a Path> {
+    files.iter().map(PathBuf::as_path).find(|path| {
+        let caps = path.to_str().and_then(|s| ROLLOUT.captures(s));
+        caps.is_some_and(|caps| caps[1].eq_ignore_ascii_case(id))
+    })
+}
+
+pub(super) fn find_held(files: &[PathBuf], id: &str) -> Option<NativeSession> {
+    if !held(files).iter().any(|held| held.eq_ignore_ascii_case(id)) {
+        return None;
+    }
+    let file = file_of(files, id).map(|path| path.display().to_string());
+    Some(NativeSession {
+        session_id: id.into(),
+        transcript_path: file.unwrap_or_default(),
+    })
+}
+
 /// The latest conversation that has only a lock, and when that was created.
 /// The first prompt gives it a file.
 pub(super) fn without_prompt(files: &[PathBuf]) -> Option<(String, SystemTime)> {
-    let paths = || files.iter().filter_map(|path| path.to_str());
-    let has_file = |id: &str| {
-        paths()
-            .filter_map(|s| ROLLOUT.captures(s))
-            .any(|caps| caps[1].eq_ignore_ascii_case(id))
-    };
-    paths()
-        .filter_map(|s| Some((s, LOCK.captures(s)?[1].to_owned())))
-        .filter(|(_, id)| !has_file(id))
-        .filter_map(|(s, id)| Some((id, fs::metadata(s).ok()?.modified().ok()?)))
-        .max_by_key(|(_, began)| *began)
+    let locks = files.iter().filter_map(|path| {
+        let id = LOCK.captures(path.to_str()?)?[1].to_owned();
+        let began = path.metadata().ok()?.modified().ok()?;
+        (file_of(files, &id).is_none()).then_some((path, id, began))
+    });
+    let (lock, id, began) = locks.max_by_key(|(.., began)| *began)?;
+    // It may be an earlier one, or an agent of this one, whose file is closed.
+    let home = lock.parent()?.parent()?;
+    by_id(&home.join("sessions"), &id)
+        .is_none()
+        .then_some((id, began))
 }
 
 pub(super) fn native(

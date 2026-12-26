@@ -406,6 +406,7 @@ impl SessionService {
                     &record.instance_id,
                     record.session.provider,
                     &record.native_session_id,
+                    !record.transcript_path.is_empty(),
                     &record.session.cwd,
                 )?;
             }

@@ -955,13 +955,17 @@ pub(crate) fn sync_session_info_in_tx(
     instance_id: &str,
     provider: ProviderId,
     native_session_id: &str,
+    has_file: bool,
     cwd: &str,
 ) -> Result<()> {
+    // A conversation without a prompt cannot be resumed. Keep the one before.
     tx.execute(
         "UPDATE persisted_agents
          SET instance_id=?2,
+             native_session_id=CASE
+                 WHEN ?4 <> '' AND (?6 OR native_session_id='' OR provider<>?3) THEN ?4
+                 ELSE native_session_id END,
              provider=?3,
-             native_session_id=CASE WHEN ?4 <> '' THEN ?4 ELSE native_session_id END,
              cwd=CASE WHEN ?5 <> '' THEN ?5 ELSE cwd END,
              updated_at=unixepoch()
          WHERE pane_key=?1 AND pending_restore=0",
@@ -970,7 +974,8 @@ pub(crate) fn sync_session_info_in_tx(
             instance_id,
             provider_str(provider),
             native_session_id,
-            cwd
+            cwd,
+            has_file
         ],
     )?;
     Ok(())

@@ -166,11 +166,19 @@ async fn main_fd_lock_and_opt_in_cwd() {
     assert_eq!(shown().await, None);
     let began = lock.metadata().unwrap().modified().unwrap();
     assert_eq!(new().await, Some((id.into(), began)));
+    let held = async |id| CodexProvider.held_session(42, id, &env).await;
+    assert_eq!(held(ID).await.unwrap(), main);
+    assert_eq!(held(id).await.unwrap().transcript_path, "");
+    let subagent = "11111111-2222-4333-8444-555555555554";
+    assert_eq!(held(subagent).await, None);
     // The first prompt gives it a file.
     let file = format!("sessions/2026/01/02/rollout-00-{id}.jsonl");
     let file = write(&home, &file, SAMPLE);
+    assert_eq!(new().await, None, "it is an earlier one");
     symlink(&file, fds.join("4")).unwrap();
     assert_eq!(new().await, None);
+    let path = file.display().to_string();
+    assert_eq!(held(id).await.unwrap().transcript_path, path);
     fs::remove_file(fds.join("4")).unwrap();
     fs::remove_file(file).unwrap();
     let other = dir.path().join("proc/43/fd");

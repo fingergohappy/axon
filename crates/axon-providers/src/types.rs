@@ -87,6 +87,16 @@ pub trait AgentProvider: Send + Sync {
     async fn shown_session(&self, _agent_pid: u32, _env: &EnvMap) -> Option<String> {
         None
     }
+    /// This session, if the process still has it open. For agents that keep
+    /// several, so that nobody can see from outside which one is in use.
+    async fn held_session(
+        &self,
+        _agent_pid: u32,
+        _session_id: &str,
+        _env: &EnvMap,
+    ) -> Option<NativeSession> {
+        None
+    }
     /// The conversation that this process began last, and when, if there may
     /// be no prompt in it yet.
     async fn new_conversation(

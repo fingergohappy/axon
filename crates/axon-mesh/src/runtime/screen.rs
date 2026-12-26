@@ -250,16 +250,19 @@ impl Mesh {
                         record.session.cwd = cwd;
                     }
                 }
-                if let Some(native) = adapter
-                    .resolve_native_session(
-                        name,
-                        agent.pid,
-                        &record.session.cwd,
-                        false,
-                        &self.providers.env,
-                    )
-                    .await
-                {
+                let env = &self.providers.env;
+                let id = &record.native_session_id;
+                // The agent itself has told which one it uses.
+                let native = match adapter.held_session(agent.pid, id, env).await {
+                    Some(native) => Some(native),
+                    None => {
+                        let cwd = &record.session.cwd;
+                        adapter
+                            .resolve_native_session(name, agent.pid, cwd, false, env)
+                            .await
+                    }
+                };
+                if let Some(native) = native {
                     apply_native_session(&mut record, native);
                 }
                 if is_persisted {
@@ -349,8 +352,17 @@ impl Mesh {
             && let Some((id, at)) = adapter.new_conversation(pid, &self.providers.env).await
         {
             let instance = pane.instance_id.clone();
-            self.db(move |m| m.conversation_began(&instance, id, at.into()))
+            let session_id = id.clone();
+            let by_the_user = self
+                .db(move |m| m.conversation_began(&instance, id, at.into()))
                 .await?;
+            if by_the_user && record.native_session_id != session_id {
+                let native = NativeSession {
+                    session_id,
+                    ..Default::default()
+                };
+                apply_native_session(&mut record, native);
+            }
         }
         self.save_sample(pane, before, record, Some(screen)).await
     }

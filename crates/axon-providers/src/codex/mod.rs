@@ -255,6 +255,14 @@ impl AgentProvider for CodexProvider {
             .ok()?
     }
 
+    async fn held_session(&self, pid: u32, id: &str, env: &EnvMap) -> Option<NativeSession> {
+        let files = crate::env::open_files(pid, env).await?;
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || session::find_held(&files, &id))
+            .await
+            .ok()?
+    }
+
     async fn new_conversation(
         &self,
         pid: u32,

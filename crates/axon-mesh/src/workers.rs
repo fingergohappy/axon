@@ -1443,16 +1443,17 @@ async fn a_new_conversation_is_ready_like_a_new_agent() -> Result<()> {
         f.mesh
             .conversation_began(&f.pane.instance_id, id.into(), at)
     };
+    let second = chrono::Duration::seconds(1);
 
-    let before = Utc::now();
+    let before = Utc::now() - second;
     f.keys("/clear\r").await?;
     assert!(covered().await?);
     gate().await;
     assert_eq!(gate().await, GateState::Unknown);
-    began("2", before)?;
+    assert!(!began("2", before)?);
     assert!(covered().await?, "the command came later");
     assert_eq!(gate().await, GateState::Unknown);
-    began("1", Utc::now())?;
+    assert!(began("1", Utc::now())?);
     assert!(!covered().await?);
     assert_eq!(gate().await, GateState::Unknown, "that is another one");
     let at = Utc::now();
@@ -1468,8 +1469,8 @@ async fn a_new_conversation_is_ready_like_a_new_agent() -> Result<()> {
     assert!(!covered().await?);
     f.keys("/config\r").await?;
     f.keys("\x1b[B").await?;
-    began("2", at)?;
-    assert!(covered().await?, "the menu is open");
+    assert!(!began("2", at + second)?);
+    assert!(covered().await?, "it was typed ahead, and its menu is open");
     assert_eq!(gate().await, GateState::Unknown);
     f.close().await;
     Ok(())

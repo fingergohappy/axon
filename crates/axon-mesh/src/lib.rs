@@ -57,8 +57,8 @@ struct DraftState {
     /// How often the box had been sent when a message last came past it. Some
     /// agents report only that a turn begins, not with which prompt.
     passed: Option<u32>,
-    /// Since when a menu may be open.
-    menu_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the user last sent something or opened a menu, and the time before.
+    steps: [Option<chrono::DateTime<chrono::Utc>>; 2],
     /// The conversation that the agent began last, and when.
     conversation: Option<(String, chrono::DateTime<chrono::Utc>)>,
 }
@@ -78,7 +78,7 @@ impl DraftState {
             dialog: Default::default(),
             last_key: None,
             passed: None,
-            menu_since: None,
+            steps: [None; 2],
             conversation: None,
         }
     }
@@ -738,20 +738,32 @@ impl Mesh {
         });
     }
 
-    /// The command that began this conversation is over, and so is whatever
-    /// menu was open before. A later one may be open.
+    /// True if the last thing that the user did has begun this conversation.
+    /// Then that command is over, and no menu is open.
     fn conversation_began(
         &self,
         instance: &axon_proto::address::InstanceId,
         id: String,
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // The times of files are a few milliseconds behind.
+        let at = at + chrono::Duration::milliseconds(10);
+        // What was typed ahead comes after it, whatever the times say.
+        let typed_ahead = chrono::Duration::seconds(5);
+        let mut by_the_user = false;
         self.settle_input(instance, |d| {
-            if d.menu_since.is_some_and(|since| since < at) {
+            by_the_user = match d.steps {
+                [Some(last), before] => {
+                    last < at && before.is_none_or(|before| last - before >= typed_ahead)
+                }
+                _ => false,
+            };
+            if by_the_user {
                 d.tracker.reported();
             }
             d.conversation = Some((id, at));
-        })
+        })?;
+        Ok(by_the_user)
     }
 
     fn store_draft(&self, instance: &axon_proto::address::InstanceId) {
@@ -1094,12 +1106,13 @@ impl Mesh {
                     let now = chrono::Utc::now();
                     self.last_sent.lock().unwrap().insert(instance.clone(), now);
                 }
-                let menu = |t: &DraftTracker| t.has_menu().then(|| t.submits());
-                let before = menu(&state.tracker);
+                let (submits, menu) = (state.tracker.submits(), state.tracker.has_menu());
                 state.tracker.feed(bytes);
-                let after = menu(&state.tracker);
-                if after.is_some() && after != before {
-                    state.menu_since = state.last_key;
+                let opened = !menu && state.tracker.has_menu();
+                match state.tracker.submits().wrapping_sub(submits) {
+                    0 if !opened => {}
+                    0 | 1 => state.steps = [state.last_key, state.steps[0]],
+                    _ => state.steps = [state.last_key; 2],
                 }
                 // A shell command, which may start an agent with an empty box.
                 let enter = bytes.ends_with(b"\r")
