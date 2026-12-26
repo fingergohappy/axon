@@ -15,7 +15,7 @@ use axon_proto::{
     },
     v2::{AdapterSurface, HostCursor, PaneLifecycleState},
 };
-use chrono::Utc;
+use chrono::{DateTime, Timelike, Utc};
 use futures_util::future::join_all;
 use std::{
     collections::HashMap,
@@ -63,6 +63,7 @@ fn pane_summary(
         pane_tty: String::new(),
         fg_command: String::new(),
         launch_command: String::new(),
+        started_at: None,
         cwd: String::new(),
         title: String::new(),
         provider: AgentProvider::Shell,
@@ -105,6 +106,10 @@ fn launch_command(pid: u32) -> String {
                     .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
         })
         .unwrap_or_default()
+}
+
+fn started_at(pid: u32) -> Option<DateTime<Utc>> {
+    DateTime::<Utc>::from(axon_mux::proc::started_at(pid)?).with_nanosecond(0)
 }
 
 fn dir_name(path: &str) -> String {
@@ -214,12 +219,15 @@ impl Mesh {
                     .unwrap_or(root);
                 pane.pane_tty = root.tty.clone();
                 pane.fg_command = fg.comm.clone();
+                let mut started = pane.pane_pid;
                 if let gate::Foreground::Agent(agent) = gate::foreground(&rows) {
                     if pane.provider == AgentProvider::Shell {
                         pane.provider = runtime::provider(agent.provider_id);
                     }
                     pane.launch_command = launch_command(agent.pid);
+                    started = agent.pid;
                 }
+                pane.started_at = started_at(started);
                 fill_missing_cwd(&mut pane.cwd, pane.pane_pid);
             }
             pane.dir_name = dir_name(&pane.cwd);

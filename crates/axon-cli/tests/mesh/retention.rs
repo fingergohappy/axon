@@ -1261,7 +1261,7 @@ fn topology_names_the_command_typed_to_start_an_agent() {
     let root = real_tempdir();
     let mut node = Node::configure(root.path(), "a", free_tcp(), "");
     node.start();
-    let launch_command = |key: &PaneKey| {
+    let agent = |key: &PaneKey| {
         let topology: Value = node
             .http
             .get(format!("http://{}/v1/topology", node.addr))
@@ -1275,8 +1275,10 @@ fn topology_names_the_command_typed_to_start_an_agent() {
             .unwrap()
             .iter()
             .find(|p| p["key"] == key.to_string() && p["provider"] == "codex")
-            .map(|p| p["launchCommand"].as_str().unwrap_or("").to_owned())
+            .cloned()
     };
+    let launch_command =
+        |key: &PaneKey| agent(key).map(|p| p["launchCommand"].as_str().unwrap_or("").to_owned());
     let expect = |command: &str, want: &str| {
         let key: PaneKey = node.cli(None, &["new", "--cmd", command]).parse().unwrap();
         eventually(command, || launch_command(&key).as_deref() == Some(want));
@@ -1305,10 +1307,17 @@ fn topology_names_the_command_typed_to_start_an_agent() {
     if !screen.contains("ready> ") {
         terminal.expect("ready> ");
     }
+    // The shell has been there for a while when the agent starts.
+    std::thread::sleep(Duration::from_secs(2));
+    let typed = chrono::Utc::now();
     terminal.send(Payload::Input(b"cx\r".to_vec()));
     eventually("alias name", || {
         launch_command(&key).as_deref() == Some("cx")
     });
+    let started = agent(&key).unwrap()["startedAt"].clone();
+    let started: chrono::DateTime<chrono::Utc> = serde_json::from_value(started).unwrap();
+    let late = (started - typed).num_milliseconds();
+    assert!((-1500..60_000).contains(&late), "{late}");
     drop(terminal);
     node.cli(None, &["kill", &key.to_string()]);
     node.stop(false);

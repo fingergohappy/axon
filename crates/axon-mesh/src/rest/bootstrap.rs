@@ -523,6 +523,7 @@ mod tests {
             pane_tty: String::new(),
             fg_command: fg.into(),
             launch_command: String::new(),
+            started_at: None,
             cwd: "/tmp".into(),
             title: String::new(),
             provider,

@@ -157,6 +157,9 @@ pub struct PaneSummary {
     /// The command the user typed to start the agent, e.g. a shell alias. Empty when unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub launch_command: String,
+    /// When the agent was started, or the shell while there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
     pub cwd: String,
     pub title: String,
     pub provider: AgentProvider,
