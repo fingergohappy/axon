@@ -508,6 +508,7 @@ async fn run(cli: Cli) -> Result<()> {
         .await;
     }
 
+    hook::introduce(cli.config.clone()).await;
     if let Wrap(options) = &cli.command
         && let Err(err) = options.check_nested(env::var_os("AXON_PANE_ID").as_deref())
     {

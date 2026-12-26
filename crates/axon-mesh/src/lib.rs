@@ -7,6 +7,7 @@ mod auth;
 mod bus;
 mod compat;
 mod control;
+mod courier;
 mod dialogs;
 mod events;
 mod files;
@@ -256,6 +257,7 @@ struct Inner {
     hook_reports: Mutex<HashMap<axon_proto::address::InstanceId, HookReports>>,
     prompt_reported: tokio::sync::Notify,
     mailboxes: Arc<mailbox::Mailboxes>,
+    courier: courier::Courier,
     /// Unknown messages that may have been removed from the box, and since when.
     vanished: Mutex<HashMap<i64, Option<std::time::Instant>>>,
     /// Alerts whose delivery has remained unknown, and since when.
@@ -533,6 +535,7 @@ impl Mesh {
             drafts: Mutex::default(),
             hook_reports: Mutex::default(),
             mailboxes: Default::default(),
+            courier: Default::default(),
             vanished: Mutex::default(),
             lost_alerts: Mutex::default(),
             starting: Mutex::default(),
@@ -1125,6 +1128,7 @@ impl Mesh {
                 .route("/internal/hook", post(runtime::hook))
                 .route("/internal/inbox", post(mailbox::wait))
                 .route("/internal/inbox/confirm", post(mailbox::confirm))
+                .route("/internal/inbox/agy", post(courier::introduce))
                 .merge(rest::private())
                 // CLI uses the same handlers over the uid-checked socket,
                 // without distributing the client bearer to child processes.

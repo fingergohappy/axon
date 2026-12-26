@@ -101,7 +101,7 @@ pub(super) fn wait(config: Option<PathBuf>, provider: String) -> i32 {
     0
 }
 
-async fn next(config: Option<PathBuf>, body: &Value) -> Option<String> {
+fn client(config: Option<PathBuf>) -> Option<reqwest::Client> {
     let socket = match env::var("AXON_SOCK") {
         Ok(s) if !s.is_empty() && config.is_none() => s,
         _ => {
@@ -111,12 +111,39 @@ async fn next(config: Option<PathBuf>, body: &Value) -> Option<String> {
                 .unix_socket
         }
     };
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .unix_socket(socket)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .ok()?;
+        .ok()
+}
+
+/// Agy tells only the commands of its agent how it can be reached. The daemon
+/// needs that to pass messages to it without its input box.
+pub(super) async fn introduce(config: Option<PathBuf>) {
+    let get = |var| env::var(var).ok().filter(|s| !s.is_empty());
+    let (Some(address), Some(token), Some(pane), Some(instance)) = (
+        get("ANTIGRAVITY_LS_ADDRESS"),
+        get("ANTIGRAVITY_CSRF_TOKEN"),
+        get("AXON_PANE_ID"),
+        get("AXON_INSTANCE_ID"),
+    ) else {
+        return;
+    };
+    let Some(client) = client(config) else { return };
+    let body = json!({"paneId": pane, "instanceId": instance, "address": address, "token": token});
+    // The command itself must not suffer from it.
+    let _ = client
+        .post("http://localhost/internal/inbox/agy")
+        .json(&body)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await;
+}
+
+async fn next(config: Option<PathBuf>, body: &Value) -> Option<String> {
+    let client = client(config)?;
     let post = async |path: &str, body: &Value, limit: u64| {
         let request = client.post(format!("http://localhost/internal/{path}"));
         let request = request.json(body).timeout(Duration::from_secs(limit));

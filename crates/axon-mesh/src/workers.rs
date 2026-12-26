@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tracing::warn;
 
-use crate::Mesh;
+use crate::{Mesh, courier::Route};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Destination {
@@ -360,8 +360,8 @@ impl Mesh {
         Ok(())
     }
 
-    /// Hands the next message to the process that waits for it on behalf of the
-    /// agent. True if one was taken.
+    /// Hands the next message to the agent past its input box, if there is a way.
+    /// True if one was taken.
     async fn deliver_direct(
         &self,
         key: &PaneKey,
@@ -394,6 +394,9 @@ impl Mesh {
         if self.has_dialog(&instance) {
             return Ok(false);
         }
+        let Some(route) = self.route(&record, key.pane_id(), &instance, idle).await else {
+            return Ok(false);
+        };
         let gate = axon_proto::v2::GateObservation {
             state: GateState::Running,
             source: "inbox".into(),
@@ -414,7 +417,7 @@ impl Mesh {
             else {
                 continue;
             };
-            let outcome = self.put(&instance, &claim.pointer, idle).await;
+            let outcome = self.put(&instance, &route, &claim.pointer, idle).await;
             self.finish_alert(alert, claim.attempt, outcome).await?;
             return Ok(outcome == WriteOutcome::Delivered);
         }
@@ -434,7 +437,7 @@ impl Mesh {
         };
         let (id, text) = (req.dispatch_id.clone(), dispatch_pointer(req));
         let outcome = match &text {
-            Ok(text) => self.put(&instance, text, idle).await,
+            Ok(text) => self.put(&instance, &route, text, idle).await,
             Err(_) => WriteOutcome::ZeroWritten,
         };
         let done = id.clone();
@@ -468,18 +471,26 @@ impl Mesh {
         starting.contains_key(instance)
     }
 
-    async fn put(&self, instance: &InstanceId, text: &str, is_idle: bool) -> WriteOutcome {
+    async fn put(
+        &self,
+        instance: &InstanceId,
+        route: &Route,
+        text: &str,
+        is_idle: bool,
+    ) -> WriteOutcome {
         if is_idle {
             // Before it has the message: its report may be very quick.
             let now = std::time::Instant::now();
             self.starting.lock().unwrap().insert(instance.clone(), now);
         }
-        if self.mailboxes.put(instance, text).await {
-            WriteOutcome::Delivered
-        } else {
+        let outcome = match route {
+            Route::Mailbox if self.mailboxes.put(instance, text).await => WriteOutcome::Delivered,
+            route => self.courier.send(instance, route, text).await,
+        };
+        if outcome == WriteOutcome::ZeroWritten {
             self.starting.lock().unwrap().remove(instance);
-            WriteOutcome::ZeroWritten
         }
+        outcome
     }
 
     async fn finish_alert(
@@ -521,9 +532,7 @@ impl Mesh {
         if self.is_starting(&physical.instance_id) {
             return Ok(false);
         }
-        if self.mailboxes.is_open(&physical.instance_id)
-            && self.deliver_direct(key, &physical, alerts).await?
-        {
+        if self.deliver_direct(key, &physical, alerts).await? {
             return Ok(true);
         }
         let pane = key.clone();
@@ -2157,5 +2166,105 @@ async fn a_waiting_process_gets_messages_whatever_the_input_box_holds() -> Resul
     assert_eq!(status("reply-2")?, DispatchStatus::Queued);
     assert_eq!(f.received().await?, "", "nothing went into the box");
     f.close().await;
+    Ok(())
+}
+
+/// Runs the delivery against stand-ins for the programs of the agents.
+#[tokio::test]
+async fn agy_and_codex_get_messages_through_their_own_command() -> Result<()> {
+    use axon_proto::{
+        v1::{ProviderId, SessionStatus},
+        v2::DispatchStatus,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    for provider in [ProviderId::Agy, ProviderId::Codex] {
+        let is_agy = provider == ProviderId::Agy;
+        let name = if is_agy { "agy" } else { "codex" };
+        let f = crate::agent_fixture::AgentFixture::of(name).await?;
+        let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+        let service = DispatchService::new(mesh.store.clone());
+        let status = |d: &str| Ok::<_, anyhow::Error>(service.receipt(d)?.status);
+        let submit = async |id: &str| -> Result<()> {
+            mesh.submit(&f.dispatch(id, DispatchDeliveryMode::Queue)?)
+                .await?;
+            Ok(())
+        };
+        let dir = tempfile::tempdir()?;
+        let (log, program) = (dir.path().join("log"), dir.path().join(name));
+        let answer = |text: &str| -> Result<()> {
+            let script = format!(
+                "#!/bin/sh\necho \"$*|$ANTIGRAVITY_LS_ADDRESS|$ANTIGRAVITY_CSRF_TOKEN|$CODEX_HOME\" >> '{}'\n{text}\n",
+                log.display()
+            );
+            // A program that is being written cannot run.
+            let new = dir.path().join("new");
+            std::fs::write(&new, script)?;
+            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+            Ok(std::fs::rename(&new, &program)?)
+        };
+        let calls = || std::fs::read_to_string(&log).unwrap_or_default();
+        *mesh.courier.programs.lock().unwrap() = Some(dir.path().into());
+        answer(r#"echo '{"response":{"sendMessage":{"recipientId":"s-1"}}}'"#)?;
+
+        f.report(SessionStatus::Running)?;
+        f.keys("my unsent text").await?;
+        let sessions = SessionService::new(mesh.store.clone());
+        let set = |status| -> Result<()> {
+            let mut record = sessions.by_instance(id.as_str())?.expect("a session");
+            record.session.provider = provider;
+            record.session.status = status;
+            record.native_session_id = "s-1".into();
+            record.transcript_path = "/h/.codex/sessions/2026/01/01/rollout-s-1.jsonl".into();
+            mesh.note_status(&record)?;
+            Ok(sessions.upsert(&record)?)
+        };
+        set(SessionStatus::Idle)?;
+        submit("d-1").await?;
+        if is_agy {
+            // It has not run any command of Axon yet.
+            assert!(!mesh.deliver_pane(key, &[]).await?);
+            let agent = mesh.mux.inspect_pane_processes(key.pane_id()).await?;
+            let gate::Foreground::Agent(front) = gate::foreground(&agent) else {
+                panic!("no agent");
+            };
+            mesh.courier.connect(id, front.pid, "localhost:1", "secret");
+        }
+        assert!(mesh.deliver_pane(key, &[]).await?, "{name}");
+        assert_eq!(status("d-1")?, DispatchStatus::Delivered);
+        let call = calls();
+        let (start, end) = match is_agy {
+            true => (
+                "agentapi send-message --title=Axon s-1 [axon] dispatch=d-1 ",
+                "|localhost:1|secret|\n",
+            ),
+            false => (
+                "queue --thread s-1 --message [axon] dispatch=d-1 ",
+                "|||/h/.codex\n",
+            ),
+        };
+        assert!(call.starts_with(start) && call.ends_with(end), "{call}");
+
+        // During a turn agy takes reports. For codex they wait here.
+        set(SessionStatus::Running)?;
+        submit("d-2").await?;
+        submit("reply-1").await?;
+        assert_eq!(mesh.deliver_pane(key, &[]).await?, is_agy);
+        assert_eq!(calls().lines().count(), 1 + usize::from(is_agy));
+        assert_eq!(status("reply-1")? == DispatchStatus::Delivered, is_agy);
+        assert_eq!(status("d-2")?, DispatchStatus::Queued);
+        set(SessionStatus::Waiting)?;
+        assert!(!mesh.deliver_pane(key, &[]).await?);
+
+        // Nothing has arrived: the input box is next, and that is in use.
+        set(SessionStatus::Idle)?;
+        answer("echo no such command; exit 2")?;
+        let before = calls().lines().count();
+        assert!(!mesh.deliver_pane(key, &[]).await?);
+        assert_eq!(status("d-2")?, DispatchStatus::Queued);
+        assert!(!mesh.deliver_pane(key, &[]).await?);
+        assert_eq!(calls().lines().count(), before + 1, "tried again at once");
+        assert_eq!(f.received().await?, "", "nothing went into the box");
+        f.close().await;
+    }
     Ok(())
 }

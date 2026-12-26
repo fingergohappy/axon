@@ -141,24 +141,39 @@ pub(crate) async fn confirm(State(mesh): State<Mesh>, Json(request): Json<Confir
 }
 
 impl Mesh {
-    /// The agent that has started this process, if it is the one in front of
-    /// this very launch.
+    /// The agent that this process waits for, if it may do so.
     async fn waits_for(&self, request: &Wait, caller: Option<u32>) -> Result<Option<u32>> {
+        let provider = request.provider;
+        let agent = self
+            .agent_above(&request.pane_id, &request.instance_id, provider, caller)
+            .await?;
+        Ok(agent
+            .filter(|(_, between)| between.iter().all(|c| runs_hook(c, provider)))
+            .map(|(pid, _)| pid))
+    }
+
+    /// The agent that has started this process, if it is the one in front of
+    /// this very launch, and the commands between the two.
+    pub(crate) async fn agent_above(
+        &self,
+        pane_id: &str,
+        instance: &InstanceId,
+        provider: ProviderId,
+        caller: Option<u32>,
+    ) -> Result<Option<(u32, Vec<String>)>> {
         let Some(pid) = caller else {
             return Ok(None);
         };
-        let instance = request.instance_id.clone();
-        let pane_id = request.pane_id.clone();
-        let provider = request.provider;
+        let (instance, pane) = (instance.clone(), pane_id.to_owned());
         let known = self
             .db(move |m| {
                 let tree = axon_dispatch::WorkspaceTreeService::new(m.store.clone());
-                let pane = tree.instance(&instance)?;
+                let record = tree.instance(&instance)?;
                 let caller = m.caller_pane_sync(pid, true)?;
                 let session = axon_dispatch::SessionService::new(m.store.clone())
                     .by_instance(instance.as_str())?;
-                Ok(pane.pane_key.pane_id() == pane_id
-                    && pane.lifecycle_state == PaneLifecycleState::Live
+                Ok(record.pane_key.pane_id() == pane
+                    && record.lifecycle_state == PaneLifecycleState::Live
                     && caller.is_some_and(|c| c.instance_id == instance)
                     && session.is_none_or(|r| !r.active || r.session.provider == provider))
             })
@@ -166,7 +181,7 @@ impl Mesh {
         if !known {
             return Ok(None);
         }
-        let Ok(processes) = self.mux.inspect_pane_processes(&request.pane_id).await else {
+        let Ok(processes) = self.mux.inspect_pane_processes(pane_id).await else {
             return Ok(None);
         };
         let Some(agent) = foreground_agent(&processes) else {
@@ -179,8 +194,7 @@ impl Mesh {
             commands(&chain[..end])
         })
         .await?;
-        let own = between.is_some_and(|c| c.iter().all(|c| runs_hook(c, provider)));
-        Ok(own.then_some(agent))
+        Ok(between.map(|between| (agent, between)))
     }
 }
 
