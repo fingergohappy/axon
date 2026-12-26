@@ -112,7 +112,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
     }
     // Bind before spawn. Never unlink an existing or unknown shim's socket.
     let listener = UnixListener::bind(&path)?;
-    let _socket = Socket(path.clone());
+    let socket = Socket(path.clone());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let pty =
         portable_pty::native_pty_system().openpty(crate::layout::size(req.cols, req.rows)?)?;
@@ -146,6 +146,9 @@ async fn run(cfg: ShimConfig) -> Result<()> {
     let mut child = match pty.slave.spawn_command(cmd) {
         Ok(child) => child,
         Err(err) => {
+            // The daemon looks for this socket as soon as it reads the error, and
+            // takes one that does not answer for a shim that may still be alive.
+            drop(socket);
             let mut stdout = io::stdout().lock();
             let _ = writeln!(
                 stdout,

@@ -1010,7 +1010,9 @@ impl Mesh {
             let watermarks = match self.reconcile_runtime().await {
                 Ok(live) => {
                     if panes.iter().any(|id| !live.contains_key(id)) {
-                        clean_at.get_or_insert(Instant::now() + CLEAN_AFTER);
+                        // Always wait anew: a run that was already due could come
+                        // before this exit is recorded, and would miss the pane.
+                        clean_at = Some(Instant::now() + CLEAN_AFTER);
                     }
                     panes = live.keys().cloned().collect();
                     live
