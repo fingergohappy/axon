@@ -1,3 +1,4 @@
+# The macOS tarballs are built on a Mac of ours: scripts/release-macos.sh --publish TAG
 name: Release
 
 on:
@@ -20,14 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos
-            os: macos-latest
-            targets: "aarch64-apple-darwin x86_64-apple-darwin"
-            musl_target: ""
-            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-            build_rpm: false
-            deb_arch: ""
-            macosx_deployment_target: "14.0"
           - name: linux-x86_64
             os: ubuntu-24.04
             targets: "x86_64-unknown-linux-gnu"
@@ -35,7 +28,6 @@ jobs:
             rust_targets: "x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl"
             build_rpm: true
             deb_arch: "amd64"
-            macosx_deployment_target: ""
           - name: linux-aarch64
             os: ubuntu-24.04-arm
             targets: "aarch64-unknown-linux-gnu"
@@ -43,7 +35,6 @@ jobs:
             rust_targets: "aarch64-unknown-linux-gnu,aarch64-unknown-linux-musl"
             build_rpm: true
             deb_arch: "arm64"
-            macosx_deployment_target: ""
 
     steps:
       - uses: actions/checkout@v4
@@ -82,8 +73,6 @@ jobs:
 
       - name: Build, verify, and package tarballs
         shell: bash
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
           mkdir -p dist
@@ -93,11 +82,7 @@ jobs:
             BIN="target/${TARGET}/release/axon"
             ls -lh "$BIN"
             file "$BIN"
-            if [[ "${TARGET}" == "x86_64-apple-darwin" ]]; then
-              lipo -archs "$BIN" | grep -q x86_64
-            else
-              "$BIN" --version
-            fi
+            "$BIN" --version
             STAGE="dist/axon-${VERSION}-${TARGET}"
             mkdir -p "$STAGE/completions"
             install -m 0755 "$BIN" "${STAGE}/axon"
