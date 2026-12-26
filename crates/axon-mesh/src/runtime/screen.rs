@@ -347,24 +347,15 @@ impl Mesh {
             let draft = drafts.get(&pane.instance_id);
             draft.is_some_and(|d| d.tracker.has_menu())
         };
-        if record.session.status == SessionStatus::Idle
-            && (has_menu || !record.state_known)
-            && let Some((id, at)) = adapter.new_conversation(pid, &self.providers.env).await
-        {
-            let instance = pane.instance_id.clone();
-            let session_id = id.clone();
-            let by_the_user = self
-                .db(move |m| m.conversation_began(&instance, id, at.into()))
-                .await?;
-            if by_the_user && record.native_session_id != session_id {
-                let native = NativeSession {
-                    session_id,
-                    ..Default::default()
-                };
-                apply_native_session(&mut record, native);
-            }
+        let mut began = None;
+        if record.session.status == SessionStatus::Idle && (has_menu || !record.state_known) {
+            let new = adapter.new_conversation(pid, &self.providers.env).await;
+            // The times of files are a few milliseconds behind.
+            let late = chrono::Duration::milliseconds(10);
+            began = new.map(|(id, at)| (id, chrono::DateTime::<Utc>::from(at) + late));
         }
-        self.save_sample(pane, before, record, Some(screen)).await
+        self.save_observed(pane, before, record, Some(screen), began)
+            .await
     }
 
     /// The status of an agent that was running before anything was reported,
@@ -405,8 +396,19 @@ impl Mesh {
         &self,
         pane: PaneInstance,
         before: Option<SessionRecord>,
+        record: SessionRecord,
+        screen: Option<String>,
+    ) -> Result<()> {
+        self.save_observed(pane, before, record, screen, None).await
+    }
+
+    async fn save_observed(
+        &self,
+        pane: PaneInstance,
+        before: Option<SessionRecord>,
         mut record: SessionRecord,
         screen: Option<String>,
+        began: Option<(String, chrono::DateTime<Utc>)>,
     ) -> Result<()> {
         self.db(move |m| {
             let sessions = SessionService::new(m.store.clone());
@@ -429,6 +431,17 @@ impl Mesh {
             {
                 m.forget_agent(&pane.instance_id)?;
             }
+            if let Some((id, at)) = &began
+                && *id != record.native_session_id
+                && (m.drafts.lock().unwrap().get(&pane.instance_id))
+                    .is_some_and(|d| d.has_begun(*at))
+            {
+                let native = NativeSession {
+                    session_id: id.clone(),
+                    ..Default::default()
+                };
+                apply_native_session(&mut record, native);
+            }
             let mut done = false;
             if let Some(screen) = screen {
                 let id = provider(record.session.provider).as_str();
@@ -446,6 +459,9 @@ impl Mesh {
                 if done {
                     m.enqueue(&record, crate::push::Notice::Done(rev, seq));
                 }
+            }
+            if let Some((id, at)) = began {
+                m.conversation_began(&pane.instance_id, id, at)?;
             }
             Ok(())
         })
@@ -748,6 +764,44 @@ mod tests {
         assert_eq!(record.transcript_path, path2.to_string_lossy());
         assert_eq!(record.session.status, SessionStatus::Idle);
         assert!(record.session.preview.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_conversation_and_its_free_box_come_together() -> Result<()> {
+        let f = crate::agent_fixture::AgentFixture::of("codex").await?;
+        let id = &f.pane.instance_id;
+        let sessions = SessionService::new(f.mesh.store.clone());
+        let stored = || Ok::<_, anyhow::Error>(sessions.by_instance(id.as_str())?.unwrap());
+        f.report(SessionStatus::Idle)?;
+        let mut record = stored()?;
+        record.native_session_id = "1".into();
+        record.transcript_path = "/s/1.jsonl".into();
+        sessions.upsert(&record)?;
+        let before = stored()?;
+        f.keys("/new\r").await?;
+        let save = async |before: &SessionRecord| {
+            let (pane, record) = (f.pane.clone(), before.clone());
+            let began = Some(("2".to_owned(), Utc::now()));
+            f.mesh
+                .save_observed(pane, Some(before.clone()), record, None, began)
+                .await
+        };
+
+        // The user has renamed it in the meantime.
+        let mut newer = before.clone();
+        newer.session.title = "new".into();
+        sessions.upsert(&newer)?;
+        save(&before).await?;
+        assert_eq!(stored()?.native_session_id, "1");
+        assert!(f.mesh.input_draft(id).await?.has_text);
+
+        save(&stored()?).await?;
+        let now = stored()?;
+        assert_eq!(now.native_session_id, "2");
+        assert_eq!((now.state_known, &*now.transcript_path), (false, ""));
+        assert!(!f.mesh.input_draft(id).await?.has_text);
+        f.close().await;
+        Ok(())
     }
 
     #[tokio::test]

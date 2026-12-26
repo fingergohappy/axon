@@ -1450,10 +1450,10 @@ async fn a_new_conversation_is_ready_like_a_new_agent() -> Result<()> {
     assert!(covered().await?);
     gate().await;
     assert_eq!(gate().await, GateState::Unknown);
-    assert!(!began("2", before)?);
+    began("2", before)?;
     assert!(covered().await?, "the command came later");
     assert_eq!(gate().await, GateState::Unknown);
-    assert!(began("1", Utc::now())?);
+    began("1", Utc::now())?;
     assert!(!covered().await?);
     assert_eq!(gate().await, GateState::Unknown, "that is another one");
     let at = Utc::now();
@@ -1469,7 +1469,7 @@ async fn a_new_conversation_is_ready_like_a_new_agent() -> Result<()> {
     assert!(!covered().await?);
     f.keys("/config\r").await?;
     f.keys("\x1b[B").await?;
-    assert!(!began("2", at + second)?);
+    began("2", at + second)?;
     assert!(covered().await?, "it was typed ahead, and its menu is open");
     assert_eq!(gate().await, GateState::Unknown);
     f.close().await;

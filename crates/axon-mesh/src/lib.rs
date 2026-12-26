@@ -83,6 +83,19 @@ impl DraftState {
         }
     }
 
+    /// Whether the last thing that the user did has begun a conversation, which
+    /// started then.
+    fn has_begun(&self, at: chrono::DateTime<chrono::Utc>) -> bool {
+        // What was typed ahead comes after it, whatever the times say.
+        let typed_ahead = chrono::Duration::seconds(5);
+        match self.steps {
+            [Some(last), before] => {
+                last < at && before.is_none_or(|before| last - before >= typed_ahead)
+            }
+            _ => false,
+        }
+    }
+
     fn not_interrupted(&mut self) {
         self.interrupted = false;
         self.tracker.forget_esc();
@@ -738,32 +751,21 @@ impl Mesh {
         });
     }
 
-    /// True if the last thing that the user did has begun this conversation.
-    /// Then that command is over, and no menu is open.
+    /// Call this when the session of the agent is stored, not before: with the
+    /// menu gone, messages can follow at once.
     fn conversation_began(
         &self,
         instance: &axon_proto::address::InstanceId,
         id: String,
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool> {
-        // The times of files are a few milliseconds behind.
-        let at = at + chrono::Duration::milliseconds(10);
-        // What was typed ahead comes after it, whatever the times say.
-        let typed_ahead = chrono::Duration::seconds(5);
-        let mut by_the_user = false;
+    ) -> Result<()> {
         self.settle_input(instance, |d| {
-            by_the_user = match d.steps {
-                [Some(last), before] => {
-                    last < at && before.is_none_or(|before| last - before >= typed_ahead)
-                }
-                _ => false,
-            };
-            if by_the_user {
+            if d.has_begun(at) {
+                // That command is over, and no menu is open.
                 d.tracker.reported();
             }
             d.conversation = Some((id, at));
-        })?;
-        Ok(by_the_user)
+        })
     }
 
     fn store_draft(&self, instance: &axon_proto::address::InstanceId) {
