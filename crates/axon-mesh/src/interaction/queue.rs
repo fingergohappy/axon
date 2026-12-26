@@ -2,7 +2,7 @@ use super::*;
 use crate::courier::Route;
 use axon_dispatch::{
     DispatchService,
-    dispatch::{Claim, Decision, Delivery, Prompt, PromptContext, WriteOutcome},
+    dispatch::{Accepted, Claim, Decision, Delivery, Prompt, PromptContext, WriteOutcome},
 };
 use axon_proto::v2::DispatchDeliveryMode;
 use chrono::Utc;
@@ -20,20 +20,76 @@ fn item_id(r: &SessionRecord, qid: &str) -> Result<i64> {
         .ok_or_else(missing)
 }
 
+#[derive(Default)]
+pub(crate) struct Message {
+    /// Chosen by the client, and the same when it tries again. Older ones send
+    /// none.
+    pub id: String,
+    pub text: String,
+    pub origin: String,
+    pub attachments: Vec<Attachment>,
+}
+
+fn mode(delivery: &str) -> Result<PromptDeliveryMode> {
+    if delivery.is_empty() {
+        return Ok(PromptDeliveryMode::Auto);
+    }
+    Ok(serde_json::from_value(json!(delivery))?)
+}
+
 pub(crate) async fn deliver(
     m: &Mesh,
     record: SessionRecord,
-    text: String,
+    message: Message,
     delivery: String,
-    origin: String,
-    attachments: Vec<Attachment>,
 ) -> Result<Value> {
-    let mode = if delivery.is_empty() {
-        PromptDeliveryMode::Auto
-    } else {
-        serde_json::from_value(json!(delivery))?
-    };
-    submit(m, record, text, mode, origin, attachments, false).await
+    if let Some(result) = earlier_result(m, &record, &message.id, &delivery).await? {
+        return Ok(result);
+    }
+    submit(m, record, message, mode(&delivery)?, false).await
+}
+
+/// The answer to a message that has arrived before.
+pub(crate) async fn earlier_result(
+    m: &Mesh,
+    r: &SessionRecord,
+    message: &str,
+    delivery: &str,
+) -> Result<Option<Value>> {
+    if message.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        message.len() <= 64
+            && message
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "invalid message id"
+    );
+    let mode = mode(delivery)?;
+    let (key, id) = (r.pane_key.parse()?, message.to_owned());
+    let r = r.clone();
+    m.db(move |m| {
+        let d = DispatchService::new(m.store.clone());
+        let Some(accepted) = d.accepted_prompt(&key, &r.session.id, &id)? else {
+            return Ok(None);
+        };
+        let session = current(m, &r)?.session;
+        let (mut result, item) = match accepted {
+            Accepted::Queued(id, item) => (queued(session, &id.to_string()), item),
+            Accepted::Delivered(item) => (sent(session, &item, mode), item),
+            Accepted::Unknown => return Err(outcome_unknown()),
+        };
+        if !item.attachments.is_empty() {
+            result["attachments"] = json!(item.attachments);
+        }
+        Ok(Some(result))
+    })
+    .await
+}
+
+fn outcome_unknown() -> anyhow::Error {
+    error(ERR_PROVIDER_ERROR, "delivery outcome unknown")
 }
 
 pub(crate) fn checked_paste(paste: &str) -> Result<String> {
@@ -62,12 +118,16 @@ pub(crate) fn checked_paste(paste: &str) -> Result<String> {
 async fn submit(
     m: &Mesh,
     r: SessionRecord,
-    text: String,
+    message: Message,
     mode: PromptDeliveryMode,
-    origin: String,
-    attachments: Vec<Attachment>,
     force: bool,
 ) -> Result<Value> {
+    let Message {
+        id: message_id,
+        text,
+        origin,
+        attachments,
+    } = message;
     let text = text.trim().to_owned();
     ensure!(!text.is_empty() || !attachments.is_empty(), "empty prompt");
     let paste = if attachments.is_empty() {
@@ -81,7 +141,10 @@ async fn submit(
         text
     };
     let item = TimelineItem {
-        id: Uuid::new_v4().to_string(),
+        id: match message_id.is_empty() {
+            true => Uuid::new_v4().to_string(),
+            false => message_id.clone(),
+        },
         text,
         ts: Utc::now(),
         attachments,
@@ -119,7 +182,8 @@ async fn submit(
         run_id: r.run_id.clone(),
         item,
     };
-    let (record, claim, id) = m
+    let again = r.clone();
+    let accepted = m
         .db(move |m| {
             let now = current(m, &r)?;
             // It can have asked something while a way was looked for.
@@ -127,6 +191,9 @@ async fn submit(
                 && (now.session.status == SessionStatus::Waiting || m.has_dialog(&g.instance_id));
             let d = DispatchService::new(m.store.clone());
             let (decision, id) = d.submit_session_prompt(&key, &prompt, &g, Some(&context))?;
+            if decision == Decision::Known {
+                return Ok(None);
+            }
             let id = id.ok_or_else(|| error(ERR_CONFLICT, "agent waiting or unavailable"))?;
             let claim = if is_asking {
                 None
@@ -144,29 +211,26 @@ async fn submit(
                 d.delete_prompts(&key, &g.instance_id, Some(id))?;
                 return Err(error(ERR_CONFLICT, "delivery blocked"));
             }
-            Ok((current(m, &r)?, claim, id.to_string()))
+            Ok(Some((current(m, &r)?, claim, id.to_string())))
         })
         .await?;
+    let Some((record, claim, id)) = accepted else {
+        // It came twice at the same moment.
+        let delivery = json!(mode);
+        let result =
+            earlier_result(m, &again, &message_id, delivery.as_str().unwrap_or("")).await?;
+        return result.ok_or_else(|| error(ERR_CONFLICT, "message is gone"));
+    };
     if let Some(claim) = claim {
-        let (session, item, sent) = apply(m, record, claim, &observed, route, mode, force).await?;
+        let (session, item, done) = apply(m, record, claim, &observed, route, mode, force).await?;
         if force {
-            if !sent {
+            if !done {
                 return Err(error(ERR_CONFLICT, "delivery deferred"));
             }
             return Ok(json!({"ok":true,"session":session,"mode":"cut_in_text","item":item}));
         }
-        if sent {
-            let applied = match mode {
-                PromptDeliveryMode::CutIn => "cut_in",
-                PromptDeliveryMode::Interrupt => "interrupted",
-                _ => "sent",
-            };
-            let mut response =
-                json!({"session":session,"queuedItem":null,"deliveryApplied":applied});
-            if !item.attachments.is_empty() {
-                response["item"] = json!(item)
-            }
-            return Ok(response);
+        if done {
+            return Ok(sent(session, &item, mode));
         }
         // There may be another way for it.
         m.notify.notify_one();
@@ -174,6 +238,19 @@ async fn submit(
     }
     m.notify.notify_one();
     Ok(queued(record.session, &id))
+}
+
+fn sent(session: AgentSession, item: &TimelineItem, mode: PromptDeliveryMode) -> Value {
+    let applied = match mode {
+        PromptDeliveryMode::CutIn => "cut_in",
+        PromptDeliveryMode::Interrupt => "interrupted",
+        _ => "sent",
+    };
+    let mut response = json!({"session":session,"queuedItem":null,"deliveryApplied":applied});
+    if !item.attachments.is_empty() {
+        response["item"] = json!(item)
+    }
+    response
 }
 
 fn queued(session: AgentSession, id: &str) -> Value {
@@ -241,23 +318,19 @@ async fn apply(
         })
         .await?;
     if outcome == WriteOutcome::UnknownPartialWrite {
-        return Err(error(ERR_PROVIDER_ERROR, "delivery outcome unknown"));
+        return Err(outcome_unknown());
     }
     Ok((session, item, outcome == WriteOutcome::Delivered))
 }
 
 pub(super) async fn send_now(m: &Mesh, r: SessionRecord, req: Request) -> Result<Value> {
     if !req.text.trim().is_empty() {
-        return submit(
-            m,
-            r,
-            req.text,
-            PromptDeliveryMode::CutIn,
-            req.origin,
-            vec![],
-            true,
-        )
-        .await;
+        let message = Message {
+            text: req.text,
+            origin: req.origin,
+            ..Default::default()
+        };
+        return submit(m, r, message, PromptDeliveryMode::CutIn, true).await;
     }
     let qid = if req.queue_item_id.is_empty() {
         r.session.queue.first().map(|q| q.id.clone())

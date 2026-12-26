@@ -25,7 +25,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::sleep;
 
 pub(crate) use answers::extract_approval_popup;
-pub(crate) use queue::{checked_paste, deliver};
+pub(crate) use queue::{Message, checked_paste, deliver, earlier_result};
 
 fn provider(m: &Mesh, r: &SessionRecord) -> Result<Arc<dyn AgentProvider>> {
     m.providers
@@ -91,6 +91,7 @@ struct Request {
     #[serde(alias = "deliveryMode")]
     delivery: String,
     origin: String,
+    message_id: String,
     queue_item_id: String,
     keys: Vec<String>,
 }
@@ -106,7 +107,13 @@ pub(crate) async fn handle(
     match action {
         "prompt" => {
             let req: Request = serde_json::from_value(body)?;
-            deliver(m, record, req.text, req.delivery, req.origin, vec![]).await
+            let message = Message {
+                id: req.message_id,
+                text: req.text,
+                origin: req.origin,
+                attachments: vec![],
+            };
+            deliver(m, record, message, req.delivery).await
         }
         "send-now" => queue::send_now(m, record, serde_json::from_value(body)?).await,
         "queue" => queue::control(m, record, qid, method, body).await,

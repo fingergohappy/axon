@@ -119,6 +119,20 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     };
     let a = enqueue("first");
     let b = enqueue("second");
+    let again = |id: &str, text: &str, delivery: &str| {
+        let body = json!({"text":text,"delivery":delivery,"messageId":id});
+        ok(post("prompt", body.clone()));
+        ok(post("prompt", body))
+    };
+    let twice = again("m-1", "twice", "queue");
+    assert_eq!(twice["session"]["queue"].as_array().unwrap().len(), 3);
+    let twice = twice["queuedItem"]["id"].as_str().unwrap().to_owned();
+    ok(request(
+        gateway,
+        Method::DELETE,
+        &format!("{base}queue/{twice}"),
+        Value::Null,
+    ));
     assert_eq!(
         ok(post(&format!("queue/{b}"), json!({"action":"promote"})))["session"]["queue"][0]["id"],
         b
@@ -155,10 +169,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         ok(post("prompt", json!({"text":"direct"})))["deliveryApplied"],
         "sent"
     );
-    assert_eq!(
-        ok(post("prompt", json!({"text":"cut","delivery":"cut_in"})))["deliveryApplied"],
-        "cut_in"
-    );
+    assert_eq!(again("m-2", "cut", "cut_in")["deliveryApplied"], "cut_in");
     assert_eq!(
         ok(post(
             "prompt",

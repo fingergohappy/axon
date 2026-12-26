@@ -2811,6 +2811,62 @@ async fn agy_and_codex_get_messages_through_their_own_command() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn from_phone(id: &str, text: &str) -> crate::interaction::Message {
+    crate::interaction::Message {
+        id: id.into(),
+        text: text.into(),
+        origin: "iphone".into(),
+        attachments: vec![],
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_a_client_sends_again_arrives_once() -> Result<()> {
+    use axon_proto::v1::SessionStatus;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+    let sessions = SessionService::new(mesh.store.clone());
+    let service = DispatchService::new(mesh.store.clone());
+    let send = async |id_: &str, text: &str, mode: &str| {
+        let record = sessions.by_instance(id.as_str())?.expect("a session");
+        crate::interaction::deliver(mesh, record, from_phone(id_, text), mode.into()).await
+    };
+    let got = mesh.mailboxes.full_reader(id);
+    let count = |text: &str| got.lock().unwrap().iter().filter(|m| m.0 == text).count();
+
+    // The answer was lost, or the first one is still on its way.
+    f.report(SessionStatus::Idle)?;
+    let (a, b) = tokio::join!(send("m-1", "one", ""), send("m-1", "one", ""));
+    let (a, b) = (a?, b?);
+    assert!([&a, &b].iter().any(|r| r["deliveryApplied"] == "sent"));
+    assert_eq!(send("m-1", "one", "").await?["deliveryApplied"], "sent");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(count("one"), 1);
+
+    f.report(SessionStatus::Running)?;
+    let first = send("m-2", "two", "queue").await?;
+    let again = send("m-2", "two", "queue").await?;
+    assert_eq!(first["queuedItem"]["id"], again["queuedItem"]["id"]);
+    assert!(again["queuedItem"]["id"].is_string(), "{again}");
+    assert_eq!(service.pending(key)?.len(), 1);
+
+    // The same words are a new message if they have another id, or none.
+    f.report(SessionStatus::Idle)?;
+    service.clear(key)?;
+    for id in ["m-3", "", ""] {
+        assert_eq!(
+            send(id, "one", "cut_in").await?["deliveryApplied"],
+            "cut_in"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(count("one"), 4);
+    assert!(send("no spaces", "x", "").await.is_err());
+    f.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn messages_that_join_a_turn_keep_their_order() -> Result<()> {
     use axon_proto::v1::SessionStatus;
@@ -2821,9 +2877,7 @@ async fn messages_that_join_a_turn_keep_their_order() -> Result<()> {
     let sessions = SessionService::new(mesh.store.clone());
     let record = || Ok::<_, anyhow::Error>(sessions.by_instance(id.as_str())?.expect("a session"));
     let send = async |text: &str, mode: &str| -> Result<String> {
-        let (text, mode) = (text.to_owned(), mode.to_owned());
-        let origin = "iphone".to_owned();
-        let sent = crate::interaction::deliver(mesh, record()?, text, mode, origin, vec![]);
+        let sent = crate::interaction::deliver(mesh, record()?, from_phone("", text), mode.into());
         Ok(sent.await?["deliveryApplied"].as_str().unwrap().to_owned())
     };
     f.report(SessionStatus::Running)?;
@@ -2881,9 +2935,7 @@ async fn what_the_user_writes_on_the_phone_does_not_need_the_input_box() -> Resu
     let sessions = SessionService::new(mesh.store.clone());
     let record = || Ok::<_, anyhow::Error>(sessions.by_instance(id.as_str())?.expect("a session"));
     let send = async |text: &str, mode: &str| -> Result<String> {
-        let (text, mode) = (text.to_owned(), mode.to_owned());
-        let origin = "iphone".to_owned();
-        let sent = crate::interaction::deliver(mesh, record()?, text, mode, origin, vec![]);
+        let sent = crate::interaction::deliver(mesh, record()?, from_phone("", text), mode.into());
         Ok(sent.await?["deliveryApplied"].as_str().unwrap().to_owned())
     };
     f.report(SessionStatus::Idle)?;
@@ -3013,8 +3065,8 @@ async fn a_message_that_was_not_taken_waits_like_any_other() -> Result<()> {
     service.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
     let _silent = mesh.mailboxes.silent_reader(id);
     let record = sessions.by_instance(id.as_str())?.expect("a session");
-    let text = "please go on".to_owned();
-    let sent = crate::interaction::deliver(mesh, record, text, "".into(), "iphone".into(), vec![]);
+    let message = from_phone("", "please go on");
+    let sent = crate::interaction::deliver(mesh, record, message, "".into());
     assert_eq!(sent.await?["deliveryApplied"], "queued");
     assert_eq!(service.pending(key)?.len(), 1);
     assert!(!mesh.courier.has_sent(id, "please go on"));

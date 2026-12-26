@@ -24,6 +24,50 @@ impl PromptContext {
     }
 }
 
+/// What became of a message that a client sends once more.
+#[derive(Debug)]
+pub enum Accepted {
+    Queued(i64, TimelineItem),
+    Delivered(TimelineItem),
+    /// Nobody knows how much of it was written.
+    Unknown,
+}
+
+/// A message is in the queue until it is delivered, and in the timeline then.
+pub(super) fn accepted(
+    tx: &Transaction<'_>,
+    target: &PaneKey,
+    session: &str,
+    message: &str,
+) -> Result<Option<Accepted>> {
+    let waiting = tx
+        .query_row(
+            "SELECT id,status,prompt_json -> '$.context.item' FROM delivery_queue
+             WHERE pane_key=? AND dispatch_id IS NULL
+             AND prompt_json ->> '$.context.session_id'=? AND prompt_json ->> '$.context.item.id'=?",
+            params![target.to_string(), session, message],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+        .optional()?;
+    if let Some((id, status, item)) = waiting {
+        return Ok(Some(match status.as_str() {
+            "unknown" => Accepted::Unknown,
+            _ => Accepted::Queued(id, serde_json::from_str(&item)?),
+        }));
+    }
+    let item = tx
+        .query_row(
+            "SELECT item_json FROM timeline_items WHERE session_id=? AND item_id=?",
+            [session, message],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(match item {
+        Some(item) => Some(Accepted::Delivered(serde_json::from_str(&item)?)),
+        None => None,
+    })
+}
+
 #[derive(Debug)]
 pub enum Delivery {
     Dispatch(Box<DispatchRequest>),
@@ -175,6 +219,15 @@ impl DispatchService {
             sync_prompts(tx, target, None)?;
             emit(tx, "queue.promoted", json!({"paneKey":target,"itemId":id}))
         })
+    }
+
+    pub fn accepted_prompt(
+        &self,
+        target: &PaneKey,
+        session: &str,
+        message: &str,
+    ) -> Result<Option<Accepted>> {
+        self.0.read(|tx| accepted(tx, target, session, message))
     }
 
     /// Session clients must never delete a v2 dispatch or a previous launch's work.

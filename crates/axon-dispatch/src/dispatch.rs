@@ -32,7 +32,9 @@ pub fn is_notice_dispatch_id(id: &str) -> bool {
 }
 
 mod queue;
-pub use queue::{Claim, Delivery, Direct, PromptContext, QueueItem, WriteOutcome, is_command};
+pub use queue::{
+    Accepted, Claim, Delivery, Direct, PromptContext, QueueItem, WriteOutcome, is_command,
+};
 pub(crate) use queue::{
     direct_blocked, recover_applying, retire_exited_instance, retire_exited_instances,
     retire_prompts, write_blocked,
@@ -78,6 +80,8 @@ pub struct DispatchService(Store);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
+    /// This very message is here already.
+    Known,
     Deliver,
     Queue,
     BlockedWaiting,
@@ -326,6 +330,11 @@ impl DispatchService {
             return Err(Error::Invalid("empty prompt"));
         }
         self.0.write(|tx| {
+            if let Some(context) = context
+                && queue::accepted(tx, target, &context.session_id, &context.item.id)?.is_some()
+            {
+                return Ok((Decision::Known, None));
+            }
             let decision = prompt_decision(
                 prompt.delivery_mode,
                 effective_gate(gate, Utc::now().timestamp()),

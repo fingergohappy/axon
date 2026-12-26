@@ -129,15 +129,12 @@ async fn start(m: &Mesh, req: Launch) -> Result<Response> {
         // The shell can still own the foreground immediately after exec.
         // Persist the initial prompt until the normal gate sees an idle agent.
         let id = record.session.id.clone();
-        interaction::deliver(
-            m,
-            record,
-            req.initial_prompt,
-            "queue".into(),
-            "iphone".into(),
-            vec![],
-        )
-        .await?;
+        let message = interaction::Message {
+            text: req.initial_prompt,
+            origin: "iphone".into(),
+            ..Default::default()
+        };
+        interaction::deliver(m, record, message, "queue".into()).await?;
         session(m, &id).await?.session
     };
     Ok((StatusCode::CREATED, Json(json!({"session":s}))).into_response())

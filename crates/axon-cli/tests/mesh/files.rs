@@ -271,6 +271,24 @@ pub(super) fn exercise(root: &Path) {
     fs::remove_file(&normal).unwrap();
     fs::rename(moved, normal).unwrap();
 
+    // The files of a message that comes again are not kept twice.
+    let again = || {
+        let file = Part::bytes(b"abc".to_vec()).file_name("again.txt");
+        let form = Form::new()
+            .text("text", "look")
+            .text("delivery", "queue")
+            .text("messageId", "m-1")
+            .part("files", file);
+        let url = format!("{api}/attachments");
+        let sent = http.post(url).bearer_auth(TOKEN).multipart(form).send();
+        expect(sent.unwrap(), StatusCode::CREATED)
+    };
+    let (first, second) = (again(), again());
+    assert_eq!(first["attachments"][0]["name"], "again.txt", "{first}");
+    assert_eq!(first["attachments"], second["attachments"]);
+    assert_eq!(first["queuedItem"]["id"], second["queuedItem"]["id"]);
+    assert_eq!(second["session"]["queue"].as_array().unwrap().len(), 1);
+
     expect(
         http.patch(&api)
             .bearer_auth(TOKEN)

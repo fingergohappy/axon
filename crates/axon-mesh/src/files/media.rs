@@ -477,15 +477,25 @@ pub(super) async fn upload(m: &Mesh, record: SessionRecord, req: Request) -> Res
     {
         return Err(bad("invalid delivery"));
     }
+    let message_id = form.remove("messageId").unwrap_or_default();
+    if inject
+        && let Some(result) =
+            crate::interaction::earlier_result(m, &record, &message_id, &delivery).await?
+    {
+        return Ok((StatusCode::CREATED, Json(result)).into_response());
+    }
     let atts = save(m, record.session.id.clone(), "inbox", files).await?;
     let mut result = if inject {
-        let text = form.remove("text").unwrap_or_default();
-        let origin = form.remove("origin").unwrap_or_default();
+        let message = crate::interaction::Message {
+            id: message_id,
+            text: form.remove("text").unwrap_or_default(),
+            origin: form.remove("origin").unwrap_or_default(),
+            attachments: atts.clone(),
+        };
         let mesh = m.clone();
-        let copies = atts.clone();
-        tokio::spawn(async move {
-            crate::interaction::deliver(&mesh, record, text, delivery, origin, copies).await
-        })
+        tokio::spawn(
+            async move { crate::interaction::deliver(&mesh, record, message, delivery).await },
+        )
         .await??
     } else {
         json!({"session":record.session,"deliveryApplied":"uploaded_only","item":null,"queuedItem":null})
@@ -493,7 +503,9 @@ pub(super) async fn upload(m: &Mesh, record: SessionRecord, req: Request) -> Res
     if result.get("item").is_none() {
         result["item"] = serde_json::Value::Null;
     }
-    result["attachments"] = json!(atts);
+    if result.get("attachments").is_none() {
+        result["attachments"] = json!(atts);
+    }
     Ok((StatusCode::CREATED, Json(result)).into_response())
 }
 

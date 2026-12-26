@@ -38,6 +38,61 @@ fn approval() -> PendingApproval {
 }
 
 #[test]
+fn a_message_is_known_again_after_a_restart() -> Result<()> {
+    use crate::dispatch::{Accepted, Decision, Prompt, PromptContext, WriteOutcome};
+    use axon_proto::v2::{GateObservation, GateState};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("state.db");
+    let target = "node:p".parse()?;
+    let gate = GateObservation {
+        instance_id: "i".parse()?,
+        run_id: None,
+        state: GateState::Idle,
+        source: "test".into(),
+        observed_at: chrono::Utc::now(),
+    };
+    let prompt: Prompt = serde_json::from_value(json!({"text": "go on"}))?;
+    let context = |id: &str| PromptContext {
+        session_id: "node:s".into(),
+        run_id: "run".into(),
+        item: TimelineItem {
+            id: id.into(),
+            text: "go on".into(),
+            origin: "iphone".into(),
+            ..Default::default()
+        },
+    };
+    let open = || Ok::<_, crate::Error>(DispatchService::new(Store::open(&path, "node")?));
+    let submit = |d: &DispatchService, id: &str| {
+        d.submit_session_prompt(&target, &prompt, &gate, Some(&context(id)))
+    };
+    session(&Store::open(&path, "node")?)?;
+
+    assert_ne!(submit(&open()?, "m-1")?.0, Decision::Known);
+    let d = open()?;
+    assert!(matches!(submit(&d, "m-1")?, (Decision::Known, None)));
+    let found = d.accepted_prompt(&target, "node:s", "m-1")?;
+    assert!(matches!(found, Some(Accepted::Queued(_, _))));
+    let claim = d.claim(&target, &gate)?.expect("a message");
+    d.finish(&claim, WriteOutcome::Delivered, 1)?;
+
+    submit(&d, "m-2")?;
+    let _cut_off = d.claim(&target, &gate)?.expect("a message");
+    drop(d);
+    let store = Store::open(&path, "node")?;
+    store.write(|tx| crate::dispatch::recover_applying(tx).map(|_| ()))?;
+    let d = DispatchService::new(store);
+    let found = d.accepted_prompt(&target, "node:s", "m-1")?;
+    assert!(matches!(found, Some(Accepted::Delivered(item)) if item.text == "go on"));
+    let found = d.accepted_prompt(&target, "node:s", "m-2")?;
+    assert!(matches!(found, Some(Accepted::Unknown)));
+    assert!(matches!(submit(&d, "m-2")?, (Decision::Known, None)));
+    assert!(d.accepted_prompt(&target, "node:s", "m-3")?.is_none());
+    assert!(d.accepted_prompt(&target, "node:t", "m-1")?.is_none());
+    Ok(())
+}
+
+#[test]
 fn approval_only_one_connection_claims_and_restart_never_reopens() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("state.db");
