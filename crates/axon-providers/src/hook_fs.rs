@@ -37,6 +37,7 @@ const CLAUDE: &[&str] = &[
     "PermissionRequest",
     "PostToolUse",
     "PostToolUseFailure",
+    "PostToolBatch",
     "Notification",
     "Stop",
     "StopFailure",
@@ -48,6 +49,8 @@ const CLAUDE: &[&str] = &[
 /// After these a process waits for messages to Claude and wakes it. If one is
 /// waiting already, the next ends at once.
 const CLAUDE_WAITS: &[&str] = &["SessionStart", "Stop"];
+
+const DAY: u32 = 24 * 60 * 60;
 
 /// The script for them, next to that of the other hooks.
 pub fn wait_script(path: &str) -> String {
@@ -222,7 +225,11 @@ fn merge(doc: &mut Value, id: ProviderId, path: &str, install: bool) -> Result<(
             .with_context(|| format!("{key}.{event} is not an array"))?;
         let before = entries.len();
         if install {
-            let handler = json!({"type":"command","command":command(path,provider),"timeout":5});
+            // This one waits for an answer that the user gives elsewhere.
+            let asks = id == ProviderId::Claude && event == "PermissionRequest";
+            let timeout = if asks { DAY } else { 5 };
+            let handler =
+                json!({"type":"command","command":command(path,provider),"timeout":timeout});
             let entry = if id == ProviderId::Agy && !matches!(event, "PreToolUse" | "PostToolUse") {
                 handler
             } else {
@@ -231,9 +238,8 @@ fn merge(doc: &mut Value, id: ProviderId, path: &str, install: bool) -> Result<(
             let mut wanted = vec![entry];
             if id == ProviderId::Claude && CLAUDE_WAITS.contains(&event) {
                 let command = command(&wait_script(path), provider);
-                let day = 24 * 60 * 60;
                 let handler =
-                    json!({"type":"command","command":command,"asyncRewake":true,"timeout":day});
+                    json!({"type":"command","command":command,"asyncRewake":true,"timeout":DAY});
                 wanted.push(group(event, provider, &[handler]));
             }
             // Leave them where they are. Another tool may want to be last as well.
@@ -591,6 +597,11 @@ mod tests {
                     contents["hooks"]["PostToolUseFailure"].is_array(),
                     "Claude hooks must include PostToolUseFailure"
                 );
+                let asks = &contents["hooks"]["PermissionRequest"][0]["hooks"][0];
+                assert_eq!(asks["timeout"], DAY);
+                let batch = &contents["hooks"]["PostToolBatch"][0]["hooks"][0];
+                // It must not overtake the next request for permission.
+                assert!(batch["async"].is_null() && batch["timeout"] == 5);
                 let wait = command(&wait_script(&ctx.hook_script_path), name);
                 for event in ["SessionStart", "Stop"] {
                     let groups = contents["hooks"][event].as_array().unwrap();

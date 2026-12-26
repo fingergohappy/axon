@@ -13,14 +13,22 @@ pub(super) fn deliver(config: Option<PathBuf>, provider: String) {
     };
     rt.block_on(async {
         // Leave a margin for process startup and shutdown within the 2s budget.
-        let _ = tokio::time::timeout(Duration::from_millis(1900), post(config, provider)).await;
+        let limit = Duration::from_millis(1900);
+        let reported = tokio::time::timeout(limit, post(config.clone(), provider)).await;
+        // Claude goes on showing its dialog meanwhile.
+        if let Ok(Ok(Some(ask))) = reported
+            && let Some(answer) = decision(config, ask).await
+        {
+            println!("{answer}");
+        }
     });
     // A provider may have kept stdin open. Dropping a Runtime normally
     // waits for all blocking tasks, which would defeat the deadline.
     rt.shutdown_background();
 }
 
-async fn post(config: Option<PathBuf>, provider: String) -> Result<()> {
+/// Returns what to wait for, if the user may answer this elsewhere.
+async fn post(config: Option<PathBuf>, provider: String) -> Result<Option<Value>> {
     let (socket, data) = tokio::task::spawn_blocking(move || -> Result<_> {
         let socket = match env::var("AXON_SOCK") {
             Ok(s) if !s.is_empty() && config.is_none() => s,
@@ -54,7 +62,7 @@ async fn post(config: Option<PathBuf>, provider: String) -> Result<()> {
         Ok((socket, body))
     })
     .await??;
-    reqwest::Client::builder()
+    let answer: Value = reqwest::Client::builder()
         .unix_socket(socket)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -63,8 +71,78 @@ async fn post(config: Option<PathBuf>, provider: String) -> Result<()> {
         .json(&data)
         .send()
         .await?
-        .error_for_status()?;
-    Ok(())
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut ask = answer["ask"].clone();
+    Ok(ask.is_object().then(|| {
+        for key in ["agent_id", "tool_name", "tool_input"] {
+            ask["reported"][key] = data["payload"][key].clone();
+        }
+        ask
+    }))
+}
+
+/// What Claude is to do, once the user has said so. None if they have answered
+/// in the terminal.
+async fn decision(config: Option<PathBuf>, mut ask: Value) -> Option<Value> {
+    let client = client(config)?;
+    let agent = Some(ask["agent"].as_u64()?);
+    let reported = ask["reported"].take();
+    let mut failures = 0;
+    let post = async |ask: &Value| {
+        let request = client.post("http://localhost/internal/approval").json(ask);
+        let answer = request.send().await?.error_for_status()?;
+        answer.json::<Value>().await
+    };
+    loop {
+        let answer = {
+            let answer = post(&ask);
+            tokio::pin!(answer);
+            loop {
+                tokio::select! {
+                    answer = &mut answer => break answer,
+                    _ = tokio::time::sleep(10 * PAUSE) => {}
+                }
+                // Claude has gone without stopping its hook.
+                if !runs_for(agent) {
+                    return None;
+                }
+            }
+        };
+        match answer {
+            Ok(answer) if answer["decision"] == "allow" => {
+                return Some(permission(json!({"behavior": "allow"})));
+            }
+            Ok(answer) if answer["decision"] == "deny" => {
+                let message = "The user refused this.";
+                // Like Esc in the dialog. A subagent goes on.
+                let subagent = reported["agent_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty());
+                return Some(permission(if subagent {
+                    json!({"behavior": "deny", "message": message})
+                } else {
+                    json!({"behavior": "deny", "message": message, "interrupt": true})
+                }));
+            }
+            Ok(answer) if answer["again"] != true => return None,
+            Err(e) if e.status().is_some_and(|s| s.is_client_error()) => return None,
+            // The daemon restarts.
+            Ok(_) => failures = 0,
+            Err(_) => failures += 1,
+        }
+        // Then it knows nothing about the dialog.
+        ask["payload"] = reported.clone();
+        tokio::time::sleep(PAUSE).await;
+        if !runs_for(agent) || failures > 150 {
+            return None;
+        }
+    }
+}
+
+fn permission(decision: Value) -> Value {
+    json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
 }
 
 /// The script around it turns this into the code that wakes Claude. No other

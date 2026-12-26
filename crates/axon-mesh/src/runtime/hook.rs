@@ -34,6 +34,24 @@ pub(crate) struct Hook {
     fields: serde_json::Map<String, Value>,
 }
 
+impl Hook {
+    /// Claude gives its requests no id. The process of the hook needs one to
+    /// wait for the answer. A question has answers of its own.
+    fn name_approval(&mut self) -> Option<String> {
+        let payload = self.fields.get_mut("payload")?;
+        if self.provider != ProviderId::Claude
+            || payload["hook_event_name"] != "PermissionRequest"
+            || payload["tool_name"] == "AskUserQuestion"
+        {
+            return None;
+        }
+        if prompt_id(payload).is_none() {
+            payload["permId"] = fresh_id().into();
+        }
+        prompt_id(payload).map(str::to_owned)
+    }
+}
+
 pub(super) struct HookCaller {
     pid: u32,
     ancestors: Vec<u32>,
@@ -43,7 +61,7 @@ pub(super) struct HookCaller {
 pub(crate) async fn hook(
     State(mesh): State<Mesh>,
     peer: Option<Extension<axum::extract::ConnectInfo<crate::LocalPeer>>>,
-    Json(request): Json<Hook>,
+    Json(mut request): Json<Hook>,
 ) -> Api<Value> {
     let caller_pid = peer.and_then(|Extension(c)| c.0.pid);
     let target_pane = match request.pane_id.as_deref().filter(|s| !s.is_empty()) {
@@ -82,6 +100,7 @@ pub(crate) async fn hook(
     } else {
         None
     };
+    let perm_id = request.name_approval();
     let hook_event_name = request
         .fields
         .get("payload")
@@ -107,6 +126,17 @@ pub(crate) async fn hook(
     let accepted = mesh
         .db(move |m| m.ingest_hook(request, caller, popup_snapshot))
         .await?;
+    if accepted && let Some(perm_id) = perm_id {
+        // The phone shows it already, so its process must soon be ready.
+        let m = mesh.clone();
+        tokio::spawn(async move {
+            if let Err(error) = m.sync_targets(true).await {
+                tracing::warn!(%error, "cannot follow the transcripts");
+            }
+        });
+        let ask = mesh.asker(caller_pid, perm_id).await?;
+        return Ok(Json(json!({"ok":true,"accepted":true,"ask":ask})));
+    }
     if accepted {
         mesh.sync_targets(true).await?;
     }
@@ -114,6 +144,23 @@ pub(crate) async fn hook(
 }
 
 impl Mesh {
+    /// What the process of this hook needs to wait for an answer, if it may.
+    async fn asker(&self, caller: Option<u32>, perm_id: String) -> Result<Option<Value>> {
+        let Some(pid) = caller else {
+            return Ok(None);
+        };
+        let pane = self.db(move |m| m.caller_pane_sync(pid, true)).await?;
+        let Some(pane) = pane else {
+            return Ok(None);
+        };
+        let (id, instance) = (pane.pane_key.pane_id(), &pane.instance_id);
+        let agent = self
+            .hook_of(id, instance, ProviderId::Claude, caller)
+            .await?;
+        Ok(agent
+            .map(|agent| json!({"permId":perm_id,"paneId":id,"instanceId":instance,"agent":agent})))
+    }
+
     pub(super) fn ingest_hook(
         &self,
         mut req: Hook,
@@ -123,7 +170,7 @@ impl Mesh {
         let caller_pid = caller.as_ref().map(|c| c.pid);
         // The CLI envelopes the provider payload. Also accept SiliGo's flat
         // provider fields, with the same mandatory native launch fence.
-        let payload = req
+        let mut payload = req
             .fields
             .remove("payload")
             .unwrap_or(Value::Object(req.fields));
@@ -202,6 +249,10 @@ impl Mesh {
         {
             return Ok(false);
         }
+        let batch_ended = payload["hook_event_name"] == "PostToolBatch";
+        if batch_ended && !self.dialogs.lock().unwrap().asks(&instance_id, &payload) {
+            return Ok(false);
+        }
         if !event.session_id.is_empty() {
             validate_id(&event.session_id)?;
         }
@@ -251,7 +302,9 @@ impl Mesh {
                 && payload["hook_event_name"].as_str() == Some("Notification")
                 && explicit_id.is_none()
                 && payload.get("tool_input").is_none()
-                && ApprovalService::new(self.store.clone()).has_recent_pending(session, run, 10)?
+                && (self.askers.any(&instance_id)
+                    || ApprovalService::new(self.store.clone())
+                        .has_recent_pending(session, run, 10)?)
             {
                 return Ok(false);
             }
@@ -271,22 +324,37 @@ impl Mesh {
             if known {
                 return Ok(false);
             }
+            payload["permId"] = id.as_str().into();
             request_id = Some(id);
         }
         let kind = event.event_type;
         record.state_known = true;
         self.note_prompt_report(&instance_id, req.provider, kind, &payload)?;
-        let (was_open, open, turn_over) = {
+        let (was_open, open, turn_over, gone) = {
             let mut dialogs = self.dialogs.lock().unwrap();
             let was_open = dialogs.is_open(&instance_id);
+            let requests = dialogs.requests(&instance_id);
             if agent_ended {
                 dialogs.agent_ended(&instance_id, &payload);
             }
-            let open = dialogs.report(&instance_id, kind, &payload);
+            let open = if batch_ended {
+                // Otherwise it says nothing new.
+                if !dialogs.batch_ended(&instance_id, &payload) {
+                    return Ok(false);
+                }
+                dialogs.is_open(&instance_id)
+            } else {
+                dialogs.report(&instance_id, kind, &payload)
+            };
             // Messages wait while an answered dialog may still be there.
             let over = dialogs.turn_is_over(&instance_id) && !dialogs.is_closing(&instance_id);
-            (was_open, open, over)
+            let gone = crate::gone(requests, &dialogs.requests(&instance_id));
+            (was_open, open, over, gone)
         };
+        // Those that are still open keep the session waiting.
+        for id in &gone {
+            sessions.expire_prompt(&record.session.id, &record.run_id, id)?;
+        }
         if was_open && !open {
             let answered = kind == Event::ToolUse && !agent_ended;
             self.dialog_closed(&instance_id, answered)?;

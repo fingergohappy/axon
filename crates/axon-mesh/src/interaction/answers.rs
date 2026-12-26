@@ -129,6 +129,8 @@ pub(crate) struct ApprovalPopup {
     /// Non-header, non-question, non-option lines inside the current popup in screen order
     /// (per-line whitespace normalized, case preserved).
     pub(crate) body_lines: Vec<String>,
+    /// The body is exactly the command.
+    framed: bool,
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
@@ -141,6 +143,11 @@ fn is_horizontal_rule(line: &str) -> bool {
         .filter(|&c| matches!(c, '─' | '━' | '═' | '-' | '▀' | '▄'))
         .count();
     rule_chars >= 8 && rule_chars * 2 >= trimmed.chars().count()
+}
+
+/// Claude draws one above and one below the command.
+fn is_dashed_rule(line: &str) -> bool {
+    line.chars().count() >= 8 && line.chars().all(|c| c == '╌')
 }
 
 fn is_choice_option_line(line: &str) -> bool {
@@ -357,6 +364,15 @@ pub(crate) fn extract_approval_popup(clean: &str) -> Option<ApprovalPopup> {
             body_lines.push(body_norm);
         }
     }
+    let first = body_lines.iter().position(|l| is_dashed_rule(l));
+    let last = body_lines.iter().rposition(|l| is_dashed_rule(l));
+    let framed = match (first, last) {
+        (Some(first), Some(last)) if first < last => {
+            body_lines = body_lines[first + 1..last].to_vec();
+            true
+        }
+        _ => false,
+    };
     unwrap_tool_call_body(&mut tool_name, &mut body_lines);
     if let Some(first) = body_lines.first_mut()
         && let Some(rest) = first.strip_prefix("$ ")
@@ -375,6 +391,7 @@ pub(crate) fn extract_approval_popup(clean: &str) -> Option<ApprovalPopup> {
         body_fingerprint: content_lines.join("\n"),
         tool_name,
         body_lines,
+        framed,
     })
 }
 
@@ -475,9 +492,13 @@ fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
     {
         return false;
     }
-    let Some(displayed_cmd) =
-        displayed_command_for_approval(&popup.body_lines, &approval.description)
-    else {
+    // With a frame around the command, the description is not in it.
+    let description = if popup.framed {
+        ""
+    } else {
+        &approval.description
+    };
+    let Some(displayed_cmd) = displayed_command_for_approval(&popup.body_lines, description) else {
         return false;
     };
     text_matches_displayed(&cmd_norm, &displayed_cmd)
@@ -635,15 +656,59 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
             Ok((r, id, approval))
         })
         .await?;
-    let writer = Input::waiting(m, &r).await?;
-    verify_prompt_screen(m, &r, |clean| approval_matches_screen(clean, &approval)).await?;
+    let instance: InstanceId = r.instance_id.parse()?;
+    let answered = m.dialogs.lock().unwrap().was_answered(&instance, &id);
+    let checked = if answered {
+        // A key now could go to the next dialog.
+        Err(error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting"))
+    } else if m.askers.has(&instance, &id) {
+        Ok(None)
+    } else {
+        match Input::waiting(m, &r).await {
+            Ok(writer) => {
+                let matches = |clean: &str| approval_matches_screen(clean, &approval);
+                let shown = verify_prompt_screen(m, &r, matches).await;
+                shown.map(|()| Some(writer))
+            }
+            Err(error) => Err(error),
+        }
+    };
+    let writer = match checked {
+        Ok(writer) => writer,
+        Err(reason) => {
+            return m
+                .db(move |m| {
+                    let state = ApprovalService::new(m.store.clone())
+                        .get(&r.session.id, &r.run_id, &id)?
+                        .map(|(state, _)| state);
+                    // From another phone meanwhile.
+                    if state != Some(PromptState::Pending) {
+                        return Err(error(ERR_CONFLICT, "approval already claimed"));
+                    }
+                    if answered {
+                        let sessions = SessionService::new(m.store.clone());
+                        sessions.expire_prompt(&r.session.id, &r.run_id, &id)?;
+                    }
+                    Err(reason)
+                })
+                .await;
+        }
+    };
     let (r, id) = m
         .db(move |m| {
             ApprovalService::new(m.store.clone()).claim(&r.session.id, &r.run_id, &id)?;
             Ok((r, id))
         })
         .await?;
-    let sent = writer.send(if allow { b"\r" } else { b"\x1b" }).await;
+    let sent = match writer {
+        Some(writer) => writer.send(if allow { b"\r" } else { b"\x1b" }).await,
+        // Only one request can have claimed the approval, so no other takes it.
+        None => m
+            .askers
+            .take(&instance, &id)
+            .and_then(|asker| asker.send(allow).ok())
+            .ok_or_else(|| error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting")),
+    };
     m.db(move |m| {
         let r = current(m, &r)?;
         let a = ApprovalService::new(m.store.clone());
@@ -664,7 +729,7 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
         // A refusal stops the agent, but not one whose subagent had asked.
         let running = {
             let mut dialogs = m.dialogs.lock().unwrap();
-            let subagent = dialogs.settled(&instance, Event::Permission);
+            let subagent = dialogs.settled(&instance, Event::Permission, &id);
             allow || subagent && !dialogs.turn_is_over(&instance)
         };
         m.dialog_closed(&instance, true)?;
@@ -757,7 +822,7 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         m.dialogs
             .lock()
             .unwrap()
-            .settled(&instance, Event::Question);
+            .settled(&instance, Event::Question, id);
         m.dialog_closed(&instance, true)?;
         let session = resolved(m, r, !req.cancel, preview.into())?;
         Ok(json!({"session":session,"question":question}))
@@ -1219,6 +1284,28 @@ mod tests {
         assert!(approval_matches_screen(
             multiline_screen,
             &card("rm -rf ../src\nmake test", "Clean and test")
+        ));
+
+        // Claude 2.1.358 frames the command and adds warnings of its own.
+        let framed = |command: &str| {
+            let rule = "╌".repeat(60);
+            format!(
+                "● Bash(old)\n{}\n Bash command\n Clean and test\n{rule}\n{command}\n{rule}\n Claude Code can't be sure it read this command.\n ⚠ Claude Code will automatically block this request in 1:57\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n",
+                "─".repeat(60)
+            )
+        };
+        let screen = framed(" rm -rf ../src\n make test");
+        assert!(approval_matches_screen(
+            &screen,
+            &card("rm -rf ../src\nmake test", "Clean and test")
+        ));
+        assert!(!approval_matches_screen(
+            &screen,
+            &card("make test", "Clean and test")
+        ));
+        assert!(!approval_matches_screen(
+            &framed(" make test\n Clean and test"),
+            &card("make test", "Clean and test")
         ));
 
         // #70 Case 2: Description line happens to equal the card command.

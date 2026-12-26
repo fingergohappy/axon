@@ -3,6 +3,7 @@
 mod adapter;
 #[cfg(test)]
 mod agent_fixture;
+mod asker;
 mod auth;
 mod bus;
 mod compat;
@@ -280,6 +281,7 @@ struct Inner {
     hook_reports: Mutex<HashMap<axon_proto::address::InstanceId, HookReports>>,
     prompt_reported: tokio::sync::Notify,
     mailboxes: Arc<mailbox::Mailboxes>,
+    askers: Arc<asker::Askers>,
     courier: courier::Courier,
     /// Unknown messages that may have been removed from the box, and since when.
     vanished: Mutex<HashMap<i64, Option<std::time::Instant>>>,
@@ -560,6 +562,7 @@ impl Mesh {
             drafts: Mutex::default(),
             hook_reports: Mutex::default(),
             mailboxes: Default::default(),
+            askers: Default::default(),
             courier: Default::default(),
             vanished: Mutex::default(),
             unsettled: Mutex::default(),
@@ -730,22 +733,31 @@ impl Mesh {
     /// Agents do not report that a command was allowed, only that it ended,
     /// which can take long.
     fn note_choice(&self, instance: &axon_proto::address::InstanceId) {
-        if !self.dialogs.lock().unwrap().answered(instance) {
+        let (last, answered) = {
+            let mut dialogs = self.dialogs.lock().unwrap();
+            let before = dialogs.requests(instance);
+            let last = dialogs.answered(instance);
+            (last, gone(before, &dialogs.requests(instance)))
+        };
+        if !last && answered.is_empty() {
             return;
         }
         let id = instance.clone();
         self.in_background(move |m| {
-            {
-                // The agent may have reported something newer.
-                let dialogs = m.dialogs.lock().unwrap();
-                if dialogs.is_open(&id) || !dialogs.is_closing(&id) {
-                    return Ok(());
-                }
-            }
             let sessions = SessionService::new(m.store.clone());
             let Some(mut record) = sessions.by_instance(id.as_str())?.filter(|r| r.active) else {
                 return Ok(());
             };
+            for request in &answered {
+                sessions.expire_prompt(&record.session.id, &record.run_id, request)?;
+            }
+            {
+                // The agent may have reported something newer.
+                let dialogs = m.dialogs.lock().unwrap();
+                if !last || dialogs.is_open(&id) || !dialogs.is_closing(&id) {
+                    return Ok(());
+                }
+            }
             sessions.expire_prompts(&record.session.id, &record.run_id)?;
             record.session.status = SessionStatus::Running;
             record.session.unread_count = 0;
@@ -1195,6 +1207,7 @@ impl Mesh {
                     get(|State(m): State<Mesh>| async move { Json(m.config.node_id.clone()) }),
                 )
                 .route("/internal/hook", post(runtime::hook))
+                .route("/internal/approval", post(asker::wait))
                 .route("/internal/inbox", post(mailbox::wait))
                 .route("/internal/inbox/confirm", post(mailbox::confirm))
                 .route("/internal/inbox/agy", post(courier::introduce))
@@ -1487,6 +1500,11 @@ impl Mesh {
             }
         }
     }
+}
+
+/// The requests that are no longer there.
+fn gone(before: Vec<String>, now: &[String]) -> Vec<String> {
+    before.into_iter().filter(|id| !now.contains(id)).collect()
 }
 
 pub async fn serve(

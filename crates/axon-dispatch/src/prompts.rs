@@ -284,6 +284,23 @@ pub(crate) fn expire_pending(tx: &Transaction<'_>, session: &str, run: &str) -> 
     Ok(())
 }
 
+/// One request has ended, while others may still be open.
+pub(crate) fn expire_one(tx: &Transaction<'_>, key: [&str; 3]) -> Result<()> {
+    fn one<P: Prompt>(tx: &Transaction<'_>, key: [&str; 3]) -> Result<()> {
+        let Some((PromptState::Pending, mut item)) = get::<P>(tx, key)? else {
+            return Ok(());
+        };
+        item.expire();
+        tx.execute(
+            &format!("UPDATE {} SET status='expired',data_json=?4 WHERE session_id=?1 AND run_id=?2 AND {}=?3", P::TABLE, P::KEY),
+            params![key[0], key[1], key[2], serde_json::to_string(&item)?],
+        )?;
+        item.emit(tx, key[1], "resolved")
+    }
+    one::<PendingApproval>(tx, key)?;
+    one::<PendingQuestion>(tx, key)
+}
+
 #[derive(Clone)]
 pub struct ApprovalService(Store);
 impl ApprovalService {

@@ -281,10 +281,24 @@ pub(crate) async fn confirm(State(mesh): State<Mesh>, Json(request): Json<Confir
 impl Mesh {
     /// The agent that this process waits for, if it may do so.
     async fn waits_for(&self, request: &Wait, caller: Option<u32>) -> Result<Option<u32>> {
-        let provider = request.provider;
-        let agent = self
-            .agent_above(&request.pane_id, &request.instance_id, provider, caller)
-            .await?;
+        self.hook_of(
+            &request.pane_id,
+            &request.instance_id,
+            request.provider,
+            caller,
+        )
+        .await
+    }
+
+    /// The agent in front, if it runs this process as its hook.
+    pub(crate) async fn hook_of(
+        &self,
+        pane: &str,
+        instance: &InstanceId,
+        provider: ProviderId,
+        caller: Option<u32>,
+    ) -> Result<Option<u32>> {
+        let agent = self.agent_above(pane, instance, provider, caller).await?;
         let Some((agent, between)) = agent else {
             return Ok(None);
         };

@@ -327,6 +327,12 @@ impl SessionService {
         self.0.write(|tx| prompts::expire(tx, session_id, run_id))
     }
 
+    /// Only this approval or question, if nobody has answered it.
+    pub fn expire_prompt(&self, session_id: &str, run_id: &str, id: &str) -> Result<()> {
+        self.0
+            .write(|tx| prompts::expire_one(tx, [session_id, run_id, id]))
+    }
+
     pub fn upsert(&self, record: &SessionRecord) -> Result<()> {
         self.upsert_with_events(record, &[])
     }

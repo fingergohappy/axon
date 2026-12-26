@@ -18,6 +18,8 @@ struct Dialog {
     /// Empty if the agent did not say what it asks about.
     tool: String,
     input: Value,
+    /// Of the approval or question that the phone shows, if there is one.
+    id: String,
     /// Answered from the phone, which had checked that it was in front. An
     /// agent need not report that a tool will not run.
     settled: Option<Instant>,
@@ -73,6 +75,7 @@ impl Dialogs {
             kind,
             tool: tool.into(),
             input: input.clone(),
+            id: payload["permId"].as_str().unwrap_or_default().into(),
             settled: None,
         };
         let same_agent = |d: &Dialog| d.agent == agent;
@@ -82,12 +85,31 @@ impl Dialogs {
                 state
                     .open
                     .retain(|d| !d.tool.is_empty() || d.kind == Event::Waiting || !same_agent(d));
-                if !state.open.contains(&dialog) {
+                // Claude reports a question twice, each time with another id. The
+                // phone shows the later one.
+                let same = |d: &&mut Dialog| {
+                    d.kind == Event::Question
+                        && kind == Event::Question
+                        && d.agent == dialog.agent
+                        && d.tool == dialog.tool
+                        && d.input == dialog.input
+                };
+                if let Some(d) = state.open.iter_mut().find(same) {
+                    d.id = dialog.id;
+                } else if !state.open.contains(&dialog) {
                     state.open.push(dialog);
                 }
             }
-            // A notification repeats a dialog without naming it.
-            Event::Permission | Event::Question if !state.open.is_empty() => {}
+            // A notification repeats a dialog without naming it. The phone
+            // shows its request from now on.
+            Event::Permission | Event::Question if !state.open.is_empty() => {
+                let same = |d: &&mut Dialog| d.kind == kind && d.agent == dialog.agent;
+                if !dialog.id.is_empty()
+                    && let Some(d) = state.open.iter_mut().find(same)
+                {
+                    d.id = dialog.id;
+                }
+            }
             Event::Waiting if state.open.contains(&dialog) => {}
             Event::Permission | Event::Question | Event::Waiting => state.open.push(dialog),
             Event::ToolUse => {
@@ -134,6 +156,62 @@ impl Dialogs {
                 .is_some_and(|s| s.open.iter().chain(&s.answered).any(|d| d.agent == agent))
     }
 
+    /// The agent has all results of its last step. That is the only thing it
+    /// says about a tool that it has refused by itself, without an answer from
+    /// the user. True if one of these tools still had an open dialog.
+    pub fn batch_ended(&mut self, instance: &InstanceId, payload: &Value) -> bool {
+        let Some(state) = self.0.get_mut(instance) else {
+            return false;
+        };
+        let agent = agent(payload);
+        let open = state.open.len();
+        for call in payload["tool_calls"].as_array().into_iter().flatten() {
+            let (tool, input) = tool(call);
+            let ran = |d: &Dialog| {
+                d.kind == Event::Permission
+                    && d.agent == agent
+                    && !tool.is_empty()
+                    && d.tool == tool
+                    && d.input == *input
+            };
+            for list in [&mut state.answered, &mut state.open] {
+                if let Some(i) = list.iter().position(ran) {
+                    list.remove(i);
+                    break;
+                }
+            }
+        }
+        state.open.len() < open
+    }
+
+    /// The requests that the phone may show, by their ids.
+    pub fn requests(&self, instance: &InstanceId) -> Vec<String> {
+        let open = self.0.get(instance).into_iter().flat_map(|s| &s.open);
+        open.filter(|d| !d.id.is_empty())
+            .map(|d| d.id.clone())
+            .collect()
+    }
+
+    /// Put back a request that was open when the daemon stopped.
+    pub fn restore(&mut self, instance: &InstanceId, payload: &Value) {
+        let id = payload["permId"].as_str().unwrap_or_default();
+        let known = self
+            .0
+            .get(instance)
+            .is_some_and(|s| s.open.iter().chain(&s.answered).any(|d| d.id == id));
+        if !known {
+            self.report(instance, Event::Permission, payload);
+        }
+    }
+
+    /// Whether this agent, a subagent or not, has a dialog.
+    pub fn asks(&self, instance: &InstanceId, payload: &Value) -> bool {
+        let agent = agent(payload);
+        self.0
+            .get(instance)
+            .is_some_and(|s| s.open.iter().chain(&s.answered).any(|d| d.agent == agent))
+    }
+
     pub fn is_open(&self, instance: &InstanceId) -> bool {
         self.0.get(instance).is_some_and(|s| !s.open.is_empty())
     }
@@ -170,13 +248,22 @@ impl Dialogs {
         state.open.is_empty()
     }
 
-    /// The phone has answered the first dialog of this kind, all of its pages.
-    /// True if a subagent had asked.
-    pub fn settled(&mut self, instance: &InstanceId, kind: Event) -> bool {
+    /// Whether the user has answered this one in the terminal.
+    pub fn was_answered(&self, instance: &InstanceId, id: &str) -> bool {
+        let state = self.0.get(instance);
+        state.is_some_and(|s| s.answered.iter().any(|d| !id.is_empty() && d.id == id))
+    }
+
+    /// The phone has answered this dialog, all of its pages. If no dialog has
+    /// this id, it was the first one without any. True if a subagent had asked.
+    pub fn settled(&mut self, instance: &InstanceId, kind: Event, id: &str) -> bool {
         let Some(state) = self.0.get_mut(instance) else {
             return false;
         };
-        let Some(i) = state.open.iter().position(|d| d.kind == kind) else {
+        let of_kind = |d: &Dialog| d.kind == kind;
+        let named = state.open.iter().position(|d| of_kind(d) && d.id == id);
+        let unnamed = |d: &Dialog| of_kind(d) && d.id.is_empty();
+        let Some(i) = named.or_else(|| state.open.iter().position(unnamed)) else {
             return false;
         };
         let mut dialog = state.open.remove(i);
@@ -274,6 +361,76 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_the_agent_has_refused_by_itself_has_no_dialog() {
+        let id: InstanceId = "i-1".parse().unwrap();
+        let mut d = Dialogs::default();
+        let batch = |agent: &str| json!({"agent_id": agent, "tool_calls": [tool("Read", "x"), tool("Bash", "a")]});
+        assert!(!d.asks(&id, &batch("")));
+        assert!(d.report(&id, Event::Permission, &tool("Bash", "a")));
+        assert!(d.asks(&id, &batch("")) && !d.asks(&id, &batch("x")));
+        assert!(!d.batch_ended(&id, &batch("x")));
+        assert!(d.is_open(&id));
+        assert!(d.batch_ended(&id, &batch("")));
+        assert!(!d.is_open(&id));
+        // It says nothing about any other dialog.
+        assert!(d.report(&id, Event::Permission, &tool("Bash", "b")));
+        assert!(d.report(&id, Event::Waiting, &json!({})));
+        assert!(!d.batch_ended(&id, &batch("")));
+        assert!(!d.batch_ended(&id, &json!({"tool_calls": ["Bash", 1, [], null, {}]})));
+        assert_eq!(d.0[&id].open.len(), 2);
+    }
+
+    #[test]
+    fn an_answer_belongs_to_the_dialog_with_its_id() {
+        let id: InstanceId = "i-1".parse().unwrap();
+        let mut d = Dialogs::default();
+        let ask = |command: &str, id: &str| {
+            let mut payload = tool("Bash", command);
+            payload["permId"] = id.into();
+            payload
+        };
+        assert!(d.report(&id, Event::Permission, &ask("a", "1")));
+        assert!(d.report(&id, Event::Permission, &ask("b", "2")));
+        assert_eq!(d.requests(&id), ["1", "2"]);
+        // Its tool has run already.
+        assert!(d.report(&id, Event::ToolUse, &tool("Bash", "a")));
+        d.settled(&id, Event::Permission, "1");
+        assert_eq!(d.requests(&id), ["2"]);
+        assert!(!d.was_answered(&id, "2"));
+        d.settled(&id, Event::Permission, "2");
+        assert!(d.was_answered(&id, "2") && !d.is_open(&id));
+
+        // The phone shows the later one, which has no name.
+        let mut d = Dialogs::default();
+        assert!(d.report(&id, Event::Permission, &ask("a", "1")));
+        assert!(d.report(&id, Event::Permission, &json!({"permId": "3"})));
+        assert_eq!(d.requests(&id), ["3"]);
+
+        // Claude reports a question twice.
+        let question = |id: &str| json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": []}, "permId": id});
+        let done = json!({"tool_name": "AskUserQuestion", "tool_input": {"answers": {}}});
+        let mut d = Dialogs::default();
+        assert!(d.report(&id, Event::Question, &question("1")));
+        assert!(d.report(&id, Event::Question, &question("2")));
+        assert_eq!(d.requests(&id), ["2"]);
+        assert!(!d.report(&id, Event::ToolUse, &done));
+        assert!(d.report(&id, Event::Question, &question("3")));
+        assert!(d.report(&id, Event::Question, &question("4")));
+        d.settled(&id, Event::Question, "4");
+        assert!(!d.is_open(&id));
+        assert!(!d.report(&id, Event::ToolUse, &done));
+
+        // The daemon has restarted.
+        let mut d = Dialogs::default();
+        d.restore(&id, &ask("a", "1"));
+        d.restore(&id, &ask("a", "1"));
+        assert_eq!(d.requests(&id), ["1"]);
+        assert!(d.answered(&id));
+        d.restore(&id, &ask("a", "1"));
+        assert!(!d.is_open(&id));
+    }
+
+    #[test]
     fn a_subagent_can_ask_after_the_end_of_the_turn() {
         let id: InstanceId = "i-1".parse().unwrap();
         let mut d = Dialogs::default();
@@ -363,10 +520,10 @@ mod tests {
         assert!(d.report(&id, Event::Waiting, &json!({})));
         let sub = json!({"tool_name": "Bash", "agent_id": "x"});
         assert!(d.report(&id, Event::Permission, &sub));
-        assert!(d.settled(&id, Event::Permission));
+        assert!(d.settled(&id, Event::Permission, ""));
         assert!(d.is_open(&id) && d.is_closing(&id));
         d.0.get_mut(&id).unwrap().answered[0].settled = Instant::now().checked_sub(CLOSING);
         assert!(!d.is_closing(&id));
-        assert!(!d.settled(&id, Event::Permission));
+        assert!(!d.settled(&id, Event::Permission, ""));
     }
 }

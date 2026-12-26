@@ -101,6 +101,7 @@
      - **确认才算送达**：等待者先 `POST /internal/inbox/confirm`，得到 `ok` 才输出消息；3 秒内没有确认就退回队列。
      - **只认前台 agent 自己的 hook**：等待者与前台 agent 之间只允许有运行该 hook 的 shell，其他进程（可能是嵌套的 agent）一律拒绝。
      - **何时送**：状态未知、等待回答、有弹窗、正在提交审批或回答时不送。Claude 由 `SessionStart` / `Stop` 的 `asyncRewake` hook 等待，**只收回报、通知与看门狗提醒，且只在回合结束后**：它不把 hook 的内容当作用户的话，所以新任务仍走输入框。pi 由扩展等待，空闲时全部派单都可以收，干活中只收回报（中途插进来的任务它可能搁下不做）；前面有 `unknown` 时新任务仍要等。手机发来的消息是用户自己的话，始终走输入框。
+     - **审批也不按键**（`asker.rs`）：Claude 弹出权限框的同时运行 `PermissionRequest` hook，谁先回答就听谁的。这个 hook 报告之后在 `POST /internal/approval` 上等，手机点了允许或拒绝就由它回答 Claude，不看终端屏幕；用户在终端里答了，它自己结束。没有等待者时（其他 agent、旧配置）才核对屏幕后按键。Claude 自己拦下的命令只出现在 `PostToolBatch` 里，所以也装这个 hook，据此撤掉手机上的卡片；它不能是 `async`，否则可能晚于下一个权限框到达。同时开着几个弹窗时按 id 各自处理，一个结束只撤它自己的卡片。
      - **agy 与 codex 用自带的命令**（`courier.rs`），不需要等待者。agy：`agy agentapi send-message <会话> <消息>`，空闲时开始新回合，干活中只送回报。它需要的地址和令牌 agy 只给自己 agent 运行的命令，所以这时 `axon` 的任何子命令都会先 `POST /internal/inbox/agy` 报到。只认前台那个 agy 自己会话里运行的命令，地址必须是本机；令牌只在内存里，agy 或 daemon 重启后要重新报到。codex：在会话文件所在的 `CODEX_HOME` 下运行 `codex queue --thread <会话> --message <消息>`，只在空闲时送。
      - **不送进旧会话**：用户用 `/clear`、`/new` 离开的会话，两家仍照收不误，hook 也不会马上告诉我们。所以送之前先看那个进程此刻打开的文件（agy 的 `presence/*.lock`，codex 的会话文件和写锁），只有明确是同一个会话才送，否则走输入框。codex 会一直开着离开的会话，所以 `/new` 之后不再直送，直到它重启。
      - **不算用户的输入**：这样送到的消息也会触发 agent 的「收到提示词」报告，但输入框没有动过，所以不改动草稿和菜单的记录。

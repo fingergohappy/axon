@@ -667,6 +667,7 @@ fn model_and_effort(owner: &Node, gateway: &Node, uds: &Client) {
     });
     owner.cli(None, &["kill", &key.to_string()]);
     approval_screen_verification(owner, gateway, uds);
+    approval_through_the_hook(owner, gateway);
 }
 
 fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
@@ -1137,5 +1138,141 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
     assert_eq!(q_dup.0, StatusCode::CONFLICT, "{q_dup:?}");
     assert_eq!(q_dup.1["error"]["code"], "conflict");
 
+    owner.cli(None, &["kill", &key.to_string()]);
+}
+
+/// The hook of Claude waits for the answer, whatever the terminal shows.
+fn approval_through_the_hook(owner: &Node, gateway: &Node) {
+    copy_program("/bin/bash", &owner.dir.join("claude"));
+    // Claude runs a hook for each file, and goes on.
+    fs::write(
+        owner.dir.join("asks.sh"),
+        format!(
+            "while :; do for f in ask-*.json; do [ -f \"$f\" ] || continue
+            mv \"$f\" \"$f.now\"
+            sh -c \"AXON_SOCK='{}' '{AXON}' hook --provider claude < $f.now > $f.part
+            mv $f.part $f.answer\" & done; sleep 0.05; done",
+            owner.dir.join("axon.sock").display()
+        ),
+    )
+    .unwrap();
+    let key: PaneKey = owner
+        .cli(None, &["new", "--cmd", "exec ./claude asks.sh"])
+        .parse()
+        .unwrap();
+    eventually("fake claude in front", || {
+        owner
+            .cli(None, &["tree"])
+            .lines()
+            .any(|l| l.contains(key.pane_id()) && l.contains("claude"))
+    });
+    let hook = |name: &str, payload: Value| {
+        let part = owner.dir.join(name);
+        fs::write(&part, payload.to_string()).unwrap();
+        fs::rename(part, owner.dir.join(format!("ask-{name}.json"))).unwrap();
+    };
+    let answer =
+        |name: &str| fs::read_to_string(owner.dir.join(format!("ask-{name}.json.answer"))).ok();
+    hook(
+        "start",
+        json!({"hook_event_name": "SessionStart", "cwd": owner.dir}),
+    );
+    eventually("session start reported", || answer("start").is_some());
+    let boot = ok(request(owner, Method::GET, "bootstrap", Value::Null));
+    let session = boot["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["paneId"] == key.pane_id() && s["machineId"] == owner.id)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pending = |command: &str| {
+        let mut id = None;
+        eventually("the phone shows the request", || {
+            let boot = ok(request(gateway, Method::GET, "bootstrap", Value::Null));
+            id = boot["pendingApprovals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["command"] == command)
+                .and_then(|a| a["permId"].as_str().map(str::to_owned));
+            id.is_some()
+        });
+        id.unwrap()
+    };
+    let decide = |id: &str, decision: &str| {
+        let path = format!("sessions/{session}/approve");
+        let body = json!({"permId": id, "decision": decision});
+        request(gateway, Method::POST, &path, body)
+    };
+    // The request is stored a moment before its hook begins to wait.
+    let settle = |id: &str, decision: &str| {
+        let mut result = None;
+        eventually("the hook waits", || {
+            result = Some(decide(id, decision)).filter(|r| r.0 == StatusCode::OK);
+            result.is_some()
+        });
+        result.unwrap().1
+    };
+    let ask = |command: &str, agent: &str| {
+        json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "agent_id": agent,
+            "tool_input": {"command": command}})
+    };
+    let decision = |name: &str| {
+        eventually("the hook has answered", || answer(name).is_some());
+        let answer: Value = serde_json::from_str(&answer(name).unwrap()).unwrap();
+        answer["hookSpecificOutput"]["decision"].clone()
+    };
+
+    hook("one", ask("rm -rf \"${x[@]}\"", ""));
+    let one = pending("rm -rf \"${x[@]}\"");
+    let result = settle(&one, "allow");
+    assert_eq!(result["approval"]["status"], "approved");
+    assert_eq!(decision("one"), json!({"behavior": "allow"}));
+    assert_eq!(decide(&one, "allow").0, StatusCode::CONFLICT);
+
+    hook("two", ask("two", ""));
+    settle(&pending("two"), "deny");
+    assert_eq!(decision("two")["behavior"], "deny");
+    assert_eq!(decision("two")["interrupt"], true);
+    hook("sub", ask("sub", "x"));
+    settle(&pending("sub"), "deny");
+    assert_eq!(decision("sub")["interrupt"], Value::Null);
+
+    // Claude refuses one by itself after a while. Then nobody can allow it.
+    hook("late", ask("late", ""));
+    let late = pending("late");
+    assert!(answer("late").is_none());
+    let calls = json!([{"tool_name": "Bash", "tool_input": {"command": "late"}}]);
+    hook(
+        "batch",
+        json!({"hook_event_name": "PostToolBatch", "tool_calls": calls}),
+    );
+    eventually("the hook has ended", || answer("late").is_some());
+    assert_eq!(answer("late").unwrap(), "");
+    assert_eq!(decide(&late, "allow").0, StatusCode::CONFLICT);
+    let boot = ok(request(gateway, Method::GET, "bootstrap", Value::Null));
+    assert!(!boot["pendingApprovals"].to_string().contains(&late));
+
+    // It refuses that of a subagent, while its own is still open.
+    hook("main", ask("main", ""));
+    pending("main");
+    hook("beside", ask("beside", "y"));
+    let beside = pending("beside");
+    let calls = json!([{"tool_name": "Bash", "tool_input": {"command": "beside"}}]);
+    hook(
+        "batch-y",
+        json!({"hook_event_name": "PostToolBatch", "agent_id": "y", "tool_calls": calls}),
+    );
+    eventually("only this hook has ended", || answer("beside").is_some());
+    assert_eq!(answer("beside").unwrap(), "");
+    assert_eq!(decide(&beside, "allow").0, StatusCode::CONFLICT);
+    let boot = ok(request(owner, Method::GET, "bootstrap", Value::Null));
+    assert!(!boot["pendingApprovals"].to_string().contains(&beside));
+    let sessions = boot["sessions"].as_array().unwrap();
+    let waiting = sessions.iter().find(|s| s["id"] == session.as_str());
+    assert_eq!(waiting.unwrap()["status"], "waiting");
     owner.cli(None, &["kill", &key.to_string()]);
 }
