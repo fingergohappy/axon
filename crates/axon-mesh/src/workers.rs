@@ -2816,11 +2816,14 @@ async fn what_the_user_writes_on_the_phone_does_not_need_the_input_box() -> Resu
     f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "one"}))?;
     assert!(mesh.input_draft(id).await?.has_text);
 
-    // During a turn one waits, and one does not.
-    assert_eq!(send("two", "").await?, "queued");
+    // During a turn one waits, and the others do not.
+    assert_eq!(send("two", "queue").await?, "queued");
     assert_eq!(send("three", "cut_in").await?, "cut_in");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(all()[1..], [by_user("three")]);
+    assert_eq!(send("at once", "").await?, "sent");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(got.lock().unwrap().pop(), Some(by_user("at once")));
     // A command needs the box, and what follows waits for it.
     assert_eq!(send("/compact", "queue").await?, "queued");
     assert_eq!(send("four", "queue").await?, "queued");

@@ -93,7 +93,7 @@ async fn submit(
         ..Default::default()
     };
     let paste = checked_paste(&paste)?;
-    let prompt = Prompt {
+    let mut prompt = Prompt {
         text: paste,
         delivery_mode: mode,
     };
@@ -108,6 +108,13 @@ async fn submit(
         }
     };
     let is_direct = route.is_some();
+    // Such an agent keeps it until its next step, like one typed during a turn.
+    if is_direct
+        && mode == PromptDeliveryMode::Auto
+        && provider(m, &r)?.accepts_input_while_running()
+    {
+        prompt.delivery_mode = PromptDeliveryMode::CutIn;
+    }
     let g = observed.clone();
     let context = PromptContext {
         session_id: r.session.id.clone(),
