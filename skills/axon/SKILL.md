@@ -1,7 +1,7 @@
 ---
 name: axon
 description: |
-  Manage Axon workspaces, windows, splits, persistence, search, history resume, and SiliGo mobile workbench / file & image delivery across local and remote nodes (`ffl`, `mini`, `mbp`). Use for "新建 window", "在 mini/ffl 上开个窗口", "启动个 agy/claude/codex", "分屏", "看下有哪些窗口", "看一下某个窗口屏幕", "重命名窗口", "持久化这个 agent", "全局搜索", "搜历史对话", "接入 siligo", "连上手机", "发到手机", "发图/发文件到手机", "把截图发给我", "siligo 改名", "退出 siligo".
+  Show pictures to the user in Nekox, and manage Axon workspaces, windows, splits, persistence, search, history resume, and SiliGo mobile workbench / file & image delivery across local and remote nodes (`ffl`, `mini`, `mbp`). Use whenever you hand over a screenshot, chart, mockup or comparison from an Axon pane, and for "给我看看截图", "发图看看", "show me the screenshot", "新建 window", "在 mini/ffl 上开个窗口", "启动个 agy/claude/codex", "分屏", "看下有哪些窗口", "看一下某个窗口屏幕", "重命名窗口", "持久化这个 agent", "全局搜索", "搜历史对话", "接入 siligo", "连上手机", "发到手机", "发图/发文件到手机", "把截图发给我", "siligo 改名", "退出 siligo".
 ---
 
 # axon
@@ -117,6 +117,20 @@ axon grep "<query>" [--host <host>] [--scope all|screen|timeline|meta] [-E] [-C 
 axon history [query] [--host <host>] [--provider claude|codex|agy|pi|opencode] [-n 20] [--tail 3]
 ```
 
+## Show pictures to the user (Nekox)
+
+In an Axon pane (`$AXON_PANE_KEY` is set) this is how the user gets to see a picture: it opens by itself at the top right of your pane in Nekox. Do it whenever you have a screenshot, chart, mockup or comparison for the user, asked or not, instead of naming a local path or opening a browser gallery such as `pix`.
+
+```bash
+axon send "/abs/path/登录页-改前.png" "/abs/path/登录页-改后.png" --text "登录页改版" --silent --no-attach
+```
+
+- Keep both flags: without `--silent` the phone gets a notification, without `--no-attach` the pane is added to SiliGo.
+- The file name is the caption, so name the file after what it shows. Copy it first if the name says nothing.
+- PNG, JPEG, GIF or WebP; at most 10 files per call and 20 MiB per file. Every call adds pictures, none replaces an earlier one.
+- Nekox fits a picture into the window and cannot zoom. Cut a long page into parts about one screen high.
+- Then say in your reply what each picture shows, by name and without paths.
+
 ## SiliGo mobile workbench & file/image delivery
 
 Connect this pane to SiliGo iOS (`接入 siligo` / `连上手机`):
@@ -141,7 +155,7 @@ axon send --pane <target> --text "进度更新" [--silent]
 ```
 
 - Always pass absolute file paths; multiple files can be passed in a single `axon send`.
-- Only call `axon send` when the user explicitly asks to send files/images or push a visual result to their phone.
+- Send to the phone only when the user explicitly asks for it. Showing a picture in Nekox (above, with `--silent --no-attach`) needs no request.
 
 ## Safety rules
 
