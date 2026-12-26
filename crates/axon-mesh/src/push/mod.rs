@@ -5,8 +5,8 @@ mod client;
 use crate::{Mesh, rest::devices, runtime::provider};
 use anyhow::Result;
 use axon_dispatch::{
-    ApprovalService, DeviceService, PromptState, PushDedupService, QuestionService, SessionRecord,
-    SessionService,
+    ApprovalService, DeviceService, PromptState, PushDedupService, QuestionService,
+    ReadStateService, SessionRecord, SessionService,
 };
 use axon_proto::{
     config::NodeConfig,
@@ -22,6 +22,9 @@ use std::{
 use tokio::sync::mpsc;
 
 pub(crate) const DEFAULT_WAITING_FALLBACK_DELAY: Duration = Duration::from_secs(20);
+
+/// An agent can say that it is done before its reply has been read.
+const REPLY_DELAY: Duration = Duration::from_millis(1500);
 
 pub(crate) enum Notice<'a> {
     Approval(&'a str, i64),
@@ -42,6 +45,7 @@ enum PushKind {
 
 #[derive(Clone)]
 struct Job {
+    queued_at: tokio::time::Instant,
     key: String,
     run: String,
     kind: PushKind,
@@ -187,6 +191,7 @@ impl Mesh {
         if queue
             .0
             .try_send(Job {
+                queued_at: tokio::time::Instant::now(),
                 key: format!("{}:{key}", r.run_id),
                 run: r.run_id.clone(),
                 kind,
@@ -211,12 +216,44 @@ impl Mesh {
                         tracing::warn!("push claim cleanup failed");
                     }
                 }
-                Some(job) = worker.jobs.recv() => {
+                Some(mut job) = worker.jobs.recv() => {
+                    if job.kind == PushKind::Done {
+                        self.await_reply(&mut job).await;
+                    }
                     if self.deliver_push(&worker.client, &job).await.is_err() {
                         tracing::warn!("push dispatch failed");
                     }
                 }
             }
+        }
+    }
+
+    // In the queue, so that no later notice of the session gets ahead.
+    async fn await_reply(&self, job: &mut Job) {
+        let mut stop = self.stop.clone();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|v| *v) => return,
+            _ = tokio::time::sleep_until(job.queued_at + REPLY_DELAY) => {},
+        }
+        let id = job.notification.session_id.clone();
+        let latest = self
+            .db(move |m| {
+                let Some(r) = SessionService::new(m.store.clone()).get(&id)? else {
+                    return Ok(None);
+                };
+                let read = ReadStateService::new(m.store.clone()).get(&r.pane_key.parse()?)?;
+                Ok(Some((r, read.done_rev)))
+            })
+            .await;
+        // Unless the next turn has begun, or is over already.
+        if let Ok(Some((r, rev))) = latest
+            && job.key == format!("{}:done:{rev}", r.run_id)
+            && r.session.status == SessionStatus::Idle
+            && !r.session.preview.is_empty()
+        {
+            job.notification.body = axon_providers::clip_line(&r.session.preview, 160);
+            job.live.step_text = axon_providers::clip_line(&r.session.preview, 80);
         }
     }
 

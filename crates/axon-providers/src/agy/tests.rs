@@ -283,6 +283,7 @@ fn hooks_commands_and_immediate_input() {
         }))
         .unwrap();
     assert_eq!(full_stop.event_type, Event::TurnDone);
+    assert_eq!(full_stop.summary, "");
     assert_eq!(full_stop.fully_idle, Some(true));
 
     let legacy_stop = p

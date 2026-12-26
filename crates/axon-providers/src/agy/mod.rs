@@ -194,7 +194,8 @@ impl AgentProvider for AgyProvider {
             {
                 (Event::TurnDone, reason, Some(true))
             }
-            "Stop" => (Event::TurnDone, reason, raw["fullyIdle"].as_bool()),
+            // Why it stopped is nothing to show; the reply is in the log.
+            "Stop" => (Event::TurnDone, "", raw["fullyIdle"].as_bool()),
             _ => return None,
         };
         Some(NormalizedHookEvent {
