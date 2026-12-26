@@ -41,18 +41,23 @@ function listen(pi: any, wake: () => void) {
   let child: ReturnType<typeof execFile> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const next = () => {
-    child = execFile(script, ["--provider", "pi", "--wait", "--json"], (error, text) => {
+    const options = { maxBuffer: 64 * 1024 * 1024 };
+    child = execFile(script, ["--provider", "pi", "--wait", "--json"], options, (error, text) => {
       if (over) return;
       if (!error && text.trim()) {
-        const message = JSON.parse(text);
-        wake();
-        if (message.user) {
-          pi.sendUserMessage(message.text, { deliverAs: "steer" });
-        } else {
-          pi.sendMessage(
-            { customType: "axon", content: message.text, display: true },
-            { triggerTurn: true, deliverAs: "steer" },
-          );
+        try {
+          const message = JSON.parse(text);
+          wake();
+          if (message.user) {
+            pi.sendUserMessage(message.text, { deliverAs: "steer" });
+          } else {
+            pi.sendMessage(
+              { customType: "axon", content: message.text, display: true },
+              { triggerTurn: true, deliverAs: "steer" },
+            );
+          }
+        } catch (error) {
+          console.error("axon:", error);
         }
         next();
         return;

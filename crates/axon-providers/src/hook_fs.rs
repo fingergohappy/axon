@@ -359,14 +359,17 @@ pub fn maintain(ctx: &HookInstallContext, off: &[ProviderId]) -> Vec<HookInstall
                 ProviderId::Agy => path.ancestors().nth(2).map(|p| p.join("antigravity-cli")),
                 _ => path.parent().map(Path::to_owned),
             };
-            if used.is_some_and(|dir| dir.is_dir()) && !calls_another_script(&path, id, ctx) {
+            if let Some(dir) = used
+                && dir.is_dir()
+                && !calls_another_script(&path, id, ctx)
+            {
+                if id == ProviderId::Claude {
+                    reports.extend(crate::claude::plugin::maintain(&dir, ctx));
+                }
                 let result = update(&path, id, ctx, true);
                 reports.push(report(id, &path, result));
             }
         }
-    }
-    if !off.contains(&ProviderId::Claude) {
-        reports.extend(crate::claude::plugin::maintain(ctx));
     }
     if !off.contains(&ProviderId::Pi) {
         reports.extend(crate::pi::maintain_hook(ctx));

@@ -339,6 +339,7 @@ impl Mesh {
             && output_quiet >= STOPPED_QUIET
             && self.input_draft(&pane.instance_id).await?.interrupted;
         if stopped {
+            self.courier.note_stop(&pane.instance_id, true);
             record.session.status = SessionStatus::Idle;
         }
         // Agents say nothing of a new conversation before its first prompt.
@@ -356,6 +357,20 @@ impl Mesh {
         }
         self.save_observed(pane, before, record, Some(screen), began)
             .await
+    }
+
+    /// Whether the user stopped the last turn. None if there is no session file.
+    pub(crate) async fn ends_with_a_stop(&self, record: &SessionRecord) -> Option<bool> {
+        if record.transcript_path.is_empty() {
+            return None;
+        }
+        let target = super::transcript::target(record);
+        let provider = self.providers.registry.get(target.provider_id)?;
+        let page = provider
+            .recent_entries(&target.transcript, &self.providers.env)
+            .await
+            .ok()?;
+        Some(super::transcript::ends_with_a_stop(&page.entries))
     }
 
     /// The status of an agent that was running before anything was reported,
@@ -389,10 +404,6 @@ impl Mesh {
         if axon_mux::proc::started_at(pid).is_some_and(|start| written < start) {
             return Some(SessionStatus::Idle);
         }
-        let mut entries = page.entries.iter().rev();
-        let last = entries.find(|e| e.role == "user" || e.role == axon_providers::INTERRUPT);
-        let stopped = last.is_some_and(|e| e.role != "user");
-        self.courier.recall_stop(&instance, stopped);
         Some(status)
     }
 

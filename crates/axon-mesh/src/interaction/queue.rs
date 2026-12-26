@@ -99,12 +99,13 @@ async fn submit(
     };
     let key = r.pane_key.parse()?;
     let interrupt = mode == PromptDeliveryMode::Interrupt;
-    let (route, observed) = match m.way_for_prompt(&r, &prompt.text, interrupt).await? {
-        Some((route, observed)) => (Some(route), observed),
-        None if mode == PromptDeliveryMode::Queue => {
-            (None, m.gate(&key, &r.instance_id.parse()?).await)
+    let (route, observed) = if mode == PromptDeliveryMode::Queue {
+        (None, m.gate(&key, &r.instance_id.parse()?).await)
+    } else {
+        match m.way_for_prompt(&r, &prompt.text, interrupt).await? {
+            Some((route, observed)) => (Some(route), observed),
+            None => (None, gate(m, &r).await?),
         }
-        None => (None, gate(m, &r).await?),
     };
     let is_direct = route.is_some();
     let g = observed.clone();
@@ -155,6 +156,8 @@ async fn submit(
             }
             return Ok(response);
         }
+        // There may be another way for it.
+        m.notify.notify_one();
         return Ok(queued(session, &id));
     }
     m.notify.notify_one();
@@ -187,29 +190,19 @@ async fn apply(
     let outcome = match route {
         None => m.inject_prompt(key, observed, &prompt.text, dispatch).await,
         Some(route) => {
+            let idle = observed.state == GateState::Idle;
             let interrupt = mode == PromptDeliveryMode::Interrupt;
-            let sent = m.put_prompt(
-                r.session.provider,
-                key,
-                observed,
-                &route,
-                &prompt.text,
-                interrupt,
-            );
-            match sent.await {
-                // Nothing has arrived. The input box is left.
-                WriteOutcome::ZeroWritten => match gate(m, &r).await {
-                    Ok(gate) => {
-                        let mode = match mode {
-                            PromptDeliveryMode::Interrupt => DispatchDeliveryMode::CutIn,
-                            _ => dispatch,
-                        };
-                        m.inject_prompt(key, &gate, &prompt.text, mode).await
-                    }
-                    Err(_) => WriteOutcome::ZeroWritten,
-                },
-                outcome => outcome,
+            let sent = m.put_prompt(&r, &route, &prompt.text, idle, interrupt);
+            let mut outcome = sent.await;
+            // This one does not stay in the queue, where it would get into the
+            // input box in its turn.
+            if outcome == WriteOutcome::ZeroWritten
+                && discard_unsent
+                && let Ok(gate) = gate(m, &r).await
+            {
+                outcome = m.inject_prompt(key, &gate, &prompt.text, dispatch).await;
             }
+            outcome
         }
     };
     let item = claim

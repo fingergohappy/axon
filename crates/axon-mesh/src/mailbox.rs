@@ -61,7 +61,7 @@ pub(crate) struct Mailboxes {
 impl Mailboxes {
     /// Takes the place of a process that waits already. That one may belong to
     /// an agent that has ended, or to a session that was closed. None if that
-    /// one can do more.
+    /// one can do more, or its successor is about to come.
     fn wait(
         &self,
         instance: &InstanceId,
@@ -70,7 +70,10 @@ impl Mailboxes {
         let (sender, receiver) = oneshot::channel();
         let mut waiting = self.waiting.lock().unwrap();
         waiting.retain(|_, reader| !reader.sender.is_closed());
-        if !takes_prompts && waiting.get(instance).is_some_and(|r| r.takes_prompts) {
+        if !takes_prompts
+            && (waiting.get(instance).is_some_and(|r| r.takes_prompts)
+                || self.is_back_soon(instance))
+        {
             return None;
         }
         let reader = Reader {
@@ -79,6 +82,12 @@ impl Mailboxes {
         };
         waiting.insert(instance.clone(), reader);
         Some(receiver)
+    }
+
+    fn is_back_soon(&self, instance: &InstanceId) -> bool {
+        let mut left = self.left.lock().unwrap();
+        left.retain(|_, at| at.elapsed() < GAP);
+        left.contains_key(instance)
     }
 
     pub(crate) fn is_open(&self, instance: &InstanceId) -> bool {
@@ -95,12 +104,8 @@ impl Mailboxes {
             {
                 return true;
             }
-            {
-                let mut left = self.left.lock().unwrap();
-                left.retain(|_, at| at.elapsed() < GAP);
-                if !left.contains_key(instance) {
-                    return false;
-                }
+            if !self.is_back_soon(instance) {
+                return false;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -108,22 +113,11 @@ impl Mailboxes {
 
     /// False if no process has confirmed it. Then none prints it either.
     pub(crate) async fn put(&self, instance: &InstanceId, text: &str, kind: Kind) -> bool {
-        let sender = {
-            let mut waiting = self.waiting.lock().unwrap();
-            if kind != Kind::News && waiting.get(instance).is_some_and(|r| !r.takes_prompts) {
-                return false;
-            }
-            match waiting.remove(instance) {
-                Some(reader) => reader.sender,
-                None => return false,
-            }
-        };
         let id = Uuid::new_v4();
         let (confirm, mut confirmed) = oneshot::channel();
         self.unconfirmed.lock().unwrap().insert(id, confirm);
         let text = text.to_owned();
-        let letter = Letter { id, text, kind };
-        let sent = sender.send(letter).is_ok();
+        let sent = self.hand_over(instance, Letter { id, text, kind }).await;
         let done = sent
             && match tokio::time::timeout(CONFIRM, &mut confirmed).await {
                 Ok(result) => result.is_ok(),
@@ -135,6 +129,34 @@ impl Mailboxes {
             };
         self.unconfirmed.lock().unwrap().remove(&id);
         done
+    }
+
+    /// The process may just be about to ask again, which takes a moment.
+    async fn hand_over(&self, instance: &InstanceId, mut letter: Letter) -> bool {
+        for _ in 0..3 {
+            let takes_prompts = self.takes_prompts(instance).await;
+            if !takes_prompts && letter.kind != Kind::News {
+                return false;
+            }
+            let reader = {
+                let mut waiting = self.waiting.lock().unwrap();
+                let fits = waiting
+                    .get(instance)
+                    .is_some_and(|r| r.takes_prompts || !takes_prompts);
+                fits.then(|| waiting.remove(instance)).flatten()
+            };
+            let Some(reader) = reader else {
+                if takes_prompts {
+                    continue;
+                }
+                return false;
+            };
+            match reader.sender.send(letter) {
+                Ok(()) => return true,
+                Err(back) => letter = back,
+            }
+        }
+        false
     }
 
     fn confirm(&self, id: Uuid) -> bool {
@@ -153,6 +175,16 @@ impl Mailboxes {
             let letter = letter.await.ok()?;
             boxes.confirm(letter.id).then_some(letter.text)
         })
+    }
+
+    /// For tests: one that gets a message and says nothing.
+    #[cfg(test)]
+    pub(crate) fn silent_reader(
+        self: &std::sync::Arc<Self>,
+        instance: &InstanceId,
+    ) -> tokio::task::JoinHandle<bool> {
+        let letter = self.wait(instance, true).unwrap();
+        tokio::spawn(async move { letter.await.is_ok() })
     }
 
     /// For tests: one that goes on waiting, also takes prompts, and notes all.
@@ -204,19 +236,25 @@ pub(crate) async fn wait(
     // Something may be there already.
     mesh.notify.notify_one();
     let mut stop = mesh.stop.clone();
-    let letter = tokio::select! {
-        letter = &mut letter => match letter {
-            Ok(letter) => Some(letter),
-            // Another process waits now.
-            Err(_) => return Ok(Json(json!({}))),
-        },
+    let answer = tokio::select! {
+        letter = &mut letter => Some(letter),
         _ = tokio::time::sleep(POLL) => None,
         _ = stop.wait_for(|stop| *stop) => None,
     };
-    if request.prompts {
+    if request.prompts && !matches!(answer, Some(Err(_))) {
         let mut left = mesh.mailboxes.left.lock().unwrap();
         left.insert(request.instance_id, Instant::now());
     }
+    let letter = match answer {
+        Some(Ok(letter)) => Some(letter),
+        // Another process waits now.
+        Some(Err(_)) => return Ok(Json(json!({}))),
+        None => {
+            // One can have come at the last moment.
+            letter.close();
+            letter.try_recv().ok()
+        }
+    };
     // One that is lost here was not confirmed, and is delivered again.
     Ok(Json(match letter {
         Some(l) => json!({
@@ -390,6 +428,36 @@ async fn only_a_process_that_can_tell_them_apart_gets_prompts() {
         ("news".to_owned(), Kind::News),
     ];
     assert_eq!(*all.lock().unwrap(), expected);
+}
+
+/// A process ends with every message, and the next one takes a moment.
+#[tokio::test(start_paused = true)]
+async fn a_message_waits_for_the_next_process() {
+    let boxes = std::sync::Arc::new(Mailboxes::default());
+    let id: InstanceId = "launch".parse().unwrap();
+    let leave = || {
+        boxes
+            .left
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Instant::now())
+    };
+    for gone in [false, true] {
+        if gone {
+            // Its time was up just now, but it is still listed.
+            drop(boxes.wait(&id, true));
+        }
+        leave();
+        assert!(boxes.wait(&id, false).is_none(), "the hook of Claude");
+        let (next, launch) = (boxes.clone(), id.clone());
+        let next = tokio::spawn(async move {
+            tokio::time::sleep(GAP / 4).await;
+            let letter = next.wait(&launch, true).unwrap().await.unwrap();
+            next.confirm(letter.id).then_some(letter.text)
+        });
+        assert!(boxes.put(&id, "one", Kind::Prompt).await);
+        assert_eq!(next.await.unwrap().unwrap(), "one");
+    }
 }
 
 #[test]

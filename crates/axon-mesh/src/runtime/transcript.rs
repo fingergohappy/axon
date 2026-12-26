@@ -282,6 +282,7 @@ impl Mesh {
             if entry.role == axon_providers::INTERRUPT {
                 // Only a turn that had begun to answer leaves this entry. Its
                 // prompt does not return to the input box.
+                self.courier.note_stop(&pane.instance_id, true);
                 self.settle_input(&pane.instance_id, |d| {
                     d.interrupted = false;
                     d.dialog = Default::default();
@@ -308,6 +309,10 @@ impl Mesh {
                         self.settle_input(&pane.instance_id, |d| {
                             if self.courier.has_sent(&pane.instance_id, &entry.text) {
                                 return;
+                            }
+                            // Claude tells it itself, and can also wake itself.
+                            if !claude {
+                                self.courier.note_stop(&pane.instance_id, false);
                             }
                             // Nothing was pressed since this prompt, which so
                             // came from the box. Claude can also wake itself,
@@ -380,6 +385,14 @@ fn written(entry: &ChatEntry) -> Option<chrono::DateTime<Utc>> {
 /// reports the end of a turn after it.
 fn starts_turn(entry: &ChatEntry) -> bool {
     entry.role == "user" && !entry.text.starts_with("! ")
+}
+
+/// Whether the user has stopped the agent and has sent nothing since.
+pub(super) fn ends_with_a_stop(entries: &[ChatEntry]) -> bool {
+    let is_input = |e: &ChatEntry| starts_turn(e) && !e.text.starts_with("<task-notification");
+    let mut entries = entries.iter().rev();
+    let last = entries.find(|e| e.role == axon_providers::INTERRUPT || is_input(e));
+    last.is_some_and(|e| e.role == axon_providers::INTERRUPT)
 }
 
 /// The status after these entries. None if they do not tell.

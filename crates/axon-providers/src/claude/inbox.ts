@@ -5,6 +5,8 @@ type Message = { text: string; user: boolean; interrupt: boolean }
 
 const script = __AXON_SCRIPT__
 let turn: string | undefined
+/** What Claude has refused. */
+const refused: Message[] = []
 
 /** Waits for one message. It reaches the model past the prompt box, so what the user has typed stays. */
 async function receive($: EngineInterface) {
@@ -16,18 +18,30 @@ async function receive($: EngineInterface) {
   return output.trim() ? (JSON.parse(output) as Message) : undefined
 }
 
-async function submit($: EngineInterface, { text, user, interrupt }: Message) {
-  if (interrupt && turn) await $.turn.abort({ turnId: turn }).catch(() => undefined)
-  // It joins a running turn, or begins one.
-  const sent = await $.prompt.submit(user ? { text, asUser: true, wait: false } : { text, wait: false })
-  // Claude takes nothing from a plugin after Esc, until the user has sent something.
-  if (sent.drop !== undefined) await $.prompt.fill({ text, mode: 'append' })
+/** Claude takes nothing from a plugin after Esc, until the user has sent something. */
+async function keep($: EngineInterface, message: Message) {
+  // What the user has written is best in their prompt box. The rest does not belong there.
+  if (message.user) await $.prompt.fill({ text: message.text, mode: 'append' })
+  else refused.push(message)
+}
+
+async function submit($: EngineInterface, message: Message) {
+  const { text, user } = message
+  try {
+    // It joins a running turn, or begins one.
+    const sent = await $.prompt.submit(user ? { text, asUser: true, wait: false } : { text, wait: false })
+    if (sent.drop !== undefined) await keep($, message)
+  } catch (error) {
+    $.ui.log(`axon: ${error}`)
+    await keep($, message)
+  }
 }
 
 async function listen($: EngineInterface) {
   for (;;) {
     const message = await receive($).catch(() => undefined)
     if (message) {
+      if (message.interrupt && turn) await $.turn.abort({ turnId: turn }).catch(() => undefined)
       // The next one can come before this one has begun.
       void submit($, message).catch(error => $.ui.log(`axon: ${error}`))
     } else {
@@ -48,7 +62,10 @@ export const register: Register = on => {
     return started
   })
   on('turn.start', ($, e, next) => {
-    if (e.agentId === undefined) turn = e.turnId
+    if (e.agentId === undefined) {
+      turn = e.turnId
+      for (const message of refused.splice(0)) void submit($, message)
+    }
     return next(e)
   })
   on('turn.complete', ($, e, next) => {

@@ -952,7 +952,12 @@ impl Mesh {
         let by_itself =
             prompt.trim_start().starts_with("<task-notification") || payload["by_itself"] == true;
         let interrupted = payload["hook_event_name"] == "Interrupt";
-        if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
+        // One that came past the input box does not end a stop. Its report can
+        // be late.
+        if interrupted
+            || kind == SessionStart
+            || kind == UserPrompt && !by_itself && !self.courier.has_sent(instance, prompt)
+        {
             self.courier.note_stop(instance, interrupted);
         }
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {

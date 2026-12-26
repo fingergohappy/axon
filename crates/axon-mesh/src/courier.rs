@@ -36,6 +36,8 @@ const TOKEN: &str = "ANTIGRAVITY_CSRF_TOKEN";
 /// Agy says about every message that comes this way that the user did not send
 /// it. About these that is wrong.
 const FROM_USER: &str = "The user wrote this on their phone, as an instruction to you:";
+/// So Claude begins what a plugin does not submit as the words of the user.
+const FROM_PLUGIN: &str = "The axon-inbox plugin sent a message:";
 
 /// How to talk to one running agy. Has no `Debug`: the token must not get into
 /// a log.
@@ -118,6 +120,11 @@ impl Courier {
     /// Whether the agent got this prompt from here, and not from its input box.
     pub(crate) fn has_sent(&self, instance: &InstanceId, prompt: &str) -> bool {
         let sent = self.sent.lock().unwrap();
+        let frames = [FROM_PLUGIN, FROM_USER];
+        let bare = frames
+            .iter()
+            .find_map(|f| prompt.trim_start().strip_prefix(f));
+        let prompt = bare.unwrap_or(prompt);
         let prompt = crate::without_space(prompt);
         sent.get(instance)
             .is_some_and(|texts| texts.iter().any(|text| crate::is_prompt(&prompt, text)))
@@ -128,15 +135,8 @@ impl Courier {
         all.insert(instance.clone(), stopped);
     }
 
-    /// The same from the session file, for a daemon that was not there.
-    pub(crate) fn recall_stop(&self, instance: &InstanceId, stopped: bool) {
-        let mut all = self.stopped.lock().unwrap();
-        all.entry(instance.clone()).or_insert(stopped);
-    }
-
-    fn is_stopped(&self, instance: &InstanceId) -> bool {
-        let all = self.stopped.lock().unwrap();
-        all.get(instance) == Some(&true)
+    fn stopped(&self, instance: &InstanceId) -> Option<bool> {
+        self.stopped.lock().unwrap().get(instance).copied()
     }
 
     pub(crate) fn forget(&self, gone: impl Fn(&InstanceId) -> bool) {
@@ -165,9 +165,12 @@ impl Courier {
     }
 
     /// It has not arrived.
-    pub(crate) fn unnote(&self, instance: &InstanceId) {
-        if let Some(texts) = self.sent.lock().unwrap().get_mut(instance) {
-            texts.pop_back();
+    pub(crate) fn unnote(&self, instance: &InstanceId, text: &str) {
+        // Another one may have been noted since.
+        if let Some(texts) = self.sent.lock().unwrap().get_mut(instance)
+            && let Some(at) = texts.iter().rposition(|t| t == text)
+        {
+            texts.remove(at);
         }
     }
 
@@ -190,6 +193,8 @@ impl Courier {
                 command
                     .args(["agentapi", "send-message", "--title=Axon", conversation])
                     .arg(match kind {
+                        // This would look like an option.
+                        Kind::News if text.starts_with('-') => format!("\n{text}"),
                         Kind::News => text.to_owned(),
                         _ => format!("{FROM_USER}\n{text}"),
                     })
@@ -397,23 +402,38 @@ impl Mesh {
         adapter.shown_session(pid, &self.providers.env).await
     }
 
+    /// Whether the user has stopped the agent and has sent nothing since. If
+    /// that was before this daemon ran, the session file tells.
+    async fn is_stopped(&self, record: &SessionRecord, instance: &InstanceId) -> bool {
+        if let Some(known) = self.courier.stopped(instance) {
+            return known;
+        }
+        let Some(stopped) = self.ends_with_a_stop(record).await else {
+            return false;
+        };
+        let mut all = self.courier.stopped.lock().unwrap();
+        // Something may have been reported in the meantime.
+        *all.entry(instance.clone()).or_insert(stopped)
+    }
+
     /// The way to an agent that does not lead through its input box.
+    /// `needs_prompts`: a hook of Claude will not do.
     pub(crate) async fn route(
         &self,
         record: &SessionRecord,
         pane_id: &str,
         instance: &InstanceId,
         idle: bool,
-        by_user: bool,
+        needs_prompts: bool,
     ) -> Option<Route> {
         let provider = record.session.provider;
         if matches!(provider, ProviderId::Claude | ProviderId::Codex)
-            && self.courier.is_stopped(instance)
+            && self.is_stopped(record, instance).await
         {
             return None;
         }
-        if self.mailboxes.is_open(instance)
-            && (!by_user || self.mailboxes.takes_prompts(instance).await)
+        if self.mailboxes.takes_prompts(instance).await
+            || !needs_prompts && self.mailboxes.is_open(instance)
         {
             return Some(Route::Mailbox);
         }
@@ -538,8 +558,16 @@ fn knows_the_prompts_it_has_sent() {
     for mine in ["mine", "", "why DONE: ok?"] {
         assert!(!courier.has_sent(&id, mine), "{mine}");
     }
+    for frame in [FROM_USER, FROM_PLUGIN] {
+        assert!(courier.has_sent(&id, &format!("{frame}\nDONE: ok")));
+        assert!(!courier.has_sent(&id, &format!("{frame}\nmine")));
+    }
+    // This one has not arrived, whatever came after it.
+    courier.note(&id, "later");
+    courier.unnote(&id, "DONE: ok");
+    assert!(!courier.has_sent(&id, "DONE: ok") && courier.has_sent(&id, "later"));
     courier.forget(|other| *other == id);
-    assert!(!courier.has_sent(&id, "DONE: ok"));
+    assert!(!courier.has_sent(&id, "later"));
 }
 
 #[test]

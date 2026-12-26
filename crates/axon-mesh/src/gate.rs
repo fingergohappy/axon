@@ -504,8 +504,13 @@ impl Mesh {
     ) -> WriteOutcome {
         // Forgets earlier prompts, which may have had the same words.
         self.expect_prompt_report(&initial.instance_id);
-        self.inject_with_multiline(key, initial, prompt, mode, true)
-            .await
+        let outcome = self
+            .inject_with_multiline(key, initial, prompt, mode, true)
+            .await;
+        if outcome == WriteOutcome::Delivered {
+            self.courier.note_stop(&initial.instance_id, false);
+        }
+        outcome
     }
 
     async fn inject_with_multiline(

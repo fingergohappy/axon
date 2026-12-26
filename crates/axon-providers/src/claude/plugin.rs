@@ -46,14 +46,34 @@ fn read(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Whether there is such a folder, and nothing else in its place.
+fn is_folder(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.is_dir(), "refusing symlink or non-directory");
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The module, if there is one. Fails if the folder is not ours.
 fn load(folder: &Path) -> Result<Option<String>> {
-    match fs::symlink_metadata(folder) {
-        Ok(meta) => ensure!(meta.is_dir(), "refusing symlink or non-directory"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    if !is_folder(folder)? {
+        return Ok(None);
     }
+    let hooks = folder.join("hooks");
+    let has_hooks = is_folder(&hooks)?;
+    is_folder(&folder.join(".claude-plugin"))?;
     let module = read(&folder.join(MODULE))?;
+    if module.is_none() {
+        // The first file of an installation was never finished.
+        let count = |dir| Ok::<_, io::Error>(fs::read_dir(dir)?.count());
+        if count(folder)? == usize::from(has_hooks) && (!has_hooks || count(&hooks)? == 0) {
+            return Ok(None);
+        }
+    }
     ensure!(
         module
             .as_ref()
@@ -123,15 +143,16 @@ pub(crate) fn script_in_use(ctx: &HookInstallContext) -> bool {
         .any(|dir| matches!(load(dir), Ok(Some(text)) if text.contains(&script)))
 }
 
-/// See `hook_fs::maintain`.
-pub(crate) fn maintain(ctx: &HookInstallContext) -> Vec<HookInstallReport> {
+/// See `hook_fs::maintain`. `config`: the folder of an account. None if the
+/// plugin there calls another script.
+pub(crate) fn maintain(config: &Path, ctx: &HookInstallContext) -> Option<HookInstallReport> {
     let script = serde_json::to_string(&ctx.hook_script_path).unwrap_or_default();
-    folders(&ctx.env)
-        .into_iter()
-        .filter(|dir| dir.ancestors().nth(2).is_some_and(Path::is_dir))
-        .filter(|dir| !matches!(load(dir), Ok(Some(text)) if !text.contains(&script)))
-        .map(|dir| hook_fs::report(ProviderId::Claude, &dir, update(&dir, ctx, true)))
-        .collect()
+    let dir = config.join("skills").join(NAME);
+    if matches!(load(&dir), Ok(Some(text)) if !text.contains(&script)) {
+        return None;
+    }
+    let result = update(&dir, ctx, true);
+    Some(hook_fs::report(ProviderId::Claude, &dir, result))
 }
 
 #[test]
@@ -167,8 +188,24 @@ fn only_our_own_plugin_is_written_and_removed() {
     // One that calls another script is left to who installed it.
     let mut other = ctx.clone();
     other.hook_script_path = "/other.sh".into();
-    assert!(maintain(&other).is_empty() && !script_in_use(&other));
-    assert_eq!(maintain(&ctx)[0].action, "unchanged");
+    assert!(maintain(&path(".claude"), &other).is_none() && !script_in_use(&other));
+    let report = maintain(&path(".claude"), &ctx).unwrap();
+    assert_eq!(report.action, "unchanged");
+
+    // Nothing is written or removed behind a link.
+    let folder = path(".claude/skills/axon-inbox/.claude-plugin");
+    fs::rename(&folder, path("moved")).unwrap();
+    std::os::unix::fs::symlink(path("moved"), &folder).unwrap();
+    for install in [true, false] {
+        assert_eq!(action(install), "skipped");
+    }
+    assert!(path("moved/plugin.json").exists() && module.exists());
+    fs::remove_file(&folder).unwrap();
+
+    // An installation that got no further than its folders.
+    fs::remove_dir_all(path(".claude/skills/axon-inbox")).unwrap();
+    fs::create_dir_all(module.parent().unwrap()).unwrap();
+    assert_eq!(action(true), "created");
 
     fs::write(path(".claude/skills/axon-inbox/notes.md"), "mine").unwrap();
     assert_eq!(action(false), "removed");

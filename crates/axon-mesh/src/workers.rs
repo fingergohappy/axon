@@ -436,7 +436,7 @@ impl Mesh {
             SessionStatus::Running if !hook_only(provider) => false,
             _ => return Ok(false),
         };
-        let route = self.route(&record, key.pane_id(), &instance, idle, false);
+        let route = self.route(&record, key.pane_id(), &instance, idle, mailbox);
         let Some(route) = route.await else {
             return Ok(false);
         };
@@ -481,13 +481,14 @@ impl Mesh {
             Delivery::Dispatch(req) => (Some(req.clone()), dispatch_pointer(req)),
             Delivery::Prompt(prompt) => (None, Ok(prompt.text.clone())),
         };
-        let kind = match &req {
-            Some(_) => Kind::News,
-            None => Kind::Prompt,
-        };
-        let outcome = match &text {
-            Ok(text) => self.put(&instance, &route, text, idle, kind).await,
-            Err(_) => WriteOutcome::ZeroWritten,
+        let outcome = match (&text, &claim.item().delivery) {
+            (Ok(text), Delivery::Prompt(prompt)) => {
+                let interrupt = prompt.delivery_mode == PromptDeliveryMode::Interrupt;
+                self.put_prompt(&record, &route, text, idle, interrupt)
+                    .await
+            }
+            (Ok(text), _) => self.put(&instance, &route, text, idle, Kind::News).await,
+            (Err(_), _) => WriteOutcome::ZeroWritten,
         };
         let done = req.as_ref().map(|req| req.dispatch_id.clone());
         let confirmed = self
@@ -563,7 +564,7 @@ impl Mesh {
         use axon_proto::v1::{ProviderId, SessionStatus};
         let status = match record.session.status {
             SessionStatus::Idle => GateState::Idle,
-            SessionStatus::Running if !record.state_known => GateState::Idle,
+            SessionStatus::Running if !record.state_known && !interrupt => GateState::Idle,
             SessionStatus::Running => GateState::Running,
             _ => return Ok(None),
         };
@@ -602,28 +603,46 @@ impl Mesh {
     /// `interrupt`: the turn is to end first.
     pub(crate) async fn put_prompt(
         &self,
-        provider: axon_proto::v1::ProviderId,
-        key: &PaneKey,
-        observed: &axon_proto::v2::GateObservation,
+        record: &axon_dispatch::SessionRecord,
         route: &Route,
         text: &str,
+        is_idle: bool,
         interrupt: bool,
     ) -> WriteOutcome {
-        let instance = &observed.instance_id;
-        let mut is_idle = observed.state == GateState::Idle;
-        let mut kind = Kind::Prompt;
-        if interrupt && !is_idle {
-            if provider == axon_proto::v1::ProviderId::Claude {
-                kind = Kind::Interrupt;
-            } else {
-                is_idle = self.stop_turn(key, instance).await;
-            }
+        let (Ok(key), Ok(instance)) = (record.pane_key.parse(), record.instance_id.parse()) else {
+            return WriteOutcome::ZeroWritten;
+        };
+        if !interrupt || is_idle {
+            return self
+                .put(&instance, route, text, is_idle, Kind::Prompt)
+                .await;
         }
-        self.put(instance, route, text, is_idle, kind).await
+        if record.session.provider == axon_proto::v1::ProviderId::Claude {
+            return self
+                .put(&instance, route, text, false, Kind::Interrupt)
+                .await;
+        }
+        let Some(is_over) = self.stop_turn(&key, &instance).await else {
+            return WriteOutcome::ZeroWritten;
+        };
+        let sent = self.put(&instance, route, text, is_over, Kind::Prompt);
+        if let outcome @ (WriteOutcome::Delivered | WriteOutcome::UnknownPartialWrite) = sent.await
+        {
+            return outcome;
+        }
+        // The input box is left. Back in the queue, the message would stop
+        // another turn later.
+        let gate = self.gate(&key, &instance).await;
+        let mode = DispatchDeliveryMode::CutIn;
+        match self.inject_prompt(&key, &gate, text, mode).await {
+            WriteOutcome::ZeroWritten => WriteOutcome::UnknownPartialWrite,
+            outcome => outcome,
+        }
     }
 
-    /// Presses Esc. Whether the agent said that its turn is over: not all do.
-    async fn stop_turn(&self, key: &PaneKey, instance: &InstanceId) -> bool {
+    /// Presses Esc. None if it did not. Else whether the agent said that its
+    /// turn is over: not all do.
+    async fn stop_turn(&self, key: &PaneKey, instance: &InstanceId) -> Option<bool> {
         {
             // It goes to a pane by its name. Another launch must not get it.
             let _guard = self.lifecycle.lock().await;
@@ -631,12 +650,12 @@ impl Mesh {
             if !is_there.is_ok_and(|gate| gate.instance_id == *instance)
                 || self.has_dialog(instance)
             {
-                return false;
+                return None;
             }
             let esc = axon_mux::InterruptKind::Esc;
             if let Err(error) = self.mux.send_interrupt(key.pane_id(), esc).await {
                 warn!(%key, %error, "cannot stop the turn");
-                return false;
+                return None;
             }
         }
         for _ in 0..20 {
@@ -647,10 +666,10 @@ impl Mesh {
             if let Ok(Some(record)) = record.await
                 && record.session.status == axon_proto::v1::SessionStatus::Idle
             {
-                return true;
+                return Some(true);
             }
         }
-        false
+        Some(false)
     }
 
     async fn put(
@@ -661,9 +680,9 @@ impl Mesh {
         is_idle: bool,
         kind: Kind,
     ) -> WriteOutcome {
+        let now = std::time::Instant::now();
         if is_idle {
             // Before it has the message: its report may be very quick.
-            let now = std::time::Instant::now();
             self.starting.lock().unwrap().insert(instance.clone(), now);
         }
         self.courier.note(instance, text);
@@ -683,8 +702,12 @@ impl Mesh {
             }
         };
         if outcome == WriteOutcome::ZeroWritten {
-            self.courier.unnote(instance);
-            self.starting.lock().unwrap().remove(instance);
+            self.courier.unnote(instance, text);
+            // Another message may have begun a turn since.
+            let mut starting = self.starting.lock().unwrap();
+            if starting.get(instance) == Some(&now) {
+                starting.remove(instance);
+            }
         } else {
             let now = Utc::now();
             self.last_sent.lock().unwrap().insert(instance.clone(), now);
@@ -2821,6 +2844,97 @@ async fn what_the_user_writes_on_the_phone_does_not_need_the_input_box() -> Resu
     assert_eq!(send("eight", "").await?, "sent");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(all()[5..], [by_user("eight")]);
+
+    // One that is still in the queue ends the turn as well.
+    f.report(SessionStatus::Running)?;
+    let mode = PromptDeliveryMode::Interrupt;
+    let prompt = axon_dispatch::dispatch::Prompt {
+        text: "nine".into(),
+        delivery_mode: mode,
+    };
+    service.submit_session_prompt(key, &prompt, &gate, None)?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(all()[6..], [("nine".into(), Kind::Interrupt)]);
+    f.close().await;
+    Ok(())
+}
+
+/// Its process has got the message, but never said so. Then the message goes
+/// into the box only if a message could go there at this moment.
+#[tokio::test]
+async fn a_message_that_was_not_taken_waits_like_any_other() -> Result<()> {
+    use axon_proto::v1::SessionStatus;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+    let service = DispatchService::new(mesh.store.clone());
+    let sessions = SessionService::new(mesh.store.clone());
+    f.report(SessionStatus::Idle)?;
+    mesh.submit(&f.dispatch("d-1", DispatchDeliveryMode::Auto)?)
+        .await?;
+    let gate = axon_proto::v2::GateObservation {
+        instance_id: id.clone(),
+        run_id: None,
+        state: GateState::Idle,
+        source: "test".into(),
+        observed_at: Utc::now(),
+    };
+    let claim = service.claim(key, &gate)?.expect("a task");
+    service.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
+    let _silent = mesh.mailboxes.silent_reader(id);
+    let record = sessions.by_instance(id.as_str())?.expect("a session");
+    let text = "please go on".to_owned();
+    let sent = crate::interaction::deliver(mesh, record, text, "".into(), "iphone".into(), vec![]);
+    assert_eq!(sent.await?["deliveryApplied"], "queued");
+    assert_eq!(service.pending(key)?.len(), 1);
+    assert!(!mesh.courier.has_sent(id, "please go on"));
+    assert_eq!(f.received().await?, "");
+    f.close().await;
+    Ok(())
+}
+
+/// Claude and codex take nothing past the input box then.
+#[tokio::test]
+async fn a_stop_is_known_until_something_is_sent_from_the_box() -> Result<()> {
+    use axon_proto::v1::SessionStatus;
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, id) = (&f.mesh, &f.pane.instance_id);
+    let sessions = SessionService::new(mesh.store.clone());
+    let _reader = mesh.mailboxes.full_reader(id);
+    f.report(SessionStatus::Idle)?;
+    let mut record = sessions.by_instance(id.as_str())?.expect("a session");
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("session.jsonl");
+    record.transcript_path = file.display().to_string();
+    let user = r#"{"type":"user","message":{"role":"user","content":"go"}}"#;
+    let stop = r#"{"type":"user","interruptedMessageId":"m","message":{"role":"user","content":"[Request interrupted by user]"}}"#;
+    let is_open = async || {
+        let route = mesh.route(&record, f.pane.pane_key.pane_id(), id, true, true);
+        route.await.is_some()
+    };
+    // A new daemon has it from the session file.
+    for (lines, open) in [
+        (vec![user, stop], false),
+        (vec![user, stop, user], true),
+        (vec![user], true),
+    ] {
+        mesh.courier.forget(|_| true);
+        std::fs::write(&file, lines.join("\n") + "\n")?;
+        assert_eq!(is_open().await, open, "{lines:?}");
+    }
+    let hook =
+        |event: &str, prompt: &str| f.hook(json!({"hook_event_name": event, "prompt": prompt}));
+    // What had come past the box before may be reported after the stop.
+    mesh.courier.note(id, "from the phone");
+    hook("Interrupt", "")?;
+    assert!(!is_open().await);
+    for late in ["from the phone", "<task-notification>x"] {
+        hook("UserPromptSubmit", late)?;
+        assert!(!is_open().await, "{late}");
+    }
+    hook("UserPromptSubmit", "typed")?;
+    assert!(is_open().await);
     f.close().await;
     Ok(())
 }
