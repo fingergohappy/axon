@@ -627,6 +627,7 @@ impl Mesh {
         absent.extend(self.statuses.lock().unwrap().keys().cloned());
         absent.extend(self.histories_read.lock().unwrap().keys().cloned());
         absent.extend(self.last_sent.lock().unwrap().keys().cloned());
+        absent.extend(self.courier.instances());
         absent.retain(|id| !live.contains_key(id));
         if absent.is_empty() {
             return Ok(());
@@ -650,6 +651,7 @@ impl Mesh {
         self.starting.lock().unwrap().retain(|id, _| kept(id));
         self.histories_read.lock().unwrap().retain(|id, _| kept(id));
         self.last_sent.lock().unwrap().retain(|id, _| kept(id));
+        self.courier.forget(|id| exited.contains(id));
         Ok(())
     }
 
@@ -774,6 +776,7 @@ impl Mesh {
         self.hook_reports.lock().unwrap().remove(instance);
         self.dialogs.lock().unwrap().clear(instance);
         self.histories_read.lock().unwrap().remove(instance);
+        self.courier.forget(|id| id == instance);
         self.settle_input(instance, |d| {
             d.dialog = Default::default();
             d.tracker.prompted();
@@ -858,6 +861,7 @@ impl Mesh {
                     arrived = true;
                 } else if !text.contains(&without_space(&message)) {
                     others |= from_box(&text)
+                        && !self.courier.has_sent(instance, &text, None)
                         && *sent >= since + chrono::Duration::seconds(GONE_AFTER_SECS);
                 }
             }
@@ -907,6 +911,12 @@ impl Mesh {
         let interrupted = payload["hook_event_name"] == "Interrupt";
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| {
+                if !interrupted
+                    && kind == UserPrompt
+                    && self.courier.has_sent(instance, prompt, d.last_key)
+                {
+                    return;
+                }
                 d.dialog = Default::default();
                 if interrupted {
                     d.tracker.reported();

@@ -27,6 +27,12 @@ pub fn expand_tilde(path: &str, home: &str) -> String {
 }
 
 /// Open files used for PID-to-session resolution by both adapters.
+/// The one value that all of them are.
+pub(crate) fn only(mut values: impl Iterator<Item = String>) -> Option<String> {
+    let first = values.next()?;
+    values.all(|other| other == first).then_some(first)
+}
+
 pub(crate) async fn open_files(pid: u32, env: &EnvMap) -> Option<Vec<PathBuf>> {
     if pid <= 1 {
         return None;

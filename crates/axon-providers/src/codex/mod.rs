@@ -248,6 +248,13 @@ impl AgentProvider for CodexProvider {
             .ok()?
     }
 
+    async fn shown_session(&self, pid: u32, env: &EnvMap) -> Option<String> {
+        let files = crate::env::open_files(pid, env).await?;
+        tokio::task::spawn_blocking(move || crate::env::only(session::held(&files).into_iter()))
+            .await
+            .ok()?
+    }
+
     fn send_now_capability(&self, _: &EnvMap) -> SendNowInfo {
         SendNowInfo {
             label: "立即发送".into(),

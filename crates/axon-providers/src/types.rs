@@ -82,6 +82,11 @@ pub trait AgentProvider: Send + Sync {
         allow_cwd_fallback: bool,
         env: &EnvMap,
     ) -> Option<NativeSession>;
+    /// The conversation that this process has in front of its user, only if
+    /// that is certain right now. What the hooks have told may be older.
+    async fn shown_session(&self, _agent_pid: u32, _env: &EnvMap) -> Option<String> {
+        None
+    }
     fn install_hook(&self, ctx: &HookInstallContext) -> Vec<HookInstallReport> {
         crate::hook_fs::configure(self.id(), ctx, true)
     }

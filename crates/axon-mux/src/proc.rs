@@ -114,6 +114,24 @@ pub fn started_at(pid: u32) -> Option<std::time::SystemTime> {
 }
 
 /// False once the process has exited, even while it still waits to be reaped.
+/// The program file that this process runs. None if it was replaced since.
+pub fn program(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    #[cfg(target_os = "macos")]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let pid = i32::try_from(pid).ok()?;
+        // SAFETY: the buffer is as large as we say.
+        let len =
+            unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        buffer.truncate(usize::try_from(len).ok().filter(|len| *len > 0)?);
+        std::path::PathBuf::from(std::ffi::OsString::from_vec(buffer))
+    };
+    path.is_file().then_some(path)
+}
+
 pub fn is_running(pid: u32, start_time: u64) -> bool {
     identity(pid).is_some_and(|info| info.start == start_time && !info.zombie)
 }

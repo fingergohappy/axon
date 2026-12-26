@@ -306,6 +306,12 @@ impl Mesh {
                     "user" if starts_turn(&entry) => {
                         let at = written(&entry).map(|t| t.timestamp());
                         self.settle_input(&pane.instance_id, |d| {
+                            if self
+                                .courier
+                                .has_sent(&pane.instance_id, &entry.text, d.last_key)
+                            {
+                                return;
+                            }
                             // Nothing was pressed since this prompt, which so
                             // came from the box. Claude can also wake itself,
                             // whatever covers its box.

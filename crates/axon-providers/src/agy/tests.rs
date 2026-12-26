@@ -153,6 +153,15 @@ async fn native_session_by_open_lock() {
         .unwrap();
     assert_eq!(native.session_id, sid);
     assert_eq!(native.transcript_path, full.to_string_lossy());
+    // After `/clear` the database of the earlier one is still open.
+    let old = "00000000-0000-4000-8000-000000000000";
+    symlink(agy.join(format!("conversations/{old}.db")), fd.join("4")).unwrap();
+    let again = p.resolve_native_session("", 42, "", false, &env).await;
+    assert_eq!(again.unwrap().session_id, sid);
+    assert_eq!(p.shown_session(42, &env).await.as_deref(), Some(sid));
+    symlink(agy.join(format!("presence/{old}.lock")), fd.join("6")).unwrap();
+    assert_eq!(p.shown_session(42, &env).await, None);
+    fs::remove_file(fd.join("6")).unwrap();
     let hook = json!({
         "hookEventName": "PostToolUse",
         "conversationId": sid,

@@ -118,19 +118,39 @@ pub(super) fn resolve(r: &TranscriptRef, env: &EnvMap, strict: bool) -> Option<P
     by_cwd(&root, &r.cwd).map(|(p, _)| p)
 }
 
+static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)/sessions/\d{4}/\d{2}/\d{2}/rollout-.*-([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$").unwrap()
+});
+static LOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)/thread-writer-locks/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.lock$")
+        .unwrap()
+});
+
+/// The sessions of the user that a process holds. It keeps those it has left
+/// with `/new`, and cannot be seen to have come back to one.
+pub(super) fn held(files: &[PathBuf]) -> Vec<String> {
+    let (mut held, mut subagents) = (Vec::new(), Vec::new());
+    for path in files {
+        let Some(s) = path.to_str() else { continue };
+        if let Some(caps) = ROLLOUT.captures(s) {
+            match metadata(path).is_some_and(|m| m.subagent) {
+                true => subagents.push(caps[1].to_owned()),
+                false => held.push(caps[1].to_owned()),
+            }
+        } else if let Some(caps) = LOCK.captures(s) {
+            held.push(caps[1].to_owned());
+        }
+    }
+    held.retain(|id| !subagents.contains(id));
+    held
+}
+
 pub(super) fn native(
     files: Vec<PathBuf>,
     cwd: &str,
     fallback: bool,
     env: &EnvMap,
 ) -> Option<NativeSession> {
-    static ROLLOUT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)/sessions/\d{4}/\d{2}/\d{2}/rollout-.*-([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.jsonl$").unwrap()
-    });
-    static LOCK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)/thread-writer-locks/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\.lock$")
-            .unwrap()
-    });
     let mut lock = None;
     let mut subagent = None;
     for path in &files {

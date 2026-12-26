@@ -6,7 +6,7 @@
 //! hands it over when agy runs it. It stays in memory, and is of no use once
 //! that agy has ended.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Mutex,
@@ -19,11 +19,12 @@ use axon_mux::Mux;
 use axon_proto::{address::InstanceId, v1::ProviderId};
 use axon_providers::headless::inherits_env;
 use axum::{Extension, Json, extract::State};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use crate::{Api, Mesh, workers::gate};
+use crate::{Api, Mesh, mailbox::foreground_agent};
 
 const LIMIT: Duration = Duration::from_secs(10);
 /// After a failure the input box is used for this long.
@@ -33,7 +34,7 @@ const TOKEN: &str = "ANTIGRAVITY_CSRF_TOKEN";
 
 /// How to talk to one running agy. Has no `Debug`: the token must not get into
 /// a log.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Line {
     pid: u32,
     start: u64,
@@ -41,13 +42,18 @@ struct Line {
     token: String,
 }
 
+/// The latest messages, without spaces, and when the last one was sent.
+type Sent = (DateTime<Utc>, VecDeque<String>);
+
 #[derive(Default)]
 pub(crate) struct Courier {
     lines: Mutex<HashMap<InstanceId, Line>>,
-    failed: Mutex<HashMap<InstanceId, Instant>>,
-    /// Where tests keep their own programs.
+    /// With the process it was. The next one gets its own chance.
+    failed: Mutex<HashMap<InstanceId, (u32, Instant)>>,
+    sent: Mutex<HashMap<InstanceId, Sent>>,
+    /// Where tests keep their own programs, and the session these show.
     #[cfg(test)]
-    pub(crate) programs: Mutex<Option<PathBuf>>,
+    pub(crate) programs: Mutex<Option<(PathBuf, String)>>,
 }
 
 pub(crate) enum Route {
@@ -55,6 +61,7 @@ pub(crate) enum Route {
     Mailbox,
     Agy(AgyRoute),
     Codex {
+        pid: u32,
         thread: String,
         home: String,
     },
@@ -68,7 +75,7 @@ pub(crate) struct AgyRoute {
 impl Courier {
     fn line(&self, instance: &InstanceId) -> Option<Line> {
         let mut lines = self.lines.lock().unwrap();
-        lines.retain(|_, line| axon_mux::read_start_time(line.pid) == Some(line.start));
+        lines.retain(|_, line| axon_mux::proc::is_running(line.pid, line.start));
         lines.get(instance).cloned()
     }
 
@@ -83,18 +90,51 @@ impl Courier {
         self.lines.lock().unwrap().insert(instance.clone(), line);
     }
 
-    fn has_failed(&self, instance: &InstanceId) -> bool {
+    fn has_failed(&self, instance: &InstanceId, pid: u32) -> bool {
         let mut failed = self.failed.lock().unwrap();
-        failed.retain(|_, at| at.elapsed() < PAUSE);
-        failed.contains_key(instance)
+        failed.retain(|_, (_, at)| at.elapsed() < PAUSE);
+        failed.get(instance).is_some_and(|(other, _)| *other == pid)
     }
 
-    fn program(&self, name: &str) -> PathBuf {
+    /// The very program that runs there. The daemon may not find it by name.
+    fn program(&self, name: &str, pid: u32) -> PathBuf {
         #[cfg(test)]
-        if let Some(dir) = &*self.programs.lock().unwrap() {
+        if let Some((dir, _)) = &*self.programs.lock().unwrap() {
             return dir.join(name);
         }
-        name.into()
+        axon_mux::proc::program(pid).unwrap_or_else(|| name.into())
+    }
+
+    /// Whether the agent got this prompt from here, and not from its input box.
+    /// Some report only that a turn begins. That is ours if the user has pressed
+    /// nothing since.
+    pub(crate) fn has_sent(
+        &self,
+        instance: &InstanceId,
+        prompt: &str,
+        last_key: Option<DateTime<Utc>>,
+    ) -> bool {
+        let sent = self.sent.lock().unwrap();
+        let Some((at, texts)) = sent.get(instance) else {
+            return false;
+        };
+        if prompt.trim().is_empty() {
+            return last_key.is_none_or(|key| key < *at);
+        }
+        let prompt = crate::without_space(prompt);
+        texts.iter().any(|text| prompt.contains(text))
+    }
+
+    pub(crate) fn forget(&self, gone: impl Fn(&InstanceId) -> bool) {
+        self.lines.lock().unwrap().retain(|id, _| !gone(id));
+        self.failed.lock().unwrap().retain(|id, _| !gone(id));
+        self.sent.lock().unwrap().retain(|id, _| !gone(id));
+    }
+
+    pub(crate) fn instances(&self) -> Vec<InstanceId> {
+        let mut all: Vec<_> = self.lines.lock().unwrap().keys().cloned().collect();
+        all.extend(self.sent.lock().unwrap().keys().cloned());
+        all
     }
 
     pub(crate) async fn send(
@@ -103,34 +143,62 @@ impl Courier {
         route: &Route,
         text: &str,
     ) -> WriteOutcome {
-        let outcome = match route {
+        if text.starts_with('-') {
+            return WriteOutcome::ZeroWritten;
+        }
+        let pid = match route {
             Route::Mailbox => return WriteOutcome::ZeroWritten,
+            Route::Agy(route) => route.line.pid,
+            Route::Codex { pid, .. } => *pid,
+        };
+        // Before it has the message: its report may be very quick.
+        {
+            let mut sent = self.sent.lock().unwrap();
+            let (at, texts) = sent.entry(instance.clone()).or_default();
+            *at = Utc::now();
+            texts.push_back(crate::without_space(text));
+            if texts.len() > 8 {
+                texts.pop_front();
+            }
+        }
+        let outcome = match route {
+            Route::Mailbox => WriteOutcome::ZeroWritten,
             Route::Agy(AgyRoute { conversation, line }) => {
-                let mut command = command(&self.program("agy"), ProviderId::Agy);
+                let mut command = command(&self.program("agy", pid), ProviderId::Agy);
                 command
                     .args(["agentapi", "send-message", "--title=Axon"])
                     .args([conversation, text])
                     .env(ADDRESS, &line.address)
                     .env(TOKEN, &line.token);
-                run(command, |ok, out| agy_outcome(ok, out, conversation)).await
+                run(command, |code, out, err| {
+                    agy_outcome(code, out, err, conversation)
+                })
+                .await
             }
-            Route::Codex { thread, home } => {
-                let mut command = command(&self.program("codex"), ProviderId::Codex);
+            Route::Codex { thread, home, .. } => {
+                let mut command = command(&self.program("codex", pid), ProviderId::Codex);
                 command
                     .args(["queue", "--thread", thread, "--message", text])
                     .env("CODEX_HOME", home);
-                run(command, |ok, _| match ok {
-                    true => WriteOutcome::Delivered,
-                    false => WriteOutcome::ZeroWritten,
-                })
-                .await
+                run(command, |code, _, err| codex_outcome(code, err)).await
             }
         };
         if outcome != WriteOutcome::Delivered {
             tracing::warn!(%instance, ?outcome, "cannot pass a message around the input box");
-            self.lines.lock().unwrap().remove(instance);
+            if let Route::Agy(AgyRoute { line, .. }) = route {
+                // The next agy may have brought its own by now.
+                let mut lines = self.lines.lock().unwrap();
+                if lines.get(instance) == Some(line) {
+                    lines.remove(instance);
+                }
+            }
             let mut failed = self.failed.lock().unwrap();
-            failed.insert(instance.clone(), Instant::now());
+            failed.insert(instance.clone(), (pid, Instant::now()));
+        }
+        if outcome == WriteOutcome::ZeroWritten
+            && let Some((_, texts)) = self.sent.lock().unwrap().get_mut(instance)
+        {
+            texts.pop_back();
         }
         outcome
     }
@@ -149,10 +217,18 @@ fn command(program: &Path, provider: ProviderId) -> Command {
     command
 }
 
-/// `judge` gets whether the command has succeeded, and what it has printed.
-async fn run(mut command: Command, judge: impl Fn(bool, &str) -> WriteOutcome) -> WriteOutcome {
+/// `judge` gets the exit code, which one that was killed does not have, and
+/// what the command has printed.
+async fn run(
+    mut command: Command,
+    judge: impl Fn(Option<i32>, &str, &str) -> WriteOutcome,
+) -> WriteOutcome {
     match tokio::time::timeout(LIMIT, command.output()).await {
-        Ok(Ok(out)) => judge(out.status.success(), &String::from_utf8_lossy(&out.stdout)),
+        Ok(Ok(out)) => judge(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
         // It is not installed where the daemon looks for it.
         Ok(Err(_)) => WriteOutcome::ZeroWritten,
         // It may have sent the message before it got stuck.
@@ -160,28 +236,59 @@ async fn run(mut command: Command, judge: impl Fn(bool, &str) -> WriteOutcome) -
     }
 }
 
-fn agy_outcome(ok: bool, out: &str, conversation: &str) -> WriteOutcome {
-    // The certain ways not to get through. Any other error may come late.
-    const REFUSED: [&str; 6] = [
+/// Nothing was sent only if the command says so. Everything else is unknown.
+fn agy_outcome(code: Option<i32>, out: &str, err: &str, conversation: &str) -> WriteOutcome {
+    const REFUSED: [&str; 7] = [
         "Error while dialing",
         "code = Unauthenticated",
         "code = PermissionDenied",
         "code = NotFound",
         "code = InvalidArgument",
         "code = Unimplemented",
+        "unknown command",
     ];
-    // An agy that does not know the command prints how to use it.
-    let Ok(answer) = serde_json::from_str::<Value>(out) else {
-        return WriteOutcome::ZeroWritten;
+    // There may be a notice around it.
+    let answer = out
+        .find('{')
+        .zip(out.rfind('}'))
+        .and_then(|(start, end)| serde_json::from_str::<Value>(out.get(start..=end)?).ok());
+    let error = match &answer {
+        Some(answer) if answer["response"]["sendMessage"]["recipientId"] == conversation => {
+            return WriteOutcome::Delivered;
+        }
+        Some(answer) => answer["error"].as_str().unwrap_or_default().to_owned(),
+        // One that does not know the command prints how to use it.
+        None if out.contains("Usage") || err.contains("Usage") => "unknown command".into(),
+        None => format!("{out}{err}"),
     };
-    if ok && answer["response"]["sendMessage"]["recipientId"] == conversation {
-        return WriteOutcome::Delivered;
-    }
-    let error = answer["error"].as_str().unwrap_or_default();
-    match REFUSED.iter().any(|reason| error.contains(reason)) {
+    let refused = REFUSED.iter().any(|reason| error.contains(reason));
+    match refused && code.is_some_and(|code| code != 0) {
         true => WriteOutcome::ZeroWritten,
         false => WriteOutcome::UnknownPartialWrite,
     }
+}
+
+fn codex_outcome(code: Option<i32>, err: &str) -> WriteOutcome {
+    const REFUSED: [&str; 3] = [
+        "No active session found",
+        "no rollout found",
+        "failed to read thread",
+    ];
+    match code {
+        Some(0) => WriteOutcome::Delivered,
+        // It does not know the command or an option.
+        Some(2) if err.contains("Usage") => WriteOutcome::ZeroWritten,
+        Some(_) if REFUSED.iter().any(|reason| err.contains(reason)) => WriteOutcome::ZeroWritten,
+        _ => WriteOutcome::UnknownPartialWrite,
+    }
+}
+
+/// Whether this can only be the machine itself.
+fn is_local(address: &str) -> bool {
+    let host = address.split_once("://").map_or(address, |(_, rest)| rest);
+    host.rsplit_once(':').is_some_and(|(host, port)| {
+        ["localhost", "127.0.0.1", "[::1]"].contains(&host) && port.parse::<u16>().is_ok()
+    })
 }
 
 /// The directory that holds the session file.
@@ -195,6 +302,8 @@ fn codex_home(transcript: &str) -> Option<&str> {
 pub(crate) struct Introduction {
     pane_id: String,
     instance_id: InstanceId,
+    /// The one whose agent runs the command.
+    conversation: String,
     address: String,
     token: String,
 }
@@ -206,43 +315,56 @@ pub(crate) async fn introduce(
     Json(request): Json<Introduction>,
 ) -> Api<Value> {
     let caller = peer.and_then(|Extension(c)| c.0.pid);
-    Ok(Json(
-        json!({ "ok": mesh.note_line(request, caller).await? }),
-    ))
+    // The command does not wait for long, and the check goes on without it.
+    let known = tokio::spawn(async move { mesh.note_line(request, caller).await });
+    Ok(Json(json!({ "ok": known.await?? })))
 }
 
 impl Mesh {
     async fn note_line(&self, request: Introduction, caller: Option<u32>) -> Result<bool> {
-        let fits = |s: &str, max| (1..=max).contains(&s.len()) && !s.contains(char::is_control);
-        if !fits(&request.address, 256) || !fits(&request.token, 4096) {
+        let token = &request.token;
+        if !is_local(&request.address)
+            || !(1..=4096).contains(&token.len())
+            || token.contains(char::is_control)
+        {
             return Ok(false);
         }
+        let id = request.instance_id;
+        let is_same = |l: &Line| l.address == request.address && l.token == request.token;
+        if self.courier.line(&id).as_ref().is_some_and(is_same) {
+            return Ok(true);
+        }
         let front = self
-            .agent_above(
-                &request.pane_id,
-                &request.instance_id,
-                ProviderId::Agy,
-                caller,
-            )
+            .agent_above(&request.pane_id, &id, ProviderId::Agy, caller)
             .await?;
-        // Another agy in between would mean itself.
-        let Some(agent) = front.filter(|(_, between)| !between.iter().any(|c| is_agy(c))) else {
+        let Some((pid, _)) = front else {
             return Ok(false);
         };
-        let Some(start) = axon_mux::read_start_time(agent.0) else {
+        let Some(start) = axon_mux::read_start_time(pid) else {
             return Ok(false);
         };
+        // An agy that this one has started would mean itself.
+        if self.shown_session(ProviderId::Agy, pid).await != Some(request.conversation) {
+            return Ok(false);
+        }
         let line = Line {
-            pid: agent.0,
+            pid,
             start,
             address: request.address,
             token: request.token,
         };
-        let id = request.instance_id;
-        self.courier.failed.lock().unwrap().remove(&id);
         self.courier.lines.lock().unwrap().insert(id, line);
         self.notify.notify_one();
         Ok(true)
+    }
+
+    async fn shown_session(&self, provider: ProviderId, pid: u32) -> Option<String> {
+        #[cfg(test)]
+        if let Some((_, session)) = &*self.courier.programs.lock().unwrap() {
+            return Some(session.clone());
+        }
+        let adapter = self.providers.registry.get(provider)?;
+        adapter.shown_session(pid, &self.providers.env).await
     }
 
     /// The way to an agent that does not lead through its input box.
@@ -256,73 +378,122 @@ impl Mesh {
         if self.mailboxes.is_open(instance) {
             return Some(Route::Mailbox);
         }
-        let session = &record.native_session_id;
-        if session.is_empty() || self.courier.has_failed(instance) {
+        let provider = record.session.provider;
+        // Codex would only begin with it after the turn. Until then the message
+        // is better off here.
+        if !(provider == ProviderId::Agy || provider == ProviderId::Codex && idle) {
             return None;
         }
-        let (route, pid) = match record.session.provider {
-            ProviderId::Agy => {
-                let line = self.courier.line(instance)?;
-                let pid = line.pid;
-                let conversation = session.clone();
-                (Route::Agy(AgyRoute { conversation, line }), Some(pid))
-            }
-            // It would only begin with it after the turn. Until then the
-            // message is better off here.
-            ProviderId::Codex if idle => {
-                let home = codex_home(&record.transcript_path)?.to_owned();
-                let thread = session.clone();
-                (Route::Codex { thread, home }, None)
-            }
-            _ => return None,
-        };
-        // It must still be the one that the user sees.
         let processes = self.mux.inspect_pane_processes(pane_id).await.ok()?;
-        let gate::Foreground::Agent(front) = gate::foreground(&processes) else {
+        let pid = foreground_agent(&processes, provider)?;
+        if self.courier.has_failed(instance, pid) {
             return None;
+        }
+        let session = record.native_session_id.clone();
+        let route = if provider == ProviderId::Agy {
+            let line = self.courier.line(instance).filter(|l| l.pid == pid)?;
+            let conversation = session.clone();
+            Route::Agy(AgyRoute { conversation, line })
+        } else {
+            let home = codex_home(&record.transcript_path)?.to_owned();
+            let thread = session.clone();
+            Route::Codex { pid, thread, home }
         };
-        let same =
-            front.provider_id == record.session.provider && pid.is_none_or(|pid| pid == front.pid);
-        same.then_some(route)
+        // Both would also take it for a conversation that the user has left.
+        let shown = self.shown_session(provider, pid).await?;
+        (shown == session).then_some(route)
     }
-}
-
-fn is_agy(command: &str) -> bool {
-    let program = command.split_whitespace().next().unwrap_or_default();
-    program.rsplit('/').next() == Some("agy")
 }
 
 #[test]
-fn only_a_clear_answer_of_agy_counts() {
+fn only_a_clear_answer_counts() {
     use WriteOutcome::*;
     let sent = r#"{"response":{"sendMessage":{"recipientId":"c-1","content":"hi"}}}"#;
     let failed = |error: &str| json!({"response":{},"error":error}).to_string();
-    let cases = [
-        (true, sent.to_owned(), Delivered),
-        (true, sent.replace("c-1", "c-2"), UnknownPartialWrite),
-        (true, "{}".into(), UnknownPartialWrite),
+    let dial = "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp [::1]:46099: connect: connection refused\"";
+    let eof = "rpc error: code = Unavailable desc = error reading from server: EOF";
+    for (code, out, err, outcome) in [
+        (Some(0), sent.to_owned(), "", Delivered),
+        (Some(0), format!("New version!\n{sent}\n"), "", Delivered),
+        (Some(0), sent.replace("c-1", "c-2"), "", UnknownPartialWrite),
+        (Some(0), "{}".into(), "", UnknownPartialWrite),
+        (Some(0), "sent".into(), "", UnknownPartialWrite),
+        (Some(1), failed(dial), "", ZeroWritten),
+        (Some(1), failed(eof), "", UnknownPartialWrite),
         (
-            false,
-            failed(
-                "rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp [::1]:46099: connect: connection refused\"",
-            ),
-            ZeroWritten,
-        ),
-        (
-            false,
-            failed("rpc error: code = Unavailable desc = error reading from server: EOF"),
-            UnknownPartialWrite,
-        ),
-        (
-            false,
+            Some(1),
             failed("rpc error: code = Unauthenticated desc = token"),
+            "",
             ZeroWritten,
         ),
-        (false, "Usage: agy".into(), ZeroWritten),
-    ];
-    for (ok, out, outcome) in cases {
-        assert_eq!(agy_outcome(ok, &out, "c-1"), outcome, "{out}");
+        (
+            Some(1),
+            failed("unknown command: send-message"),
+            "",
+            ZeroWritten,
+        ),
+        (Some(2), String::new(), "Usage: agy", ZeroWritten),
+        (Some(1), String::new(), "panic", UnknownPartialWrite),
+        (None, String::new(), "", UnknownPartialWrite),
+    ] {
+        assert_eq!(agy_outcome(code, &out, err, "c-1"), outcome, "{out}{err}");
     }
+    for (code, err, outcome) in [
+        (Some(0), "", Delivered),
+        (
+            Some(2),
+            "error: unexpected argument\n\nUsage: codex",
+            ZeroWritten,
+        ),
+        (
+            Some(1),
+            "Error: No active session found matching 'x'.",
+            ZeroWritten,
+        ),
+        (Some(1), "Error: connection closed", UnknownPartialWrite),
+        (None, "", UnknownPartialWrite),
+    ] {
+        assert_eq!(codex_outcome(code, err), outcome, "{err}");
+    }
+}
+
+#[test]
+fn the_token_stays_on_this_machine() {
+    for address in ["localhost:1", "https://127.0.0.1:46099", "[::1]:80"] {
+        assert!(is_local(address), "{address}");
+    }
+    for address in [
+        "evil:443",
+        "localhost.evil:443",
+        "http://localhost:1@evil:2",
+        "localhost",
+        "",
+    ] {
+        assert!(!is_local(address), "{address}");
+    }
+}
+
+#[test]
+fn knows_the_prompts_it_has_sent() {
+    let courier = Courier::default();
+    let id: InstanceId = "launch".parse().unwrap();
+    let (now, second) = (Utc::now(), chrono::Duration::seconds(1));
+    assert!(!courier.has_sent(&id, "", None));
+    let texts = VecDeque::from([crate::without_space("[axon] dispatch=1")]);
+    courier
+        .sent
+        .lock()
+        .unwrap()
+        .insert(id.clone(), (now, texts));
+    assert!(courier.has_sent(&id, "[axon]  dispatch=1\n", Some(now + second)));
+    assert!(!courier.has_sent(&id, "mine", None));
+    assert!(courier.has_sent(&id, "", Some(now - second)));
+    assert!(
+        !courier.has_sent(&id, "", Some(now + second)),
+        "the user may have sent one"
+    );
+    courier.forget(|other| *other == id);
+    assert!(!courier.has_sent(&id, "", None));
 }
 
 #[test]
@@ -336,6 +507,4 @@ fn codex_is_asked_in_its_own_directory() {
     ] {
         assert_eq!(codex_home(&path), home, "{path}");
     }
-    assert!(is_agy("/home/u/.local/bin/agy -p hi") && is_agy("agy"));
-    assert!(!is_agy("bash -c axon tree; agy") && !is_agy(""));
 }

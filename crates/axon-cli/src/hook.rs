@@ -123,7 +123,8 @@ fn client(config: Option<PathBuf>) -> Option<reqwest::Client> {
 /// needs that to pass messages to it without its input box.
 pub(super) async fn introduce(config: Option<PathBuf>) {
     let get = |var| env::var(var).ok().filter(|s| !s.is_empty());
-    let (Some(address), Some(token), Some(pane), Some(instance)) = (
+    let (Some(conversation), Some(address), Some(token), Some(pane), Some(instance)) = (
+        get("ANTIGRAVITY_CONVERSATION_ID"),
         get("ANTIGRAVITY_LS_ADDRESS"),
         get("ANTIGRAVITY_CSRF_TOKEN"),
         get("AXON_PANE_ID"),
@@ -132,7 +133,13 @@ pub(super) async fn introduce(config: Option<PathBuf>) {
         return;
     };
     let Some(client) = client(config) else { return };
-    let body = json!({"paneId": pane, "instanceId": instance, "address": address, "token": token});
+    let body = json!({
+        "paneId": pane,
+        "instanceId": instance,
+        "conversation": conversation,
+        "address": address,
+        "token": token,
+    });
     // The command itself must not suffer from it.
     let _ = client
         .post("http://localhost/internal/inbox/agy")

@@ -79,6 +79,17 @@ fn transcript_path(reference: &TranscriptRef, env: &EnvMap) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The conversations of which one of these files is in `kind`.
+fn conversations(files: &[PathBuf], kind: &str) -> impl Iterator<Item = String> {
+    static FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|/)antigravity-cli/(presence|conversations)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(?:lock|db)$").unwrap()
+    });
+    files.iter().filter_map(move |file| {
+        let found = FILE.captures(file.to_str()?)?;
+        (&found[1] == kind).then(|| found[2].to_owned())
+    })
+}
+
 #[async_trait]
 impl AgentProvider for AgyProvider {
     fn id(&self) -> ProviderId {
@@ -248,13 +259,11 @@ impl AgentProvider for AgyProvider {
         _: bool,
         env: &EnvMap,
     ) -> Option<NativeSession> {
-        static SESSION: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?i)(?:^|/)antigravity-cli/(?:presence|conversations)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(?:lock|db)$").unwrap()
-        });
-        let session_id = crate::open_files(agent_pid, env)
-            .await?
-            .iter()
-            .find_map(|file| SESSION.captures(file.to_str()?).map(|c| c[1].to_owned()))?;
+        let files = crate::open_files(agent_pid, env).await?;
+        // The databases of earlier conversations stay open.
+        let session_id = conversations(&files, "presence")
+            .chain(conversations(&files, "conversations"))
+            .next()?;
         let path = transcript_path(
             &TranscriptRef {
                 session_id: session_id.clone(),
@@ -268,6 +277,11 @@ impl AgentProvider for AgyProvider {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         })
+    }
+
+    async fn shown_session(&self, agent_pid: u32, env: &EnvMap) -> Option<String> {
+        let files = crate::open_files(agent_pid, env).await?;
+        crate::env::only(conversations(&files, "presence"))
     }
 
     fn send_now_capability(&self, env: &EnvMap) -> SendNowInfo {

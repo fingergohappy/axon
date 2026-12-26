@@ -368,16 +368,32 @@ impl Mesh {
         physical: &axon_proto::v2::GateObservation,
         alerts: &[AlertDelivery],
     ) -> Result<bool> {
+        use axon_proto::v1::{ProviderId, SessionStatus};
         let instance = physical.instance_id.clone();
-        let launch = instance.clone();
-        let session = self
+        if self.has_dialog(&instance) {
+            return Ok(false);
+        }
+        let (launch, pane) = (instance.clone(), key.clone());
+        let has_alert = !alerts.is_empty();
+        let found = self
             .db(move |m| {
                 let sessions = SessionService::new(m.store.clone());
-                Ok(sessions.by_instance(launch.as_str())?.filter(|r| r.active))
+                let Some(record) = sessions
+                    .by_instance(launch.as_str())?
+                    .filter(|r| r.active && r.state_known)
+                else {
+                    return Ok(None);
+                };
+                let idle = record.session.status == SessionStatus::Idle;
+                let tasks = idle && record.session.provider != ProviderId::Claude;
+                // To find a way is more work than this.
+                let waits = has_alert
+                    || DispatchService::new(m.store.clone())
+                        .has_direct(&pane, &launch, idle, tasks)?;
+                Ok(waits.then_some(record))
             })
             .await?;
-        use axon_proto::v1::{ProviderId, SessionStatus};
-        let Some(record) = session.filter(|r| r.state_known) else {
+        let Some(record) = found else {
             return Ok(false);
         };
         // Claude does not take what a hook says for the word of its user. So a
@@ -391,9 +407,6 @@ impl Mesh {
         };
         // The others may pass over a task that comes while they work for the user.
         let tasks = idle && !is_claude;
-        if self.has_dialog(&instance) {
-            return Ok(false);
-        }
         let Some(route) = self.route(&record, key.pane_id(), &instance, idle).await else {
             return Ok(false);
         };
@@ -435,23 +448,36 @@ impl Mesh {
         let Delivery::Dispatch(req) = &claim.item().delivery else {
             anyhow::bail!("only dispatches go past the input box");
         };
-        let (id, text) = (req.dispatch_id.clone(), dispatch_pointer(req));
+        let (req, text) = (req.clone(), dispatch_pointer(req));
+        let id = req.dispatch_id.clone();
         let outcome = match &text {
             Ok(text) => self.put(&instance, &route, text, idle).await,
             Err(_) => WriteOutcome::ZeroWritten,
         };
         let done = id.clone();
-        self.db(move |m| {
-            let service = DispatchService::new(m.store.clone());
-            service.finish(&claim, outcome, Utc::now().timestamp())?;
-            m.forget_status(&instance);
-            if axon_dispatch::dispatch::is_notice_dispatch_id(&done) {
-                let _ = service.close_watch(&done);
-            }
-            Ok(())
-        })
-        .await?;
+        let confirmed = self
+            .db(move |m| {
+                let service = DispatchService::new(m.store.clone());
+                service.finish(&claim, outcome, Utc::now().timestamp())?;
+                m.forget_status(&instance);
+                if axon_dispatch::dispatch::is_notice_dispatch_id(&done) {
+                    let _ = service.close_watch(&done);
+                }
+                // The report can arrive before the command has ended.
+                Ok(outcome == WriteOutcome::UnknownPartialWrite
+                    && m.confirm_late(&claim.item().target, &instance)?
+                        .contains(&claim.item().id))
+            })
+            .await?;
         text?;
+        let outcome = match (outcome, confirmed) {
+            (WriteOutcome::UnknownPartialWrite, true) => WriteOutcome::Delivered,
+            (WriteOutcome::UnknownPartialWrite, false) => {
+                self.notify_unknown_sender(&req).await;
+                outcome
+            }
+            _ => outcome,
+        };
         if outcome == WriteOutcome::Delivered {
             self.defer_blocked_since.lock().unwrap().remove(&id);
             self.defer_notified
@@ -2203,7 +2229,7 @@ async fn agy_and_codex_get_messages_through_their_own_command() -> Result<()> {
             Ok(std::fs::rename(&new, &program)?)
         };
         let calls = || std::fs::read_to_string(&log).unwrap_or_default();
-        *mesh.courier.programs.lock().unwrap() = Some(dir.path().into());
+        *mesh.courier.programs.lock().unwrap() = Some((dir.path().into(), "s-1".into()));
         answer(r#"echo '{"response":{"sendMessage":{"recipientId":"s-1"}}}'"#)?;
 
         f.report(SessionStatus::Running)?;
@@ -2257,8 +2283,17 @@ async fn agy_and_codex_get_messages_through_their_own_command() -> Result<()> {
 
         // Nothing has arrived: the input box is next, and that is in use.
         set(SessionStatus::Idle)?;
-        answer("echo no such command; exit 2")?;
+        answer("echo Usage: >&2; exit 2")?;
         let before = calls().lines().count();
+        // The user has gone to another conversation, which nobody told us.
+        let show = |session: &str| {
+            let mut programs = mesh.courier.programs.lock().unwrap();
+            programs.as_mut().unwrap().1 = session.into();
+        };
+        show("s-2");
+        assert!(!mesh.deliver_pane(key, &[]).await?);
+        assert_eq!(calls().lines().count(), before, "sent to the old one");
+        show("s-1");
         assert!(!mesh.deliver_pane(key, &[]).await?);
         assert_eq!(status("d-2")?, DispatchStatus::Queued);
         assert!(!mesh.deliver_pane(key, &[]).await?);

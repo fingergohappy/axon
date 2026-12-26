@@ -184,7 +184,7 @@ impl Mesh {
         let Ok(processes) = self.mux.inspect_pane_processes(pane_id).await else {
             return Ok(None);
         };
-        let Some(agent) = foreground_agent(&processes) else {
+        let Some(agent) = foreground_agent(&processes, provider) else {
             return Ok(None);
         };
         let between = tokio::task::spawn_blocking(move || {
@@ -198,9 +198,11 @@ impl Mesh {
     }
 }
 
-fn foreground_agent(processes: &[ProcessInfo]) -> Option<u32> {
+pub(crate) fn foreground_agent(processes: &[ProcessInfo], provider: ProviderId) -> Option<u32> {
     match gate::foreground(processes) {
-        gate::Foreground::Agent(agent) | gate::Foreground::Busy(agent) => Some(agent.pid),
+        gate::Foreground::Agent(agent) | gate::Foreground::Busy(agent) => {
+            (agent.provider_id == provider).then_some(agent.pid)
+        }
         gate::Foreground::Shell | gate::Foreground::Unknown => None,
     }
 }

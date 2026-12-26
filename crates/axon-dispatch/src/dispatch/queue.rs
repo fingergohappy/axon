@@ -297,28 +297,22 @@ impl DispatchService {
         tasks: bool,
     ) -> Result<Option<Claim>> {
         self.0.write(|tx| {
-            if direct_blocked(tx, target, instance)?
-                || !crate::tree::allows_delivery(tx, target, instance)?
-            {
-                return Ok(None);
-            }
-            let tasks = tasks && !write_blocked(tx, target, instance)?;
-            let next = load_items(tx, target, "queued", -1, None)?
-                .into_iter()
-                .find(|item| {
-                    let Delivery::Dispatch(req) = &item.delivery else {
-                        // The user has written this one. It belongs into the box.
-                        return false;
-                    };
-                    item.instance_id == *instance
-                        && (tasks || super::is_notice_dispatch_id(&req.dispatch_id))
-                        && (idle
-                            || dispatch_decision(delivery_mode(req), GateState::Running, true)
-                                == Decision::Deliver)
-                });
+            let next = next_direct(tx, target, instance, idle, tasks)?;
             next.map(|item| take(tx, item, Utc::now().timestamp()))
                 .transpose()
         })
+    }
+
+    /// Whether `claim_direct` has something to take.
+    pub fn has_direct(
+        &self,
+        target: &PaneKey,
+        instance: &InstanceId,
+        idle: bool,
+        tasks: bool,
+    ) -> Result<bool> {
+        self.0
+            .read(|tx| Ok(next_direct(tx, target, instance, idle, tasks)?.is_some()))
     }
 
     fn claim_next(
@@ -498,6 +492,34 @@ fn take(tx: &Transaction<'_>, mut item: QueueItem, now: i64) -> Result<Claim> {
     )?;
     item.attempt = Some(token.to_string());
     Ok(Claim { item })
+}
+
+fn next_direct(
+    tx: &Transaction<'_>,
+    target: &PaneKey,
+    instance: &InstanceId,
+    idle: bool,
+    tasks: bool,
+) -> Result<Option<QueueItem>> {
+    if direct_blocked(tx, target, instance)? || !crate::tree::allows_delivery(tx, target, instance)?
+    {
+        return Ok(None);
+    }
+    let tasks = tasks && !write_blocked(tx, target, instance)?;
+    let next = load_items(tx, target, "queued", -1, None)?
+        .into_iter()
+        .find(|item| {
+            let Delivery::Dispatch(req) = &item.delivery else {
+                // The user has written this one. It belongs into the box.
+                return false;
+            };
+            item.instance_id == *instance
+                && (tasks || super::is_notice_dispatch_id(&req.dispatch_id))
+                && (idle
+                    || dispatch_decision(delivery_mode(req), GateState::Running, true)
+                        == Decision::Deliver)
+        });
+    Ok(next)
 }
 
 fn load_items(

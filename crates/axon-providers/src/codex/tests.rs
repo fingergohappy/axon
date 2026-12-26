@@ -153,6 +153,12 @@ async fn main_fd_lock_and_opt_in_cwd() {
         .unwrap();
     assert_eq!(main.transcript_path, path.display().to_string());
     assert_eq!(main.session_id, ID);
+    let shown = async || CodexProvider.shown_session(42, &env).await;
+    assert_eq!(shown().await.as_deref(), Some(ID));
+    // It keeps the one before `/new`, and the new one has no file yet.
+    let new = "thread-writer-locks/11111111-2222-4333-8444-555555555559.lock";
+    symlink(write(&home, new, ""), fds.join("3")).unwrap();
+    assert_eq!(shown().await, None);
     let other = dir.path().join("proc/43/fd");
     fs::create_dir_all(&other).unwrap();
     let lock = write(&home, &format!("thread-writer-locks/{ID}.lock"), "");
