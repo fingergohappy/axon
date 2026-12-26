@@ -600,6 +600,7 @@ mod tests {
                 log_epoch: epoch,
                 event_seq: initial_seq,
                 topology_seq: initial_seq,
+                answered: chrono::Utc::now(),
                 boot_id: "old-boot".into(),
             },
         );

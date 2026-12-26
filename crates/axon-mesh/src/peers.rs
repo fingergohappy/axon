@@ -429,7 +429,7 @@ impl Mesh {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ChannelService, NativePtyBackend, NodeConfig, PeerEntry, Store};
     use axon_proto::v1::EventEnvelope;
@@ -440,7 +440,11 @@ mod tests {
         node("owner", "gateway", "http://127.0.0.1:0".into())
     }
 
-    fn node(id: &str, peer: &str, url: String) -> Result<(TempDir, Mesh, watch::Sender<bool>)> {
+    pub(crate) fn node(
+        id: &str,
+        peer: &str,
+        url: String,
+    ) -> Result<(TempDir, Mesh, watch::Sender<bool>)> {
         let dir = tempfile::tempdir()?;
         let config = NodeConfig {
             node_id: id.into(),
