@@ -158,6 +158,36 @@ impl DeviceService {
 #[derive(Clone)]
 pub struct MediaService(Store);
 
+/// `/clear` and `/resume` change the conversation of a session.
+pub(crate) const CONVERSATION_MIGRATION: &str = "
+ALTER TABLE media ADD COLUMN native_session_id TEXT NOT NULL DEFAULT '';
+UPDATE media SET native_session_id =
+    coalesce((SELECT native_session_id FROM sessions WHERE id = media.session_id), '');
+";
+
+/// How long the files of a pane stay if it was not closed on purpose. The same
+/// conversation may go on in another one.
+const LOST_PANE_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// `latest` has the last instance of each pane, `kept` the panes that are there,
+/// will be restored or were lost only recently, and `talks` the conversations
+/// that may go on in one of them. ?1 is the end of the time above, ?2 this boot
+/// of the host: a pane that ended in an earlier one may have been closed by the
+/// shutdown.
+const PANES: &str = "WITH latest AS MATERIALIZED (
+    SELECT pane_key, pane_id, lifecycle_state, coalesce(exit_reason, '') AS reason,
+        coalesce(boot_id, '') AS boot, coalesce(exited_at, updated_at) AS ended, max(rowid)
+    FROM pane_instances GROUP BY pane_key),
+kept AS MATERIALIZED (
+    SELECT pane_key FROM latest WHERE lifecycle_state <> 'exited' OR ended > ?1 AND (
+        reason IN ('host_rebooted','reboot_restore','shim_lost','spawn_timeout')
+        OR ?2 <> '' AND boot NOT IN ('', ?2))
+    UNION SELECT pane_key FROM persisted_agents),
+talks AS MATERIALIZED (
+    SELECT provider, native_session_id AS id FROM sessions
+    WHERE native_session_id <> '' AND pane_key IN (SELECT pane_key FROM kept)
+    UNION SELECT provider, native_session_id FROM persisted_agents WHERE native_session_id <> '')";
+
 impl MediaService {
     pub fn new(store: Store) -> Self {
         Self(store)
@@ -208,13 +238,63 @@ impl MediaService {
                     created_at: DateTime::from_timestamp_secs(Utc::now().timestamp()).unwrap(),
                 };
                 tx.execute(
-                    "INSERT INTO media(id,session_id,content_type,size_bytes,storage_path,created_at) VALUES(?,?,?,?,?,?)",
+                    "INSERT INTO media(id,session_id,content_type,size_bytes,storage_path,created_at,native_session_id)
+                     VALUES(?1,?2,?3,?4,?5,?6,coalesce((SELECT native_session_id FROM sessions WHERE id=?2),''))",
                     params![item.id, item.session_id, item.content_type, item.size_bytes, item.storage_path, item.created_at.timestamp()],
                 )?;
                 emit_session(tx, "media.created", Some(session_id), json!({"id":item.id,"contentType":content_type,"sizeBytes":size_bytes}))?;
                 rows.push(item);
             }
             Ok(rows)
+        })
+    }
+
+    /// The id and storage path of the files of panes that are gone, unless their
+    /// conversation goes on. `boot` is the current one of this host.
+    pub fn of_gone_panes(&self, boot: &str, now: i64) -> Result<Vec<(String, String)>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(&format!(
+                "{PANES} SELECT m.id, m.storage_path FROM media m
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE s.pane_key IN (SELECT pane_key FROM latest)
+                 AND s.pane_key NOT IN (SELECT pane_key FROM kept)
+                 AND NOT EXISTS (SELECT 1 FROM talks t WHERE t.provider = s.provider
+                    AND t.id = CASE m.native_session_id WHEN '' THEN s.native_session_id
+                        ELSE m.native_session_id END)"
+            ))?;
+            let rows = stmt.query_map(params![now - LOST_PANE_SECS, boot], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Those of these pane ids whose pane is gone, with its conversations.
+    pub fn gone_panes(&self, pane_ids: &[String], boot: &str, now: i64) -> Result<Vec<String>> {
+        if pane_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(&format!(
+                "{PANES} SELECT l.pane_id FROM latest l
+                 WHERE l.pane_id IN (SELECT value FROM json_each(?3))
+                 AND l.pane_key NOT IN (SELECT pane_key FROM kept)
+                 AND l.pane_key NOT IN (SELECT s.pane_key FROM sessions s
+                    JOIN talks t ON t.provider = s.provider AND t.id = s.native_session_id)"
+            ))?;
+            let ids = serde_json::to_string(pane_ids)?;
+            let rows = stmt.query_map(params![now - LOST_PANE_SECS, boot, ids], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Call this once the file is gone.
+    pub fn forget(&self, ids: &[String]) -> Result<()> {
+        self.0.write(|tx| {
+            for id in ids {
+                tx.execute("DELETE FROM media WHERE id=?", [id])?;
+            }
+            Ok(())
         })
     }
 
@@ -245,6 +325,110 @@ impl MediaService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_go_with_their_pane() -> Result<()> {
+        let store = Store::open(":memory:", "node")?;
+        let day = 24 * 60 * 60;
+        let now = 100 * day;
+        let in_boot = |boot: &str, name: &str, state: &str, reason: &str, at: i64| {
+            store.write(|tx| {
+                tx.execute(
+                    "INSERT INTO pane_instances(instance_id,pane_id,pane_key,window_id,pane_index,backend,
+                     lifecycle_state,operation_id,exit_reason,exited_at,created_at,updated_at,boot_id)
+                     VALUES(?1,?2,'node:'||?2,'w',0,'native',?3,?1,nullif(?4,''),nullif(?5,0),1,1,?6)",
+                    params![Uuid::new_v4().to_string(), name, state, reason, at, boot],
+                )?;
+                Ok(())
+            })
+        };
+        let pane = |name: &str, state: &str, reason: &str, at: i64| {
+            in_boot("now", name, state, reason, at)
+        };
+        let session = |name: &str, pane: &str, native: &str, active: bool| {
+            store.write(|tx| {
+                tx.execute(
+                    "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json)
+                     VALUES('node:'||?1,'node:'||?2,?1,'run',?3,'',?4,'{\"provider\":\"claude\"}')",
+                    params![name, pane, native, active],
+                )?;
+                Ok(())
+            })?;
+            MediaService::new(store.clone()).create(&format!("node:{name}"), "image/png", 1, name)
+        };
+        store.write(|tx| {
+            Ok(tx.execute_batch(
+                "INSERT INTO workspace_sessions VALUES('s','node','s',1,1);
+                 INSERT INTO windows(window_id,session_id,host_id,window_index,window_name,split_tree_json)
+                 VALUES('w','s','node',0,'w','{}');",
+            )?)
+        })?;
+        // The agent has ended, but its shell is still there.
+        pane("open", "exited", "exited", now)?;
+        pane("open", "live", "", 0)?;
+        session("ended", "open", "", false)?;
+        pane("gone", "exited", "exited", now)?;
+        let gone = session("gone", "gone", "", false)?;
+        // Resumed in another pane.
+        pane("left", "exited", "exited", now)?;
+        session("left", "left", "talk", false)?;
+        session("resumed", "open", "talk", true)?;
+        // The host has restarted. The user may resume the conversation.
+        pane("lost", "exited", "host_rebooted", now - 6 * day)?;
+        session("lost", "lost", "other", false)?;
+        // Its shell has ended with the host.
+        in_boot("old", "shutdown", "exited", "SIGHUP", now - 6 * day)?;
+        session("shutdown", "shutdown", "", false)?;
+        // Restored after that, then closed.
+        pane("restored", "exited", "host_rebooted", now - 1)?;
+        pane("restored", "exited", "", now)?;
+        let restored = session("restored", "restored", "", false)?;
+        // It had another conversation when it got the file. That goes on.
+        pane("cleared", "exited", "exited", now)?;
+        session("cleared", "cleared", "talk", false)?;
+        store.write(|tx| {
+            let sql = "UPDATE sessions SET native_session_id='new' WHERE id='node:cleared'";
+            tx.execute(sql, [])?;
+            Ok(())
+        })?;
+        // That of an agent which will be restored elsewhere.
+        pane("shared", "exited", "exited", now)?;
+        session("shared", "shared", "saved", false)?;
+        pane("kept", "exited", "exited", now)?;
+        session("kept", "kept", "", false)?;
+        store.write(|tx| {
+            tx.execute(
+                "INSERT INTO persisted_agents(pane_key,instance_id,session_id,session_name,window_id,window_name,
+                 window_index,split_tree_json,provider,native_session_id,updated_at)
+                 VALUES('node:kept','i','s','s','w','w',0,'{}','claude','saved',1)",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        let service = MediaService::new(store.clone());
+        assert_eq!(
+            service.of_gone_panes("now", now)?,
+            [
+                (gone.id.clone(), "gone".to_owned()),
+                (restored.id.clone(), "restored".to_owned())
+            ]
+        );
+        let all = [
+            "open", "gone", "left", "lost", "shutdown", "restored", "shared", "kept", "unknown",
+        ];
+        let all = all.map(str::to_owned);
+        let mut panes = service.gone_panes(&all, "now", now)?;
+        panes.sort();
+        assert_eq!(panes, ["gone", "restored"]);
+        assert!(service.gone_panes(&[], "now", now)?.is_empty());
+        service.forget(&[gone.id, restored.id])?;
+        assert!(service.of_gone_panes("now", now)?.is_empty());
+        let later = service.of_gone_panes("now", now + 2 * day)?;
+        let paths: Vec<_> = later.iter().map(|(_, path)| path.as_str()).collect();
+        assert_eq!(paths, ["lost", "shutdown"]);
+        Ok(())
+    }
 
     #[test]
     fn later_media_insert_failure_rolls_back_rows_and_events() -> Result<()> {

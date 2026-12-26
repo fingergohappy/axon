@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 12),
+            ("user_version", 13),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -342,7 +342,7 @@ fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
     store.read(|tx| {
         assert_eq!(
             tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            12
+            13
         );
         for table in [
             "persisted_agents",

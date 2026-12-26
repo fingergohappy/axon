@@ -4,7 +4,10 @@
 pub(crate) mod gate;
 pub use gate::Observer;
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use axon_dispatch::{
@@ -31,6 +34,9 @@ enum Destination {
     // Push sequence numbers are ordered within a dispatch at the receiver.
     Push(String),
 }
+
+/// The exit of a pane is recorded a moment after the pane has gone.
+const CLEAN_AFTER: Duration = Duration::from_secs(5);
 
 impl Mesh {
     pub(crate) async fn workers(&self) {
@@ -974,19 +980,41 @@ impl Mesh {
         Ok(false)
     }
 
+    /// Delete what was sent to panes that are gone.
+    pub(crate) fn clean_files(&self) {
+        let mesh = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::files::clean(&mesh).await {
+                warn!(%error, "cannot delete the files of closed panes");
+            }
+        });
+    }
+
     async fn supervise(&self) {
         let mut tick = interval(Duration::from_millis(300));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut previous = HashMap::new();
         let mut stop = self.stop.clone();
+        let mut panes = HashSet::new();
+        let mut clean_at = Some(Instant::now() + CLEAN_AFTER);
         loop {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|v| *v) => return,
                 _ = tick.tick() => {}
             }
+            if clean_at.is_some_and(|at| at <= Instant::now()) {
+                clean_at = None;
+                self.clean_files();
+            }
             let watermarks = match self.reconcile_runtime().await {
-                Ok(live) => live,
+                Ok(live) => {
+                    if panes.iter().any(|id| !live.contains_key(id)) {
+                        clean_at.get_or_insert(Instant::now() + CLEAN_AFTER);
+                    }
+                    panes = live.keys().cloned().collect();
+                    live
+                }
                 Err(error) => {
                     warn!(%error, "cannot refresh shim watermarks");
                     HashMap::new()

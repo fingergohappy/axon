@@ -29,7 +29,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{Mesh, rest::error};
-pub(crate) use media::{FormParts, MAX_UPLOAD, injected_text, label, multipart, pane_upload, save};
+pub(crate) use media::{
+    FormParts, MAX_UPLOAD, clean, injected_text, label, multipart, pane_upload, save,
+};
 
 type Params = HashMap<String, String>;
 

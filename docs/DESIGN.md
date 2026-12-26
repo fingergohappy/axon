@@ -23,7 +23,7 @@
   - 本机 loopback HMAC 内部入口：`POST /internal/hook`、`POST /internal/send`、`POST /internal/session`
   - 集群通道：`GET /ws/node`（将被 `axon` Peer Mesh 取代）
 - **SQLite WAL 持久化**（`internal/store/sqlite.go`，单连接消除 `SQLITE_BUSY`）：
-  - 7 张核心表：`events`（自增 `seq`，按连续前缀保留最近 24 小时）、`sessions`、`timeline_items`（仅存 Axon 自产条目：`axon send`、手机端带 `origin`/附件的输入、审批与提问，会话关闭 7 天后由 `AXON_TIMELINE_RETENTION_SECS` 清理；Agent 对话正文直接按确定性 ID `jsonl:<sessionId>:<sourceId>` 分块逆向读各 provider JSONL，不落库）、`approvals`、`questions`、`devices`、`media`
+  - 7 张核心表：`events`（自增 `seq`，按连续前缀保留最近 24 小时）、`sessions`、`timeline_items`（仅存 Axon 自产条目：`axon send`、手机端带 `origin`/附件的输入、审批与提问，会话关闭 7 天后由 `AXON_TIMELINE_RETENTION_SECS` 清理；Agent 对话正文直接按确定性 ID `jsonl:<sessionId>:<sourceId>` 分块逆向读各 provider JSONL，不落库）、`approvals`、`questions`、`devices`、`media`（文件在 `media/`，裸 shell 收到的在 `media/panes/<paneId>/`；窗口关闭后几秒内连同记录一起删除。agent 退出但 shell 还开着、已设持久化、或同一对话在别的窗口里继续时保留；因重启或进程丢失而消失的窗口保留 7 天；对话按收图当时的算，`/clear` 之后也认得）
 - **多路复用抽象**（`internal/mux/`）：
   - `Multiplexer` + 可选 `Capturer` / `RichTextSender` / `RawInputSender` / `TerminalSnapshotter` / `PaneResizer` / `PaneResizeRestorer` / `TmuxAdmin`
   - `tmux` 控制模式（`control.go`, 556 LOC）、完整进程树回收（`reap*.go`）、OS `boot_id` 重启检测清脏（`internal/proc/`）

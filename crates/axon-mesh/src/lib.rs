@@ -1498,6 +1498,7 @@ impl Mesh {
             {
                 tracing::warn!(%error, "periodic retention cleanup failed");
             }
+            self.clean_files();
         }
     }
 }

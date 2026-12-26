@@ -209,7 +209,7 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
         m.live_pane(&key)
             .await
             .map_err(|_| error(ERR_SESSION_NOT_FOUND, "pane not found"))?;
-        return files::pane_upload(m, req).await;
+        return files::pane_upload(m, &key, req).await;
     }
     if let Some(node) = path.remove("host") {
         if node != local {

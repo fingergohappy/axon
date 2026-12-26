@@ -128,7 +128,7 @@ axon send "/abs/path/登录页-改前.png" "/abs/path/登录页-改后.png" --te
 - Keep both flags: without `--silent` the phone gets a notification, without `--no-attach` the pane is added to SiliGo.
 - The file name is the caption, so name the file after what it shows. Copy it first if the name says nothing.
 - PNG, JPEG, GIF or WebP; at most 10 files per call and 20 MiB per file. Every call adds pictures, none replaces an earlier one.
-- Nekox fits a picture into the window and cannot zoom. Cut a long page into parts about one screen high.
+- Nekox can zoom and scroll a picture.
 - Then say in your reply what each picture shows, by name and without paths.
 
 ## SiliGo mobile workbench & file/image delivery

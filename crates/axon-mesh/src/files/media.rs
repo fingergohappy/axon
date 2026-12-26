@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use axon_dispatch::{MediaService, SessionRecord};
-use axon_proto::v1::{Attachment, AttachmentKind, ERR_MEDIA_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE};
+use axon_proto::{
+    address::PaneKey,
+    v1::{Attachment, AttachmentKind, ERR_MEDIA_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE},
+};
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -22,11 +25,13 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
-use super::{Mesh, Params, bad, error, open_root, regular, walk};
+use super::{Mesh, Params, bad, children, error, open_root, regular, walk};
 
 pub(crate) const MAX_UPLOAD: usize = 64 << 20;
 const MAX_FILE: usize = 20 << 20;
 const MAX_COUNT: usize = 10;
+/// Has a directory for each pane that got files while no agent ran in it.
+const PANES: &str = "panes";
 
 pub(crate) struct IncomingFile {
     name: String,
@@ -329,16 +334,17 @@ pub(crate) fn injected_text(text: &str, attachments: &[Attachment]) -> String {
 
 /// Stores files for a pane and returns their paths on this host, so a client
 /// can paste them into a remote terminal. Bare shells have no agent session,
-/// so these files get no media row or URL.
-pub(crate) async fn pane_upload(m: &Mesh, req: Request) -> Result<Response> {
+/// so these files get no media row or URL. They lie in a directory of the pane.
+pub(crate) async fn pane_upload(m: &Mesh, key: &PaneKey, req: Request) -> Result<Response> {
     let (_, files) = multipart(req, FormParts::Files).await?;
     if files.is_empty() {
         return Err(bad("at least one file is required"));
     }
     let base = db_dir(m)?;
+    let direction = format!("{PANES}/{}", key.pane_id());
     let paths = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-        let dir = std::path::absolute(&base)?.join("media/inbox");
-        let mut batch = stage(&base, "inbox", files)?;
+        let dir = std::path::absolute(&base)?.join("media").join(&direction);
+        let mut batch = stage(&base, &direction, files)?;
         // Disarm the cleanup. The files are complete.
         Ok(std::mem::take(&mut batch.files)
             .iter()
@@ -347,6 +353,104 @@ pub(crate) async fn pane_upload(m: &Mesh, req: Request) -> Result<Response> {
     })
     .await??;
     Ok((StatusCode::CREATED, Json(json!({"localPaths":paths}))).into_response())
+}
+
+/// Delete the files of the panes that are gone.
+pub(crate) async fn clean(m: &Mesh) -> Result<()> {
+    // One that runs already would only be disturbed.
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _running = RUNNING.lock().await;
+    let base = db_dir(m)?;
+    let (media, dirs) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let media = match walk(open_root(&base)?, Path::new("media"), false) {
+            Ok(dir) => dir,
+            // Its rows can still be there.
+            Err(e) if missing(&e) => return Ok((None, Vec::new())),
+            Err(e) => return Err(e.into()),
+        };
+        let panes = match walk(media.try_clone()?, Path::new(PANES), false) {
+            Ok(dir) => dir,
+            Err(e) => {
+                if !missing(&e) {
+                    tracing::warn!(error = %e, "cannot read the files of the panes");
+                }
+                return Ok((Some(media), Vec::new()));
+            }
+        };
+        let dirs = children(&panes, false)?.filter(|(_, kind)| kind.is_dir());
+        let dirs = dirs.map(|(name, _)| name).collect();
+        Ok((Some(media), dirs))
+    })
+    .await??;
+    let (files, dirs) = m
+        .db(move |m| {
+            let service = MediaService::new(m.store.clone());
+            let (boot, now) = (axon_mux::boot_id(), chrono::Utc::now().timestamp());
+            Ok((
+                service.of_gone_panes(&boot, now)?,
+                service.gone_panes(&dirs, &boot, now)?,
+            ))
+        })
+        .await?;
+    if files.is_empty() && dirs.is_empty() {
+        return Ok(());
+    }
+    let removed = tokio::task::spawn_blocking(move || {
+        let Some(media) = media else {
+            return files.into_iter().map(|(id, _)| id).collect();
+        };
+        for pane in &dirs {
+            if let Err(error) = remove_dir(&media, &Path::new(PANES).join(pane)) {
+                tracing::warn!(%error, pane, "cannot delete the files of a closed pane");
+            }
+        }
+        let mut removed = Vec::new();
+        for (id, path) in files {
+            match unlink(&media, Path::new(&path), AtFlags::empty()) {
+                Ok(()) => removed.push(id),
+                Err(error) => tracing::warn!(%error, id, "cannot delete a file of a closed pane"),
+            }
+        }
+        removed
+    })
+    .await?;
+    if !removed.is_empty() {
+        tracing::info!(files = removed.len(), "deleted the files of closed panes");
+        m.db(move |m| Ok(MediaService::new(m.store.clone()).forget(&removed)?))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Below `media`, without following links. One that is gone already is fine.
+fn unlink(media: &File, path: &Path, flags: AtFlags) -> std::io::Result<()> {
+    let invalid = std::io::ErrorKind::InvalidInput;
+    let (parent, name) = (
+        path.parent().ok_or(invalid)?,
+        path.file_name().ok_or(invalid)?,
+    );
+    let result =
+        walk(media.try_clone()?, parent, false).and_then(|dir| Ok(fs::unlinkat(dir, name, flags)?));
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Axon puts only files in it. A directory is not from here, so it stays.
+fn remove_dir(media: &File, path: &Path) -> std::io::Result<()> {
+    let dir = walk(media.try_clone()?, path, false)?;
+    let (dirs, files): (Vec<_>, Vec<_>) = children(&dir, true)?.partition(|(_, k)| k.is_dir());
+    let mut result = Ok(());
+    for (name, _) in files {
+        result = result.and(unlink(&dir, Path::new(&name), AtFlags::empty()));
+    }
+    result?;
+    if dirs.is_empty() {
+        unlink(media, path, AtFlags::REMOVEDIR)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn upload(m: &Mesh, record: SessionRecord, req: Request) -> Result<Response> {

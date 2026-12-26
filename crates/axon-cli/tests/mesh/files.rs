@@ -321,12 +321,14 @@ pub(super) fn exercise(root: &Path) {
     let body = expect(pane_upload(&pane, "../a b.png"), StatusCode::CREATED);
     let local = Path::new(body["localPaths"][0].as_str().unwrap());
     assert!(local.is_absolute() && local.to_str().unwrap().ends_with("_a b.png"));
-    assert!(
-        local
-            .canonicalize()
-            .unwrap()
-            .starts_with(owner.dir.canonicalize().unwrap().join("media/inbox"))
-    );
+    let pane_id = pane.split_once(':').unwrap().1;
+    let dir = owner
+        .dir
+        .canonicalize()
+        .unwrap()
+        .join("media/panes")
+        .join(pane_id);
+    assert!(local.canonicalize().unwrap().starts_with(&dir));
     assert_eq!(fs::read(local).unwrap(), b"\x89PNG");
     assert!(!gateway.dir.join("media").exists());
     let missing = format!("{}:p-missing", owner.id);
@@ -343,6 +345,21 @@ pub(super) fn exercise(root: &Path) {
         StatusCode::UNAUTHORIZED
     );
     owner.cli(None, &["kill", &pane]);
+    eventually("files gone with the shell", || !dir.exists());
+    let stored = || {
+        let url = format!("{media}?token={TOKEN}");
+        http.get(url).send().unwrap().status()
+    };
+    assert_eq!(stored(), StatusCode::OK);
+    let agent = session["session"]["paneId"].as_str().unwrap();
+    owner.cli(None, &["kill", agent]);
+    eventually("files gone with the agent", || {
+        fs::read_dir(owner.dir.join("media/inbox")).unwrap().count() == 0
+    });
+    eventually("rows gone too", || {
+        !owner.exists("SELECT 1 FROM media WHERE session_id=?", id)
+    });
+    assert_eq!(stored(), StatusCode::NOT_FOUND);
     owner.stop(false);
     assert_eq!(
         expect(upload(1), StatusCode::SERVICE_UNAVAILABLE)["error"]["code"],
