@@ -173,6 +173,10 @@ impl AgentFixture {
     /// Everything the agent has received, once it stopped growing.
     pub async fn received(&self) -> Result<String> {
         tokio::time::sleep(Duration::from_millis(150)).await;
+        self.received_now()
+    }
+
+    pub fn received_now(&self) -> Result<String> {
         Ok(String::from_utf8_lossy(&std::fs::read(&self.received)?).into_owned())
     }
 

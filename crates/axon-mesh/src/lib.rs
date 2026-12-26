@@ -283,6 +283,8 @@ struct Inner {
     courier: courier::Courier,
     /// Unknown messages that may have been removed from the box, and since when.
     vanished: Mutex<HashMap<i64, Option<std::time::Instant>>>,
+    /// Unknown messages whose agent is at rest, and since when.
+    unsettled: Mutex<HashMap<i64, std::time::Instant>>,
     /// Alerts whose delivery has remained unknown, and since when.
     lost_alerts: Mutex<HashMap<(String, axon_proto::v2::WatchdogAlertKind), std::time::Instant>>,
     /// Idle agents that got a message past the input box and have not yet said
@@ -560,6 +562,7 @@ impl Mesh {
             mailboxes: Default::default(),
             courier: Default::default(),
             vanished: Mutex::default(),
+            unsettled: Mutex::default(),
             lost_alerts: Mutex::default(),
             starting: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),

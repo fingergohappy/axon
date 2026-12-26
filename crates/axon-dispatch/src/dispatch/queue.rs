@@ -274,7 +274,8 @@ impl DispatchService {
     }
 
     /// An explicit send may select a specific queued prompt even when
-    /// auto-draining is paused. Never override an outstanding writer.
+    /// auto-draining is paused or waits for an uncertain delivery. Never
+    /// override an outstanding writer.
     pub fn claim_prompt(
         &self,
         target: &PaneKey,
@@ -440,17 +441,19 @@ pub(crate) fn direct_blocked(
         |r| r.get(0),
     )?)
 }
+/// `explicit`: the user wants this one sent now, whether the queue is paused or
+/// it is not known what became of an earlier one.
 fn blocked(
     tx: &Transaction<'_>,
     target: &PaneKey,
     instance: &InstanceId,
-    ignore_pause: bool,
+    explicit: bool,
 ) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM paused_queues WHERE pane_key=?1 AND NOT ?3)
           OR EXISTS(SELECT 1 FROM delivery_queue WHERE pane_key=?1 AND status='applying')
           OR EXISTS(SELECT 1 FROM delivery_queue
-                    WHERE pane_key=?1 AND instance_id=?2 AND status='unknown')
+                    WHERE pane_key=?1 AND instance_id=?2 AND status='unknown' AND NOT ?3)
           OR EXISTS(SELECT 1 FROM sessions s
                     WHERE s.active=1 AND s.pane_key=?1 AND s.instance_id=?2
                       AND (EXISTS(SELECT 1 FROM questions q WHERE q.session_id=s.id
@@ -460,9 +463,9 @@ fn blocked(
           OR EXISTS(SELECT 1 FROM watchdog_dedup w
                     JOIN dispatches d USING(dispatch_id)
                     JOIN watchdog_state s USING(dispatch_id)
-                    WHERE w.in_flight=1 AND d.sender_pane_key=?1
+                    WHERE w.in_flight=1 AND NOT ?3 AND d.sender_pane_key=?1
                       AND json_extract(s.state_json,'$.sender_instance')=?2)",
-        params![target.to_string(), instance.as_str(), ignore_pause],
+        params![target.to_string(), instance.as_str(), explicit],
         |r| r.get(0),
     )?)
 }

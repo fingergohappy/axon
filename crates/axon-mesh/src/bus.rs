@@ -605,8 +605,8 @@ impl Mesh {
             channel_id: req.channel_id.clone(),
             doc_path: None,
             headline: format!(
-                "BLOCKED: [dispatch] unknown delivery dispatch={} target={} | verify pane then run: axon queue resolve {} --dispatch-id {} --delivered|--discard",
-                req.dispatch_id, req.target, req.target, req.dispatch_id
+                "BLOCKED: [dispatch] unknown delivery dispatch={} target={} | it may not have arrived: look at the pane, and dispatch again if it did not",
+                req.dispatch_id, req.target
             ),
             delivery_mode: DispatchDeliveryMode::Queue,
             stall_timeout_sec: 300,
@@ -1185,10 +1185,12 @@ pub(super) async fn reply(
     let mut results = m.outbox_result.subscribe();
     let (id, report, target, mut status) = m
         .db(move |m| {
+            let mut caller = None;
             if let Some(pid) = caller_pid
                 && let Some(pane) = m.caller_pane_sync(pid, false)?
             {
                 req.sender_pane_key = Some(pane.pane_key);
+                caller = Some(pane.instance_id);
             }
             let id = match (req.channel_id, req.doc_path) {
                 (Some(id), None) => id,
@@ -1208,13 +1210,22 @@ pub(super) async fn reply(
                     && report.round.is_none_or(|n| Some(n) == r.round)
                     && r.sender_pane_key == req.target
             };
+            let dispatches = DispatchService::new(m.store.clone());
+            // Only the agent that would have got it can tell.
+            if let (Some(answered), Some(caller)) = (&report.dispatch_id, &caller)
+                && dispatches.uncertain()?.iter().any(|task| {
+                    &task.0.dispatch_id == answered && &task.1 == caller && matches(task)
+                })
+            {
+                dispatches.confirm_answered(answered, now())?;
+            }
             let mut tasks = WatchdogService::new(m.store.clone())
                 .active_dispatches()?
                 .into_iter()
                 .filter(matches)
                 .peekable();
             if tasks.peek().is_none() {
-                tasks = DispatchService::new(m.store.clone())
+                tasks = dispatches
                     .delivered()?
                     .into_iter()
                     .filter(matches)

@@ -304,40 +304,63 @@ impl Mesh {
     /// that has come to rest has no message left that it still has to handle.
     /// So one that it never reported is gone if other words have left the box
     /// since. An alert says nothing that is worth more than all that follows.
-    /// Neither is sent again: it may have arrived after all.
-    fn give_up_lost(&self, pane: &PaneKey, instance: &InstanceId) -> Result<()> {
+    /// Without other words that takes longer. Neither is sent again: it may have
+    /// arrived after all. Returns the tasks among them, for their senders.
+    fn give_up_lost(&self, pane: &PaneKey, instance: &InstanceId) -> Result<Vec<DispatchRequest>> {
         const REST: Duration = Duration::from_secs(5);
-        const ALERT: Duration = Duration::from_secs(60);
-        let at_rest = SessionService::new(self.store.clone())
+        const SILENCE: Duration = Duration::from_secs(30);
+        // It may work, and only have said nothing since the daemon started.
+        const UNSURE: Duration = Duration::from_secs(120);
+        let record = SessionService::new(self.store.clone())
             .by_instance(instance.as_str())?
-            .is_some_and(|r| {
-                r.active && r.state_known && r.session.status == axon_proto::v1::SessionStatus::Idle
-            });
+            .filter(|r| r.active && r.session.status == axon_proto::v1::SessionStatus::Idle);
+        let at_rest = record.is_some();
+        let silence = match record.is_some_and(|r| r.state_known) {
+            true => SILENCE,
+            false => UNSURE,
+        };
         let dispatches = DispatchService::new(self.store.clone());
         let watchdog = WatchdogService::new(self.store.clone());
         let lost = watchdog.quarantined_for_pane(pane)?;
         if !at_rest {
             let mut vanished = self.vanished.lock().unwrap();
+            let mut unsettled = self.unsettled.lock().unwrap();
             for claim in dispatches.unknown(pane)? {
                 vanished.entry(claim.item().id).and_modify(|t| *t = None);
+                unsettled.remove(&claim.item().id);
             }
             let mut seen = self.lost_alerts.lock().unwrap();
             for lost in lost {
                 seen.remove(&(lost.alert.dispatch_id, lost.alert.kind));
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let mut given_up = Vec::new();
         let now = Utc::now().timestamp();
         for claim in dispatches.unknown(pane)? {
-            let id = claim.item().id;
-            let since = match self.vanished.lock().unwrap().get_mut(&id) {
-                Some(since) => *since.get_or_insert_with(std::time::Instant::now),
-                None => continue,
+            let item = claim.item();
+            let id = item.id;
+            if item.instance_id != *instance {
+                continue;
+            }
+            let start = std::time::Instant::now;
+            let removed = {
+                let mut vanished = self.vanished.lock().unwrap();
+                let since = vanished.get_mut(&id).map(|t| *t.get_or_insert_with(start));
+                since.is_some_and(|t| t.elapsed() >= REST)
             };
-            if since.elapsed() >= REST {
-                warn!(%pane, item = id, "a message was removed from the input box");
+            let quiet = {
+                let mut unsettled = self.unsettled.lock().unwrap();
+                unsettled.entry(id).or_insert_with(start).elapsed() >= silence
+            };
+            if removed || quiet {
+                warn!(%pane, item = id, removed, "gave up a message whose delivery remained unknown");
                 dispatches.discard_unknown(&claim, now)?;
                 self.vanished.lock().unwrap().remove(&id);
+                self.unsettled.lock().unwrap().remove(&id);
+                if let Delivery::Dispatch(request) = &item.delivery {
+                    given_up.push((**request).clone());
+                }
             }
         }
         for lost in lost {
@@ -350,14 +373,14 @@ impl Mesh {
                 .entry(key.clone())
                 .or_insert_with(std::time::Instant::now)
                 .elapsed()
-                >= ALERT
+                >= silence
             {
                 warn!(%pane, dispatch = key.0, "gave up an alert whose delivery remained unknown");
                 watchdog.resolve_in_flight(&key.0, key.1, false, now)?;
                 seen.remove(&key);
             }
         }
-        Ok(())
+        Ok(given_up)
     }
 
     /// Hands the next message to the agent past its input box, if there is a way.
@@ -588,24 +611,27 @@ impl Mesh {
         let pane = key.clone();
         let instance = physical.instance_id.clone();
         // pending_panes also lists quarantined writes. Do not poll the
-        // physical process or try to drain them until explicitly resolved.
-        let quarantined = self
+        // physical process or try to drain them until they are settled.
+        let (quarantined, given_up) = self
             .db(move |m| {
-                m.give_up_lost(&pane, &instance)?;
+                let given_up = m.give_up_lost(&pane, &instance)?;
                 let has_unknown_item = DispatchService::new(m.store.clone())
                     .unknown(&pane)?
                     .iter()
                     .any(|claim| claim.item().instance_id == instance);
                 if has_unknown_item {
-                    return Ok(true);
+                    return Ok((true, given_up));
                 }
                 let has_unknown_alert = WatchdogService::new(m.store.clone())
                     .quarantined_for_pane(&pane)?
                     .iter()
                     .any(|a| a.sender_instance.as_ref() == Some(&instance));
-                Ok(has_unknown_alert)
+                Ok((has_unknown_alert, given_up))
             })
             .await?;
+        for request in given_up {
+            self.notify_unknown_sender(&request).await;
+        }
         if quarantined {
             return Ok(false);
         }
@@ -2158,6 +2184,132 @@ async fn a_prompt_that_was_not_confirmed_is_settled_when_the_agent_got_it() -> R
         service.receipt("reply-1")?.status,
         axon_proto::v2::DispatchStatus::Delivered
     );
+    f.close().await;
+    Ok(())
+}
+
+/// An idle agy that got a message says only a moment later that it works. The
+/// next one must not remain in the box without Enter if that comes in between.
+#[tokio::test]
+async fn a_turn_that_begins_during_a_delivery_leaves_nothing_behind() -> Result<()> {
+    use axon_proto::{
+        v1::{ProviderId, SessionStatus},
+        v2::DispatchStatus,
+    };
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let (mesh, key) = (&f.mesh, &f.pane.pane_key);
+    let service = DispatchService::new(mesh.store.clone());
+    let sessions = SessionService::new(mesh.store.clone());
+    let mut record = mesh.providers.new_session(&f.pane, ProviderId::Agy)?;
+    let mut status = |status| -> Result<()> {
+        record.session.status = status;
+        record.state_known = true;
+        sessions.upsert(&record)?;
+        Ok(())
+    };
+    let is = |d: &str| Ok::<_, anyhow::Error>(service.receipt(d)?.status);
+    let submit = async |d: &str| {
+        mesh.submit(&f.dispatch(d, DispatchDeliveryMode::Safe)?)
+            .await
+    };
+    status(SessionStatus::Idle)?;
+    submit("d-1").await?;
+    submit("d-2").await?;
+    let begin = async {
+        while !f.received_now()?.ends_with("\x1b[201~") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        status(SessionStatus::Running)
+    };
+    let (done, begun) = tokio::join!(mesh.deliver_pane(key, &[]), begin);
+    begun?;
+    assert!(done?);
+    assert_eq!(is("d-1")?, DispatchStatus::Delivered);
+    assert!(f.received().await?.ends_with("\x1b[201~\r"));
+    assert!(!mesh.deliver_pane(key, &[]).await?, "it works");
+
+    status(SessionStatus::Idle)?;
+    assert!(mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(is("d-2")?, DispatchStatus::Delivered);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_message_of_unknown_fate_holds_up_the_others_only_for_a_while() -> Result<()> {
+    use axon_proto::{
+        v1::{PromptDeliveryMode, SessionStatus},
+        v2::DispatchStatus,
+    };
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+    let service = DispatchService::new(mesh.store.clone());
+    f.report(SessionStatus::Idle)?;
+    let gate = mesh.gate_settled(key, id).await;
+    let lose = async |d: &str| -> Result<()> {
+        mesh.submit(&f.dispatch(d, DispatchDeliveryMode::Safe)?)
+            .await?;
+        let gate = mesh.gate_settled(key, id).await;
+        let claim = service.claim(key, &gate)?.expect("a task");
+        service.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
+        Ok(())
+    };
+    let age = |secs| {
+        for since in mesh.unsettled.lock().unwrap().values_mut() {
+            *since -= Duration::from_secs(secs);
+        }
+    };
+    let give_up = || Ok::<_, anyhow::Error>(mesh.give_up_lost(key, id)?.len());
+    lose("d-1").await?;
+
+    // What the user sends now does not wait for it, all else does.
+    let prompt = axon_dispatch::dispatch::Prompt {
+        text: "now".into(),
+        delivery_mode: PromptDeliveryMode::Queue,
+    };
+    let (_, prompt) = service.submit_session_prompt(key, &prompt, &gate, None)?;
+    let prompt = prompt.expect("it is in the queue");
+    let gate = mesh.gate_settled(key, id).await;
+    assert!(service.claim(key, &gate)?.is_none());
+    assert!(service.claim_prompt(key, &gate, prompt, false)?.is_none());
+    let claim = service.claim_prompt(key, &gate, prompt, true)?;
+    service.finish(&claim.expect("sent now"), WriteOutcome::Delivered, 1)?;
+
+    // The agent may have it in a queue of its own while it works.
+    assert_eq!(give_up()?, 0);
+    age(29);
+    f.report(SessionStatus::Running)?;
+    assert_eq!(give_up()?, 0);
+    f.report(SessionStatus::Idle)?;
+    assert_eq!(give_up()?, 0);
+    age(29);
+    assert_eq!(give_up()?, 0);
+    age(2);
+    assert_eq!(give_up()?, 1);
+    assert!(service.unknown(key)?.is_empty());
+    assert_eq!(service.receipt("d-1")?.status, DispatchStatus::Unknown);
+
+    // An answer shows that it had arrived.
+    lose("d-2").await?;
+    let uncertain = service.uncertain()?;
+    assert_eq!(uncertain.len(), 2);
+    for d in ["d-1", "d-2"] {
+        service.confirm_answered(d, 2)?;
+        assert_eq!(service.receipt(d)?.status, DispatchStatus::Delivered);
+    }
+    assert!(service.unknown(key)?.is_empty() && service.uncertain()?.is_empty());
+
+    // It says nothing at all since the daemon was started.
+    lose("d-3").await?;
+    let sessions = SessionService::new(mesh.store.clone());
+    let mut record = sessions.by_instance(id.as_str())?.expect("a session");
+    record.state_known = false;
+    sessions.upsert(&record)?;
+    assert_eq!(give_up()?, 0);
+    age(60);
+    assert_eq!(give_up()?, 0);
+    age(61);
+    assert_eq!(give_up()?, 1);
     f.close().await;
     Ok(())
 }

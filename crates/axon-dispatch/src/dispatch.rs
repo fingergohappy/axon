@@ -361,6 +361,41 @@ impl DispatchService {
         self.0.read(|tx| list_delivered(tx, false))
     }
 
+    /// Tasks whose fate is unknown, also those that were given up.
+    pub fn uncertain(&self) -> Result<Vec<(DispatchRequest, InstanceId)>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT request_json,target_instance_id FROM dispatches
+                 WHERE status='unknown' AND target_instance_id IS NOT NULL",
+            )?;
+            stmt.query([])?
+                .and_then(|r| -> Result<_> {
+                    Ok((
+                        serde_json::from_str(&r.get::<_, String>(0)?)?,
+                        InstanceId::new(r.get::<_, String>(1)?)?,
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    /// The agent answers it, so it has arrived.
+    pub fn confirm_answered(&self, id: &str, now: i64) -> Result<()> {
+        self.0.write(|tx| {
+            let mut receipt = cached(tx, id, None)?.ok_or(Error::NotFound)?;
+            if receipt.status != Status::Unknown {
+                return Ok(());
+            }
+            receipt.status = Status::Delivered;
+            save_receipt(tx, &receipt, now)?;
+            tx.execute(
+                "DELETE FROM delivery_queue WHERE dispatch_id=? AND status='unknown'",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn retire_exited_instances(&self, now: i64) -> Result<usize> {
         self.retire_exited_instances_for_boot("", now)
     }

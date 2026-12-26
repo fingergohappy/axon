@@ -448,8 +448,11 @@ impl Mesh {
             gate.run_id.as_deref(),
             self.observer.is_none(),
         );
-        if !matches_run || (gate.state == GateState::Running && !matches!(mode, CutIn | Interrupt))
-        {
+        // An agent says only a moment after a message that it works on it. Once
+        // the next text is in the box, it is better sent during that turn than
+        // left there, where it would hold up all that follows.
+        let may_run = matches!(mode, CutIn | Interrupt) || draft_policy == DraftPolicy::Ignore;
+        if !matches_run || (gate.state == GateState::Running && !may_run) {
             gate.state = GateState::Unknown;
         } else if gate.run_id != initial.run_id {
             gate.run_id = initial.run_id.clone();
@@ -590,7 +593,8 @@ impl Mesh {
                                 same_run(initial.run_id.as_deref(), Some(b.run_id.as_str()), true)
                                     && b.state != GateState::Waiting
                                     && (b.state != GateState::Running
-                                        || matches!(mode, CutIn | Interrupt))
+                                        || matches!(mode, CutIn | Interrupt)
+                                        || draft_policy == DraftPolicy::Ignore)
                             })
                     },
                 )
