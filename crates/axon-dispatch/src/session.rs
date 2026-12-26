@@ -387,7 +387,7 @@ impl SessionService {
         done: bool,
         items: &[TimelineItem],
     ) -> Result<i64> {
-        self.ingest_with_options(record, state, done, items, true)
+        self.ingest_with_options(record, state, done, items, true, &[])
     }
 
     pub fn ingest_with_options(
@@ -397,6 +397,8 @@ impl SessionService {
         done: bool,
         items: &[TimelineItem],
         persist_items: bool,
+        // Can still be answered beside a new prompt.
+        open: &[String],
     ) -> Result<i64> {
         let id = &record.session.id;
         let run = &record.run_id;
@@ -426,7 +428,8 @@ impl SessionService {
             if record.session.status != SessionStatus::Waiting || introduces_prompt {
                 // A reply may have dismissed the dialog while still sending keys,
                 // and a single pane can only display one foreground prompt at a time.
-                prompts::expire_pending(tx, id, run)?;
+                let waiting = record.session.status == SessionStatus::Waiting;
+                prompts::expire_pending(tx, id, run, if waiting { open } else { &[] })?;
             }
             for item in items {
                 if let Some(a) = &item.approval

@@ -1241,6 +1241,93 @@ fn approval_through_the_hook(owner: &Node, gateway: &Node) {
     settle(&pending("sub"), "deny");
     assert_eq!(decision("sub")["interrupt"], Value::Null);
 
+    // A question is announced, asked, and a few seconds later mentioned again.
+    let questions = json!([
+        {"question": " Which? ", "header": "a", "multiSelect": false,
+            "options": [{"label": "x"}, {"label": "y"}]},
+        {"question": "What?", "header": "b", "multiSelect": true,
+            "options": [{"label": "1"}, {"label": "2"}, {"label": "3"}]}]);
+    let question = |name: &str| {
+        let hook_of = |part: &str, mut payload: Value| {
+            payload["tool_name"] = "AskUserQuestion".into();
+            payload["tool_input"] = json!({"questions": questions, "metadata": name});
+            hook(&format!("{name}-{part}"), payload);
+        };
+        hook_of(
+            "pre",
+            json!({"hook_event_name": "PreToolUse", "tool_use_id": name}),
+        );
+        eventually("the question is announced", || {
+            answer(&format!("{name}-pre")).is_some()
+        });
+        hook_of("ask", json!({"hook_event_name": "PermissionRequest"}));
+        let note = format!("{name}-note");
+        hook(
+            &note,
+            json!({"hook_event_name": "Notification", "message": "Claude needs your permission"}),
+        );
+        eventually("it is mentioned again", || answer(&note).is_some());
+        let boot = ok(request(gateway, Method::GET, "bootstrap", Value::Null));
+        let of = |kind: &str| {
+            let all = boot[kind].as_array().unwrap().iter();
+            all.filter(|q| q["sessionId"] == session.as_str()).count()
+        };
+        assert_eq!(
+            (of("pendingQuestions"), of("pendingApprovals")),
+            (1, 0),
+            "{boot}"
+        );
+    };
+    let reply = |body: Value| {
+        let path = format!("sessions/{session}/answer");
+        let mut result = None;
+        eventually("the hook waits", || {
+            let answered = request(gateway, Method::POST, &path, body.clone());
+            result = Some(answered).filter(|r| r.0 == StatusCode::OK);
+            result.is_some()
+        });
+        result.unwrap().1
+    };
+    question("ask-a");
+    let answers = json!({"q1": {"selectedIds": ["opt-2"], "customText": ""},
+        "q2": {"selectedIds": ["opt-1", "opt-3"], "customText": "four"}});
+    let result = reply(json!({"askId": "ask-a", "answers": answers}));
+    assert_eq!(result["question"]["status"], "submitted");
+    let given = decision("ask-a-ask");
+    assert_eq!(given["behavior"], "allow");
+    let input = json!({"questions": questions, "metadata": "ask-a",
+        "answers": {" Which? ": "y", "What?": "1, 3, four"}});
+    assert_eq!(given["updatedInput"], input);
+    question("ask-b");
+    let result = reply(json!({"askId": "ask-b", "cancel": true}));
+    assert_eq!(result["question"]["status"], "cancelled");
+    assert_eq!(decision("ask-b-ask")["interrupt"], true);
+
+    // Answered in the terminal.
+    question("ask-c");
+    hook(
+        "ask-c-done",
+        json!({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion",
+            "tool_input": {"questions": questions, "metadata": "ask-c"},
+            "tool_response": {"questions": questions,
+                "answers": {" Which? ": "z", "What?": "1, 2, 5"}}}),
+    );
+    eventually("the hook has ended", || answer("ask-c-ask").is_some());
+    assert_eq!(answer("ask-c-ask").unwrap(), "");
+    let path = format!("sessions/{session}/timeline?limit=50");
+    let page = ok(request(gateway, Method::GET, &path, Value::Null));
+    let items = page["items"].as_array().unwrap().iter();
+    let mut cards = items.filter(|i| i["question"]["askId"] == "ask-c");
+    let card = &cards.next().unwrap()["question"];
+    assert_eq!(card["status"], "resolved_terminal");
+    assert_eq!(card["answers"]["q1"]["customText"], "z");
+    assert_eq!(
+        card["answers"]["q2"]["selectedIds"],
+        json!(["opt-1", "opt-2"])
+    );
+    assert_eq!(card["answers"]["q2"]["customText"], "5");
+    assert!(cards.next().is_none());
+
     // Claude refuses one by itself after a while. Then nobody can allow it.
     hook("late", ask("late", ""));
     let late = pending("late");

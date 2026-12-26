@@ -54,6 +54,14 @@ pub(super) fn content_text(v: &Value) -> String {
         .join("\n")
 }
 
+/// What the user answered to `AskUserQuestion`, without what Claude puts around it.
+fn given_answers(result: &Value) -> Option<String> {
+    result["questions"].as_array()?;
+    let answers = result["answers"].as_object()?.values();
+    let answers: Vec<_> = answers.filter_map(Value::as_str).collect();
+    (!answers.is_empty()).then(|| clip_line(&answers.join("；"), 100))
+}
+
 fn user(rec: &Value, content: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
     let mut images = 0;
     let mut texts: Vec<&str> = content.as_str().into_iter().collect();
@@ -61,7 +69,10 @@ fn user(rec: &Value, content: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
         match field(block, "type") {
             "image" => images += 1,
             "text" => texts.push(field(block, "text")),
-            "tool_result" => out.extend(tools::result(block, ts)),
+            "tool_result" => out.extend(match given_answers(&rec["toolUseResult"]) {
+                Some(answers) => Some(entry("tool_result", answers, ts)),
+                None => tools::result(block, ts),
+            }),
             _ => {}
         }
     }

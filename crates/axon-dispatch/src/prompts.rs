@@ -94,7 +94,7 @@ impl Prompt for PendingQuestion {
             && self.answers.is_none()
     }
     fn expire(&mut self) {
-        self.status = QuestionStatus::Cancelled;
+        self.status = QuestionStatus::ResolvedTerminal;
         self.resolved_at = Some(Utc::now());
     }
 }
@@ -230,16 +230,18 @@ fn expire_items<P: Prompt>(
     session: &str,
     run: &str,
     only: Option<&str>,
+    keep: &[String],
 ) -> Result<usize> {
     let mut stmt = tx.prepare(&format!(
         "SELECT data_json FROM {} WHERE session_id=? AND run_id=?
          AND status IN ('pending','applying') AND (?3 IS NULL OR status=?3)",
         P::TABLE
     ))?;
-    let items = stmt
+    let mut items = stmt
         .query(params![session, run, only])?
         .and_then(|r| Ok(serde_json::from_str::<P>(&r.get::<_, String>(0)?)?))
         .collect::<Result<Vec<_>>>()?;
+    items.retain(|item| !keep.iter().any(|id| id == item.id()));
     let n = items.len();
     for mut item in items {
         item.expire();
@@ -253,8 +255,10 @@ fn expire_items<P: Prompt>(
 }
 
 pub(crate) fn expire(tx: &Transaction<'_>, session: &str, run: &str) -> Result<usize> {
-    Ok(expire_items::<PendingApproval>(tx, session, run, None)?
-        + expire_items::<PendingQuestion>(tx, session, run, None)?)
+    Ok(
+        expire_items::<PendingApproval>(tx, session, run, None, &[])?
+            + expire_items::<PendingQuestion>(tx, session, run, None, &[])?,
+    )
 }
 
 /// Called only after the daemon takes exclusive control. A previous
@@ -270,17 +274,22 @@ pub(crate) fn recover_claims(tx: &Transaction<'_>) -> Result<()> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (session, run) in runs {
-        expire_items::<PendingApproval>(tx, &session, &run, Some("applying"))?;
-        expire_items::<PendingQuestion>(tx, &session, &run, Some("applying"))?;
+        expire_items::<PendingApproval>(tx, &session, &run, Some("applying"), &[])?;
+        expire_items::<PendingQuestion>(tx, &session, &run, Some("applying"), &[])?;
     }
     Ok(())
 }
 
-/// On a same-run hook only retire requests that no writer has claimed.
+/// On a same-run hook only retire requests that no writer has claimed, except those to `keep`.
 /// A run replacement or close uses expire() to invalidate both states.
-pub(crate) fn expire_pending(tx: &Transaction<'_>, session: &str, run: &str) -> Result<()> {
-    expire_items::<PendingApproval>(tx, session, run, Some("pending"))?;
-    expire_items::<PendingQuestion>(tx, session, run, Some("pending"))?;
+pub(crate) fn expire_pending(
+    tx: &Transaction<'_>,
+    session: &str,
+    run: &str,
+    keep: &[String],
+) -> Result<()> {
+    expire_items::<PendingApproval>(tx, session, run, Some("pending"), keep)?;
+    expire_items::<PendingQuestion>(tx, session, run, Some("pending"), keep)?;
     Ok(())
 }
 
@@ -391,6 +400,25 @@ impl QuestionService {
                 item.resolved_at = Some(Utc::now());
             },
         )
+    }
+    /// The user has answered it in the terminal.
+    pub fn answered_in_terminal(
+        &self,
+        key: [&str; 3],
+        answers: impl FnOnce(&PendingQuestion) -> QuestionAnswers,
+    ) -> Result<()> {
+        self.0.write(|tx| {
+            let Some((PromptState::Pending, mut item)) = get::<PendingQuestion>(tx, key)? else {
+                return Ok(());
+            };
+            item.answers = Some(answers(&item)).filter(|a| !a.is_empty());
+            item.expire();
+            tx.execute(
+                "UPDATE questions SET status='expired',data_json=?4 WHERE session_id=?1 AND run_id=?2 AND ask_id=?3",
+                params![key[0], key[1], key[2], serde_json::to_string(&item)?],
+            )?;
+            item.emit(tx, key[1], "resolved")
+        })
     }
     pub fn answer(
         &self,

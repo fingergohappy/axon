@@ -355,7 +355,9 @@ impl Mesh {
             updated_at: session.updated_at,
         };
         let sessions = SessionService::new(self.store.clone());
-        let seq = sessions.ingest_with_options(record, &event, done, items, persist_items)?;
+        let open = self.askers.of(&record.instance_id.parse()?);
+        let seq =
+            sessions.ingest_with_options(record, &event, done, items, persist_items, &open)?;
         self.note_status(record)?;
         self.notify.notify_one();
         Ok((meta.done_rev + u64::from(done), seq))
@@ -389,7 +391,7 @@ pub(crate) fn hook_from_agent(
         "instanceId": pane.instance_id.as_str(),
         "payload": payload,
     }))?;
-    mesh.ingest_hook(req, None, None)
+    Ok(mesh.ingest_hook(req, None, None)?.accepted)
 }
 
 #[cfg(test)]
@@ -536,7 +538,7 @@ mod agy_background_done_tests {
                 "instanceId": pane.instance_id.as_str(),
                 "payload": payload,
             }))?;
-            mesh.ingest_hook(req, None, None)
+            Ok(mesh.ingest_hook(req, None, None)?.accepted)
         };
 
         // 1. Stop(fullyIdle: false) -> Idle, NOT done, no pane.done, no push, deferred_done_at set.
@@ -721,7 +723,7 @@ mod agy_background_done_tests {
                 "tool_input": {"command": "ls"},
             },
         }))?;
-        assert!(mesh.ingest_hook(req, None, None)?);
+        assert!(mesh.ingest_hook(req, None, None)?.accepted);
         let status = || -> Result<_> {
             let r = sessions.by_instance(pane.instance_id.as_str())?.unwrap();
             let open = sessions.has_pending(&r.session.id, &r.run_id)?;
@@ -756,7 +758,7 @@ mod agy_background_done_tests {
                 "instanceId": pane.instance_id.as_str(),
                 "payload": payload,
             }))?;
-            mesh.ingest_hook(req, None, None)
+            Ok(mesh.ingest_hook(req, None, None)?.accepted)
         };
 
         // 1. Background task starts in transcript + Agy emits Stop(fullyIdle: false).

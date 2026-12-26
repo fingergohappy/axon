@@ -799,7 +799,7 @@ mod tests {
         assert!(items[0].approval.as_ref().unwrap().resolved_at.is_some());
         assert_eq!(
             items[1].question.as_ref().unwrap().status,
-            QuestionStatus::Cancelled
+            QuestionStatus::ResolvedTerminal
         );
         assert!(items[1].question.as_ref().unwrap().resolved_at.is_some());
         Ok(())

@@ -6,7 +6,8 @@ use axon_mux::{Mux, ProcessInfo};
 use axon_proto::{
     address::{InstanceId, validate_id},
     v1::{
-        PendingApproval, PendingQuestion, ProviderId, SessionStatus, TimelineItem, TimelineItemType,
+        PendingApproval, PendingQuestion, PromptQuestion, ProviderId, QuestionAnswer,
+        QuestionAnswers, SessionStatus, TimelineItem, TimelineItemType,
     },
     v2::PaneLifecycleState,
 };
@@ -34,22 +35,12 @@ pub(crate) struct Hook {
     fields: serde_json::Map<String, Value>,
 }
 
-impl Hook {
-    /// Claude gives its requests no id. The process of the hook needs one to
-    /// wait for the answer. A question has answers of its own.
-    fn name_approval(&mut self) -> Option<String> {
-        let payload = self.fields.get_mut("payload")?;
-        if self.provider != ProviderId::Claude
-            || payload["hook_event_name"] != "PermissionRequest"
-            || payload["tool_name"] == "AskUserQuestion"
-        {
-            return None;
-        }
-        if prompt_id(payload).is_none() {
-            payload["permId"] = fresh_id().into();
-        }
-        prompt_id(payload).map(str::to_owned)
-    }
+/// What became of a hook.
+#[derive(Default)]
+pub(super) struct Taken {
+    pub(super) accepted: bool,
+    /// The approval or question that the process of this hook can wait for.
+    ask: Option<String>,
 }
 
 pub(super) struct HookCaller {
@@ -61,7 +52,7 @@ pub(super) struct HookCaller {
 pub(crate) async fn hook(
     State(mesh): State<Mesh>,
     peer: Option<Extension<axum::extract::ConnectInfo<crate::LocalPeer>>>,
-    Json(mut request): Json<Hook>,
+    Json(request): Json<Hook>,
 ) -> Api<Value> {
     let caller_pid = peer.and_then(|Extension(c)| c.0.pid);
     let target_pane = match request.pane_id.as_deref().filter(|s| !s.is_empty()) {
@@ -100,7 +91,6 @@ pub(crate) async fn hook(
     } else {
         None
     };
-    let perm_id = request.name_approval();
     let hook_event_name = request
         .fields
         .get("payload")
@@ -123,10 +113,10 @@ pub(crate) async fn hook(
     } else {
         None
     };
-    let accepted = mesh
+    let Taken { accepted, ask } = mesh
         .db(move |m| m.ingest_hook(request, caller, popup_snapshot))
         .await?;
-    if accepted && let Some(perm_id) = perm_id {
+    if let Some(id) = ask {
         // The phone shows it already, so its process must soon be ready.
         let m = mesh.clone();
         tokio::spawn(async move {
@@ -134,7 +124,7 @@ pub(crate) async fn hook(
                 tracing::warn!(%error, "cannot follow the transcripts");
             }
         });
-        let ask = mesh.asker(caller_pid, perm_id).await?;
+        let ask = mesh.asker(caller_pid, id).await?;
         return Ok(Json(json!({"ok":true,"accepted":true,"ask":ask})));
     }
     if accepted {
@@ -166,7 +156,7 @@ impl Mesh {
         mut req: Hook,
         caller: Option<HookCaller>,
         popup_snapshot: Option<String>,
-    ) -> Result<bool> {
+    ) -> Result<Taken> {
         let caller_pid = caller.as_ref().map(|c| c.pid);
         // The CLI envelopes the provider payload. Also accept SiliGo's flat
         // provider fields, with the same mandatory native launch fence.
@@ -206,7 +196,7 @@ impl Mesh {
         );
         if let Some(caller_pane) = caller_pane.as_ref() {
             if caller_pane.instance_id != pane.instance_id {
-                return Ok(false);
+                return Ok(Taken::default());
             }
             if let Some(caller) = caller.as_ref()
                 && let Some(processes) = caller.pane_processes.as_deref()
@@ -217,7 +207,7 @@ impl Mesh {
                     caller_pid = caller.pid,
                     "ignoring hook from non-foreground or nested agent process"
                 );
-                return Ok(false);
+                return Ok(Taken::default());
             }
         }
         for (name, expected) in [
@@ -236,7 +226,7 @@ impl Mesh {
             .get(req.provider)
             .context("unknown provider")?;
         let Some(event) = adapter.normalize_hook(&payload) else {
-            return Ok(false);
+            return Ok(Taken::default());
         };
         // Only matters if it has left a dialog behind.
         let agent_ended = payload["hook_event_name"] == "SubagentStop";
@@ -247,11 +237,11 @@ impl Mesh {
                 .unwrap()
                 .has_dialog_of(&instance_id, &payload)
         {
-            return Ok(false);
+            return Ok(Taken::default());
         }
         let batch_ended = payload["hook_event_name"] == "PostToolBatch";
         if batch_ended && !self.dialogs.lock().unwrap().asks(&instance_id, &payload) {
-            return Ok(false);
+            return Ok(Taken::default());
         }
         if !event.session_id.is_empty() {
             validate_id(&event.session_id)?;
@@ -278,7 +268,7 @@ impl Mesh {
                 old
             }
             Some(_) if event.event_type != Event::SessionStart => anyhow::bail!("stale provider"),
-            None if event.event_type == Event::SessionEnd => return Ok(false),
+            None if event.event_type == Event::SessionEnd => return Ok(Taken::default()),
             _ => self.providers.new_session(&pane, event.provider_id)?,
         };
         if !event.session_id.is_empty() {
@@ -291,22 +281,42 @@ impl Mesh {
             record.session.cwd.clone_from(&event.cwd);
         }
         let mut request_id = None;
+        let mut ask = None;
         if matches!(event.event_type, Event::Permission | Event::Question) {
+            // Claude runs this one while it shows the dialog, and takes an answer from it.
+            let waits = event.provider_id == ProviderId::Claude
+                && payload["hook_event_name"] == "PermissionRequest";
+            // It has announced its question a moment ago, with an id that is missing here.
+            let announced = {
+                let dialogs = self.dialogs.lock().unwrap();
+                match event.event_type {
+                    Event::Question => dialogs.question(&instance_id, &payload),
+                    _ => None,
+                }
+            };
+            if waits && let Some(id) = announced {
+                return Ok(Taken {
+                    accepted: true,
+                    ask: Some(id),
+                });
+            }
             let explicit_id = prompt_id(&payload);
             let session = &record.session.id;
             let run = &record.run_id;
             // Claude fires a richer `PermissionRequest` (with tool_name & tool_input)
-            // followed closely by a bare `Notification(permission_prompt)` lacking
-            // tool_input/permId. Keep the richer pending approval card intact (#62).
+            // followed by a bare `Notification(permission_prompt)` lacking
+            // tool_input/permId. Keep the richer pending card intact (#62). It also
+            // comes a few seconds after a question.
             if event.event_type == Event::Permission
                 && payload["hook_event_name"].as_str() == Some("Notification")
                 && explicit_id.is_none()
                 && payload.get("tool_input").is_none()
                 && (self.askers.any(&instance_id)
+                    || self.dialogs.lock().unwrap().has_question(&instance_id)
                     || ApprovalService::new(self.store.clone())
                         .has_recent_pending(session, run, 10)?)
             {
-                return Ok(false);
+                return Ok(Taken::default());
             }
             let id = explicit_id.map_or_else(fresh_id, str::to_owned);
             // An old request can be redelivered after the user has responded.
@@ -322,9 +332,10 @@ impl Mesh {
                     .is_some()
             };
             if known {
-                return Ok(false);
+                return Ok(Taken::default());
             }
             payload["permId"] = id.as_str().into();
+            ask = waits.then(|| id.clone());
             request_id = Some(id);
         }
         let kind = event.event_type;
@@ -340,7 +351,7 @@ impl Mesh {
             let open = if batch_ended {
                 // Otherwise it says nothing new.
                 if !dialogs.batch_ended(&instance_id, &payload) {
-                    return Ok(false);
+                    return Ok(Taken::default());
                 }
                 dialogs.is_open(&instance_id)
             } else {
@@ -353,6 +364,11 @@ impl Mesh {
         };
         // Those that are still open keep the session waiting.
         for id in &gone {
+            if payload["tool_response"]["answers"].is_object() {
+                let answers = |q: &PendingQuestion| given(q, &payload["tool_response"]["answers"]);
+                let key = [&record.session.id, &record.run_id, id].map(String::as_str);
+                QuestionService::new(self.store.clone()).answered_in_terminal(key, answers)?;
+            }
             sessions.expire_prompt(&record.session.id, &record.run_id, id)?;
         }
         if was_open && !open {
@@ -388,7 +404,10 @@ impl Mesh {
         } else if done {
             self.enqueue(&record, Notice::Done(rev, seq));
         }
-        Ok(true)
+        Ok(Taken {
+            accepted: true,
+            ask,
+        })
     }
 
     fn request_input(
@@ -444,6 +463,35 @@ impl Mesh {
         }
         Ok(item)
     }
+}
+
+/// What the user chose in Claude's own dialog.
+fn given(question: &PendingQuestion, answers: &Value) -> QuestionAnswers {
+    let answer = |q: &PromptQuestion| {
+        let (_, text) = answers
+            .as_object()?
+            .iter()
+            .find(|(k, _)| k.trim() == q.question)?;
+        let text = text.as_str()?;
+        let labels: Vec<_> = if q.multi_select {
+            text.split(", ").collect()
+        } else {
+            vec![text]
+        };
+        let id = |label: &&str| {
+            let option = q.options.iter().find(|o| o.label == **label)?;
+            Some(option.id.clone())
+        };
+        let selected_ids: Vec<_> = labels.iter().filter_map(id).collect();
+        let other = labels.iter().filter(|l| id(l).is_none()).copied();
+        let custom_text = other.collect::<Vec<_>>().join(", ");
+        let answer = QuestionAnswer {
+            selected_ids,
+            custom_text,
+        };
+        Some((q.id.clone(), answer))
+    };
+    question.questions.iter().filter_map(answer).collect()
 }
 
 fn prompt_id(raw: &Value) -> Option<&str> {

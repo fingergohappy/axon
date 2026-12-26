@@ -1,7 +1,9 @@
 use super::*;
+use crate::asker::Reply;
 use axon_dispatch::{ApprovalService, PromptState, QuestionService};
 use axon_providers::NormalizedHookEventType as Event;
 use axon_providers::usage::{ScreenActivity, detect_screen_activity, strip_ansi};
+use serde_json::Map;
 use std::collections::BTreeSet;
 
 fn distinctive_tokens(text: &str) -> Vec<String> {
@@ -706,7 +708,11 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
         None => m
             .askers
             .take(&instance, &id)
-            .and_then(|asker| asker.send(allow).ok())
+            .and_then(|asker| {
+                asker
+                    .send(if allow { Reply::Allow } else { Reply::Deny })
+                    .ok()
+            })
             .ok_or_else(|| error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting")),
     };
     m.db(move |m| {
@@ -784,18 +790,34 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
     } else {
         Some(plan(r.session.provider, &question, &req.answers, chat)?)
     };
-    let writer = Input::waiting(m, &r).await?;
-    verify_prompt_screen(m, &r, |clean| question_matches_screen(clean, &question)).await?;
+    let instance: InstanceId = r.instance_id.parse()?;
+    let writer = if m.askers.has(&instance, &req.ask_id) {
+        None
+    } else {
+        let writer = Input::waiting(m, &r).await?;
+        verify_prompt_screen(m, &r, |clean| question_matches_screen(clean, &question)).await?;
+        Some(writer)
+    };
     let (r, req) = m
         .db(move |m| {
             QuestionService::new(m.store.clone()).claim(&r.session.id, &r.run_id, &req.ask_id)?;
             Ok((r, req))
         })
         .await?;
-    let sent = if let Some(plan) = plan {
-        plan.execute(&r, &writer, &question, esc).await
-    } else {
-        dismiss(&writer, esc).await
+    let sent = match (writer, plan) {
+        (Some(writer), Some(plan)) => plan.execute(&r, &writer, &question, esc).await,
+        (Some(writer), None) => dismiss(&writer, esc).await,
+        // Only one request can have claimed the question, so no other takes it.
+        (None, plan) => {
+            let reply = match plan {
+                Some(_) => Reply::Answers(replies(&question, &req.answers)),
+                None => Reply::Deny,
+            };
+            m.askers
+                .take(&instance, &req.ask_id)
+                .and_then(|asker| asker.send(reply).ok())
+                .ok_or_else(|| error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting"))
+        }
     };
     m.db(move |m| {
         let r = current(m, &r)?;
@@ -818,13 +840,14 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         let (_, question) = q
             .get(&r.session.id, &r.run_id, id)?
             .ok_or(axon_dispatch::Error::NotFound)?;
-        let instance = r.instance_id.parse()?;
-        m.dialogs
-            .lock()
-            .unwrap()
-            .settled(&instance, Event::Question, id);
+        // To skip it stops the agent, but not one whose subagent had asked.
+        let running = {
+            let mut dialogs = m.dialogs.lock().unwrap();
+            let subagent = dialogs.settled(&instance, Event::Question, id);
+            !req.cancel || subagent && !dialogs.turn_is_over(&instance)
+        };
         m.dialog_closed(&instance, true)?;
-        let session = resolved(m, r, !req.cancel, preview.into())?;
+        let session = resolved(m, r, running, preview.into())?;
         Ok(json!({"session":session,"question":question}))
     })
     .await
@@ -925,6 +948,27 @@ fn plan(
         native.clear()
     }
     Ok(Plan { native, chat })
+}
+
+/// The answers as Claude's own dialog gives them. `plan` has checked them.
+fn replies(q: &PendingQuestion, answers: &QuestionAnswers) -> Map<String, Value> {
+    let mut all = Map::new();
+    for p in &q.questions {
+        let Some(a) = answers.get(&p.id) else {
+            continue;
+        };
+        let chosen = p.options.iter().filter(|o| a.selected_ids.contains(&o.id));
+        let mut chosen: Vec<_> = chosen.map(|o| o.label.as_str()).collect();
+        let custom = a.custom_text.trim();
+        let answer = if custom.is_empty() || chosen.is_empty() || p.multi_select {
+            chosen.extend((!custom.is_empty()).then_some(custom));
+            chosen.join(", ")
+        } else {
+            format!("{}（补充：{custom}）", chosen.join(", "))
+        };
+        all.insert(p.question.clone(), answer.into());
+    }
+    all
 }
 
 async fn dismiss(writer: &Input, count: usize) -> Result<()> {

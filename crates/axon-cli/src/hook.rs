@@ -111,6 +111,9 @@ async fn decision(config: Option<PathBuf>, mut ask: Value) -> Option<Value> {
             }
         };
         match answer {
+            Ok(answer) if answer["answers"].is_object() => {
+                return Some(answered(&reported["tool_input"], &answer["answers"]));
+            }
             Ok(answer) if answer["decision"] == "allow" => {
                 return Some(permission(json!({"behavior": "allow"})));
             }
@@ -139,6 +142,20 @@ async fn decision(config: Option<PathBuf>, mut ask: Value) -> Option<Value> {
             return None;
         }
     }
+}
+
+/// Claude looks for each answer under the exact text of its question.
+fn answered(input: &Value, answers: &Value) -> Value {
+    let mut input = input.clone();
+    let questions = input["questions"].as_array().into_iter().flatten();
+    let found: serde_json::Map<_, _> = questions
+        .filter_map(|q| {
+            let text = q["question"].as_str()?;
+            Some((text.to_owned(), answers.get(text.trim())?.clone()))
+        })
+        .collect();
+    input["answers"] = found.into();
+    permission(json!({"behavior": "allow", "updatedInput": input}))
 }
 
 fn permission(decision: Value) -> Value {

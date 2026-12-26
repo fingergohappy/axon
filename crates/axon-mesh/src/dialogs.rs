@@ -184,6 +184,24 @@ impl Dialogs {
         state.open.len() < open
     }
 
+    /// The id of this question, if it has been reported and is still open.
+    pub fn question(&self, instance: &InstanceId, payload: &Value) -> Option<String> {
+        let (tool, input) = tool(payload);
+        let agent = agent(payload);
+        let open = self.0.get(instance)?.open.iter();
+        open.filter(|d| d.kind == Event::Question && !d.id.is_empty())
+            .find(|d| d.agent == agent && d.tool == tool && d.input == *input)
+            .map(|d| d.id.clone())
+    }
+
+    /// Whether the phone shows any question.
+    pub fn has_question(&self, instance: &InstanceId) -> bool {
+        self.0.get(instance).is_some_and(|s| {
+            let mut open = s.open.iter();
+            open.any(|d| d.kind == Event::Question && !d.id.is_empty())
+        })
+    }
+
     /// The requests that the phone may show, by their ids.
     pub fn requests(&self, instance: &InstanceId) -> Vec<String> {
         let open = self.0.get(instance).into_iter().flat_map(|s| &s.open);
@@ -200,7 +218,11 @@ impl Dialogs {
             .get(instance)
             .is_some_and(|s| s.open.iter().chain(&s.answered).any(|d| d.id == id));
         if !known {
-            self.report(instance, Event::Permission, payload);
+            let kind = match tool(payload).0 {
+                "AskUserQuestion" => Event::Question,
+                _ => Event::Permission,
+            };
+            self.report(instance, kind, payload);
         }
     }
 
@@ -413,7 +435,13 @@ mod tests {
         assert!(d.report(&id, Event::Question, &question("1")));
         assert!(d.report(&id, Event::Question, &question("2")));
         assert_eq!(d.requests(&id), ["2"]);
+        assert_eq!(d.question(&id, &question("")).as_deref(), Some("2"));
+        assert!(d.has_question(&id));
+        let other = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [1]}});
+        assert_eq!(d.question(&id, &other), None);
         assert!(!d.report(&id, Event::ToolUse, &done));
+        assert_eq!(d.question(&id, &question("")), None);
+        assert!(!d.has_question(&id));
         assert!(d.report(&id, Event::Question, &question("3")));
         assert!(d.report(&id, Event::Question, &question("4")));
         d.settled(&id, Event::Question, "4");

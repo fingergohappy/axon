@@ -170,7 +170,7 @@ fn replacing_run_expires_claims_and_preserves_answers() -> Result<()> {
 #[test]
 fn ingesting_new_approval_expires_prior_pending_prompt_in_same_run() -> Result<()> {
     let store = Store::open(":memory:", "node")?;
-    let record = session(&store)?;
+    let mut record = session(&store)?;
     let sessions = SessionService::new(store.clone());
     let approvals = ApprovalService::new(store.clone());
     let state = axon_proto::topology::PaneStateEvent {
@@ -206,6 +206,18 @@ fn ingesting_new_approval_expires_prior_pending_prompt_in_same_run() -> Result<(
         approvals.get("node:s", "run", "b")?.unwrap().0,
         PromptState::Pending
     );
+    // Unless its own answer can still reach the agent.
+    let state_of = |id: &str| Ok::<_, Error>(approvals.get("node:s", "run", id)?.unwrap().0);
+    let open = ["b".to_owned()];
+    let ingest = |record: &SessionRecord, items: &[TimelineItem]| {
+        sessions.ingest_with_options(record, &state, false, items, true, &open)
+    };
+    ingest(&record, &[make_item("c", "echo c")])?;
+    assert_eq!(state_of("b")?, PromptState::Pending);
+    record.session.status = SessionStatus::Idle;
+    ingest(&record, &[])?;
+    assert_eq!(state_of("b")?, PromptState::Expired);
+    assert_eq!(state_of("c")?, PromptState::Expired);
     Ok(())
 }
 
@@ -537,6 +549,7 @@ fn ephemeral_ingest_emits_timeline_append_without_persisting_jsonl_rows() -> Res
         false,
         &[jsonl_item.clone(), approval_item.clone()],
         false,
+        &[],
     )?;
     let stored = timeline.list(&record.session.id, None, 100)?;
     assert_eq!(stored.len(), 1);
@@ -1006,7 +1019,7 @@ fn timeline_reads_reflect_resolved_and_expired_prompt_states_without_dual_writes
     questions.claim(&rec.session.id, &rec.run_id, "ask-ok")?;
     questions.answer(&rec.session.id, &rec.run_id, "ask-ok", ans.clone())?;
 
-    // Expire remaining pending prompts (perm-exp -> ResolvedTerminal, ask-exp -> Cancelled).
+    // Expire remaining pending prompts (perm-exp -> ResolvedTerminal, ask-exp -> ResolvedTerminal).
     let mut idle_rec = rec.clone();
     idle_rec.session.status = SessionStatus::Idle;
     let state = axon_proto::topology::PaneStateEvent {
@@ -1064,7 +1077,7 @@ fn timeline_reads_reflect_resolved_and_expired_prompt_states_without_dual_writes
     let item_q_exp = by_id("tl-q-exp");
     assert_eq!(
         item_q_exp.question.as_ref().unwrap().status,
-        QuestionStatus::Cancelled
+        QuestionStatus::ResolvedTerminal
     );
     assert!(item_q_exp.question.as_ref().unwrap().resolved_at.is_some());
 
