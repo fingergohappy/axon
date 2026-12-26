@@ -252,6 +252,7 @@ axon leave
 - **[docs/DESIGN.md](./docs/DESIGN.md)** — 架构设计与协议规范
 - **[docs/PLAN.md](./docs/PLAN.md)** — 分阶段实现计划与设计备忘
 - **[skills/axon/SKILL.md](./skills/axon/SKILL.md)** — 供 AI Agent 使用的 Axon 工作区/搜索/持久化技能
+- **[skills/axon-name/SKILL.md](./skills/axon-name/SKILL.md)** — 手动调用，让 AI Agent 按当前任务给自己的窗口起名
 - **[skills/axon-dispatch/SKILL.md](./skills/axon-dispatch/SKILL.md)** — 供 AI Agent 使用的派单与回信技能 (本机与跨机)
 - **[skills/agent-crew/SKILL.md](./skills/agent-crew/SKILL.md)** — 起 codex / pi / agy 窗口并行执行、拆分、对照或评审
 - **[skills/lane-lead/SKILL.md](./skills/lane-lead/SKILL.md)** — 担任总控，一个任务一个 Claude Code 窗口
