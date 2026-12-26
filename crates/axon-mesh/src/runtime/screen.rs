@@ -219,7 +219,7 @@ impl Mesh {
             Some(rows) => rows,
             None => self.mux.inspect_pane_processes(name).await?,
         };
-        let mut record = match gate::foreground(&processes) {
+        let (mut record, pid) = match gate::foreground(&processes) {
             Foreground::Unknown => return Ok(()),
             Foreground::Shell => {
                 let Some(mut old) = before.clone() else {
@@ -314,7 +314,7 @@ impl Mesh {
                     }
                     record.state_known = true;
                 }
-                record
+                (record, agent.pid)
             }
         };
         let (screen, output_offset) = self.mux.capture_with_offset(name, 40, true).await?;
@@ -337,6 +337,20 @@ impl Mesh {
             && self.input_draft(&pane.instance_id).await?.interrupted;
         if stopped {
             record.session.status = SessionStatus::Idle;
+        }
+        // Agents say nothing of a new conversation before its first prompt.
+        let has_menu = {
+            let drafts = self.drafts.lock().unwrap();
+            let draft = drafts.get(&pane.instance_id);
+            draft.is_some_and(|d| d.tracker.has_menu())
+        };
+        if record.session.status == SessionStatus::Idle
+            && (has_menu || !record.state_known)
+            && let Some((id, at)) = adapter.new_conversation(pid, &self.providers.env).await
+        {
+            let instance = pane.instance_id.clone();
+            self.db(move |m| m.conversation_began(&instance, id, at.into()))
+                .await?;
         }
         self.save_sample(pane, before, record, Some(screen)).await
     }

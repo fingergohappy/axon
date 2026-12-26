@@ -536,6 +536,9 @@ impl Mesh {
         };
         if outcome == WriteOutcome::ZeroWritten {
             self.starting.lock().unwrap().remove(instance);
+        } else {
+            let now = Utc::now();
+            self.last_sent.lock().unwrap().insert(instance.clone(), now);
         }
         outcome
     }
@@ -1411,6 +1414,63 @@ async fn an_agent_that_the_user_has_used_is_not_taken_for_a_new_one() -> Result<
     }
     f.keys("go\r").await?;
     assert_eq!(gate().await, axon_proto::v2::GateState::Unknown);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_conversation_is_ready_like_a_new_agent() -> Result<()> {
+    use axon_proto::v2::GateState;
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let id = &f.pane.instance_id;
+    f.draw("\x1b[?2004h\x1b[?25h\nready\n").await?;
+    f.mesh.sample_screen(f.pane.clone()).await?;
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    let mut record = sessions.by_instance(id.as_str())?.expect("a session");
+    record.native_session_id = "2".into();
+    record.state_known = false;
+    sessions.upsert(&record)?;
+    f.mesh.note_status(&record)?;
+    let kind = axon_providers::NormalizedHookEventType::UserPrompt;
+    let provider = axon_proto::v1::ProviderId::Agy;
+    f.mesh
+        .note_prompt_report(id, provider, kind, &serde_json::json!({}))?;
+    let quiet = crate::runtime::screen::STOPPED_QUIET;
+    tokio::time::sleep(quiet + Duration::from_millis(200)).await;
+    let gate = async || f.mesh.gate(&f.pane.pane_key, id).await.state;
+    let covered = async || Ok::<_, anyhow::Error>(f.mesh.input_draft(id).await?.has_text);
+    let began = |id: &str, at| {
+        f.mesh
+            .conversation_began(&f.pane.instance_id, id.into(), at)
+    };
+
+    let before = Utc::now();
+    f.keys("/clear\r").await?;
+    assert!(covered().await?);
+    gate().await;
+    assert_eq!(gate().await, GateState::Unknown);
+    began("2", before)?;
+    assert!(covered().await?, "the command came later");
+    assert_eq!(gate().await, GateState::Unknown);
+    began("1", Utc::now())?;
+    assert!(!covered().await?);
+    assert_eq!(gate().await, GateState::Unknown, "that is another one");
+    let at = Utc::now();
+    began("2", at)?;
+    assert_eq!(gate().await, GateState::Idle);
+
+    // Whatever comes later has nothing to do with it.
+    f.keys("\x1b").await?;
+    f.keys("\x1b").await?;
+    began("2", at)?;
+    assert!(covered().await?, "the list of prompts is open");
+    f.keys("\x1b").await?;
+    assert!(!covered().await?);
+    f.keys("/config\r").await?;
+    f.keys("\x1b[B").await?;
+    began("2", at)?;
+    assert!(covered().await?, "the menu is open");
+    assert_eq!(gate().await, GateState::Unknown);
     f.close().await;
     Ok(())
 }

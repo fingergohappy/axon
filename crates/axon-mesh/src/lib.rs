@@ -57,6 +57,10 @@ struct DraftState {
     /// How often the box had been sent when a message last came past it. Some
     /// agents report only that a turn begins, not with which prompt.
     passed: Option<u32>,
+    /// Since when a menu may be open.
+    menu_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// The conversation that the agent began last, and when.
+    conversation: Option<(String, chrono::DateTime<chrono::Utc>)>,
 }
 
 /// What the hooks of an agent have reported since the daemon started.
@@ -74,6 +78,8 @@ impl DraftState {
             dialog: Default::default(),
             last_key: None,
             passed: None,
+            menu_since: None,
+            conversation: None,
         }
     }
 
@@ -732,6 +738,22 @@ impl Mesh {
         });
     }
 
+    /// The command that began this conversation is over, and so is whatever
+    /// menu was open before. A later one may be open.
+    fn conversation_began(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        id: String,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        self.settle_input(instance, |d| {
+            if d.menu_since.is_some_and(|since| since < at) {
+                d.tracker.reported();
+            }
+            d.conversation = Some((id, at));
+        })
+    }
+
     fn store_draft(&self, instance: &axon_proto::address::InstanceId) {
         let id = instance.clone();
         self.in_background(move |m| {
@@ -1072,7 +1094,13 @@ impl Mesh {
                     let now = chrono::Utc::now();
                     self.last_sent.lock().unwrap().insert(instance.clone(), now);
                 }
+                let menu = |t: &DraftTracker| t.has_menu().then(|| t.submits());
+                let before = menu(&state.tracker);
                 state.tracker.feed(bytes);
+                let after = menu(&state.tracker);
+                if after.is_some() && after != before {
+                    state.menu_since = state.last_key;
+                }
                 // A shell command, which may start an agent with an empty box.
                 let enter = bytes.ends_with(b"\r")
                     || menu_keys(bytes).is_some_and(|k| k.last() == Some(&MenuKey::Enter));

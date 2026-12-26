@@ -124,6 +124,11 @@ impl DraftTracker {
         self.typed = None;
     }
 
+    /// Whether a menu may have the keyboard.
+    pub fn has_menu(&self) -> bool {
+        self.menu
+    }
+
     pub fn submits(&self) -> u32 {
         self.submits
     }

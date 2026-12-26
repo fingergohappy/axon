@@ -284,6 +284,21 @@ impl AgentProvider for AgyProvider {
         crate::env::only(conversations(&files, "presence"))
     }
 
+    // It creates the lock with the conversation and never writes to it.
+    async fn new_conversation(
+        &self,
+        agent_pid: u32,
+        env: &EnvMap,
+    ) -> Option<(String, std::time::SystemTime)> {
+        let files = crate::env::all_open_files(agent_pid, env).await?;
+        let id = crate::env::only(conversations(&files, "presence"))?;
+        let lock = files
+            .iter()
+            .find(|f| f.ends_with(format!("presence/{id}.lock")))?;
+        let began = tokio::fs::metadata(lock).await.ok()?.modified().ok()?;
+        Some((id, began))
+    }
+
     fn send_now_capability(&self, env: &EnvMap) -> SendNowInfo {
         let supports_trigger = settings(env)["queuedMessages"] != "send-immediately";
         SendNowInfo {

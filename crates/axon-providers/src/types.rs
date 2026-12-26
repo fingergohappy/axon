@@ -87,6 +87,15 @@ pub trait AgentProvider: Send + Sync {
     async fn shown_session(&self, _agent_pid: u32, _env: &EnvMap) -> Option<String> {
         None
     }
+    /// The conversation that this process began last, and when, if there may
+    /// be no prompt in it yet.
+    async fn new_conversation(
+        &self,
+        _agent_pid: u32,
+        _env: &EnvMap,
+    ) -> Option<(String, std::time::SystemTime)> {
+        None
+    }
     fn install_hook(&self, ctx: &HookInstallContext) -> Vec<HookInstallReport> {
         crate::hook_fs::configure(self.id(), ctx, true)
     }

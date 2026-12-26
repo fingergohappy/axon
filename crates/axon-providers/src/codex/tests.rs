@@ -156,9 +156,23 @@ async fn main_fd_lock_and_opt_in_cwd() {
     let shown = async || CodexProvider.shown_session(42, &env).await;
     assert_eq!(shown().await.as_deref(), Some(ID));
     // It keeps the one before `/new`, and the new one has no file yet.
-    let new = "thread-writer-locks/11111111-2222-4333-8444-555555555559.lock";
-    symlink(write(&home, new, ""), fds.join("3")).unwrap();
+    let new = async || CodexProvider.new_conversation(42, &env).await;
+    let lock = write(&home, &format!("thread-writer-locks/{ID}.lock"), "");
+    symlink(lock, fds.join("5")).unwrap();
+    assert_eq!(new().await, None);
+    let id = "11111111-2222-4333-8444-555555555559";
+    let lock = write(&home, &format!("thread-writer-locks/{id}.lock"), "");
+    symlink(&lock, fds.join("3")).unwrap();
     assert_eq!(shown().await, None);
+    let began = lock.metadata().unwrap().modified().unwrap();
+    assert_eq!(new().await, Some((id.into(), began)));
+    // The first prompt gives it a file.
+    let file = format!("sessions/2026/01/02/rollout-00-{id}.jsonl");
+    let file = write(&home, &file, SAMPLE);
+    symlink(&file, fds.join("4")).unwrap();
+    assert_eq!(new().await, None);
+    fs::remove_file(fds.join("4")).unwrap();
+    fs::remove_file(file).unwrap();
     let other = dir.path().join("proc/43/fd");
     fs::create_dir_all(&other).unwrap();
     let lock = write(&home, &format!("thread-writer-locks/{ID}.lock"), "");

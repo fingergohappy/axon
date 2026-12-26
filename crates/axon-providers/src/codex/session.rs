@@ -7,6 +7,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::LazyLock,
+    time::SystemTime,
 };
 
 // A single Codex process can hold rollouts for both the main thread and its agents.
@@ -143,6 +144,22 @@ pub(super) fn held(files: &[PathBuf]) -> Vec<String> {
     }
     held.retain(|id| !subagents.contains(id));
     held
+}
+
+/// The latest conversation that has only a lock, and when that was created.
+/// The first prompt gives it a file.
+pub(super) fn without_prompt(files: &[PathBuf]) -> Option<(String, SystemTime)> {
+    let paths = || files.iter().filter_map(|path| path.to_str());
+    let has_file = |id: &str| {
+        paths()
+            .filter_map(|s| ROLLOUT.captures(s))
+            .any(|caps| caps[1].eq_ignore_ascii_case(id))
+    };
+    paths()
+        .filter_map(|s| Some((s, LOCK.captures(s)?[1].to_owned())))
+        .filter(|(_, id)| !has_file(id))
+        .filter_map(|(s, id)| Some((id, fs::metadata(s).ok()?.modified().ok()?)))
+        .max_by_key(|(_, began)| *began)
 }
 
 pub(super) fn native(

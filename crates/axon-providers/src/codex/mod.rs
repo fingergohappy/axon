@@ -255,6 +255,17 @@ impl AgentProvider for CodexProvider {
             .ok()?
     }
 
+    async fn new_conversation(
+        &self,
+        pid: u32,
+        env: &EnvMap,
+    ) -> Option<(String, std::time::SystemTime)> {
+        let files = crate::env::all_open_files(pid, env).await?;
+        tokio::task::spawn_blocking(move || session::without_prompt(&files))
+            .await
+            .ok()?
+    }
+
     fn send_now_capability(&self, _: &EnvMap) -> SendNowInfo {
         SendNowInfo {
             label: "立即发送".into(),

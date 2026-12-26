@@ -164,6 +164,10 @@ async fn native_session_by_open_lock() {
     let again = p.resolve_native_session("", 42, "", false, &env).await;
     assert_eq!(again.unwrap().session_id, sid);
     assert_eq!(p.shown_session(42, &env).await.as_deref(), Some(sid));
+    let lock = agy.join(format!("presence/{sid}.lock"));
+    let began = lock.metadata().unwrap().modified().unwrap();
+    let new = p.new_conversation(42, &env).await;
+    assert_eq!(new, Some((sid.into(), began)));
     fs::write(agy.join(format!("presence/{old}.lock")), "").unwrap();
     symlink(agy.join(format!("presence/{old}.lock")), fd.join("6")).unwrap();
     assert_eq!(p.shown_session(42, &env).await, None);

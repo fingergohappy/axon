@@ -385,25 +385,35 @@ impl Mesh {
         dialogs.is_open(instance) || dialogs.is_closing(instance)
     }
 
-    /// Nobody has sent anything to this agent since it was started. What was
-    /// sent before this daemon was started is not known.
+    /// Nobody has sent anything to this agent since it was started, or since it
+    /// began its conversation. What was sent before this daemon was started is
+    /// not known.
     fn is_unused(&self, record: &SessionRecord, instance: &InstanceId, run: &str) -> bool {
         let started = run
             .rsplit_once('-')
             .and_then(|(_, pid)| axon_mux::proc::started_at(pid.parse().ok()?))
             .map(chrono::DateTime::<Utc>::from);
-        // The start time can be off by a second.
-        let second = chrono::Duration::seconds(1);
-        let Some(started) = started.filter(|at| *at > self.started - second) else {
+        let Some(started) = started else {
             return false;
         };
-        // The command that started it ends with Enter as well. No agent takes
-        // input that soon.
-        let first = started + second;
+        // The start time can be off by a second.
+        let second = chrono::Duration::seconds(1);
+        let conversation = {
+            let drafts = self.drafts.lock().unwrap();
+            let began = drafts.get(instance).and_then(|d| d.conversation.clone());
+            began.filter(|(id, _)| *id == record.native_session_id)
+        };
+        let (first, may_have_reported) = match conversation {
+            Some((_, at)) if at > self.started && at > started + second => (at, true),
+            // The command that started it ends with Enter as well. No agent
+            // takes input that soon.
+            _ if started > self.started - second => (started + second, false),
+            _ => return false,
+        };
         // Codex has a session id from the start, but no file before the first
         // prompt.
         record.transcript_path.is_empty()
-            && !self.has_reported(instance)
+            && (may_have_reported || !self.has_reported(instance))
             && self
                 .last_sent
                 .lock()
