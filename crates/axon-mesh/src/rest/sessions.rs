@@ -4,7 +4,7 @@ use crate::{
     runtime::{self, transcript},
     workers::gate,
 };
-use axon_dispatch::{TimelineService, read_state::PaneEdits};
+use axon_dispatch::{AgentMessageService, TimelineService, read_state::PaneEdits};
 use axon_mux::Mux;
 use axon_proto::address::{PaneBackend, PaneKey};
 use chrono::Utc;
@@ -276,15 +276,17 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
     let key = id.clone();
     let before_db = before.clone();
     let is_jsonl_cursor = jsonl_before.is_some();
-    let (anchor_db, mut db_rows, db_has_more, phone_prompts) = m
+    let pane = r.pane_key.clone();
+    let (anchor_db, mut db_rows, db_has_more, phone_prompts, sent) = m
         .db(move |m| {
+            let sent = AgentMessageService::new(m.store.clone()).sent_to(&pane)?;
             let tl = TimelineService::new(m.store.clone());
             let phone_prompts = tl.list_phone_prompts(&key, 500)?;
             if let Some(before_id) = before_db.as_deref()
                 && !is_jsonl_cursor
             {
                 let Some((anchor_ord, anchor_item)) = tl.get_with_ordinal(&key, before_id)? else {
-                    return Ok((None, Vec::new(), false, phone_prompts));
+                    return Ok((None, Vec::new(), false, phone_prompts, sent));
                 };
                 let rows = tl.list_with_ordinals(&key, Some(anchor_ord), limit + 1)?;
                 let has_more = rows.len() > limit;
@@ -293,11 +295,12 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
                     rows,
                     has_more,
                     phone_prompts,
+                    sent,
                 ))
             } else {
                 let rows = tl.list_with_ordinals(&key, None, 5001)?;
                 let has_more = rows.len() > 5000;
-                Ok((None, rows, has_more, phone_prompts))
+                Ok((None, rows, has_more, phone_prompts, sent))
             }
         })
         .await?;
@@ -374,6 +377,7 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
                 .map(|e| transcript::timeline_item_at(&id, &actual_tag, e, fallback_ts))
                 .collect::<Result<Vec<_>>>()?;
             jsonl_items = transcript::dedup_jsonl_against_phone_prompts(converted, &phone_prompts);
+            crate::agent_messages::mark(&mut jsonl_items, &sent);
             if let Some((_, anchor)) = &anchor_db {
                 let anchor_ts = anchor.ts.timestamp();
                 jsonl_items.retain(|item| item.ts.timestamp() < anchor_ts);
@@ -562,6 +566,100 @@ mod tests {
         // Unknown cursor returns empty page.
         let (empty, more) = fetch_page(&mesh, &record, "limit=10&before=nonexistent-id").await?;
         assert!(empty.is_empty() && !more);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timeline_tells_messages_of_agents_from_those_of_the_user() -> Result<()> {
+        use axon_dispatch::dispatch::Delivery;
+        use axon_proto::v1::AgentMessageKind::{Notice, Report, Task};
+        let (tmp, mesh) = search_fixture()?;
+        let pane: PaneKey = "a:p1".parse()?;
+        let mut texts = vec![];
+        for (id, headline) in [
+            ("d-1", "typed into the box"),
+            ("d-2", "for an idle agent"),
+            ("d-3", "during a turn"),
+            ("reply-1", "DONE: ready | axon channel read a/1"),
+        ] {
+            let req: axon_proto::v2::DispatchRequest = serde_json::from_value(json!({
+                "dispatchId": id, "target": "a:p1", "channelId": "b/task", "round": 1,
+                "headline": headline, "senderNodeId": "b", "senderPaneKey": "b:p9"
+            }))?;
+            texts.push(crate::workers::dispatch_pointer(&req)?);
+            mesh.note_delivery(&Delivery::Dispatch(Box::new(req)));
+        }
+        let alert = "BLOCKED: [watchdog] processExited dispatch=d-9";
+        let about: axon_proto::v2::WatchdogAlert = serde_json::from_value(json!({
+            "dispatchId": "d-9", "paneKey": "b:p8", "kind": "processExited",
+            "timestamp": Utc::now(), "tailLines": []
+        }))?;
+        mesh.note_alert(&pane, &about, alert);
+
+        let plugin = json!({"kind": "plugin", "name": "axon-inbox"});
+        let framed = format!("The axon-inbox plugin sent a message:\n{}", texts[1]);
+        let user = |origin: &str, text: &str| {
+            json!({"type": "user", "timestamp": Utc::now(), "origin": {"kind": origin},
+                "message": {"role": "user", "content": text}})
+        };
+        let during_a_turn = |text: &str| {
+            json!({"type": "attachment", "timestamp": Utc::now(), "attachment": {
+                "type": "queued_command", "commandMode": "prompt", "origin": plugin, "prompt": text}})
+        };
+        let rows = [
+            user("human", &texts[0]),
+            json!({"type": "user", "timestamp": Utc::now(), "origin": plugin,
+                "promptSource": "system", "turnOrigin": "system",
+                "pluginPrompt": {"name": "axon-inbox", "text": texts[1]},
+                "message": {"role": "user", "content": framed}}),
+            during_a_turn(&texts[2]),
+            during_a_turn(&texts[3]),
+            during_a_turn(alert),
+            user("human", "DONE: I have done it myself"),
+        ];
+        let path = tmp.path().join("agents.jsonl");
+        let raw: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(&path, raw)?;
+        let mut record = mesh.providers.new_session(
+            &PaneInstance {
+                pane_key: pane,
+                instance_id: "i1".parse()?,
+                window_id: "w1".into(),
+                pane_index: 1,
+                lifecycle_state: PaneLifecycleState::Live,
+                operation_id: "op".into(),
+                boot_id: None,
+                child_pid: None,
+                child_start_time: None,
+                control_gen: None,
+                exit_code: None,
+                exit_reason: None,
+                final_offset: None,
+                exited_at: None,
+            },
+            ProviderId::Claude,
+        )?;
+        record.transcript_path = path.display().to_string();
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+        let (items, _) = fetch_page(&mesh, &record, "limit=20").await?;
+        let marks: Vec<_> = items
+            .iter()
+            .map(|i| i.agent_message.as_ref())
+            .map(|m| m.map(|m| (m.kind, m.dispatch_id.as_str(), m.sender.as_str())))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                Some((Task, "d-1", "b:p9")),
+                Some((Task, "d-2", "b:p9")),
+                Some((Task, "d-3", "b:p9")),
+                Some((Report, "reply-1", "b:p9")),
+                Some((Notice, "d-9", "b:p8")),
+                None
+            ],
+            "{items:?}"
+        );
+        assert_eq!(items[1].text, texts[1]);
         Ok(())
     }
 

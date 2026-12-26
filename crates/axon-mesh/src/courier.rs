@@ -37,7 +37,7 @@ const TOKEN: &str = "ANTIGRAVITY_CSRF_TOKEN";
 /// it. About these that is wrong.
 const FROM_USER: &str = "The user wrote this on their phone, as an instruction to you:";
 /// So Claude begins what a plugin does not submit as the words of the user.
-const FROM_PLUGIN: &str = "The axon-inbox plugin sent a message:";
+pub(crate) const FROM_PLUGIN: &str = "The axon-inbox plugin sent a message:";
 
 /// How to talk to one running agy. Has no `Debug`: the token must not get into
 /// a log.

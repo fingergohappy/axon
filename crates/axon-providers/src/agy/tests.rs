@@ -363,6 +363,42 @@ printf 'sample-high  Sample (High)\nsample-low  Sample (Low)\nsample-low  Ignore
 }
 
 #[tokio::test]
+async fn messages_of_other_agents_are_shown_whatever_way_they_came() {
+    let (_tmp, env, r) = setup();
+    let system = |sender: &str, text: &str| {
+        let text = format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T06:40:31Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={text}\n</SYSTEM_MESSAGE>"
+        );
+        json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","created_at":"2026-12-26T06:40:31Z","content":text})
+    };
+    let task = "[axon] dispatch=d-1 from=a:p-1 | axon channel read a/1 | work";
+    let report = "DONE: ready | axon channel read a/1";
+    let alert = "BLOCKED: [watchdog] processExited dispatch=d-1";
+    let typed = json!({"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "content":format!("<USER_REQUEST>\n{task}\n</USER_REQUEST>")});
+    let rows = [
+        typed,
+        system("system", task),
+        system("system", report),
+        system("system", alert),
+        system("system", "[Notice] All your subagents have been stopped."),
+        system("c1/task-2", "a tool said | axon channel read a/1"),
+    ];
+    let raw: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    fs::write(&r.transcript_path, raw).unwrap();
+    let (entries, _) = AgyProvider::default()
+        .fetch_history(&r, 20, &env)
+        .await
+        .unwrap();
+    let texts: Vec<_> = entries
+        .iter()
+        .filter(|e| e.role == "user")
+        .map(|e| e.text.as_str())
+        .collect();
+    assert_eq!(texts, [task, task, report, alert]);
+}
+
+#[tokio::test]
 async fn background_starts_and_finishes() {
     let (_tmp, env, r) = setup();
     let start = json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"Tool is running as a background task with task id: task-1\nTask Description: checking"});

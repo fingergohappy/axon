@@ -457,11 +457,16 @@ impl Mesh {
             let id = alert.alert.dispatch_id.clone();
             let kind = alert.alert.kind;
             let observed = gate.clone();
+            let (pane, noted) = (key.clone(), alert.alert.clone());
             let Some(claim) = self
                 .db(move |m| {
                     let watchdog = WatchdogService::new(m.store.clone());
                     let now = Utc::now().timestamp();
-                    Ok(watchdog.claim_inbox_direct(&id, kind, &observed, now)?)
+                    let claim = watchdog.claim_inbox_direct(&id, kind, &observed, now)?;
+                    if let Some(claim) = &claim {
+                        m.note_alert(&pane, &noted, &claim.pointer);
+                    }
+                    Ok(claim)
                 })
                 .await?
             else {
@@ -478,7 +483,11 @@ impl Mesh {
         let Some(claim) = self
             .db(move |m| {
                 let service = DispatchService::new(m.store.clone());
-                Ok(service.claim_direct(&pane, &launch, way(provider, idle))?)
+                let claim = service.claim_direct(&pane, &launch, way(provider, idle))?;
+                if let Some(claim) = &claim {
+                    m.note_delivery(&claim.item().delivery);
+                }
+                Ok(claim)
             })
             .await?
         else {
@@ -876,15 +885,20 @@ impl Mesh {
             let id = alert.alert.dispatch_id.clone();
             let kind = alert.alert.kind;
             let observed = gate.clone();
+            let (pane, noted) = (key.clone(), alert.alert.clone());
             if let Some(claim) = self
                 .db(move |m| {
-                    Ok(WatchdogService::new(m.store.clone()).claim_inbox_if(
+                    let claim = WatchdogService::new(m.store.clone()).claim_inbox_if(
                         &id,
                         kind,
                         Some(&observed),
                         Utc::now().timestamp(),
                         takes_input,
-                    )?)
+                    )?;
+                    if let Some(claim) = &claim {
+                        m.note_alert(&pane, &noted, &claim.pointer);
+                    }
+                    Ok(claim)
                 })
                 .await?
             {
@@ -905,11 +919,15 @@ impl Mesh {
         if let Some(claim) = self
             .db(move |m| {
                 let service = DispatchService::new(m.store.clone());
-                Ok(if takes_input {
+                let claim = if takes_input {
                     service.claim_during_turn(&pane, &observed)?
                 } else {
                     service.claim(&pane, &observed)?
-                })
+                };
+                if let Some(claim) = &claim {
+                    m.note_delivery(&claim.item().delivery);
+                }
+                Ok(claim)
             })
             .await?
         {
@@ -1823,6 +1841,13 @@ async fn a_report_reaches_a_running_agent_at_once() -> Result<()> {
     f.report(Idle)?;
     assert!(f.deliver().await?);
     assert_eq!(status("task")?, Delivered);
+    // The files of the agent do not tell who has sent it. This does.
+    let key = f.pane.pane_key.to_string();
+    let sent = axon_dispatch::AgentMessageService::new(mesh.store.clone()).sent_to(&key)?;
+    let find = |id: &str| sent.iter().find(|m| m.message.dispatch_id == id).unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(find("reply-1").text, "DONE: finished");
+    assert!(f.received().await?.contains(&find("task").text));
     f.close().await;
     Ok(())
 }
@@ -2599,7 +2624,12 @@ async fn a_waiting_process_gets_messages_whatever_the_input_box_holds() -> Resul
     record.session.status = SessionStatus::Idle;
     sessions.upsert(&record)?;
     assert!(mesh.deliver_pane(key, &[]).await?);
-    assert!(message.await?.unwrap().contains("dispatch=d-1"));
+    let got = message.await?.unwrap();
+    assert!(got.contains("dispatch=d-1"));
+    let sent = axon_dispatch::AgentMessageService::new(mesh.store.clone());
+    let sent = sent.sent_to(&key.to_string())?;
+    assert_eq!(sent.len(), 4, "three reports and the task");
+    assert!(sent.iter().any(|m| got.contains(&m.text)));
 
     // It has not confirmed the message, which stays in the queue.
     let message = mesh.mailboxes.reader(id);
@@ -2675,6 +2705,9 @@ async fn agy_and_codex_get_messages_through_their_own_command() -> Result<()> {
         }
         assert!(mesh.deliver_pane(key, &[]).await?, "{name}");
         assert_eq!(status("d-1")?, DispatchStatus::Delivered);
+        let sent = axon_dispatch::AgentMessageService::new(mesh.store.clone());
+        let sent = sent.sent_to(&key.to_string())?;
+        assert!(sent.len() == 1 && calls().contains(&sent[0].text), "{name}");
         // Its turn says nothing about the box, until the user sends that.
         let turn = || {
             let kind = axon_providers::NormalizedHookEventType::UserPrompt;

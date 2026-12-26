@@ -1,6 +1,7 @@
 //! Owner-local state. Clone a single Store across services. All public methods
 //! are synchronous and return owned values after the transaction has ended.
 //! Run startup reconciliation before starting delivery workers.
+mod agent_messages;
 pub mod channel;
 pub mod dispatch;
 mod drafts;
@@ -18,6 +19,7 @@ pub mod templates;
 pub mod tree;
 pub mod watchdog;
 
+pub use agent_messages::{AgentMessageService, SentMessage};
 pub use channel::{ChannelService, RecoverReport};
 pub use dispatch::{DISPATCH_FALLBACK_RETENTION_SECS, DispatchService};
 pub use drafts::{DraftService, InputDraft};

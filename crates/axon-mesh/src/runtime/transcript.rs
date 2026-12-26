@@ -362,6 +362,7 @@ impl Mesh {
             }
             timeline.push(item);
         }
+        crate::agent_messages::mark_new(&self.store, &record.pane_key, &mut timeline)?;
         let completed = super::resolve_turn_completion(
             &mut record,
             completed,

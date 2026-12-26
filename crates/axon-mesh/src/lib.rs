@@ -3,6 +3,7 @@
 mod adapter;
 #[cfg(test)]
 mod agent_fixture;
+mod agent_messages;
 mod asker;
 mod auth;
 mod bus;

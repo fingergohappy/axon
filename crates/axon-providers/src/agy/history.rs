@@ -218,6 +218,20 @@ fn entry(role: &str, text: &str, ts: &str) -> ChatEntry {
 
 static SYSTEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^<SYSTEM_MESSAGE>").unwrap());
 
+/// What other agents have sent through Axon, if it did not go into the input
+/// box. The user cannot write such an entry.
+fn from_axon(text: &str) -> impl Iterator<Item = &str> {
+    static FORM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\[axon\] dispatch=|^(BLOCKED|WAIT): \[\w+\] |\| axon channel read \S+$")
+            .unwrap()
+    });
+    text.split("[Message]").skip(1).filter_map(|block| {
+        let (head, body) = block.split_once("content=")?;
+        let body = body.trim().trim_end_matches("</SYSTEM_MESSAGE>").trim();
+        (head.contains("sender=system") && FORM.is_match(body)).then_some(body)
+    })
+}
+
 pub(crate) fn requests(text: &str) -> Vec<&str> {
     static REQUEST: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<USER_REQUEST>(.*?)</USER_REQUEST>").unwrap());
@@ -246,6 +260,9 @@ fn parse_records(mut records: Vec<(u64, Value)>, file: &Path) -> Vec<ChatEntry> 
         match (string(&r["type"]), string(&r["source"])) {
             ("USER_INPUT", "USER_EXPLICIT") | ("SYSTEM_MESSAGE", _) => {
                 let system = r["type"] == "SYSTEM_MESSAGE" || SYSTEM.is_match(text);
+                if r["type"] == "SYSTEM_MESSAGE" {
+                    line_out.extend(from_axon(text).map(|s| entry("user", s, ts)));
+                }
                 if r["type"] == "USER_INPUT" {
                     line_out.extend(requests(text).into_iter().map(|s| entry("user", s, ts)));
                 }

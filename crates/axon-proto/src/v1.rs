@@ -489,6 +489,30 @@ pub struct TimelineItem {
     pub tool_diffs: Vec<DiffFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_events: Vec<Value>,
+    /// Set if Axon handed this user item to the agent for another agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_message: Option<AgentMessage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentMessageKind {
+    /// It asks for work.
+    Task,
+    /// An answer to such a task.
+    Report,
+    /// Axon tells something about a task.
+    Notice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessage {
+    pub kind: AgentMessageKind,
+    pub dispatch_id: String,
+    /// A pane, or a node if no pane has sent it. Empty if it is not known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender: String,
 }
 
 fn is_zero(n: &i64) -> bool {

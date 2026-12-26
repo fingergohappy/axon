@@ -724,8 +724,13 @@ fn migrate_restored_pane_in_tx(
         }
     }
 
-    // 3. Migrate pending reply_outbox notification targets.
+    // 3. Migrate pending reply_outbox notification targets, and the notes that
+    // belong to the session file.
     if old_key != new_key {
+        tx.execute(
+            "UPDATE OR REPLACE agent_messages SET pane_key=?1 WHERE pane_key=?2",
+            params![&new_key, &old_key],
+        )?;
         tx.execute(
             "UPDATE reply_outbox SET notify_pane_key=?1, updated_at=unixepoch()
              WHERE notify_pane_key=?2 AND status='pending_owner'",
@@ -1273,6 +1278,18 @@ mod tests {
         }))?;
         outbox.enqueue(&"ffl/ch3".parse()?, &report, Some(&old_pane.pane_key), 1000)?;
 
+        let messages = crate::AgentMessageService::new(store.clone());
+        let task = crate::SentMessage {
+            text: "a task".into(),
+            sent_at: 1000,
+            message: axon_proto::v1::AgentMessage {
+                kind: axon_proto::v1::AgentMessageKind::Task,
+                dispatch_id: "d-target-del".into(),
+                sender: "mini:p-lead".into(),
+            },
+        };
+        messages.note(&old_pane.pane_key, "d-target-del", &task)?;
+
         // Simulate reboot: reconcile_startup_for_boot retires old_pane as host_rebooted,
         // but MUST NOT discard queued delivery_queue items for this restorable persisted agent!
         let rec = tree.reconcile_startup_for_boot("boot-1", &[], &[])?;
@@ -1327,6 +1344,8 @@ mod tests {
             Ok(v["sender_instance"].as_str().unwrap_or("").to_owned())
         })?;
         assert_eq!(sender_inst, new_pane.instance_id.as_str());
+        assert_eq!(messages.sent_to(&new_pane.pane_key.to_string())?, [task]);
+        assert!(messages.sent_to(&old_pane.pane_key.to_string())?.is_empty());
         Ok(())
     }
 
