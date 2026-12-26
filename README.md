@@ -212,6 +212,12 @@ axon kill <target>
 axon dispatch <node:pane_id> docs/task.md "Review auth middleware" --mode safe
 axon reply <sender_pane> <channel_id> "DONE: All tests passing"
 
+# Templates: a command with a first prompt, kept per host. {pr} is a parameter
+axon template add "Review PR" --cmd claude --prompt "/review-pr {pr}"
+axon template add "API Review" --cmd claude --session review --cwd ~/repo   # always opens there
+axon start "Review PR" 480 [--host <node>] [--session <s>] [--cwd <dir>]
+axon template list | edit | rm
+
 # Or run the task without a terminal: prints the worker key (w-...)
 axon worker spawn docs/task.md "Fix the flaky test" --profile team2
 axon worker spawn docs/task.md "Port it" --provider codex --host mac-mini --cwd /Users/me/repo

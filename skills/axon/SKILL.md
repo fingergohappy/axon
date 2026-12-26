@@ -1,7 +1,7 @@
 ---
 name: axon
 description: |
-  Show pictures to the user in Nekox, and manage Axon workspaces, windows, splits, persistence, search, history resume, and SiliGo mobile workbench / file & image delivery across local and remote nodes (`ffl`, `mini`, `mbp`). Use whenever you hand over a screenshot, chart, mockup or comparison from an Axon pane, and for "给我看看截图", "发图看看", "show me the screenshot", "新建 window", "在 mini/ffl 上开个窗口", "启动个 agy/claude/codex", "分屏", "看下有哪些窗口", "看一下某个窗口屏幕", "重命名窗口", "持久化这个 agent", "全局搜索", "搜历史对话", "接入 siligo", "连上手机", "发到手机", "发图/发文件到手机", "把截图发给我", "siligo 改名", "退出 siligo".
+  Show pictures to the user in Nekox, and manage Axon workspaces, windows, splits, persistence, search, history resume, and SiliGo mobile workbench / file & image delivery across local and remote nodes (`ffl`, `mini`, `mbp`). Use whenever you hand over a screenshot, chart, mockup or comparison from an Axon pane, and for "给我看看截图", "发图看看", "show me the screenshot", "新建 window", "在 mini/ffl 上开个窗口", "启动个 agy/claude/codex", "分屏", "看下有哪些窗口", "看一下某个窗口屏幕", "重命名窗口", "用 XX 模板开一个", "启动模板", "start a template", "持久化这个 agent", "全局搜索", "搜历史对话", "接入 siligo", "连上手机", "发到手机", "发图/发文件到手机", "把截图发给我", "siligo 改名", "退出 siligo".
 ---
 
 # axon
@@ -66,6 +66,17 @@ Wrap an interactive terminal/tmux command directly into Axon:
 ```bash
 axon wrap [--name <display-name>] [--cwd <abs-dir>] -- <command...>
 ```
+
+## Templates
+
+A template is a command with a first prompt that the user has saved on a host, e.g. "Review PR" = `clt` + `/review-pr {pr}`. If the user names one ("用 Review PR 模板开 480"), start it instead of putting the command together yourself:
+
+```bash
+axon template list [--host <host>]
+axon start "<template>" [<parameter>...] [--host <host>] [--session <name-or-id>] [--cwd <abs-dir>]
+```
+
+It opens a new window in your own session and directory unless the template has a fixed place or you pass `--session` and `--cwd`, and prints the pane key. On another host, a template without a fixed place needs both flags. Add, edit or remove templates (`axon template add|edit|rm`) only when the user asks.
 
 ## Inspect, rename, interrupt & close
 

@@ -83,7 +83,16 @@ pub(super) enum Destination {
     Legacy,
     Session(String),
     Window(String),
-    Named { name: String, create: bool },
+    Named {
+        name: String,
+        create: bool,
+    },
+    /// The session with this ID, or if it has no windows any more, one with
+    /// this name.
+    Remembered {
+        id: String,
+        name: String,
+    },
     Split(PaneKey, SplitAxis),
 }
 
@@ -107,6 +116,24 @@ impl Create {
             window,
             command,
             cwd,
+            parent_pane_key,
+            ..Self::default()
+        }
+    }
+
+    /// With the arguments as they are, instead of a line for `/bin/sh`.
+    pub(super) fn started(
+        window: String,
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+        cwd: String,
+        parent_pane_key: Option<PaneKey>,
+    ) -> Self {
+        Self {
+            window: Some(window),
+            argv: Some(argv),
+            env,
+            cwd: Some(cwd),
             parent_pane_key,
             ..Self::default()
         }
@@ -172,6 +199,36 @@ fn legacy_session(
         Uuid::new_v4().to_string()
     };
     Ok((id, Some(name.to_owned())))
+}
+
+/// Its ID counts while it has windows. An empty session is only used again if
+/// no other one has taken its name.
+fn remembered_session(
+    tree: &axon_dispatch::tree::WorkspaceSnapshot,
+    id: String,
+    name: String,
+) -> Result<(String, Option<String>)> {
+    let old = tree.sessions.iter().find(|s| s.session_id == id);
+    if old.is_some_and(|s| s.window_count > 0) {
+        return Ok((id, None));
+    }
+    let mut live = tree
+        .sessions
+        .iter()
+        .filter(|s| s.window_count > 0 && s.name == name);
+    if let Some(session) = live.next() {
+        if live.next().is_some() {
+            return Err(Error::Conflict(
+                "several sessions have the name that this template remembers",
+            )
+            .into());
+        }
+        return Ok((session.session_id.clone(), None));
+    }
+    Ok(match old {
+        Some(_) => (id, None),
+        None => (Uuid::new_v4().to_string(), Some(name)),
+    })
 }
 
 pub(super) fn meta(p: &PaneMeta) -> Value {
@@ -319,6 +376,9 @@ impl Mesh {
                         Destination::Legacy => {
                             window = trimmed_name(window)?;
                             legacy_session(&tree.snapshot()?.sessions, req.session.as_deref())?
+                        }
+                        Destination::Remembered { id, name } => {
+                            remembered_session(&tree.snapshot()?, id, name)?
                         }
                         Destination::Split(..) => unreachable!(),
                     };
@@ -759,6 +819,36 @@ mod tests {
         assert_eq!(name.as_deref(), Some("前端 api.v2"));
         assert!(legacy_session(&[], Some("  ")).is_err());
         assert!(legacy_session(&[], Some("\tfoo")).is_err());
+    }
+
+    #[test]
+    fn a_remembered_session_gives_way_to_a_live_one_with_its_name() {
+        let find = |sessions: &[(&str, &str, u32)]| {
+            let sessions = sessions
+                .iter()
+                .map(|(id, name, window_count)| SessionSummary {
+                    host_id: "ffl".into(),
+                    session_id: (*id).into(),
+                    name: (*name).into(),
+                    window_count: *window_count,
+                })
+                .collect();
+            let tree = axon_dispatch::tree::WorkspaceSnapshot {
+                sessions,
+                ..Default::default()
+            };
+            remembered_session(&tree, "s1".into(), "Work".into())
+        };
+        let id = |sessions| find(sessions).unwrap().0;
+        assert_eq!(id(&[("s1", "Renamed", 1), ("s2", "Work", 1)]), "s1");
+        assert_eq!(id(&[("s1", "Work", 0), ("s2", "Work", 1)]), "s2");
+        assert_eq!(id(&[("s1", "Work", 0), ("s2", "Work", 0)]), "s1");
+        let error = find(&[("s2", "Work", 1), ("s3", "Work", 1)]).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Error::Conflict(_))));
+        // An ID that looks like the name does not count.
+        let (new, name) = find(&[("Work", "Archive", 1)]).unwrap();
+        assert!(new != "Work" && new != "s1");
+        assert_eq!(name.as_deref(), Some("Work"));
     }
 
     #[test]

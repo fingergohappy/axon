@@ -11,6 +11,7 @@ mod search;
 mod service;
 mod setup;
 mod target;
+mod template;
 mod worker;
 mod wrap;
 
@@ -289,6 +290,11 @@ enum Command {
         #[command(subcommand)]
         action: QueueAction,
     },
+    /// List and edit templates: a command with a first prompt, kept per host.
+    #[command(subcommand)]
+    Template(template::Action),
+    /// Start a template in a new window and print its pane key.
+    Start(template::Start),
     /// Run an agent without a terminal, one process per turn.
     #[command(subcommand)]
     Worker(worker::Action),
@@ -954,6 +960,8 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
+        Template(action) => action.run(&api, &node).await?,
+        Start(options) => options.run(&api, &node, sender()?).await?,
         Worker(action) => action.run(&api, &node, sender()?).await?,
         Dispatch {
             target,

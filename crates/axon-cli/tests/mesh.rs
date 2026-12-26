@@ -13,6 +13,8 @@ mod interaction;
 mod retention;
 #[path = "mesh/siligo.rs"]
 mod siligo;
+#[path = "mesh/templates.rs"]
+mod templates;
 #[path = "mesh/terminal.rs"]
 mod terminal;
 
@@ -1350,6 +1352,7 @@ fn three_node_mesh() {
     });
     control::exercise(&a, &mut b);
     terminal::exercise(&a, &b);
+    templates::exercise(&a, &b);
     siligo::exercise(&a, &mut b);
     interaction::run(&b, &a);
     a.stop(false);

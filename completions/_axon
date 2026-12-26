@@ -230,6 +230,8 @@ _axon_subcommands() {
     'persist:Enable or disable opt-in Agent persistence for a pane across reboots'
     'restore:List or restore persisted Agents across hosts'
     'queue:List or resolve quarantined deliveries blocking a pane'
+    'template:List and edit templates, kept per host'
+    'start:Start a template in a new window'
     'worker:Run an agent without a terminal, one process per turn'
     'dispatch:Dispatch a Markdown task document to a target pane or headless worker'
     'reply:Append a report section and notify the dispatching pane'
@@ -316,6 +318,64 @@ _axon_queue() {
           ;;
         help)
           _describe -t commands 'queue action' subcmds
+          ;;
+      esac
+      ;;
+  esac
+}
+
+(( $+functions[_axon_template] )) ||
+_axon_template() {
+  local -a global_opts=("$@")
+  local -a subcmds=(
+    'list:List the templates of a host'
+    'add:Add a template to a host'
+    'edit:Change some fields of a template'
+    'rm:Remove a template'
+    'help:Print help for a template subcommand'
+  )
+  local -a fields=(
+    '--cmd=[Command as typed in your shell]:command:'
+    '--prompt=[First prompt, {name} is a parameter]:prompt:'
+    '--session=[Always open in this session]:session:_axon_sessions'
+    '--cwd=[Working directory for --session]:directory:_directories'
+    '--host=[Host node ID]:host:_axon_hosts'
+  )
+  local context state state_descr line
+  typeset -A opt_args
+  _arguments -s -S \
+    "${global_opts[@]}" \
+    '1:template action:->action' \
+    '*::arg:->args' && return 0
+
+  case $state in
+    action)
+      _describe -t commands 'template action' subcmds
+      ;;
+    args)
+      case $line[1] in
+        list)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--host=[Host node ID]:host:_axon_hosts' \
+            '--json[Output raw JSON response]'
+          ;;
+        add)
+          _arguments -s -S "${global_opts[@]}" "${fields[@]}" '1:name:'
+          ;;
+        edit)
+          _arguments -s -S "${global_opts[@]}" "${fields[@]}" \
+            '--rename=[New name]:name:' \
+            '(--session --cwd)--follow[Open where you are again]' \
+            '1:name:'
+          ;;
+        rm)
+          _arguments -s -S "${global_opts[@]}" \
+            '--host=[Host node ID]:host:_axon_hosts' \
+            '1:name:'
+          ;;
+        help)
+          _describe -t commands 'template action' subcmds
           ;;
       esac
       ;;
@@ -686,6 +746,18 @@ _axon() {
             '1:sender pane:{_axon_panes -d}' \
             '2:channel id or path:_files' \
             '3:status:(DONE BLOCKED QUESTION)'
+          ;;
+        template)
+          _axon_template "${global_opts[@]}"
+          ;;
+        start)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--host=[Host node ID]:host:_axon_hosts' \
+            '--session=[Session for the new window]:session:_axon_sessions' \
+            '--cwd=[Working directory]:directory:_directories' \
+            '1:template:' \
+            '*:parameter:'
           ;;
         worker)
           _axon_worker "${global_opts[@]}"

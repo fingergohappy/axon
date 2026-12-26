@@ -6,7 +6,12 @@ use axon_proto::topology::{
 use reqwest::Method;
 use serde_json::from_value;
 
-fn request(node: &Node, method: Method, path: &str, body: Value) -> reqwest::blocking::Response {
+pub(super) fn request(
+    node: &Node,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> reqwest::blocking::Response {
     let req = node
         .http
         .request(method, format!("http://{}/v1{path}", node.addr))
@@ -16,7 +21,7 @@ fn request(node: &Node, method: Method, path: &str, body: Value) -> reqwest::blo
 }
 
 #[track_caller]
-fn rpc(node: &Node, method: Method, path: &str, body: Value) -> Value {
+pub(super) fn rpc(node: &Node, method: Method, path: &str, body: Value) -> Value {
     let response = request(node, method, path, body);
     let code = response.status();
     let text = response.text().unwrap();

@@ -196,6 +196,7 @@ impl WorkspaceTreeService {
                 return Err(Error::NotFound);
             }
             crate::persist::sync_session_name_in_tx(tx, session_id, name)?;
+            crate::templates::sync_session_name_in_tx(tx, session_id, name)?;
             emit(
                 tx,
                 "session.renamed",

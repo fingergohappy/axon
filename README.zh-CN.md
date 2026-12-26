@@ -212,6 +212,12 @@ axon kill <target>
 axon dispatch <node:pane_id> docs/task.md "Review auth middleware" --mode safe
 axon reply <sender_pane> <channel_id> "DONE: All tests passing"
 
+# 模板：命令加第一句话，存在各自的机器上。{pr} 是参数
+axon template add "Review PR" --cmd claude --prompt "/review-pr {pr}"
+axon template add "API Review" --cmd claude --session review --cwd ~/repo   # 固定开在这里
+axon start "Review PR" 480 [--host <node>] [--session <s>] [--cwd <dir>]
+axon template list | edit | rm
+
 # 或者不开终端直接跑任务：输出 worker 的 key（w-...）
 axon worker spawn docs/task.md "修好那个偶发失败的测试" --profile team2
 axon worker spawn docs/task.md "移植过去" --provider codex --host mac-mini --cwd /Users/me/repo

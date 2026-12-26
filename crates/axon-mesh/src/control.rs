@@ -7,7 +7,7 @@ use crate::{
     headless::Caller,
     history,
     panes::{self, Create, Destination},
-    search,
+    search, templates,
 };
 use anyhow::Result;
 use axon_dispatch::{
@@ -29,7 +29,7 @@ use axon_proto::{
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use futures_util::future::join_all;
 use http::Method;
@@ -49,6 +49,18 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/restore", post(crate::persist::restore))
         .route("/workers", get(crate::headless::list))
         .route("/machines/{host}/workers", post(crate::headless::create))
+        .route(
+            "/machines/{host}/templates",
+            get(templates::list).post(templates::create),
+        )
+        .route(
+            "/machines/{host}/templates/{id}",
+            put(templates::replace).delete(templates::remove),
+        )
+        .route(
+            "/machines/{host}/templates/{id}/start",
+            post(templates::start),
+        )
         .route("/machines/{host}/sessions", post(create_session))
         .route(
             "/machines/{host}/sessions/{id}/windows",

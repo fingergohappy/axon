@@ -69,6 +69,7 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::headless::SCHEMA],
     &["DROP TABLE events;"],
     &[crate::registry::CONVERSATION_MIGRATION],
+    &[crate::templates::SCHEMA],
 ];
 
 /// The events are a queue to the clients and peers that are connected, not a

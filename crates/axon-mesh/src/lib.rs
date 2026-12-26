@@ -31,6 +31,7 @@ pub mod quic;
 mod rest;
 mod runtime;
 mod search;
+mod templates;
 mod term;
 mod tls;
 mod workers;

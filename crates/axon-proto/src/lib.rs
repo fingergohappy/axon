@@ -6,6 +6,7 @@ pub mod config;
 pub mod headless;
 pub mod layout;
 mod rfc3339_secs;
+pub mod template;
 pub mod term_frame;
 pub mod topology;
 pub mod v1;

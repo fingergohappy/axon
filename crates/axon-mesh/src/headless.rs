@@ -1038,7 +1038,7 @@ fn on_path(program: &str) -> bool {
 
 /// Peer errors normally hide their text. Here it says what to correct, such as
 /// the profiles that the other node knows.
-pub(crate) fn explain_peer(node: &str, error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn explain_peer(node: &str, feature: &str, error: anyhow::Error) -> anyhow::Error {
     let Some(http) = error.downcast_ref::<crate::auth::PeerHttpError>() else {
         return error;
     };
@@ -1052,7 +1052,7 @@ pub(crate) fn explain_peer(node: &str, error: anyhow::Error) -> anyhow::Error {
         }
         .into(),
         None if http.status == reqwest::StatusCode::NOT_FOUND => {
-            anyhow!("{node} runs an axon without headless workers")
+            anyhow!("{node} runs an axon without {feature}")
         }
         _ => error,
     }
@@ -1090,7 +1090,7 @@ pub(crate) async fn create(
         return Ok(Json(
             m.post(&host, &format!("/peer/v1/machines/{host}/workers"), &req)
                 .await
-                .map_err(|error| explain_peer(&host, error))?,
+                .map_err(|error| explain_peer(&host, "headless workers", error))?,
         ));
     }
     let worker = m

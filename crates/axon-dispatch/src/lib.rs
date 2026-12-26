@@ -14,6 +14,7 @@ pub mod read_state;
 mod registry;
 mod session;
 mod store;
+pub mod templates;
 pub mod tree;
 pub mod watchdog;
 
@@ -32,6 +33,7 @@ pub use session::{
 };
 use store::emit;
 pub use store::{EVENT_RETENTION_SECS, Snapshot, Store, resync_event};
+pub use templates::TemplateService;
 pub use tree::WorkspaceTreeService;
 pub use watchdog::WatchdogService;
 

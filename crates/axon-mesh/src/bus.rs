@@ -477,7 +477,7 @@ pub(super) async fn dispatch(
                         .await;
                 }
                 return Err(if worker {
-                    crate::headless::explain_peer(&host, e).into()
+                    crate::headless::explain_peer(&host, "headless workers", e).into()
                 } else {
                     e.into()
                 });
