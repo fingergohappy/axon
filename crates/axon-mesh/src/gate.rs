@@ -507,7 +507,8 @@ impl Mesh {
         let outcome = self
             .inject_with_multiline(key, initial, prompt, mode, true)
             .await;
-        if outcome == WriteOutcome::Delivered {
+        // After a mere command the agent may still take nothing past the box.
+        if outcome == WriteOutcome::Delivered && !axon_dispatch::dispatch::is_command(prompt) {
             self.courier.note_stop(&initial.instance_id, false);
         }
         outcome

@@ -7,6 +7,8 @@ const script = __AXON_SCRIPT__
 let turn: string | undefined
 /** What Claude has refused. */
 const refused: Message[] = []
+/** One at a time writes into the prompt box, or it would lose what another has added. */
+let filling = Promise.resolve()
 
 /** Waits for one message. It reaches the model past the prompt box, so what the user has typed stays. */
 async function receive($: EngineInterface) {
@@ -19,14 +21,18 @@ async function receive($: EngineInterface) {
 }
 
 /** Claude takes nothing from a plugin after Esc, until the user has sent something. */
-async function keep($: EngineInterface, message: Message) {
+function keep($: EngineInterface, message: Message) {
   // What the user has written is best in their prompt box. The rest does not belong there.
   if (!message.user) {
     refused.push(message)
     return
   }
-  const draft = (await $.prompt.read()).text
-  await $.prompt.fill({ text: draft ? `${draft}\n${message.text}` : message.text })
+  filling = filling
+    .then(async () => {
+      const draft = (await $.prompt.read()).text
+      await $.prompt.fill({ text: draft ? `${draft}\n${message.text}` : message.text })
+    })
+    .catch(error => $.ui.log(`axon: ${error}`))
 }
 
 async function submit($: EngineInterface, message: Message) {
@@ -34,10 +40,10 @@ async function submit($: EngineInterface, message: Message) {
   try {
     // It joins a running turn, or begins one.
     const sent = await $.prompt.submit(user ? { text, asUser: true, wait: false } : { text, wait: false })
-    if (sent.drop !== undefined) await keep($, message)
+    if (sent.drop !== undefined) keep($, message)
   } catch (error) {
     $.ui.log(`axon: ${error}`)
-    await keep($, message)
+    keep($, message)
   }
 }
 
@@ -47,7 +53,7 @@ async function listen($: EngineInterface) {
     if (message) {
       if (message.interrupt && turn) await $.turn.abort({ turnId: turn }).catch(() => undefined)
       // The next one can come before this one has begun.
-      void submit($, message).catch(error => $.ui.log(`axon: ${error}`))
+      void submit($, message)
     } else {
       // Another program is in front for the moment, or the daemon is not there.
       await $.clock.sleep(10_000)
