@@ -306,10 +306,7 @@ impl Mesh {
                     "user" if starts_turn(&entry) => {
                         let at = written(&entry).map(|t| t.timestamp());
                         self.settle_input(&pane.instance_id, |d| {
-                            if self
-                                .courier
-                                .has_sent(&pane.instance_id, &entry.text, d.last_key)
-                            {
+                            if self.courier.has_sent(&pane.instance_id, &entry.text) {
                                 return;
                             }
                             // Nothing was pressed since this prompt, which so

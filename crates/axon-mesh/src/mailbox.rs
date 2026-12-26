@@ -147,20 +147,24 @@ impl Mesh {
         let agent = self
             .agent_above(&request.pane_id, &request.instance_id, provider, caller)
             .await?;
-        Ok(agent
-            .filter(|(_, between)| between.iter().all(|c| runs_hook(c, provider)))
-            .map(|(pid, _)| pid))
+        let Some((agent, between)) = agent else {
+            return Ok(None);
+        };
+        let between = tokio::task::spawn_blocking(move || commands(&between)).await?;
+        Ok(between
+            .is_some_and(|all| all.iter().all(|c| runs_hook(c, provider)))
+            .then_some(agent))
     }
 
     /// The agent that has started this process, if it is the one in front of
-    /// this very launch, and the commands between the two.
+    /// this very launch, and the processes between the two.
     pub(crate) async fn agent_above(
         &self,
         pane_id: &str,
         instance: &InstanceId,
         provider: ProviderId,
         caller: Option<u32>,
-    ) -> Result<Option<(u32, Vec<String>)>> {
+    ) -> Result<Option<(u32, Vec<u32>)>> {
         let Some(pid) = caller else {
             return Ok(None);
         };
@@ -191,7 +195,7 @@ impl Mesh {
             let (chain, _) = axon_mux::process_ancestors(pid);
             let chain: Vec<u32> = chain.into_iter().map(|(pid, _)| pid).skip(1).collect();
             let end = chain.iter().position(|pid| *pid == agent)?;
-            commands(&chain[..end])
+            Some(chain[..end].to_vec())
         })
         .await?;
         Ok(between.map(|between| (agent, between)))

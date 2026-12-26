@@ -27,6 +27,8 @@ pub struct DraftTracker {
     /// The text has more than one line.
     lines: bool,
     in_paste: bool,
+    /// How often the box was sent.
+    submits: u32,
     /// An escape sequence that continues in the next chunk.
     pending: Vec<u8>,
 }
@@ -43,6 +45,7 @@ impl Default for DraftTracker {
             after_backslash: false,
             lines: false,
             in_paste: false,
+            submits: 0,
             pending: Vec::new(),
         }
     }
@@ -121,6 +124,10 @@ impl DraftTracker {
         self.typed = None;
     }
 
+    pub fn submits(&self) -> u32 {
+        self.submits
+    }
+
     pub fn during_turn(&mut self, turn: bool) {
         self.turn = turn;
     }
@@ -197,6 +204,7 @@ impl DraftTracker {
             let unsure = self.menu || self.command || self.typed.is_none();
             self.clear();
             self.menu = unsure;
+            self.submits = self.submits.wrapping_add(1);
         }
     }
 

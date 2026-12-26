@@ -54,6 +54,9 @@ struct DraftState {
     /// dialog is gone: maybe it was gone already when the user typed.
     dialog: axon_mux::draft::DraftTracker,
     last_key: Option<chrono::DateTime<chrono::Utc>>,
+    /// How often the box had been sent when a message last came past it. Some
+    /// agents report only that a turn begins, not with which prompt.
+    passed: Option<u32>,
 }
 
 /// What the hooks of an agent have reported since the daemon started.
@@ -70,6 +73,7 @@ impl DraftState {
             interrupted: stored.interrupted,
             dialog: Default::default(),
             last_key: None,
+            passed: None,
         }
     }
 
@@ -861,7 +865,7 @@ impl Mesh {
                     arrived = true;
                 } else if !text.contains(&without_space(&message)) {
                     others |= from_box(&text)
-                        && !self.courier.has_sent(instance, &text, None)
+                        && !self.courier.has_sent(instance, &text)
                         && *sent >= since + chrono::Duration::seconds(GONE_AFTER_SECS);
                 }
             }
@@ -911,10 +915,11 @@ impl Mesh {
         let interrupted = payload["hook_event_name"] == "Interrupt";
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| {
-                if !interrupted
-                    && kind == UserPrompt
-                    && self.courier.has_sent(instance, prompt, d.last_key)
-                {
+                let ours = match prompt.trim().is_empty() {
+                    true => d.passed == Some(d.tracker.submits()),
+                    false => self.courier.has_sent(instance, prompt),
+                };
+                if kind == UserPrompt && !interrupted && ours {
                     return;
                 }
                 d.dialog = Default::default();

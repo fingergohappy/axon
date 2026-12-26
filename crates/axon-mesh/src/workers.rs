@@ -497,6 +497,18 @@ impl Mesh {
         starting.contains_key(instance)
     }
 
+    /// Returns what was noted before.
+    fn note_passed(
+        &self,
+        instance: &InstanceId,
+        value: impl FnOnce(&crate::DraftState) -> Option<u32>,
+    ) -> Option<u32> {
+        let mut drafts = self.drafts.lock().unwrap();
+        let draft = drafts.get_mut(instance)?;
+        let value = value(draft);
+        std::mem::replace(&mut draft.passed, value)
+    }
+
     async fn put(
         &self,
         instance: &InstanceId,
@@ -511,7 +523,16 @@ impl Mesh {
         }
         let outcome = match route {
             Route::Mailbox if self.mailboxes.put(instance, text).await => WriteOutcome::Delivered,
-            route => self.courier.send(instance, route, text).await,
+            Route::Mailbox => WriteOutcome::ZeroWritten,
+            route => {
+                // Before it has the message: its report may be very quick.
+                let before = self.note_passed(instance, |d| Some(d.tracker.submits()));
+                let outcome = self.courier.send(instance, route, text).await;
+                if outcome == WriteOutcome::ZeroWritten {
+                    self.note_passed(instance, |_| before);
+                }
+                outcome
+            }
         };
         if outcome == WriteOutcome::ZeroWritten {
             self.starting.lock().unwrap().remove(instance);
@@ -2257,6 +2278,27 @@ async fn agy_and_codex_get_messages_through_their_own_command() -> Result<()> {
         }
         assert!(mesh.deliver_pane(key, &[]).await?, "{name}");
         assert_eq!(status("d-1")?, DispatchStatus::Delivered);
+        // Its turn says nothing about the box, until the user sends that.
+        let turn = || {
+            let kind = axon_providers::NormalizedHookEventType::UserPrompt;
+            mesh.note_prompt_report(id, provider, kind, &serde_json::json!({}))
+        };
+        let menu = async || Ok::<_, anyhow::Error>(mesh.input_draft(id).await?.has_text);
+        f.keys("\x15/config\r").await?;
+        turn()?;
+        assert!(!menu().await?, "the user has sent something");
+        // It works on the first one, and is done with it.
+        set(SessionStatus::Running)?;
+        set(SessionStatus::Idle)?;
+        f.keys("/config\r").await?;
+        submit("d-0").await?;
+        assert!(mesh.deliver_pane(key, &[]).await?, "{name}");
+        turn()?;
+        assert!(menu().await?, "the menu is still open");
+        f.keys("\r").await?;
+        turn()?;
+        assert!(!menu().await?);
+        f.keys("my unsent text").await?;
         let call = calls();
         let (start, end) = match is_agy {
             true => (
@@ -2268,14 +2310,15 @@ async fn agy_and_codex_get_messages_through_their_own_command() -> Result<()> {
                 "|||/h/.codex\n",
             ),
         };
-        assert!(call.starts_with(start) && call.ends_with(end), "{call}");
+        let first = call.split_inclusive('\n').next().unwrap();
+        assert!(first.starts_with(start) && first.ends_with(end), "{call}");
 
         // During a turn agy takes reports. For codex they wait here.
         set(SessionStatus::Running)?;
         submit("d-2").await?;
         submit("reply-1").await?;
         assert_eq!(mesh.deliver_pane(key, &[]).await?, is_agy);
-        assert_eq!(calls().lines().count(), 1 + usize::from(is_agy));
+        assert_eq!(calls().lines().count(), 2 + usize::from(is_agy));
         assert_eq!(status("reply-1")? == DispatchStatus::Delivered, is_agy);
         assert_eq!(status("d-2")?, DispatchStatus::Queued);
         set(SessionStatus::Waiting)?;

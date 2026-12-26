@@ -33,6 +33,34 @@ pub(crate) fn only(mut values: impl Iterator<Item = String>) -> Option<String> {
     values.all(|other| other == first).then_some(first)
 }
 
+/// Every file that a process has open and that is still there. None if any
+/// could not be read: it may be the one that matters.
+pub(crate) async fn all_open_files(pid: u32, env: &EnvMap) -> Option<Vec<PathBuf>> {
+    let root = env.get("AXON_PROC_ROOT").cloned();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        if root.is_none() {
+            let mut files = axon_mux::proc::all_open_file_paths(pid)?;
+            files.retain(|file| file.exists());
+            return Some(files);
+        }
+        let fds = Path::new(root.as_deref().unwrap_or("/proc")).join(format!("{pid}/fd"));
+        let mut files = Vec::new();
+        for entry in fs::read_dir(fds).ok()? {
+            match fs::read_link(entry.ok()?.path()) {
+                Ok(file) => files.push(file),
+                // Closed since it was listed.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        files.retain(|file| file.exists());
+        Some(files)
+    })
+    .await
+    .ok()?
+}
+
 pub(crate) async fn open_files(pid: u32, env: &EnvMap) -> Option<Vec<PathBuf>> {
     if pid <= 1 {
         return None;

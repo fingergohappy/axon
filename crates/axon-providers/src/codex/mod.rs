@@ -249,7 +249,7 @@ impl AgentProvider for CodexProvider {
     }
 
     async fn shown_session(&self, pid: u32, env: &EnvMap) -> Option<String> {
-        let files = crate::env::open_files(pid, env).await?;
+        let files = crate::env::all_open_files(pid, env).await?;
         tokio::task::spawn_blocking(move || crate::env::only(session::held(&files).into_iter()))
             .await
             .ok()?

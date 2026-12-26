@@ -113,7 +113,6 @@ pub fn started_at(pid: u32) -> Option<std::time::SystemTime> {
     Some(std::time::UNIX_EPOCH + since_epoch)
 }
 
-/// False once the process has exited, even while it still waits to be reaped.
 /// The program file that this process runs. None if it was replaced since.
 pub fn program(pid: u32) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
@@ -132,6 +131,7 @@ pub fn program(pid: u32) -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// False once the process has exited, even while it still waits to be reaped.
 pub fn is_running(pid: u32, start_time: u64) -> bool {
     identity(pid).is_some_and(|info| info.start == start_time && !info.zombie)
 }
@@ -1006,6 +1006,21 @@ fn platform_process_holds_tty(pid: u32, expected: &str) -> Option<bool> {
 /// when the process is gone or cannot be inspected.
 #[cfg(target_os = "macos")]
 pub fn open_file_paths(pid: u32) -> Option<Vec<std::path::PathBuf>> {
+    // One unreadable descriptor does not hide the others.
+    let (paths, failure) = list_open_files(pid)?;
+    (failure.is_none() || !paths.is_empty()).then_some(paths)
+}
+
+/// The same, but `None` if any descriptor could not be read.
+#[cfg(target_os = "macos")]
+pub fn all_open_file_paths(pid: u32) -> Option<Vec<std::path::PathBuf>> {
+    let (paths, failure) = list_open_files(pid)?;
+    failure.is_none().then_some(paths)
+}
+
+/// `None` when the process is gone.
+#[cfg(target_os = "macos")]
+fn list_open_files(pid: u32) -> Option<(Vec<std::path::PathBuf>, Option<io::Error>)> {
     if !(2..=i32::MAX as u32).contains(&pid) {
         return None;
     }
@@ -1014,10 +1029,9 @@ pub fn open_file_paths(pid: u32) -> Option<Vec<std::path::PathBuf>> {
         paths.push(path.to_owned());
         false
     });
-    // One unreadable descriptor does not hide the others.
     match result {
-        Err(err) if paths.is_empty() || err.raw_os_error() == Some(libc::ESRCH) => None,
-        _ => Some(paths),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => None,
+        result => Some((paths, result.err())),
     }
 }
 

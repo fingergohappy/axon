@@ -19,7 +19,6 @@ use axon_mux::Mux;
 use axon_proto::{address::InstanceId, v1::ProviderId};
 use axon_providers::headless::inherits_env;
 use axum::{Extension, Json, extract::State};
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -42,15 +41,13 @@ struct Line {
     token: String,
 }
 
-/// The latest messages, without spaces, and when the last one was sent.
-type Sent = (DateTime<Utc>, VecDeque<String>);
-
 #[derive(Default)]
 pub(crate) struct Courier {
     lines: Mutex<HashMap<InstanceId, Line>>,
     /// With the process it was. The next one gets its own chance.
     failed: Mutex<HashMap<InstanceId, (u32, Instant)>>,
-    sent: Mutex<HashMap<InstanceId, Sent>>,
+    /// The latest messages.
+    sent: Mutex<HashMap<InstanceId, VecDeque<String>>>,
     /// Where tests keep their own programs, and the session these show.
     #[cfg(test)]
     pub(crate) programs: Mutex<Option<(PathBuf, String)>>,
@@ -96,33 +93,24 @@ impl Courier {
         failed.get(instance).is_some_and(|(other, _)| *other == pid)
     }
 
-    /// The very program that runs there. The daemon may not find it by name.
+    /// The very program that runs there, as the daemon may not find it by
+    /// name. An interpreter does not count.
     fn program(&self, name: &str, pid: u32) -> PathBuf {
         #[cfg(test)]
         if let Some((dir, _)) = &*self.programs.lock().unwrap() {
             return dir.join(name);
         }
-        axon_mux::proc::program(pid).unwrap_or_else(|| name.into())
+        axon_mux::proc::program(pid)
+            .filter(|path| is_program(path, name))
+            .unwrap_or_else(|| name.into())
     }
 
     /// Whether the agent got this prompt from here, and not from its input box.
-    /// Some report only that a turn begins. That is ours if the user has pressed
-    /// nothing since.
-    pub(crate) fn has_sent(
-        &self,
-        instance: &InstanceId,
-        prompt: &str,
-        last_key: Option<DateTime<Utc>>,
-    ) -> bool {
+    pub(crate) fn has_sent(&self, instance: &InstanceId, prompt: &str) -> bool {
         let sent = self.sent.lock().unwrap();
-        let Some((at, texts)) = sent.get(instance) else {
-            return false;
-        };
-        if prompt.trim().is_empty() {
-            return last_key.is_none_or(|key| key < *at);
-        }
         let prompt = crate::without_space(prompt);
-        texts.iter().any(|text| prompt.contains(text))
+        sent.get(instance)
+            .is_some_and(|texts| texts.iter().any(|text| crate::is_prompt(&prompt, text)))
     }
 
     pub(crate) fn forget(&self, gone: impl Fn(&InstanceId) -> bool) {
@@ -133,6 +121,7 @@ impl Courier {
 
     pub(crate) fn instances(&self) -> Vec<InstanceId> {
         let mut all: Vec<_> = self.lines.lock().unwrap().keys().cloned().collect();
+        all.extend(self.failed.lock().unwrap().keys().cloned());
         all.extend(self.sent.lock().unwrap().keys().cloned());
         all
     }
@@ -154,9 +143,8 @@ impl Courier {
         // Before it has the message: its report may be very quick.
         {
             let mut sent = self.sent.lock().unwrap();
-            let (at, texts) = sent.entry(instance.clone()).or_default();
-            *at = Utc::now();
-            texts.push_back(crate::without_space(text));
+            let texts = sent.entry(instance.clone()).or_default();
+            texts.push_back(text.to_owned());
             if texts.len() > 8 {
                 texts.pop_front();
             }
@@ -196,7 +184,7 @@ impl Courier {
             failed.insert(instance.clone(), (pid, Instant::now()));
         }
         if outcome == WriteOutcome::ZeroWritten
-            && let Some((_, texts)) = self.sent.lock().unwrap().get_mut(instance)
+            && let Some(texts) = self.sent.lock().unwrap().get_mut(instance)
         {
             texts.pop_back();
         }
@@ -283,9 +271,18 @@ fn codex_outcome(code: Option<i32>, err: &str) -> WriteOutcome {
     }
 }
 
+/// Some builds have the name of the platform behind their own.
+fn is_program(path: &Path, name: &str) -> bool {
+    let file = path.file_name().and_then(|f| f.to_str());
+    file.is_some_and(|f| f == name || f.starts_with(&format!("{name}-")))
+}
+
 /// Whether this can only be the machine itself.
 fn is_local(address: &str) -> bool {
-    let host = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let host = address
+        .strip_prefix("https://")
+        .or_else(|| address.strip_prefix("http://"))
+        .unwrap_or(address);
     host.rsplit_once(':').is_some_and(|(host, port)| {
         ["localhost", "127.0.0.1", "[::1]"].contains(&host) && port.parse::<u16>().is_ok()
     })
@@ -384,24 +381,34 @@ impl Mesh {
         if !(provider == ProviderId::Agy || provider == ProviderId::Codex && idle) {
             return None;
         }
+        let session = &record.native_session_id;
+        if session.is_empty() {
+            return None;
+        }
+        // To look at the processes is more work than this.
+        let (line, home) = match provider {
+            ProviderId::Agy => (Some(self.courier.line(instance)?), None),
+            _ => (None, Some(codex_home(&record.transcript_path)?.to_owned())),
+        };
         let processes = self.mux.inspect_pane_processes(pane_id).await.ok()?;
         let pid = foreground_agent(&processes, provider)?;
         if self.courier.has_failed(instance, pid) {
             return None;
         }
-        let session = record.native_session_id.clone();
-        let route = if provider == ProviderId::Agy {
-            let line = self.courier.line(instance).filter(|l| l.pid == pid)?;
-            let conversation = session.clone();
-            Route::Agy(AgyRoute { conversation, line })
-        } else {
-            let home = codex_home(&record.transcript_path)?.to_owned();
-            let thread = session.clone();
-            Route::Codex { pid, thread, home }
+        let route = match (line, home) {
+            (Some(line), _) if line.pid == pid => {
+                let conversation = session.clone();
+                Route::Agy(AgyRoute { conversation, line })
+            }
+            (None, Some(home)) => {
+                let thread = session.clone();
+                Route::Codex { pid, thread, home }
+            }
+            _ => return None,
         };
         // Both would also take it for a conversation that the user has left.
         let shown = self.shown_session(provider, pid).await?;
-        (shown == session).then_some(route)
+        (shown == *session).then_some(route)
     }
 }
 
@@ -463,6 +470,7 @@ fn the_token_stays_on_this_machine() {
         assert!(is_local(address), "{address}");
     }
     for address in [
+        "\n://localhost:1",
         "evil:443",
         "localhost.evil:443",
         "http://localhost:1@evil:2",
@@ -477,23 +485,32 @@ fn the_token_stays_on_this_machine() {
 fn knows_the_prompts_it_has_sent() {
     let courier = Courier::default();
     let id: InstanceId = "launch".parse().unwrap();
-    let (now, second) = (Utc::now(), chrono::Duration::seconds(1));
-    assert!(!courier.has_sent(&id, "", None));
-    let texts = VecDeque::from([crate::without_space("[axon] dispatch=1")]);
+    assert!(!courier.has_sent(&id, "[axon] dispatch=1"));
+    let texts = ["[axon] dispatch=1", "DONE: ok", ""].map(String::from);
     courier
         .sent
         .lock()
         .unwrap()
-        .insert(id.clone(), (now, texts));
-    assert!(courier.has_sent(&id, "[axon]  dispatch=1\n", Some(now + second)));
-    assert!(!courier.has_sent(&id, "mine", None));
-    assert!(courier.has_sent(&id, "", Some(now - second)));
-    assert!(
-        !courier.has_sent(&id, "", Some(now + second)),
-        "the user may have sent one"
-    );
+        .insert(id.clone(), texts.into());
+    assert!(courier.has_sent(&id, "[axon]  dispatch=1\n"));
+    assert!(courier.has_sent(&id, "DONE: ok"));
+    for mine in ["mine", "", "why DONE: ok?"] {
+        assert!(!courier.has_sent(&id, mine), "{mine}");
+    }
     courier.forget(|other| *other == id);
-    assert!(!courier.has_sent(&id, "", None));
+    assert!(!courier.has_sent(&id, "DONE: ok"));
+}
+
+#[test]
+fn an_interpreter_is_not_the_agent() {
+    for (path, right) in [
+        ("/v/bin/codex", true),
+        ("/v/codex-aarch64-apple-darwin", true),
+        ("/usr/bin/node", false),
+        ("/usr/bin/codexer", false),
+    ] {
+        assert_eq!(is_program(Path::new(path), "codex"), right, "{path}");
+    }
 }
 
 #[test]

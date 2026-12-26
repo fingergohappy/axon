@@ -280,7 +280,7 @@ impl AgentProvider for AgyProvider {
     }
 
     async fn shown_session(&self, agent_pid: u32, env: &EnvMap) -> Option<String> {
-        let files = crate::open_files(agent_pid, env).await?;
+        let files = crate::env::all_open_files(agent_pid, env).await?;
         crate::env::only(conversations(&files, "presence"))
     }
 
