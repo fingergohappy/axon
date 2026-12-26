@@ -294,10 +294,11 @@ impl Mesh {
                     _ => None,
                 }
             };
-            if waits && let Some(id) = announced {
+            if waits && let Some((id, is_open)) = announced {
+                // It can have been answered before this hook got here.
                 return Ok(Taken {
                     accepted: true,
-                    ask: Some(id),
+                    ask: is_open.then_some(id),
                 });
             }
             let explicit_id = prompt_id(&payload);
@@ -313,6 +314,8 @@ impl Mesh {
                 && payload.get("tool_input").is_none()
                 && (self.askers.any(&instance_id)
                     || self.dialogs.lock().unwrap().has_question(&instance_id)
+                    // After a restart nothing else knows of it until its hook is back.
+                    || QuestionService::new(self.store.clone()).has_pending(session, run)?
                     || ApprovalService::new(self.store.clone())
                         .has_recent_pending(session, run, 10)?)
             {
@@ -336,6 +339,11 @@ impl Mesh {
             }
             payload["permId"] = id.as_str().into();
             ask = waits.then(|| id.clone());
+            if event.provider_id == ProviderId::Claude
+                && (waits || event.event_type == Event::Question)
+            {
+                self.askers.expect(&instance_id, &id);
+            }
             request_id = Some(id);
         }
         let kind = event.event_type;
@@ -359,7 +367,14 @@ impl Mesh {
             };
             // Messages wait while an answered dialog may still be there.
             let over = dialogs.turn_is_over(&instance_id) && !dialogs.is_closing(&instance_id);
-            let gone = crate::gone(requests, &dialogs.requests(&instance_id));
+            let mut gone = crate::gone(requests, &dialogs.requests(&instance_id));
+            // After a restart no dialog is known until its hook is back.
+            if payload["tool_response"]["answers"].is_object()
+                && let Some(id) = prompt_id(&payload)
+                && !gone.iter().any(|g| g == id)
+            {
+                gone.push(id.into());
+            }
             (was_open, open, over, gone)
         };
         // Those that are still open keep the session waiting.
@@ -472,23 +487,33 @@ fn given(question: &PendingQuestion, answers: &Value) -> QuestionAnswers {
             .as_object()?
             .iter()
             .find(|(k, _)| k.trim() == q.question)?;
-        let text = text.as_str()?;
-        let labels: Vec<_> = if q.multi_select {
-            text.split(", ").collect()
-        } else {
-            vec![text]
-        };
-        let id = |label: &&str| {
-            let option = q.options.iter().find(|o| o.label == **label)?;
-            Some(option.id.clone())
-        };
-        let selected_ids: Vec<_> = labels.iter().filter_map(id).collect();
-        let other = labels.iter().filter(|l| id(l).is_none()).copied();
-        let custom_text = other.collect::<Vec<_>>().join(", ");
-        let answer = QuestionAnswer {
-            selected_ids,
-            custom_text,
-        };
+        let mut rest = text.as_str()?.trim();
+        let mut answer = QuestionAnswer::default();
+        let mut other = Vec::new();
+        while !rest.is_empty() {
+            // A label can contain what stands between two of them.
+            let follows = |label: &str| {
+                let after = rest.strip_prefix(label)?;
+                match after.strip_prefix(", ") {
+                    Some(after) if q.multi_select => Some(after),
+                    _ => after.is_empty().then_some(after),
+                }
+            };
+            let options = q.options.iter().filter(|o| !o.label.is_empty());
+            let chosen = options.filter_map(|o| Some((o, follows(&o.label)?)));
+            if let Some((option, after)) = chosen.max_by_key(|(o, _)| o.label.len()) {
+                answer.selected_ids.push(option.id.clone());
+                rest = after;
+            } else if q.multi_select {
+                let (part, after) = rest.split_once(", ").unwrap_or((rest, ""));
+                other.push(part);
+                rest = after;
+            } else {
+                other.push(rest);
+                rest = "";
+            }
+        }
+        answer.custom_text = other.join(", ");
         Some((q.id.clone(), answer))
     };
     question.questions.iter().filter_map(answer).collect()
@@ -700,4 +725,35 @@ fn normalized_hooks_drive_session_and_unread_state() {
         (false, AgentState::Idle)
     );
     assert!(!record.active);
+}
+
+#[test]
+fn answers_from_the_terminal_name_the_options() {
+    let options = |labels: &[&str]| {
+        let all = labels.iter().enumerate();
+        json!(
+            all.map(|(i, l)| json!({"id": format!("o{i}"), "label": l, "description": ""}))
+                .collect::<Vec<_>>()
+        )
+    };
+    let labels = ["Fast", "Fast, simple", "Safe"];
+    let question: PendingQuestion = serde_json::from_value(json!({
+        "askId": "a", "sessionId": "s", "title": "t", "createdAt": "2026-01-01T00:00:00Z", "status": "pending",
+        "questions": [
+            {"id": "one", "header": "", "question": "One?", "multiSelect": false, "options": options(&labels)},
+            {"id": "all", "header": "", "question": "All?", "multiSelect": true, "options": options(&labels)}],
+    }))
+    .unwrap();
+    let chosen = |id: &str, text: &str| {
+        let answers = json!({" One? ": text, "All?": text});
+        let answer = given(&question, &answers).remove(id).unwrap();
+        (answer.selected_ids.join(" "), answer.custom_text)
+    };
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(chosen("one", "Fast, simple"), pair("o1", ""));
+    assert_eq!(chosen("one", "Fast, Safe"), pair("", "Fast, Safe"));
+    assert_eq!(chosen("all", "Fast, simple, Safe"), pair("o1 o2", ""));
+    assert_eq!(chosen("all", "Fast, Safe"), pair("o0 o2", ""));
+    assert_eq!(chosen("all", "Safe, 1, 2"), pair("o2", "1, 2"));
+    assert_eq!(chosen("all", ""), pair("", ""));
 }

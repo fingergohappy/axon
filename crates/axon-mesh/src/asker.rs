@@ -2,7 +2,11 @@
 //! runs a hook at the same time, and takes the answer from whichever is first.
 //! So the process of that hook waits here for what the user says elsewhere.
 //! No key is pressed, and it does not matter what the terminal shows.
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use axon_dispatch::{ApprovalService, PromptState, QuestionService, SessionService};
@@ -17,6 +21,9 @@ use crate::{Api, Mesh};
 /// How soon a process ends after the user has answered in the terminal.
 const CHECK: Duration = Duration::from_secs(2);
 
+/// How long the process of a new request may take until it waits.
+const START: Duration = Duration::from_secs(10);
+
 type Key = (InstanceId, String);
 
 /// What the user says elsewhere.
@@ -30,14 +37,26 @@ pub(crate) enum Reply {
 
 /// By the launch of the agent and the id of the approval or question.
 #[derive(Default)]
-pub(crate) struct Askers(Mutex<HashMap<Key, oneshot::Sender<Reply>>>);
+pub(crate) struct Askers(Mutex<HashMap<Key, oneshot::Sender<Reply>>>, Expected);
+
+/// Requests that were reported a moment ago.
+type Expected = Mutex<Vec<(Key, Instant)>>;
 
 impl Askers {
+    /// A process will soon wait for this answer.
+    pub(crate) fn expect(&self, instance: &InstanceId, id: &str) {
+        let mut expected = self.1.lock().unwrap();
+        expected.retain(|(_, at)| at.elapsed() < START);
+        expected.push(((instance.clone(), id.into()), Instant::now()));
+    }
+
     fn wait(&self, instance: &InstanceId, id: &str) -> oneshot::Receiver<Reply> {
         let (sender, receiver) = oneshot::channel();
+        let key = (instance.clone(), id.to_owned());
         let mut all = self.0.lock().unwrap();
         all.retain(|_, sender| !sender.is_closed());
-        all.insert((instance.clone(), id.into()), sender);
+        self.1.lock().unwrap().retain(|(k, _)| *k != key);
+        all.insert(key, sender);
         receiver
     }
 
@@ -55,12 +74,16 @@ impl Askers {
             .any(|((i, _), s)| i == instance && !s.is_closed())
     }
 
-    /// All that a process of this agent waits for.
+    /// All that a process of this agent waits for, or will in a moment.
     pub(crate) fn of(&self, instance: &InstanceId) -> Vec<String> {
         let all = self.0.lock().unwrap();
         let open = all.iter().filter(|(_, s)| !s.is_closed());
-        open.filter(|((i, _), _)| i == instance)
-            .map(|((_, id), _)| id.clone())
+        let expected = self.1.lock().unwrap();
+        let expected = expected.iter().filter(|(_, at)| at.elapsed() < START);
+        open.map(|(key, _)| key)
+            .chain(expected.map(|(key, _)| key))
+            .filter(|(i, _)| i == instance)
+            .map(|(_, id)| id.clone())
             .collect()
     }
 
@@ -170,6 +193,13 @@ mod tests {
         askers.take(&one, "a").unwrap().send(Reply::Allow).unwrap();
         assert_eq!(a.try_recv().unwrap(), Reply::Allow);
         assert!(!askers.has(&one, "a"));
+
+        // It has yet to begin.
+        askers.expect(&one, "b");
+        assert!(askers.of(&one) == ["b"] && askers.of(&two).is_empty() && !askers.has(&one, "b"));
+
+        drop(askers.wait(&one, "b"));
+        assert!(askers.of(&one).is_empty());
 
         // Its process has ended.
         drop(askers.wait(&one, "a"));

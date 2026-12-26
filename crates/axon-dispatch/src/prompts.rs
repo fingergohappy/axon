@@ -401,6 +401,16 @@ impl QuestionService {
             },
         )
     }
+    pub fn has_pending(&self, session: &str, run: &str) -> Result<bool> {
+        self.0.read(|tx| {
+            let sql = "SELECT EXISTS(SELECT 1 FROM questions WHERE session_id=? AND run_id=? AND status='pending')";
+            Ok(tx.query_row(sql, [session, run], |r| r.get(0))?)
+        })
+    }
+    /// An answer from elsewhere came too late.
+    pub fn lost(&self, session: &str, run: &str, ask: &str) -> Result<()> {
+        resolve(&self.0, [session, run, ask], PendingQuestion::expire)
+    }
     /// The user has answered it in the terminal.
     pub fn answered_in_terminal(
         &self,
@@ -408,9 +418,14 @@ impl QuestionService {
         answers: impl FnOnce(&PendingQuestion) -> QuestionAnswers,
     ) -> Result<()> {
         self.0.write(|tx| {
-            let Some((PromptState::Pending, mut item)) = get::<PendingQuestion>(tx, key)? else {
+            let Some((state, mut item)) = get::<PendingQuestion>(tx, key)? else {
                 return Ok(());
             };
+            let is_unknown =
+                item.status == QuestionStatus::ResolvedTerminal && item.answers.is_none();
+            if state != PromptState::Pending && !is_unknown {
+                return Ok(());
+            }
             item.answers = Some(answers(&item)).filter(|a| !a.is_empty());
             item.expire();
             tx.execute(

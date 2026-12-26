@@ -118,7 +118,10 @@ impl Dialogs {
                 for list in [&mut state.answered, &mut state.open] {
                     list.retain(|d| !d.tool.is_empty() || d.agent != agent && !d.is_stray(over));
                 }
-                close(&mut state.answered, &mut state.open, &dialog);
+                let id = payload["tool_use_id"].as_str().unwrap_or_default();
+                if !close_id(&mut state.answered, &mut state.open, id) {
+                    close(&mut state.answered, &mut state.open, &dialog);
+                }
             }
             // A subagent in the background can still ask while the agent itself
             // ends its turn or begins another one.
@@ -166,9 +169,13 @@ impl Dialogs {
         let agent = agent(payload);
         let open = state.open.len();
         for call in payload["tool_calls"].as_array().into_iter().flatten() {
+            let id = call["tool_use_id"].as_str().unwrap_or_default();
+            if close_id(&mut state.answered, &mut state.open, id) {
+                continue;
+            }
             let (tool, input) = tool(call);
             let ran = |d: &Dialog| {
-                d.kind == Event::Permission
+                matches!(d.kind, Event::Permission | Event::Question)
                     && d.agent == agent
                     && !tool.is_empty()
                     && d.tool == tool
@@ -184,14 +191,19 @@ impl Dialogs {
         state.open.len() < open
     }
 
-    /// The id of this question, if it has been reported and is still open.
-    pub fn question(&self, instance: &InstanceId, payload: &Value) -> Option<String> {
+    /// The id of this question, if it has been reported, and whether it is still open.
+    pub fn question(&self, instance: &InstanceId, payload: &Value) -> Option<(String, bool)> {
         let (tool, input) = tool(payload);
         let agent = agent(payload);
-        let open = self.0.get(instance)?.open.iter();
-        open.filter(|d| d.kind == Event::Question && !d.id.is_empty())
-            .find(|d| d.agent == agent && d.tool == tool && d.input == *input)
-            .map(|d| d.id.clone())
+        let state = self.0.get(instance)?;
+        let find = |list: &[Dialog]| {
+            list.iter()
+                .filter(|d| d.kind == Event::Question && !d.id.is_empty())
+                .find(|d| d.agent == agent && d.tool == tool && d.input == *input)
+                .map(|d| d.id.clone())
+        };
+        let open = find(&state.open).map(|id| (id, true));
+        open.or_else(|| find(&state.answered).map(|id| (id, false)))
     }
 
     /// Whether the phone shows any question.
@@ -306,6 +318,17 @@ impl Dialogs {
     pub fn retain(&mut self, live: impl Fn(&InstanceId) -> bool) {
         self.0.retain(|id, _| live(id));
     }
+}
+
+/// Remove the dialog of this call. False if none is known by this id.
+fn close_id(answered: &mut Vec<Dialog>, open: &mut Vec<Dialog>, id: &str) -> bool {
+    for list in [answered, open] {
+        if let Some(i) = list.iter().position(|d| !id.is_empty() && d.id == id) {
+            list.remove(i);
+            return true;
+        }
+    }
+    false
 }
 
 /// Remove the dialog of a tool that has run.
@@ -435,7 +458,7 @@ mod tests {
         assert!(d.report(&id, Event::Question, &question("1")));
         assert!(d.report(&id, Event::Question, &question("2")));
         assert_eq!(d.requests(&id), ["2"]);
-        assert_eq!(d.question(&id, &question("")).as_deref(), Some("2"));
+        assert_eq!(d.question(&id, &question("")), Some(("2".into(), true)));
         assert!(d.has_question(&id));
         let other = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [1]}});
         assert_eq!(d.question(&id, &other), None);
@@ -446,7 +469,14 @@ mod tests {
         assert!(d.report(&id, Event::Question, &question("4")));
         d.settled(&id, Event::Question, "4");
         assert!(!d.is_open(&id));
+        assert_eq!(d.question(&id, &question("")), Some(("4".into(), false)));
+        // The user skipped that one, and is asked the same again.
+        assert!(d.report(&id, Event::Question, &question("5")));
+        let mut third = done.clone();
+        third["tool_use_id"] = "5".into();
+        assert!(!d.report(&id, Event::ToolUse, &third));
         assert!(!d.report(&id, Event::ToolUse, &done));
+        assert_eq!(d.question(&id, &question("")), None);
 
         // The daemon has restarted.
         let mut d = Dialogs::default();

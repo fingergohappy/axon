@@ -56,9 +56,9 @@ pub(super) fn content_text(v: &Value) -> String {
 
 /// What the user answered to `AskUserQuestion`, without what Claude puts around it.
 fn given_answers(result: &Value) -> Option<String> {
-    result["questions"].as_array()?;
-    let answers = result["answers"].as_object()?.values();
-    let answers: Vec<_> = answers.filter_map(Value::as_str).collect();
+    let questions = result["questions"].as_array()?.iter();
+    let answer = |q: &Value| result["answers"][q["question"].as_str()?].as_str();
+    let answers: Vec<_> = questions.filter_map(answer).collect();
     (!answers.is_empty()).then(|| clip_line(&answers.join("；"), 100))
 }
 
@@ -314,4 +314,17 @@ pub(super) fn parse_live(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEnt
         out.extend(line_out);
     }
     out
+}
+
+#[test]
+fn answers_are_in_the_order_of_the_questions() {
+    let result = serde_json::json!({
+        "questions": [{"question": "Which?"}, {"question": "What?"}, {"question": "Skipped?"}],
+        "answers": {"What?": "b", "Which?": "a"},
+    });
+    assert_eq!(given_answers(&result).unwrap(), "a；b");
+    assert_eq!(
+        given_answers(&serde_json::json!({"questions": [], "answers": {}})),
+        None
+    );
 }

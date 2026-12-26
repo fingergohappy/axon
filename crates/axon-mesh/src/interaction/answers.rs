@@ -804,6 +804,7 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
             Ok((r, req))
         })
         .await?;
+    let by_hook = writer.is_none();
     let sent = match (writer, plan) {
         (Some(writer), Some(plan)) => plan.execute(&r, &writer, &question, esc).await,
         (Some(writer), None) => dismiss(&writer, esc).await,
@@ -824,7 +825,11 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         let q = QuestionService::new(m.store.clone());
         let id = &req.ask_id;
         if let Err(err) = sent {
-            q.cancel(&r.session.id, &r.run_id, id)?;
+            if by_hook {
+                q.lost(&r.session.id, &r.run_id, id)?;
+            } else {
+                q.cancel(&r.session.id, &r.run_id, id)?;
+            }
             if r.session.status == SessionStatus::Waiting {
                 resolved(m, r, false, "作答发送失败，请检查终端".into())?;
             }

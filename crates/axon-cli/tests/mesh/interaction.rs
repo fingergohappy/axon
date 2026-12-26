@@ -1250,7 +1250,7 @@ fn approval_through_the_hook(owner: &Node, gateway: &Node) {
     let question = |name: &str| {
         let hook_of = |part: &str, mut payload: Value| {
             payload["tool_name"] = "AskUserQuestion".into();
-            payload["tool_input"] = json!({"questions": questions, "metadata": name});
+            payload["tool_input"] = json!({"questions": questions, "metadata": "m"});
             hook(&format!("{name}-{part}"), payload);
         };
         hook_of(
@@ -1295,7 +1295,7 @@ fn approval_through_the_hook(owner: &Node, gateway: &Node) {
     assert_eq!(result["question"]["status"], "submitted");
     let given = decision("ask-a-ask");
     assert_eq!(given["behavior"], "allow");
-    let input = json!({"questions": questions, "metadata": "ask-a",
+    let input = json!({"questions": questions, "metadata": "m",
         "answers": {" Which? ": "y", "What?": "1, 3, four"}});
     assert_eq!(given["updatedInput"], input);
     question("ask-b");
@@ -1303,12 +1303,12 @@ fn approval_through_the_hook(owner: &Node, gateway: &Node) {
     assert_eq!(result["question"]["status"], "cancelled");
     assert_eq!(decision("ask-b-ask")["interrupt"], true);
 
-    // Answered in the terminal.
+    // The same one again, answered in the terminal.
     question("ask-c");
     hook(
         "ask-c-done",
-        json!({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion",
-            "tool_input": {"questions": questions, "metadata": "ask-c"},
+        json!({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_use_id": "ask-c",
+            "tool_input": {"questions": questions, "metadata": "m", "answers": {}},
             "tool_response": {"questions": questions,
                 "answers": {" Which? ": "z", "What?": "1, 2, 5"}}}),
     );
@@ -1327,6 +1327,33 @@ fn approval_through_the_hook(owner: &Node, gateway: &Node) {
     );
     assert_eq!(card["answers"]["q2"]["customText"], "5");
     assert!(cards.next().is_none());
+
+    // A subagent asks before the hook of the question has begun to wait. Claude gives up both.
+    let input = json!({"questions": questions, "metadata": "d"});
+    let early = json!({"hook_event_name": "PreToolUse", "tool_use_id": "ask-d",
+        "tool_name": "AskUserQuestion", "tool_input": input});
+    hook("ask-d-pre", early);
+    eventually("the question is announced", || {
+        answer("ask-d-pre").is_some()
+    });
+    hook("other", ask("other", "x"));
+    let other = pending("other");
+    hook(
+        "ask-d-ask",
+        json!({"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion", "tool_input": input}),
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(answer("ask-d-ask").is_none() && answer("other").is_none());
+    let calls = json!([{"tool_name": "AskUserQuestion", "tool_use_id": "ask-d", "tool_input": {}}]);
+    hook(
+        "batch-d",
+        json!({"hook_event_name": "PostToolBatch", "tool_calls": calls}),
+    );
+    eventually("its hook has ended", || answer("ask-d-ask").is_some());
+    assert_eq!(answer("ask-d-ask").unwrap(), "");
+    assert!(answer("other").is_none());
+    settle(&other, "allow");
+    assert_eq!(decision("other"), json!({"behavior": "allow"}));
 
     // Claude refuses one by itself after a while. Then nobody can allow it.
     hook("late", ask("late", ""));
