@@ -1702,11 +1702,9 @@ done"#;
     wrapped.expect_stderr("Reconnected to");
 
     wrapped.master.write_all(b"after\n").unwrap();
-    let seen = expect_pty(&mut wrapped.master, "seen-after");
-    assert!(
-        seen.contains("31 103"),
-        "expected resized dims 31 103 after reconnect, got: {seen}"
-    );
+    // The size comes on a line of its own, maybe later.
+    let seen = expect_pty(&mut wrapped.master, "31 103");
+    assert!(seen.contains("seen-after"), "{seen}");
     assert_eq!(fs::read_to_string(&keys_path).unwrap(), "before\nafter\n");
 
     wrapped.master.write_all(b"exit\n").unwrap();
