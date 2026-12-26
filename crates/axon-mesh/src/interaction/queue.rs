@@ -1,4 +1,5 @@
 use super::*;
+use crate::courier::Route;
 use axon_dispatch::{
     DispatchService,
     dispatch::{Claim, Decision, Delivery, Prompt, PromptContext, WriteOutcome},
@@ -97,11 +98,15 @@ async fn submit(
         delivery_mode: mode,
     };
     let key = r.pane_key.parse()?;
-    let observed = if mode == PromptDeliveryMode::Queue {
-        m.gate(&key, &r.instance_id.parse()?).await
-    } else {
-        gate(m, &r).await?
+    let interrupt = mode == PromptDeliveryMode::Interrupt;
+    let (route, observed) = match m.way_for_prompt(&r, &prompt.text, interrupt).await? {
+        Some((route, observed)) => (Some(route), observed),
+        None if mode == PromptDeliveryMode::Queue => {
+            (None, m.gate(&key, &r.instance_id.parse()?).await)
+        }
+        None => (None, gate(m, &r).await?),
     };
+    let is_direct = route.is_some();
     let g = observed.clone();
     let context = PromptContext {
         session_id: r.session.id.clone(),
@@ -115,7 +120,10 @@ async fn submit(
             let (decision, id) = d.submit_session_prompt(&key, &prompt, &g, Some(&context))?;
             let id = id.ok_or_else(|| error(ERR_CONFLICT, "agent waiting or unavailable"))?;
             let claim = if decision == Decision::Deliver {
-                d.claim_prompt(&key, &g, id, force)?
+                match is_direct {
+                    true => d.claim_prompt_direct(&key, &g, id, force)?,
+                    false => d.claim_prompt(&key, &g, id, force)?,
+                }
             } else {
                 None
             };
@@ -127,7 +135,7 @@ async fn submit(
         })
         .await?;
     if let Some(claim) = claim {
-        let (session, item, sent) = apply(m, record, claim, &observed, mode, force).await?;
+        let (session, item, sent) = apply(m, record, claim, &observed, route, mode, force).await?;
         if force {
             if !sent {
                 return Err(error(ERR_CONFLICT, "delivery deferred"));
@@ -163,6 +171,7 @@ async fn apply(
     r: SessionRecord,
     claim: Claim,
     observed: &GateObservation,
+    route: Option<Route>,
     mode: PromptDeliveryMode,
     discard_unsent: bool,
 ) -> Result<(AgentSession, TimelineItem, bool)> {
@@ -174,9 +183,35 @@ async fn apply(
         PromptDeliveryMode::Interrupt => DispatchDeliveryMode::Interrupt,
         _ => DispatchDeliveryMode::Auto,
     };
-    let outcome = m
-        .inject_prompt(&claim.item().target, observed, &prompt.text, dispatch)
-        .await;
+    let key = &claim.item().target;
+    let outcome = match route {
+        None => m.inject_prompt(key, observed, &prompt.text, dispatch).await,
+        Some(route) => {
+            let interrupt = mode == PromptDeliveryMode::Interrupt;
+            let sent = m.put_prompt(
+                r.session.provider,
+                key,
+                observed,
+                &route,
+                &prompt.text,
+                interrupt,
+            );
+            match sent.await {
+                // Nothing has arrived. The input box is left.
+                WriteOutcome::ZeroWritten => match gate(m, &r).await {
+                    Ok(gate) => {
+                        let mode = match mode {
+                            PromptDeliveryMode::Interrupt => DispatchDeliveryMode::CutIn,
+                            _ => dispatch,
+                        };
+                        m.inject_prompt(key, &gate, &prompt.text, mode).await
+                    }
+                    Err(_) => WriteOutcome::ZeroWritten,
+                },
+                outcome => outcome,
+            }
+        }
+    };
     let item = claim
         .item()
         .context
@@ -245,7 +280,22 @@ async fn send_item(
     mode: PromptDeliveryMode,
 ) -> Result<Value> {
     let id = item_id(&r, &qid)?;
-    let observed = gate(m, &r).await?;
+    let key = r.pane_key.parse()?;
+    let text = m
+        .db(move |m| {
+            let queued = DispatchService::new(m.store.clone()).pending(&key)?;
+            Ok(queued.into_iter().find_map(|item| match item.delivery {
+                Delivery::Prompt(prompt) if item.id == id => Some(prompt.text),
+                _ => None,
+            }))
+        })
+        .await?
+        .ok_or_else(missing)?;
+    let interrupt = mode == PromptDeliveryMode::Interrupt;
+    let (route, observed) = match m.way_for_prompt(&r, &text, interrupt).await? {
+        Some((route, observed)) => (Some(route), observed),
+        None => (None, gate(m, &r).await?),
+    };
     let g = observed.clone();
     let (r, claim) = m
         .db(move |m| {
@@ -262,7 +312,7 @@ async fn send_item(
             Ok((r, claim))
         })
         .await?;
-    let (session, item, sent) = apply(m, r, claim, &observed, mode, false).await?;
+    let (session, item, sent) = apply(m, r, claim, &observed, route, mode, false).await?;
     if !sent {
         return Err(error(ERR_CONFLICT, "delivery deferred"));
     }

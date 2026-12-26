@@ -66,6 +66,15 @@ fn user(rec: &Value, content: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
         }
     }
     let origin = field(&rec["origin"], "kind");
+    // Axon has handed it on. Claude puts a remark around what is not the user's.
+    if origin == "plugin" && rec["origin"]["name"] == super::plugin::NAME {
+        let text = rec["pluginPrompt"]["text"].as_str();
+        let text = text.map_or_else(|| texts.join("\n"), str::to_owned);
+        if let Some(text) = clean_user(&text) {
+            out.push(entry("user", text, ts));
+        }
+        return;
+    }
     let turn = field(rec, "turnOrigin");
     if turn == "scheduled" {
         let line = first_line(&REMINDER.replace_all(&texts.join("\n"), ""), 140);

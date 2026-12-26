@@ -162,6 +162,7 @@ axon setup --uninstall          # remove them, and the daemon leaves them off
 | Agent | Where the hook goes |
 | :--- | :--- |
 | claude | `~/.claude/settings.json`, and `settings.json` of every other account in `~/.claude-*` |
+| claude (messages) | `~/.claude/skills/axon-inbox/`, a plugin |
 | codex | `~/.codex/hooks.json` |
 | agy | `~/.gemini/config/hooks.json` |
 | pi | `~/.pi/agent/extensions/axon-hook.ts` |
@@ -170,6 +171,7 @@ axon setup --uninstall          # remove them, and the daemon leaves them off
 - Your own hooks stay. Running it again changes nothing that is already in place.
 - Agents that are already running get the hooks after a restart.
 - If you run the daemon without `axon service install`, run `axon setup` once. From then on the daemon looks after the hooks.
+- Messages from the phone and tasks from other agents reach an agent past its input box, so what you have typed there stays. Commands such as `/compact` still need the box. For agy this works once it has run any `axon` command. After you stop Claude or Codex with Esc, the next message goes through the box again.
 - Codex asks once whether to trust the hooks. In an Axon pane, start it as `codex --no-daemon`. By default all Codex windows share one background server, which also runs their hooks, so Axon cannot tell which pane a hook belongs to.
 - A settings file that is a symlink is not changed. Setup reports it as `skipped` and exits with an error.
 

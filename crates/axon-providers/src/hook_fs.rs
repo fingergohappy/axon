@@ -315,13 +315,17 @@ pub(crate) fn configure(
             note: "no provider config directory available".into(),
         }];
     }
-    targets
+    let mut reports: Vec<_> = targets
         .into_iter()
         .map(|target| {
             let result = update(&target, provider_id, ctx, install);
             report(provider_id, &target, result)
         })
-        .collect()
+        .collect();
+    if provider_id == ProviderId::Claude {
+        reports.extend(crate::claude::plugin::configure(ctx, install));
+    }
+    reports
 }
 
 pub(crate) fn report(
@@ -360,6 +364,9 @@ pub fn maintain(ctx: &HookInstallContext, off: &[ProviderId]) -> Vec<HookInstall
                 reports.push(report(id, &path, result));
             }
         }
+    }
+    if !off.contains(&ProviderId::Claude) {
+        reports.extend(crate::claude::plugin::maintain(ctx));
     }
     if !off.contains(&ProviderId::Pi) {
         reports.extend(crate::pi::maintain_hook(ctx));

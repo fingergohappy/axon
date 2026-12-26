@@ -413,6 +413,22 @@ async fn queued_command_attachments_parse_user_prompts_and_task_notifications() 
             }
         }),
         json!({
+            "type": "user", "promptSource": "system", "turnOrigin": "system",
+            "origin": {"kind": "plugin", "name": "axon-inbox", "asUser": true},
+            "message": {"role": "user", "content": "from the phone"}
+        }),
+        json!({
+            "type": "user", "promptSource": "system", "turnOrigin": "system",
+            "origin": {"kind": "plugin", "name": "axon-inbox"},
+            "pluginPrompt": {"name": "axon-inbox", "text": "[axon] dispatch=d-1"},
+            "message": {"role": "user", "content": "The axon-inbox plugin sent a message:\n[axon] dispatch=d-1"}
+        }),
+        json!({
+            "type": "user", "promptSource": "system", "turnOrigin": "system",
+            "origin": {"kind": "plugin", "name": "other"},
+            "message": {"role": "user", "content": "of another plugin"}
+        }),
+        json!({
             "type": "attachment",
             "timestamp": "2026-12-24T07:59:00.000Z",
             "isSidechain": true,
@@ -430,7 +446,13 @@ async fn queued_command_attachments_parse_user_prompts_and_task_notifications() 
         ..Default::default()
     };
     let (history, _) = ClaudeProvider.fetch_history(&r, 10, &env).await.unwrap();
-    assert_eq!(history.len(), 2);
+    assert_eq!(history.len(), 4);
+    for (entry, text) in history[2..]
+        .iter()
+        .zip(["from the phone", "[axon] dispatch=d-1"])
+    {
+        assert_eq!((entry.role.as_str(), entry.text.as_str()), ("user", text));
+    }
     assert_eq!(history[0].role, "user");
     assert_eq!(history[0].text, "please run tests");
     assert_eq!(history[1].role, "background");

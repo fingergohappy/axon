@@ -389,6 +389,10 @@ impl Mesh {
         if axon_mux::proc::started_at(pid).is_some_and(|start| written < start) {
             return Some(SessionStatus::Idle);
         }
+        let mut entries = page.entries.iter().rev();
+        let last = entries.find(|e| e.role == "user" || e.role == axon_providers::INTERRUPT);
+        let stopped = last.is_some_and(|e| e.role != "user");
+        self.courier.recall_stop(&instance, stopped);
         Some(status)
     }
 

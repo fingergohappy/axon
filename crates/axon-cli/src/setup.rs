@@ -346,7 +346,10 @@ mod tests {
         // ~/.gemini alone can belong to another tool.
         assert_eq!(
             home.maintain(),
-            done(&[(".claude/settings.json", "created")])
+            done(&[
+                (".claude/settings.json", "created"),
+                (".claude/skills/axon-inbox", "created"),
+            ])
         );
         assert!(!home.path(".codex").exists() && !home.path(".pi").exists());
 
@@ -366,6 +369,8 @@ mod tests {
                 (".claude/settings.json", "unchanged"),
                 (".claude-work/settings.json", "updated"),
                 (".codex/hooks.json", "created"),
+                (".claude/skills/axon-inbox", "unchanged"),
+                (".claude-work/skills/axon-inbox", "created"),
                 (".pi/agent/extensions/axon-hook.ts", "created"),
             ])
         );
@@ -379,7 +384,7 @@ mod tests {
         assert_eq!(home.maintain(), done(&[(".codex/hooks.json", "created")]));
         set_off(home.0.path(), &[ProviderId::Claude], false).unwrap();
         assert!(!off_file(home.0.path()).exists());
-        assert_eq!(home.maintain().len(), 2);
+        assert_eq!(home.maintain().len(), 3);
 
         let home = Home::new(&[".claude"]);
         let all = [
@@ -410,6 +415,7 @@ mod tests {
         for file in [
             settings.as_path(),
             &home.path(".pi/agent/extensions/axon-hook.ts"),
+            &home.path(".claude/skills/axon-inbox/hooks/register.ts"),
         ] {
             let moved = fs::read_to_string(file)
                 .unwrap()

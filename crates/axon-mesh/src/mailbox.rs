@@ -4,7 +4,11 @@
 //!
 //! The process has to confirm a message before it prints it. Without that the
 //! message was not delivered, and goes back into the queue.
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use axon_mux::{Mux, ProcessInfo};
@@ -20,44 +24,106 @@ use crate::{Api, Mesh, workers::gate};
 /// The waiting process asks again after this time, and ends if its agent is gone.
 const POLL: Duration = Duration::from_secs(20);
 const CONFIRM: Duration = Duration::from_secs(3);
+/// So long it takes at most until the next process waits.
+const GAP: Duration = Duration::from_secs(2);
+
+/// Where a message comes from, and what is to happen with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Kind {
+    /// From another agent or Axon itself.
+    News,
+    /// The user has written it.
+    Prompt,
+    /// The same, and the turn that runs is to end first.
+    Interrupt,
+}
 
 struct Letter {
     id: Uuid,
     text: String,
+    kind: Kind,
+}
+
+struct Reader {
+    sender: oneshot::Sender<Letter>,
+    /// It can also hand on what the user has written, as the user's own words.
+    takes_prompts: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Mailboxes {
-    waiting: Mutex<HashMap<InstanceId, oneshot::Sender<Letter>>>,
+    waiting: Mutex<HashMap<InstanceId, Reader>>,
+    /// When one that takes prompts has gone, for a moment as a rule.
+    left: Mutex<HashMap<InstanceId, Instant>>,
     unconfirmed: Mutex<HashMap<Uuid, oneshot::Sender<()>>>,
 }
 
 impl Mailboxes {
     /// Takes the place of a process that waits already. That one may belong to
-    /// an agent that has ended, or to a session that was closed.
-    fn wait(&self, instance: &InstanceId) -> oneshot::Receiver<Letter> {
+    /// an agent that has ended, or to a session that was closed. None if that
+    /// one can do more.
+    fn wait(
+        &self,
+        instance: &InstanceId,
+        takes_prompts: bool,
+    ) -> Option<oneshot::Receiver<Letter>> {
         let (sender, receiver) = oneshot::channel();
         let mut waiting = self.waiting.lock().unwrap();
-        waiting.retain(|_, sender| !sender.is_closed());
-        waiting.insert(instance.clone(), sender);
-        receiver
+        waiting.retain(|_, reader| !reader.sender.is_closed());
+        if !takes_prompts && waiting.get(instance).is_some_and(|r| r.takes_prompts) {
+            return None;
+        }
+        let reader = Reader {
+            sender,
+            takes_prompts,
+        };
+        waiting.insert(instance.clone(), reader);
+        Some(receiver)
     }
 
     pub(crate) fn is_open(&self, instance: &InstanceId) -> bool {
         let waiting = self.waiting.lock().unwrap();
-        waiting.get(instance).is_some_and(|s| !s.is_closed())
+        waiting.get(instance).is_some_and(|r| !r.sender.is_closed())
+    }
+
+    /// Whether the agent gets here what the user has written.
+    pub(crate) async fn takes_prompts(&self, instance: &InstanceId) -> bool {
+        loop {
+            if let Some(reader) = self.waiting.lock().unwrap().get(instance)
+                && reader.takes_prompts
+                && !reader.sender.is_closed()
+            {
+                return true;
+            }
+            {
+                let mut left = self.left.lock().unwrap();
+                left.retain(|_, at| at.elapsed() < GAP);
+                if !left.contains_key(instance) {
+                    return false;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// False if no process has confirmed it. Then none prints it either.
-    pub(crate) async fn put(&self, instance: &InstanceId, text: &str) -> bool {
-        let Some(sender) = self.waiting.lock().unwrap().remove(instance) else {
-            return false;
+    pub(crate) async fn put(&self, instance: &InstanceId, text: &str, kind: Kind) -> bool {
+        let sender = {
+            let mut waiting = self.waiting.lock().unwrap();
+            if kind != Kind::News && waiting.get(instance).is_some_and(|r| !r.takes_prompts) {
+                return false;
+            }
+            match waiting.remove(instance) {
+                Some(reader) => reader.sender,
+                None => return false,
+            }
         };
         let id = Uuid::new_v4();
         let (confirm, mut confirmed) = oneshot::channel();
         self.unconfirmed.lock().unwrap().insert(id, confirm);
         let text = text.to_owned();
-        let sent = sender.send(Letter { id, text }).is_ok();
+        let letter = Letter { id, text, kind };
+        let sent = sender.send(letter).is_ok();
         let done = sent
             && match tokio::time::timeout(CONFIRM, &mut confirmed).await {
                 Ok(result) => result.is_ok(),
@@ -82,11 +148,31 @@ impl Mailboxes {
         self: &std::sync::Arc<Self>,
         instance: &InstanceId,
     ) -> tokio::task::JoinHandle<Option<String>> {
-        let (boxes, letter) = (self.clone(), self.wait(instance));
+        let (boxes, letter) = (self.clone(), self.wait(instance, false).unwrap());
         tokio::spawn(async move {
             let letter = letter.await.ok()?;
             boxes.confirm(letter.id).then_some(letter.text)
         })
+    }
+
+    /// For tests: one that goes on waiting, also takes prompts, and notes all.
+    #[cfg(test)]
+    pub(crate) fn full_reader(
+        self: &std::sync::Arc<Self>,
+        instance: &InstanceId,
+    ) -> std::sync::Arc<Mutex<Vec<(String, Kind)>>> {
+        let all = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (boxes, instance, seen) = (self.clone(), instance.clone(), all.clone());
+        let mut letter = boxes.wait(&instance, true).unwrap();
+        tokio::spawn(async move {
+            while let Ok(l) = letter.await {
+                letter = boxes.wait(&instance, true).unwrap();
+                if boxes.confirm(l.id) {
+                    seen.lock().unwrap().push((l.text, l.kind));
+                }
+            }
+        });
+        all
     }
 }
 
@@ -96,6 +182,8 @@ pub(crate) struct Wait {
     provider: ProviderId,
     pane_id: String,
     instance_id: InstanceId,
+    #[serde(default)]
+    prompts: bool,
 }
 
 /// Answers with `text`, with `again` when it is time to ask again, or with
@@ -110,7 +198,9 @@ pub(crate) async fn wait(
     let Some(agent) = mesh.waits_for(&request, caller).await? else {
         return Ok(Json(json!({})));
     };
-    let mut letter = mesh.mailboxes.wait(&request.instance_id);
+    let Some(mut letter) = mesh.mailboxes.wait(&request.instance_id, request.prompts) else {
+        return Ok(Json(json!({})));
+    };
     // Something may be there already.
     mesh.notify.notify_one();
     let mut stop = mesh.stop.clone();
@@ -123,9 +213,19 @@ pub(crate) async fn wait(
         _ = tokio::time::sleep(POLL) => None,
         _ = stop.wait_for(|stop| *stop) => None,
     };
+    if request.prompts {
+        let mut left = mesh.mailboxes.left.lock().unwrap();
+        left.insert(request.instance_id, Instant::now());
+    }
     // One that is lost here was not confirmed, and is delivered again.
     Ok(Json(match letter {
-        Some(l) => json!({ "text": l.text, "id": l.id, "agent": agent }),
+        Some(l) => json!({
+            "text": l.text,
+            "user": l.kind != Kind::News,
+            "interrupt": l.kind == Kind::Interrupt,
+            "id": l.id,
+            "agent": agent,
+        }),
         None => json!({ "again": true, "agent": agent }),
     }))
 }
@@ -244,28 +344,52 @@ fn runs_hook(command: &str, provider: ProviderId) -> bool {
 async fn a_message_counts_only_if_it_was_confirmed() {
     let id: InstanceId = "launch".parse().unwrap();
     let boxes = std::sync::Arc::new(Mailboxes::default());
-    assert!(!boxes.put(&id, "early").await);
+    assert!(!boxes.put(&id, "early", Kind::News).await);
     let reader = boxes.reader(&id);
     assert!(boxes.is_open(&id));
-    assert!(boxes.put(&id, "one").await);
+    assert!(boxes.put(&id, "one", Kind::News).await);
     assert_eq!(reader.await.unwrap().as_deref(), Some("one"));
     assert!(!boxes.is_open(&id));
 
     // The later one takes over.
     let (old, new) = (boxes.reader(&id), boxes.reader(&id));
     assert_eq!(old.await.unwrap(), None);
-    assert!(boxes.put(&id, "two").await);
+    assert!(boxes.put(&id, "two", Kind::News).await);
     assert_eq!(new.await.unwrap().as_deref(), Some("two"));
 
     // Its process has died.
-    drop(boxes.wait(&id));
-    assert!(!boxes.is_open(&id) && !boxes.put(&id, "three").await);
+    drop(boxes.wait(&id, false));
+    assert!(!boxes.is_open(&id) && !boxes.put(&id, "three", Kind::News).await);
 
     // It got the message, but was too late to say so, and must not print it.
-    let letter = boxes.wait(&id);
-    assert!(!boxes.put(&id, "four").await);
+    let letter = boxes.wait(&id, false).unwrap();
+    assert!(!boxes.put(&id, "four", Kind::News).await);
     assert!(!boxes.confirm(letter.await.unwrap().id));
     assert!(boxes.unconfirmed.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_process_that_can_tell_them_apart_gets_prompts() {
+    let id: InstanceId = "launch".parse().unwrap();
+    let boxes = std::sync::Arc::new(Mailboxes::default());
+    let old = boxes.reader(&id);
+    assert!(!boxes.takes_prompts(&id).await);
+    assert!(!boxes.put(&id, "mine", Kind::Prompt).await);
+    assert!(boxes.is_open(&id), "it still waits for the others");
+
+    let all = boxes.full_reader(&id);
+    assert_eq!(old.await.unwrap(), None);
+    assert!(boxes.takes_prompts(&id).await);
+    assert!(boxes.wait(&id, false).is_none(), "the hook of a turn's end");
+    assert!(boxes.put(&id, "mine", Kind::Prompt).await);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(boxes.put(&id, "news", Kind::News).await);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let expected = [
+        ("mine".to_owned(), Kind::Prompt),
+        ("news".to_owned(), Kind::News),
+    ];
+    assert_eq!(*all.lock().unwrap(), expected);
 }
 
 #[test]

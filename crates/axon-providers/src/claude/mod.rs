@@ -13,6 +13,7 @@ use serde_json::Value;
 mod commands;
 mod history;
 mod models;
+pub(crate) mod plugin;
 mod session;
 #[cfg(test)]
 mod tests;

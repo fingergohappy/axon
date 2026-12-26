@@ -76,7 +76,7 @@ const PAUSE: Duration = Duration::from_secs(2);
 
 /// Wait until there is a message for the agent that has started this process.
 /// Returns the exit code.
-pub(super) fn wait(config: Option<PathBuf>, provider: String) -> i32 {
+pub(super) fn wait(config: Option<PathBuf>, provider: String, json: bool) -> i32 {
     let id = |var| env::var(var).ok().filter(|s| !s.is_empty());
     let (Some(pane), Some(instance)) = (id("AXON_PANE_ID"), id("AXON_INSTANCE_ID")) else {
         return 0;
@@ -89,10 +89,16 @@ pub(super) fn wait(config: Option<PathBuf>, provider: String) -> i32 {
     else {
         return 0;
     };
-    let body = json!({"provider": provider, "paneId": pane, "instanceId": instance});
-    let Some(text) = rt.block_on(next(config, &body)) else {
+    let body =
+        json!({"provider": provider, "paneId": pane, "instanceId": instance, "prompts": json});
+    let Some(message) = rt.block_on(next(config, &body)) else {
         return 0;
     };
+    if json {
+        println!("{message}");
+        return 0;
+    }
+    let text = message["text"].as_str().unwrap_or_default();
     if provider == "claude" {
         eprintln!("{ORIGIN}\n{text}");
         return MESSAGE;
@@ -149,7 +155,9 @@ pub(super) async fn introduce(config: Option<PathBuf>) {
         .await;
 }
 
-async fn next(config: Option<PathBuf>, body: &Value) -> Option<String> {
+/// The message with its `text`, whether the `user` has written it, and whether
+/// it is to `interrupt` a turn.
+async fn next(config: Option<PathBuf>, body: &Value) -> Option<Value> {
     let client = client(config)?;
     let post = async |path: &str, body: &Value, limit: u64| {
         let request = client.post(format!("http://localhost/internal/{path}"));
@@ -169,11 +177,13 @@ async fn next(config: Option<PathBuf>, body: &Value) -> Option<String> {
                 failures = 0;
                 // Another process waits already, or this is not the agent in front.
                 agent = Some(answer["agent"].as_u64()?);
-                if let Some(text) = answer["text"].as_str() {
+                if answer["text"].is_string() {
                     let id = json!({"id": answer["id"]});
                     // Without its agent nobody would read it. Then it stays in the queue.
                     if runs_for(agent) && post("inbox/confirm", &id, 5).await.ok()?["ok"] == true {
-                        return Some(text.to_owned());
+                        return Some(
+                            json!({"text": answer["text"], "user": answer["user"], "interrupt": answer["interrupt"]}),
+                        );
                     }
                 }
             }

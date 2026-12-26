@@ -32,7 +32,7 @@ pub fn is_notice_dispatch_id(id: &str) -> bool {
 }
 
 mod queue;
-pub use queue::{Claim, Delivery, PromptContext, QueueItem, WriteOutcome};
+pub use queue::{Claim, Delivery, Direct, PromptContext, QueueItem, WriteOutcome, is_command};
 pub(crate) use queue::{
     direct_blocked, recover_applying, retire_exited_instance, retire_exited_instances,
     retire_prompts, write_blocked,

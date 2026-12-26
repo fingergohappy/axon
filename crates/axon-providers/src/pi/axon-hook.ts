@@ -41,14 +41,19 @@ function listen(pi: any, wake: () => void) {
   let child: ReturnType<typeof execFile> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const next = () => {
-    child = execFile(script, ["--provider", "pi", "--wait"], (error, text) => {
+    child = execFile(script, ["--provider", "pi", "--wait", "--json"], (error, text) => {
       if (over) return;
       if (!error && text.trim()) {
+        const message = JSON.parse(text);
         wake();
-        pi.sendMessage(
-          { customType: "axon", content: text.trim(), display: true },
-          { triggerTurn: true, deliverAs: "steer" },
-        );
+        if (message.user) {
+          pi.sendUserMessage(message.text, { deliverAs: "steer" });
+        } else {
+          pi.sendMessage(
+            { customType: "axon", content: message.text, display: true },
+            { triggerTurn: true, deliverAs: "steer" },
+          );
+        }
         next();
         return;
       }
@@ -79,8 +84,8 @@ export default function axonPiExtension(pi: any) {
   });
   pi.on("before_agent_start", (e: any, ctx: any) => {
     // What the user has typed is still in the editor if a message from axon began the turn.
-    if (e?.messageType !== "custom") void emit(ctx, "user_prompt");
-    else if (woken) void emit(ctx, "user_prompt", { by_itself: true });
+    if (woken) void emit(ctx, "user_prompt", { by_itself: true });
+    else if (e?.messageType !== "custom") void emit(ctx, "user_prompt");
     woken = false;
   });
   pi.on("tool_call", (e: any, ctx: any) => {

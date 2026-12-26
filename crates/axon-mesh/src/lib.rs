@@ -953,6 +953,9 @@ impl Mesh {
             prompt.trim_start().starts_with("<task-notification") || payload["by_itself"] == true;
         let interrupted = payload["hook_event_name"] == "Interrupt";
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
+            self.courier.note_stop(instance, interrupted);
+        }
+        if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| {
                 let ours = match prompt.trim().is_empty() {
                     true => d.passed == Some(d.tracker.submits()),

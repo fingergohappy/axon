@@ -125,6 +125,9 @@ enum Command {
         /// Wait for a message to the agent of this pane and print it.
         #[arg(long)]
         wait: bool,
+        /// Also take what the user has written, and tell it apart.
+        #[arg(long, requires = "wait")]
+        json: bool,
     },
     /// Install or remove agent hooks without contacting the daemon.
     Setup(setup::Setup),
@@ -406,9 +409,14 @@ fn main() -> Result<()> {
             std::io::stdin().lock(),
         )?)?);
     }
-    if let Command::Hook { provider, wait } = cli.command {
+    if let Command::Hook {
+        provider,
+        wait,
+        json,
+    } = cli.command
+    {
         if wait {
-            std::process::exit(hook::wait(cli.config, provider));
+            std::process::exit(hook::wait(cli.config, provider, json));
         }
         hook::deliver(cli.config, provider);
         return Ok(());

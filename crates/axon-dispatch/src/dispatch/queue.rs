@@ -40,6 +40,27 @@ pub struct QueueItem {
     attempt: Option<String>,
 }
 
+/// What an agent takes past its input box at the moment.
+#[derive(Debug, Clone, Copy)]
+pub struct Direct {
+    /// A message that shall wait for the end of the turn may go as well.
+    pub idle: bool,
+    pub tasks: bool,
+    /// What the user has written elsewhere.
+    pub prompts: bool,
+}
+
+/// Commands are for the input box. No other way knows them.
+pub fn is_command(text: &str) -> bool {
+    text.trim_start().starts_with(['/', '!'])
+}
+
+struct Requested {
+    id: i64,
+    immediate: bool,
+    direct: bool,
+}
+
 /// The private token fences late results after a zero-write requeue.
 #[derive(Debug)]
 pub struct Claim {
@@ -283,49 +304,71 @@ impl DispatchService {
         id: i64,
         immediate: bool,
     ) -> Result<Option<Claim>> {
-        self.claim_next(target, gate, Some((id, immediate)), false)
+        let direct = false;
+        let requested = Requested {
+            id,
+            immediate,
+            direct,
+        };
+        self.claim_next(target, gate, Some(requested), false)
     }
 
-    /// The next dispatch for an agent that gets it past its input box, whatever
+    /// The same for an agent that gets it past its input box. An uncertain write
+    /// into that box is no reason to keep the user waiting.
+    pub fn claim_prompt_direct(
+        &self,
+        target: &PaneKey,
+        gate: &GateObservation,
+        id: i64,
+        immediate: bool,
+    ) -> Result<Option<Claim>> {
+        let direct = true;
+        let requested = Requested {
+            id,
+            immediate,
+            direct,
+        };
+        self.claim_next(target, gate, Some(requested), false)
+    }
+
+    /// The next message for an agent that gets it past its input box, whatever
     /// was typed there. A write into the box whose result is unknown holds up
-    /// new tasks, which may depend on it, but neither reports nor notices.
-    /// `idle`: a message that shall wait for the end of the turn may go as well.
+    /// new tasks, which may depend on it, but neither reports nor notices, nor
+    /// what the user has written.
     pub fn claim_direct(
         &self,
         target: &PaneKey,
         instance: &InstanceId,
-        idle: bool,
-        tasks: bool,
+        way: Direct,
     ) -> Result<Option<Claim>> {
         self.0.write(|tx| {
-            let next = next_direct(tx, target, instance, idle, tasks)?;
+            let next = next_direct(tx, target, instance, way)?;
             next.map(|item| take(tx, item, Utc::now().timestamp()))
                 .transpose()
         })
     }
 
     /// Whether `claim_direct` has something to take.
-    pub fn has_direct(
-        &self,
-        target: &PaneKey,
-        instance: &InstanceId,
-        idle: bool,
-        tasks: bool,
-    ) -> Result<bool> {
+    pub fn has_direct(&self, target: &PaneKey, instance: &InstanceId, way: Direct) -> Result<bool> {
         self.0
-            .read(|tx| Ok(next_direct(tx, target, instance, idle, tasks)?.is_some()))
+            .read(|tx| Ok(next_direct(tx, target, instance, way)?.is_some()))
     }
 
     fn claim_next(
         &self,
         target: &PaneKey,
         gate: &GateObservation,
-        requested: Option<(i64, bool)>,
+        requested: Option<Requested>,
         takes_input: bool,
     ) -> Result<Option<Claim>> {
         self.0.write(|tx| {
-            let selected = requested.and_then(|(id, immediate)| immediate.then_some(id));
-            let busy = blocked(tx, target, &gate.instance_id, selected.is_some())?;
+            let selected = requested.as_ref().and_then(|r| r.immediate.then_some(r.id));
+            let busy = match &requested {
+                Some(r) if r.direct && !r.immediate => {
+                    direct_blocked(tx, target, &gate.instance_id)?
+                }
+                _ => blocked(tx, target, &gate.instance_id, selected.is_some())?,
+            };
             // A close or a replacement in the workspace supersedes even a
             // fresh observation. Verify it before retiring any queued work.
             if busy || !crate::tree::allows_delivery(tx, target, &gate.instance_id)? {
@@ -336,8 +379,8 @@ impl DispatchService {
                 let Some(item) = items.next() else {
                     return Ok(None);
                 };
-                if let Some((id, _)) = requested
-                    && (id != item.id
+                if let Some(r) = &requested
+                    && (r.id != item.id
                         || !matches!(item.delivery, Delivery::Prompt(_))
                         || item.instance_id != gate.instance_id)
                 {
@@ -501,26 +544,33 @@ fn next_direct(
     tx: &Transaction<'_>,
     target: &PaneKey,
     instance: &InstanceId,
-    idle: bool,
-    tasks: bool,
+    way: Direct,
 ) -> Result<Option<QueueItem>> {
     if direct_blocked(tx, target, instance)? || !crate::tree::allows_delivery(tx, target, instance)?
     {
         return Ok(None);
     }
-    let tasks = tasks && !write_blocked(tx, target, instance)?;
+    let tasks = way.tasks && !write_blocked(tx, target, instance)?;
+    let mut prompts = way.prompts;
     let next = load_items(tx, target, "queued", -1, None)?
         .into_iter()
-        .find(|item| {
-            let Delivery::Dispatch(req) = &item.delivery else {
-                // The user has written this one. It belongs into the box.
-                return false;
-            };
-            item.instance_id == *instance
-                && (tasks || super::is_notice_dispatch_id(&req.dispatch_id))
-                && (idle
-                    || dispatch_decision(delivery_mode(req), GateState::Running, true)
-                        == Decision::Deliver)
+        .filter(|item| item.instance_id == *instance)
+        .find(|item| match &item.delivery {
+            Delivery::Dispatch(req) => {
+                (tasks || super::is_notice_dispatch_id(&req.dispatch_id))
+                    && (way.idle
+                        || dispatch_decision(delivery_mode(req), GateState::Running, true)
+                            == Decision::Deliver)
+            }
+            Delivery::Prompt(prompt) => {
+                // Those behind one that has to wait, wait for it.
+                prompts = prompts
+                    && !is_command(&prompt.text)
+                    && (way.idle
+                        || prompt_decision(prompt.delivery_mode, GateState::Running)
+                            == Decision::Deliver);
+                prompts
+            }
         });
     Ok(next)
 }

@@ -23,13 +23,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use crate::{Api, Mesh, mailbox::foreground_agent};
+use crate::{
+    Api, Mesh,
+    mailbox::{Kind, foreground_agent},
+};
 
 const LIMIT: Duration = Duration::from_secs(10);
 /// After a failure the input box is used for this long.
 const PAUSE: Duration = Duration::from_secs(60);
 const ADDRESS: &str = "ANTIGRAVITY_LS_ADDRESS";
 const TOKEN: &str = "ANTIGRAVITY_CSRF_TOKEN";
+/// Agy says about every message that comes this way that the user did not send
+/// it. About these that is wrong.
+const FROM_USER: &str = "The user wrote this on their phone, as an instruction to you:";
 
 /// How to talk to one running agy. Has no `Debug`: the token must not get into
 /// a log.
@@ -48,6 +54,10 @@ pub(crate) struct Courier {
     failed: Mutex<HashMap<InstanceId, (u32, Instant)>>,
     /// The latest messages.
     sent: Mutex<HashMap<InstanceId, VecDeque<String>>>,
+    /// Those whose turn the user has stopped with Esc. Until the user sends
+    /// something from the input box, Claude refuses what comes past it, and
+    /// Codex leaves it in its queue.
+    stopped: Mutex<HashMap<InstanceId, bool>>,
     /// Where tests keep their own programs, and the session these show.
     #[cfg(test)]
     pub(crate) programs: Mutex<Option<(PathBuf, String)>>,
@@ -113,17 +123,52 @@ impl Courier {
             .is_some_and(|texts| texts.iter().any(|text| crate::is_prompt(&prompt, text)))
     }
 
+    pub(crate) fn note_stop(&self, instance: &InstanceId, stopped: bool) {
+        let mut all = self.stopped.lock().unwrap();
+        all.insert(instance.clone(), stopped);
+    }
+
+    /// The same from the session file, for a daemon that was not there.
+    pub(crate) fn recall_stop(&self, instance: &InstanceId, stopped: bool) {
+        let mut all = self.stopped.lock().unwrap();
+        all.entry(instance.clone()).or_insert(stopped);
+    }
+
+    fn is_stopped(&self, instance: &InstanceId) -> bool {
+        let all = self.stopped.lock().unwrap();
+        all.get(instance) == Some(&true)
+    }
+
     pub(crate) fn forget(&self, gone: impl Fn(&InstanceId) -> bool) {
         self.lines.lock().unwrap().retain(|id, _| !gone(id));
         self.failed.lock().unwrap().retain(|id, _| !gone(id));
         self.sent.lock().unwrap().retain(|id, _| !gone(id));
+        self.stopped.lock().unwrap().retain(|id, _| !gone(id));
     }
 
     pub(crate) fn instances(&self) -> Vec<InstanceId> {
         let mut all: Vec<_> = self.lines.lock().unwrap().keys().cloned().collect();
         all.extend(self.failed.lock().unwrap().keys().cloned());
         all.extend(self.sent.lock().unwrap().keys().cloned());
+        all.extend(self.stopped.lock().unwrap().keys().cloned());
         all
+    }
+
+    /// Before the agent has it: its report may be very quick.
+    pub(crate) fn note(&self, instance: &InstanceId, text: &str) {
+        let mut sent = self.sent.lock().unwrap();
+        let texts = sent.entry(instance.clone()).or_default();
+        texts.push_back(text.to_owned());
+        if texts.len() > 8 {
+            texts.pop_front();
+        }
+    }
+
+    /// It has not arrived.
+    pub(crate) fn unnote(&self, instance: &InstanceId) {
+        if let Some(texts) = self.sent.lock().unwrap().get_mut(instance) {
+            texts.pop_back();
+        }
     }
 
     pub(crate) async fn send(
@@ -131,31 +176,23 @@ impl Courier {
         instance: &InstanceId,
         route: &Route,
         text: &str,
+        kind: Kind,
     ) -> WriteOutcome {
-        if text.starts_with('-') {
-            return WriteOutcome::ZeroWritten;
-        }
         let pid = match route {
             Route::Mailbox => return WriteOutcome::ZeroWritten,
             Route::Agy(route) => route.line.pid,
             Route::Codex { pid, .. } => *pid,
         };
-        // Before it has the message: its report may be very quick.
-        {
-            let mut sent = self.sent.lock().unwrap();
-            let texts = sent.entry(instance.clone()).or_default();
-            texts.push_back(text.to_owned());
-            if texts.len() > 8 {
-                texts.pop_front();
-            }
-        }
         let outcome = match route {
             Route::Mailbox => WriteOutcome::ZeroWritten,
             Route::Agy(AgyRoute { conversation, line }) => {
                 let mut command = command(&self.program("agy", pid), ProviderId::Agy);
                 command
-                    .args(["agentapi", "send-message", "--title=Axon"])
-                    .args([conversation, text])
+                    .args(["agentapi", "send-message", "--title=Axon", conversation])
+                    .arg(match kind {
+                        Kind::News => text.to_owned(),
+                        _ => format!("{FROM_USER}\n{text}"),
+                    })
                     .env(ADDRESS, &line.address)
                     .env(TOKEN, &line.token);
                 run(command, |code, out, err| {
@@ -166,7 +203,8 @@ impl Courier {
             Route::Codex { thread, home, .. } => {
                 let mut command = command(&self.program("codex", pid), ProviderId::Codex);
                 command
-                    .args(["queue", "--thread", thread, "--message", text])
+                    .args(["queue", "--thread", thread])
+                    .arg(format!("--message={text}"))
                     .env("CODEX_HOME", home);
                 run(command, |code, _, err| codex_outcome(code, err)).await
             }
@@ -182,11 +220,6 @@ impl Courier {
             }
             let mut failed = self.failed.lock().unwrap();
             failed.insert(instance.clone(), (pid, Instant::now()));
-        }
-        if outcome == WriteOutcome::ZeroWritten
-            && let Some(texts) = self.sent.lock().unwrap().get_mut(instance)
-        {
-            texts.pop_back();
         }
         outcome
     }
@@ -371,11 +404,19 @@ impl Mesh {
         pane_id: &str,
         instance: &InstanceId,
         idle: bool,
+        by_user: bool,
     ) -> Option<Route> {
-        if self.mailboxes.is_open(instance) {
+        let provider = record.session.provider;
+        if matches!(provider, ProviderId::Claude | ProviderId::Codex)
+            && self.courier.is_stopped(instance)
+        {
+            return None;
+        }
+        if self.mailboxes.is_open(instance)
+            && (!by_user || self.mailboxes.takes_prompts(instance).await)
+        {
             return Some(Route::Mailbox);
         }
-        let provider = record.session.provider;
         // Codex would only begin with it after the turn. Until then the message
         // is better off here.
         if !(provider == ProviderId::Agy || provider == ProviderId::Codex && idle) {
