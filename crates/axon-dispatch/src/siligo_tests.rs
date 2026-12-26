@@ -690,6 +690,7 @@ fn prune_jsonl_and_closed_removes_legacy_jsonl_and_expired_closed_sessions() -> 
                 width: None,
                 height: None,
                 created_at: now,
+                source: None,
             }],
             ..Default::default()
         },

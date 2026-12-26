@@ -308,6 +308,7 @@ pub(crate) async fn save(
                 height: file.dimensions.map(|d| d.1),
                 size: row.size_bytes,
                 created_at: row.created_at,
+                source: None,
             })
             .collect())
     })

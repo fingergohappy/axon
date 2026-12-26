@@ -16,7 +16,7 @@ use image::{ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use rustix::fs::FileType;
 use serde::Serialize;
 
-use super::{Params, bad, check_path, children, regular, walk};
+use super::{Params, SKIPPED_DIRS, bad, check_path, children, regular, walk};
 
 const EXACT: u64 = 2 << 20;
 const LINE_BYTES: usize = 4096;
@@ -50,22 +50,6 @@ fn search(
     deadline: Instant,
     matches: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let skip = [
-        ".git",
-        "node_modules",
-        "DerivedData",
-        ".build",
-        "vendor",
-        "target",
-        "dist",
-        ".next",
-        "build",
-        "Pods",
-        ".cache",
-        "__pycache__",
-        ".venv",
-        "venv",
-    ];
     for (child, ty) in children(dir, true)? {
         if Instant::now() >= deadline || matches.len() >= 20 {
             break;
@@ -74,7 +58,7 @@ fn search(
             matches.push(base.join(child));
         } else if ty == FileType::Directory
             && base.components().count() < 12
-            && !skip.contains(&child.as_str())
+            && !SKIPPED_DIRS.contains(&child.as_str())
             && let Ok(sub) = walk(dir.try_clone()?, Path::new(&child), false)
         {
             search(&sub, &base.join(&child), name, deadline, matches)?;

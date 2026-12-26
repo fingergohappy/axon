@@ -46,6 +46,7 @@ pub const ERR_SCREEN_UNAVAILABLE: &str = "screen_unavailable";
 pub const ERR_PROMPT_NOT_WAITING: &str = "prompt_not_waiting";
 pub const ERR_PROMPT_MISMATCH: &str = "prompt_mismatch";
 pub const ERR_MEDIA_NOT_FOUND: &str = "media_not_found";
+pub const ERR_DOCUMENT_NOT_FOUND: &str = "document_not_found";
 pub const ERR_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 pub const ERR_PROVIDER_ERROR: &str = "provider_error";
 pub const ERR_INTERNAL: &str = "internal_error";
@@ -441,6 +442,17 @@ pub struct Attachment {
     pub height: Option<u32>,
     #[serde(with = "crate::rfc3339_secs")]
     pub created_at: DateTime<Utc>,
+    /// Only for a Markdown document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<AttachmentSource>,
+}
+
+/// The file an attachment is a copy of, as the sender names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentSource {
+    pub host_id: String,
+    pub path: String,
 }
 
 /// SiliGo's flat tagged union. Preserve provider extensions for transcript replay.

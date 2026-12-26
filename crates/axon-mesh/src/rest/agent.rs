@@ -23,6 +23,9 @@ struct Agent {
     task_title: Option<String>,
     pinned: Option<bool>,
     muted: Option<bool>,
+    /// The path of each file on `sourceHost`, or null, in the order of the files.
+    sources: Vec<Option<String>>,
+    source_host: String,
 }
 
 impl Agent {
@@ -59,6 +62,14 @@ impl Agent {
         }
         Ok(patch)
     }
+}
+
+fn is_source(path: &str) -> bool {
+    let file = std::path::Path::new(path);
+    path.len() <= 4096
+        && !path.chars().any(char::is_control)
+        && file.is_absolute()
+        && files::is_document(file)
 }
 
 async fn by_pane(m: &Mesh, id: &str) -> Result<SessionRecord> {
@@ -118,6 +129,9 @@ pub(super) async fn run(m: &Mesh, req: Request, send: bool) -> Result<Response> 
                     "0" | "false" | "no" | "off"
                 ));
             }
+        }
+        if let Some(v) = body["sources"].as_str() {
+            body["sources"] = serde_json::from_str(v)?;
         }
         serde_json::from_value(body)?
     } else {
@@ -197,7 +211,15 @@ pub(super) async fn run(m: &Mesh, req: Request, send: bool) -> Result<Response> 
         r
     };
     let id = record.session.id;
-    let attachments = files::save(m, id.clone(), "outbox", files).await?;
+    let mut attachments = files::save(m, id.clone(), "outbox", files).await?;
+    if axon_proto::address::validate_node_name(&input.source_host).is_ok() {
+        for (attachment, path) in attachments.iter_mut().zip(&input.sources) {
+            attachment.source = path.clone().filter(|p| is_source(p)).map(|path| {
+                let host_id = input.source_host.clone();
+                AttachmentSource { host_id, path }
+            });
+        }
+    }
     let result = m
         .db(move |m| {
             let mut r = active(m, &id)?;

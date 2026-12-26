@@ -142,6 +142,10 @@ axon send "/abs/path/登录页-改前.png" "/abs/path/登录页-改后.png" --te
 - Nekox can zoom and scroll a picture.
 - Then say in your reply what each picture shows, by name and without paths.
 
+### Markdown documents
+
+`axon send /abs/path/plan.md --text "..." --silent --no-attach` puts a document button on your pane in Nekox. It opens the file itself, always in its latest version, with tables, highlighted code, Mermaid diagrams and LaTeX formulas. Send each file once: later changes show by themselves. The user can also ⌘-click any `.md` path you print, so a path in your reply is enough for a file that is only worth a look.
+
 ## SiliGo mobile workbench & file/image delivery
 
 Connect this pane to SiliGo iOS (`接入 siligo` / `连上手机`):

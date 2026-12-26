@@ -4,7 +4,10 @@ use axon_proto::address::PaneBackend;
 use clap::{Args, Subcommand};
 use reqwest::multipart::{Form, Part};
 use serde_json::json;
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 #[derive(Args)]
 pub(super) struct Target {
@@ -63,6 +66,11 @@ pub(super) enum Action {
         #[command(flatten)]
         target: Target,
     },
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
 impl Action {
@@ -174,6 +182,7 @@ impl Action {
                     }
                 }
                 let mut total = 0;
+                let mut sources = Vec::new();
                 for path in files {
                     let meta = tokio::fs::metadata(&path).await?;
                     ensure!(
@@ -182,7 +191,19 @@ impl Action {
                     );
                     total += meta.len();
                     ensure!(total <= 64 << 20, "attachments exceed 64 MiB");
+                    // A reader can open the document itself instead of the copy.
+                    sources.push(
+                        std::path::absolute(&path)?
+                            .to_str()
+                            .filter(|_| !api.is_remote() && is_markdown(&path))
+                            .map(str::to_owned),
+                    );
                     form = form.part("file", Part::file(path).await?);
+                }
+                if sources.iter().any(Option::is_some) {
+                    form = form
+                        .text("sourceHost", node.to_owned())
+                        .text("sources", json!(sources).to_string());
                 }
                 api.agent_send_multipart(form).await?
             }

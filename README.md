@@ -241,6 +241,7 @@ axon restore [--host <node>]
 # SiliGo mobile workbench integration
 axon join --name "backend" --pin
 axon send --text "Build succeeded" /abs/path/to/screenshot.png
+axon send /abs/path/to/plan.md            # opens in the document window of Nekox
 axon leave
 ```
 

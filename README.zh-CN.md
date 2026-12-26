@@ -241,6 +241,7 @@ axon restore [--host <node>]
 # 接入 SiliGo 移动端工作台与文件/截图推送
 axon join --name "backend" --pin
 axon send --text "构建已完成" /abs/path/to/screenshot.png
+axon send /abs/path/to/plan.md            # 在 Nekox 的文档窗口里阅读
 axon leave
 ```
 

@@ -71,6 +71,126 @@ fn check_git_drivers(repo: &Path, diff: impl Fn() -> Response) {
     fs::remove_file(repo.join(".gitattributes")).unwrap();
 }
 
+/// Read through the gateway. Returns the address of a document on the owner.
+fn documents(gateway: &Node, owner: &Node, repo: &Path, session: &str) -> String {
+    let machine = format!("http://{}/v1/machines/{}", gateway.addr, owner.id);
+    let get = |action: &str, pairs: &[(&str, &str)]| {
+        let request = gateway.http.get(format!("{machine}/{action}"));
+        request.query(pairs).bearer_auth(TOKEN).send().unwrap()
+    };
+    let doc = |path: &Path| get("doc", &[("path", path.to_str().unwrap())]);
+    let plan = repo.join("docs/方案 a.md");
+    fs::create_dir(repo.join("docs")).unwrap();
+    fs::write(&plan, "# 方案\n").unwrap();
+    let read = expect(doc(&plan), StatusCode::OK);
+    assert_eq!(read["hostId"], owner.id);
+    assert_eq!(read["path"], plan.to_str().unwrap());
+    assert_eq!(read["content"], "# 方案\n");
+    let known = [
+        ("path", plan.to_str().unwrap()),
+        ("known", read["version"].as_str().unwrap()),
+    ];
+    assert_eq!(
+        expect(get("doc", &known), StatusCode::OK).get("content"),
+        None
+    );
+    fs::write(&plan, "# 方案二\n").unwrap();
+    let changed = expect(get("doc", &known), StatusCode::OK);
+    assert_eq!(changed["content"], "# 方案二\n");
+    assert_ne!(changed["version"], read["version"]);
+
+    fs::write(repo.join("docs/big.md"), vec![b'a'; (4 << 20) + 1]).unwrap();
+    symlink(owner.dir.join("config.toml"), repo.join("docs/config.md")).unwrap();
+    fs::write(gateway.dir.join("outside.md"), "outside").unwrap();
+    symlink(gateway.dir.join("outside.md"), repo.join("docs/outside.md")).unwrap();
+    for (path, status, code) in [
+        ("docs/none.md", StatusCode::NOT_FOUND, "document_not_found"),
+        (
+            "docs/big.md",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+        ),
+        ("docs/config.md", StatusCode::BAD_REQUEST, "bad_request"),
+        ("docs/outside.md", StatusCode::BAD_REQUEST, "bad_request"),
+        ("../config.toml", StatusCode::BAD_REQUEST, "bad_request"),
+        ("escape/outside.md", StatusCode::BAD_REQUEST, "bad_request"),
+    ] {
+        assert_eq!(
+            expect(doc(&repo.join(path)), status)["error"]["code"],
+            code,
+            "{path}"
+        );
+    }
+    let listed = expect(
+        get("docs", &[("dir", repo.to_str().unwrap())]),
+        StatusCode::OK,
+    );
+    let paths: Vec<_> = listed["entries"].as_array().unwrap().iter().collect();
+    assert!(
+        paths.iter().any(|e| e["path"] == "docs/方案 a.md"),
+        "{listed}"
+    );
+    assert_eq!(
+        get("docs", &[("dir", gateway.dir.to_str().unwrap())]).status(),
+        StatusCode::BAD_REQUEST
+    );
+    let url = format!("{machine}/doc?path=/a.md");
+    assert_eq!(
+        gateway.http.get(&url).send().unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        gateway
+            .http
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .send()
+            .unwrap()
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    // What an agent sends keeps the way back to the file itself.
+    let pane: Value = expect(
+        gateway
+            .http
+            .get(format!("http://{}/v1/bootstrap", gateway.addr))
+            .bearer_auth(TOKEN)
+            .send()
+            .unwrap(),
+        StatusCode::OK,
+    )["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == session)
+        .unwrap()["paneId"]
+        .clone();
+    let pane = PaneKey::new(
+        owner.id,
+        axon_proto::address::PaneBackend::Native,
+        pane.as_str().unwrap(),
+    )
+    .unwrap();
+    let args = [
+        "send",
+        plan.to_str().unwrap(),
+        "work/extra",
+        "--silent",
+        "--json",
+    ];
+    let sent: Value = serde_json::from_str(&owner.cli(Some(&pane), &args)).unwrap();
+    assert_eq!(
+        sent["attachments"][0]["source"],
+        json!({"hostId": owner.id, "path": plan})
+    );
+    assert_eq!(sent["attachments"][1].get("source"), None, "{sent}");
+    assert!(owner.logged("timeline.append", |e| {
+        e["payload"]["item"]["attachments"][0]["source"]["path"] == plan.to_str().unwrap()
+    }));
+    format!("{machine}/doc?path={}", repo.join("docs/none.md").display())
+}
+
 pub(super) fn exercise(root: &Path) {
     let ids = ["fg", "fo"];
     let ports = ids.map(|_| free_tcp());
@@ -327,6 +447,8 @@ pub(super) fn exercise(root: &Path) {
     }));
     assert!(!gateway.dir.join("media").exists());
 
+    let doc = documents(&gateway, &owner, &repo, id);
+
     // A bare shell pane has no session, but still takes files from another host.
     let pane = owner.cli(None, &["new", "--cmd", "exec /bin/cat"]);
     let pane_upload = |key: &str, name: &'static str| {
@@ -381,6 +503,10 @@ pub(super) fn exercise(root: &Path) {
     owner.stop(false);
     assert_eq!(
         expect(upload(1), StatusCode::SERVICE_UNAVAILABLE)["error"]["code"],
+        "machine_offline"
+    );
+    assert_eq!(
+        expect(get(&doc), StatusCode::SERVICE_UNAVAILABLE)["error"]["code"],
         "machine_offline"
     );
     assert!(!gateway.dir.join("media").exists());

@@ -1,6 +1,7 @@
 //! Owner-local filesystem operations. Walk by descriptor, including for
 //! creation: checking a canonical name and then reopening it is racy.
 mod diff;
+mod document;
 mod media;
 mod preview;
 
@@ -29,11 +30,30 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{Mesh, rest::error};
+pub(crate) use document::is_document;
 pub(crate) use media::{
     FormParts, MAX_UPLOAD, clean, injected_text, label, multipart, pane_upload, save,
 };
 
 type Params = HashMap<String, String>;
+
+/// What tools put there is not what the user looks for.
+const SKIPPED_DIRS: [&str; 14] = [
+    ".git",
+    "node_modules",
+    "DerivedData",
+    ".build",
+    "vendor",
+    "target",
+    "dist",
+    ".next",
+    "build",
+    "Pods",
+    ".cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+];
 
 pub(crate) async fn handle(
     m: &Mesh,
@@ -48,6 +68,7 @@ pub(crate) async fn handle(
             .collect();
     match action {
         "dirs" => return dirs(m, req, params).await,
+        "doc" | "docs" => return document::handle(m, action == "docs", params).await,
         "media" => {
             return media::serve(m, media_id.context("missing media id")?, req, params).await;
         }

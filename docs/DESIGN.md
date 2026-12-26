@@ -31,6 +31,7 @@
   - `agy` / `claude` / `codex` / `pi` 全支持（含 JSONL transcript watcher、动态 model catalog、slash commands、questions、background tasks、5h/7d 配额解析、per-turn diff）
 - **周边与运维**：
   - Git diff（`internal/gitdiff`）、切片文件预览与目录浏览（`internal/filepreview`）、媒体收发（`internal/hub/media.go`）、TLS 证书热加载（`internal/api/tls.go`）、APNs HTTP/2 + Push Relay + Bark + `DeviceTokenNotForTopic` 清理（`internal/push/`）、`systemd`/`launchd` 托管（`internal/service/`）、`siligo://pair` QR URI。
+  - Markdown 文档（`files/document.rs`，供 Nekox 阅读）：`GET /v1/machines/{hostId}/doc?path=<绝对路径或 ~/…>&known=<version>` 返回 `{hostId,path,size,modifiedAt,version,content,lossy}`，`version` 是内容的 SHA-256，与 `known` 相同时不带 `content`；`GET /v1/machines/{hostId}/docs?dir=` 按修改时间列出目录下的文档（最多 500 个，跳过隐藏目录和 `node_modules` 等）。两者都经节点间签名通道转发到文件所在节点。只读 `.md` / `.markdown` 普通文件，上限 4 MiB；请求的名字和符号链接的真实目标都要是 Markdown，配置了 `allowed_workspaces` 时真实路径必须在其中，打开时逐级 `O_NOFOLLOW`，防止检查之后被替换。`axon send` 发送文档时附件带 `source: {hostId, path}`，客户端据此读原文件而不是发送时的副本。
 
 ### 1.2 现有架构的三大痛点（`axon` 要根治的问题）
 
