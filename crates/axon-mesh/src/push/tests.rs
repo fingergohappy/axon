@@ -819,3 +819,259 @@ async fn desktop_presence_suppresses_done_delays_waiting_and_syncs_across_peers(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_muted_device_gets_nothing_from_any_host() -> Result<()> {
+    use axon_proto::v1::{PendingQuestion, QuestionStatus};
+
+    let tmp = TempDir::new()?;
+    let (stop, wait) = watch::channel(false);
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let mock = Router::new().fallback(post(move |uri: Uri, Json(body): Json<Value>| async move {
+        let target = if uri.path() == "/v1/notify" {
+            body["apnsToken"]
+                .as_str()
+                .or(body["liveActivityToken"].as_str())
+                .unwrap()
+                .to_owned()
+        } else {
+            uri.path().to_owned()
+        };
+        // Also the answer of a host that does not know the switch.
+        if !target.starts_with("/peer/") {
+            tx.send(target).unwrap();
+        }
+        Json(json!({"ok":true}))
+    }));
+    let endpoint = TcpListener::bind("127.0.0.1:0").await?;
+    let owner_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let gateway_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let mixed_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let e = endpoint.local_addr()?.to_string();
+    let a = owner_tcp.local_addr()?.to_string();
+    let b = gateway_tcp.local_addr()?.to_string();
+    let c = mixed_tcp.local_addr()?.to_string();
+    let config = |id: &str| NodeConfig {
+        node_id: id.into(),
+        cluster_secret: "test".into(),
+        auth_token: "token".into(),
+        push_relay_url: format!("http://{e}"),
+        bark_url: format!("http://{e}/bark"),
+        ..Default::default()
+    };
+    let (owner, worker) = node(&tmp, config("owner"), "gateway", &b, wait.clone())?;
+    owner.set_waiting_fallback_delay(Duration::from_millis(200));
+    let (gateway, _) = node(&tmp, config("gateway"), "owner", &a, wait.clone())?;
+    let (mixed, _) = node(&tmp, config("mixed"), "old", &e, wait)?;
+    let mut worker = worker.unwrap();
+    let pane = WorkspaceTreeService::new(owner.store.clone()).create_initial_window(
+        "s",
+        Some("test"),
+        "w",
+        "test",
+        "p1",
+        (80, 24),
+    )?;
+    let mut record = owner
+        .providers
+        .new_session(&pane, axon_proto::v1::ProviderId::Claude)?;
+    record.session.status = SessionStatus::Waiting;
+    SessionService::new(owner.store.clone()).upsert(&record)?;
+    let id = record.session.id.clone();
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let call = |host: &str, path: &str, body: Value| {
+        let request = client
+            .post(format!("http://{host}/v1/{path}"))
+            .bearer_auth("token")
+            .json(&body);
+        async move {
+            Ok::<Value, anyhow::Error>(request.send().await?.error_for_status()?.json().await?)
+        }
+    };
+    let mut rev = 0;
+    let mut deliver = async |owner: &Mesh, worker: &mut Worker| -> Result<Vec<String>> {
+        rev += 1;
+        owner.enqueue(&record, Notice::Done(rev, 1));
+        let job = worker.jobs.try_recv()?;
+        owner.deliver_push(&worker.client, &job).await?;
+        let mut sent = vec![];
+        while let Ok(target) = requests.try_recv() {
+            sent.push(target);
+        }
+        sent.sort();
+        Ok(sent)
+    };
+    let verify = async {
+        let phone = json!({"deviceId":"phone","apnsToken":"phone","liveActivityToken":"island","sessionId":id});
+        let reply = call(&a, "devices/apns", phone).await?;
+        assert_eq!(reply["muted"], false);
+        assert_eq!(reply["mutedHosts"], json!([]));
+        assert_eq!(
+            deliver(&owner, &mut worker).await?,
+            ["/bark", "island", "phone"]
+        );
+
+        // The reply names a host only once that host keeps the device quiet.
+        let reply = call(&b, "devices/apns", json!({"deviceId":"phone","muted":true})).await?;
+        assert_eq!(reply["muted"], true);
+        assert_eq!(reply["mutedHosts"], json!(["owner", "gateway"]));
+        let stored = DeviceService::new(owner.store.clone())
+            .get("phone")?
+            .unwrap();
+        assert!(stored.is_muted());
+        assert_eq!(stored.apns_token, "phone");
+        assert!(deliver(&owner, &mut worker).await?.is_empty());
+
+        // A registration without the field, as of an older app, keeps it.
+        let reply = call(
+            &a,
+            "devices/apns",
+            json!({"deviceId":"phone","environment":"production"}),
+        )
+        .await?;
+        assert_eq!(reply["muted"], true);
+        assert!(deliver(&owner, &mut worker).await?.is_empty());
+
+        // Another device is not affected, and Bark may be its fallback.
+        call(
+            &a,
+            "devices/apns",
+            json!({"deviceId":"tablet","apnsToken":"tablet"}),
+        )
+        .await?;
+        assert_eq!(deliver(&owner, &mut worker).await?, ["/bark", "tablet"]);
+        // Unless the muted device is the one that uses Bark.
+        call(
+            &a,
+            "devices/apns",
+            json!({"deviceId":"phone","barkUrl":format!("http://{e}/bark/")}),
+        )
+        .await?;
+        assert_eq!(deliver(&owner, &mut worker).await?, ["tablet"]);
+
+        call(
+            &a,
+            "devices/apns",
+            json!({"deviceId":"phone","muted":false}),
+        )
+        .await?;
+        assert_eq!(
+            deliver(&owner, &mut worker).await?,
+            ["/bark", "island", "phone", "tablet"]
+        );
+
+        // The switch off also reaches the other hosts.
+        call(&b, "devices/apns", json!({"deviceId":"phone","muted":true})).await?;
+        let reply = call(
+            &b,
+            "devices/apns",
+            json!({"deviceId":"phone","muted":false}),
+        )
+        .await?;
+        assert_eq!(reply["mutedHosts"], json!([]));
+        let registry = DeviceService::new(owner.store.clone());
+        while registry.get("phone")?.unwrap().is_muted() {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // A host that missed the switch gets it as soon as it reports back.
+        let missed = registry.get("phone")?.unwrap();
+        DeviceService::new(gateway.store.clone()).merge(&DeviceRecord {
+            muted: Some(true),
+            field_versions: axon_proto::v1::DeviceFieldVersions {
+                muted: missed.field_versions.muted + 1,
+                ..Default::default()
+            },
+            ..missed
+        })?;
+        devices::repair(&owner, "gateway").await?;
+        while !registry.get("phone")?.unwrap().is_muted() {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // A revoked registration takes the mute with it.
+        let reply = call(
+            &b,
+            "devices/apns",
+            json!({"deviceId":"phone","revoked":true}),
+        )
+        .await?;
+        assert_eq!(reply["muted"], false);
+        let phone = json!({"deviceId":"phone","apnsToken":"phone","liveActivityToken":"island","sessionId":id});
+        call(&b, "devices/apns", phone).await?;
+        while registry.get("phone")?.unwrap().apns_token.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        // A host that did not confirm is not in the list.
+        let reply = call(&c, "devices/apns", json!({"deviceId":"phone","muted":true})).await?;
+        assert_eq!(reply["muted"], true);
+        assert_eq!(reply["mutedHosts"], json!(["mixed"]));
+        Ok::<_, anyhow::Error>(())
+    };
+    let served = async {
+        tokio::select! {
+            r = axum::serve(endpoint, mock) => r,
+            r = axum::serve(owner_tcp, owner.routes(false)) => r,
+            r = axum::serve(gateway_tcp, gateway.routes(false)) => r,
+            r = axum::serve(mixed_tcp, mixed.routes(false)) => r,
+        }
+    };
+    tokio::pin!(served);
+    tokio::select! {
+        result = timeout(Duration::from_secs(10), verify) => result??,
+        _ = &mut served => anyhow::bail!("server stopped"),
+    }
+
+    // Muted while the fallback of a question waits for the desktop.
+    let verify = async {
+        call(
+            &a,
+            "presence",
+            json!({"clientId":"mac","active":true,"ttlSec":45}),
+        )
+        .await?;
+        let questions = QuestionService::new(owner.store.clone());
+        for (ask, muted) in [("q1", true), ("q2", false)] {
+            questions.create(
+                &record.run_id,
+                &PendingQuestion {
+                    ask_id: ask.into(),
+                    session_id: id.clone(),
+                    title: "Choose".into(),
+                    questions: vec![],
+                    status: QuestionStatus::Pending,
+                    answers: None,
+                    created_at: Utc::now(),
+                    resolved_at: None,
+                },
+            )?;
+            for device in ["phone", "tablet"] {
+                call(&a, "devices/apns", json!({"deviceId":device,"muted":false})).await?;
+            }
+            owner.enqueue(&record, Notice::Question(ask, 1));
+            let job = worker.jobs.try_recv()?;
+            owner.deliver_push(&worker.client, &job).await?;
+            for device in ["phone", "tablet"] {
+                call(&a, "devices/apns", json!({"deviceId":device,"muted":muted})).await?;
+            }
+            sleep(Duration::from_millis(500)).await;
+            let mut sent = vec![];
+            while let Ok(target) = requests.try_recv() {
+                sent.push(target);
+            }
+            sent.sort();
+            if muted {
+                assert!(sent.is_empty(), "{sent:?}");
+            } else {
+                assert_eq!(sent, ["/bark", "island", "phone", "tablet"]);
+            }
+        }
+        stop.send_replace(true);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = timeout(Duration::from_secs(10), verify) => result?,
+        _ = &mut served => anyhow::bail!("server stopped"),
+    }
+}

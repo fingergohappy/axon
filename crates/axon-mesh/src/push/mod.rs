@@ -315,8 +315,12 @@ impl Mesh {
         job: &Job,
         require_still_waiting: bool,
     ) -> Result<()> {
+        let bark = client.clone();
         if self
-            .reserve(job, None, require_still_waiting, |_| Ok(Some(())))
+            .reserve(job, None, require_still_waiting, move |m| {
+                let devices = DeviceService::new(m.store.clone()).list()?;
+                Ok((!bark.bark_muted(&devices)).then_some(()))
+            })
             .await?
             .is_some()
         {

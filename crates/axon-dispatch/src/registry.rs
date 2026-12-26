@@ -64,25 +64,23 @@ fn merge_fields(current: &mut DeviceRecord, next: &DeviceRecord) {
     merge!(session_id);
     merge!(bark_url);
     merge!(relay_token);
-    {
-        let old = &mut current.field_versions.mute_when_desktop_active;
-        let incoming = next.field_versions.mute_when_desktop_active;
-        if current.revoked_version >= *old && current.revoked_version >= incoming {
-            *old = current.revoked_version;
-            current.mute_when_desktop_active = None;
-        } else if (
-            incoming,
-            next.mute_when_desktop_active.is_none(),
-            next.mute_when_desktop_active,
-        ) > (
-            *old,
-            current.mute_when_desktop_active.is_none(),
-            current.mute_when_desktop_active,
-        ) {
-            *old = incoming;
-            current.mute_when_desktop_active = next.mute_when_desktop_active;
-        }
+    macro_rules! merge_flag {
+        ($field:ident) => {{
+            let old = &mut current.field_versions.$field;
+            let incoming = next.field_versions.$field;
+            if current.revoked_version >= *old && current.revoked_version >= incoming {
+                *old = current.revoked_version;
+                current.$field = None;
+            } else if (incoming, next.$field.is_none(), next.$field)
+                > (*old, current.$field.is_none(), current.$field)
+            {
+                *old = incoming;
+                current.$field = next.$field;
+            }
+        }};
     }
+    merge_flag!(mute_when_desktop_active);
+    merge_flag!(muted);
     current.updated_at = current.updated_at.max(next.updated_at);
 }
 
@@ -517,6 +515,34 @@ mod tests {
         let revoked = svc.revoke("iphone", 5, now)?;
         assert_eq!(revoked.mute_when_desktop_active, None);
         assert!(revoked.mutes_when_desktop_active());
+        Ok(())
+    }
+
+    #[test]
+    fn device_mute_merges_versions_and_resets_on_revoke() -> Result<()> {
+        let svc = DeviceService::new(Store::open(":memory:", "node")?);
+        let now = Utc::now();
+        let patch = |muted, version| DeviceRecord {
+            device_id: "iphone".into(),
+            muted,
+            field_versions: axon_proto::v1::DeviceFieldVersions {
+                muted: version,
+                ..Default::default()
+            },
+            updated_at: now,
+            ..Default::default()
+        };
+        assert!(!svc.merge(&patch(None, 0))?.is_muted());
+        assert!(svc.merge(&patch(Some(true), 3))?.is_muted());
+        // A late write, and a record of a node that does not know the field.
+        assert!(svc.merge(&patch(Some(false), 2))?.is_muted());
+        assert!(svc.merge(&patch(None, 0))?.is_muted());
+        assert!(!svc.merge(&patch(Some(false), 4))?.is_muted());
+        assert!(svc.merge(&patch(Some(true), 5))?.is_muted());
+
+        assert_eq!(svc.revoke("iphone", 6, now)?.muted, None);
+        assert!(!svc.merge(&patch(Some(true), 5))?.is_muted());
+        assert!(svc.merge(&patch(Some(true), 7))?.is_muted());
         Ok(())
     }
 }

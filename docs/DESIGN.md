@@ -132,7 +132,7 @@
 - **多入口 failover**：客户端可配置 2–3 个在线 peer 地址作为入口；当前入口宕机时切换入口并执行重新 `bootstrap` + 重订阅。
 - **跨端状态与独立推送**：
   - `unreadDone` 由 Owner 维护单调 `done_rev` 与 `read_through` 比较派生，命名/置顶按字段版本补丁合并，防止离线重连吞掉新未读。
-  - `devices` 按字段版本化 + 撤销墓碑跨 peer 同步；每个节点配置同一套 APNs `.p8` / Push Relay / Bark 凭据，仅权威状态迁移按 `(agentSessionId, eventKey, deviceId)` 去重触发推送，并同步带短 TTL 的设备前台租约避免重复打扰，自动清理 `DeviceTokenNotForTopic` 失效 token。
+  - `devices` 按字段版本化 + 撤销墓碑跨 peer 同步；设备登记的 `muted` 是设备级静音，与会话的 `muted` 互不影响，登记的返回用 `mutedHosts` 列出已确认对该设备静音的节点（旧版节点不在其中，客户端对其会话仍需逐个静音）；每个节点配置同一套 APNs `.p8` / Push Relay / Bark 凭据，仅权威状态迁移按 `(agentSessionId, eventKey, deviceId)` 去重触发推送，并同步带短 TTL 的设备前台租约避免重复打扰，自动清理 `DeviceTokenNotForTopic` 失效 token。
 
 #### 可选适配器：Nekox 本地原生 Tab 桥接（`/internal/adapter` 仅限私有 Unix Socket）
 - 后台 `axon daemon` 无法直接持有 `Nekox.app` 进程里 `⌘T` 纯本地临时 Tab（不经 `axon-shim`）的私有 PTY master fd。

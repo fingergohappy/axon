@@ -564,6 +564,8 @@ pub struct DeviceFieldVersions {
     pub relay_token: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub mute_when_desktop_active: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub muted: u64,
 }
 
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -584,6 +586,8 @@ pub struct DeviceRecord {
     pub relay_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mute_when_desktop_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
     pub field_versions: DeviceFieldVersions,
     pub revoked_version: u64,
     #[serde(serialize_with = "serialize_optional_time")]
@@ -597,6 +601,11 @@ impl DeviceRecord {
     /// benefit from desktop presence muting without reconfiguration.
     pub fn mutes_when_desktop_active(&self) -> bool {
         self.mute_when_desktop_active.unwrap_or(true)
+    }
+
+    /// The user silenced this device, whatever its sessions say.
+    pub fn is_muted(&self) -> bool {
+        self.muted.unwrap_or(false)
     }
 }
 

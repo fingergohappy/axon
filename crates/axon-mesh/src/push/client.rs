@@ -117,6 +117,29 @@ impl PushClient {
         self.bark.is_some()
     }
 
+    /// Bark has one endpoint per node, without a device ID. It belongs to the
+    /// devices that registered its URL. If none did, a muted device silences it
+    /// unless another one that can be reached is not muted.
+    pub(super) fn bark_muted(&self, devices: &[DeviceRecord]) -> bool {
+        let Some(url) = &self.bark else { return false };
+        let own = |d: &&DeviceRecord| {
+            Url::parse(d.bark_url.trim()).is_ok_and(|u| {
+                u.as_str().trim_end_matches('/') == url.as_str().trim_end_matches('/')
+            })
+        };
+        let mut owners = devices.iter().filter(own).peekable();
+        if owners.peek().is_some() {
+            return owners.all(DeviceRecord::is_muted);
+        }
+        devices.iter().any(DeviceRecord::is_muted)
+            && devices.iter().all(|d| {
+                d.is_muted()
+                    || (d.apns_token.is_empty()
+                        && d.live_activity_token.is_empty()
+                        && d.bark_url.is_empty())
+            })
+    }
+
     // Only the node operator can select an outbound Bark endpoint.
     pub(super) async fn bark(&self, n: &Notification) {
         let Some(url) = &self.bark else { return };
@@ -153,6 +176,7 @@ impl PushClient {
 
     pub(super) fn can_send(&self, device: &DeviceRecord, session_id: &str) -> bool {
         self.has_device_backend()
+            && !device.is_muted()
             && self.environment(device).is_some()
             && (!device.apns_token.is_empty() || has_activity(device, session_id))
     }
