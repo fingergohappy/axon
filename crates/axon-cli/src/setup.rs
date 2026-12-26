@@ -347,8 +347,8 @@ mod tests {
         assert_eq!(
             home.maintain(),
             done(&[
-                (".claude/settings.json", "created"),
                 (".claude/skills/axon-inbox", "created"),
+                (".claude/settings.json", "created"),
             ])
         );
         assert!(!home.path(".codex").exists() && !home.path(".pi").exists());
@@ -366,11 +366,11 @@ mod tests {
             home.maintain(),
             done(&[
                 (".gemini/config/hooks.json", "created"),
+                (".claude/skills/axon-inbox", "unchanged"),
                 (".claude/settings.json", "unchanged"),
+                (".claude-work/skills/axon-inbox", "created"),
                 (".claude-work/settings.json", "updated"),
                 (".codex/hooks.json", "created"),
-                (".claude/skills/axon-inbox", "unchanged"),
-                (".claude-work/skills/axon-inbox", "created"),
                 (".pi/agent/extensions/axon-hook.ts", "created"),
             ])
         );

@@ -21,8 +21,12 @@ async function receive($: EngineInterface) {
 /** Claude takes nothing from a plugin after Esc, until the user has sent something. */
 async function keep($: EngineInterface, message: Message) {
   // What the user has written is best in their prompt box. The rest does not belong there.
-  if (message.user) await $.prompt.fill({ text: message.text, mode: 'append' })
-  else refused.push(message)
+  if (!message.user) {
+    refused.push(message)
+    return
+  }
+  const draft = (await $.prompt.read()).text
+  await $.prompt.fill({ text: draft ? `${draft}\n${message.text}` : message.text })
 }
 
 async function submit($: EngineInterface, message: Message) {
