@@ -413,6 +413,7 @@ impl Mesh {
             // user.
             tasks: !hook_only(provider) && (idle || provider == ProviderId::Claude),
             prompts: mailbox || matches!(provider, ProviderId::Agy | ProviderId::Codex),
+            joins: mailbox && provider == ProviderId::Claude,
         };
         let (launch, pane) = (instance.clone(), key.clone());
         let has_alert = !alerts.is_empty();
@@ -686,6 +687,10 @@ impl Mesh {
         is_idle: bool,
         kind: Kind,
     ) -> WriteOutcome {
+        // It would take the message for an answer, or refuse it.
+        if self.has_dialog(instance) {
+            return WriteOutcome::ZeroWritten;
+        }
         let now = std::time::Instant::now();
         if is_idle {
             // Before it has the message: its report may be very quick.
@@ -2770,6 +2775,65 @@ async fn agy_and_codex_get_messages_through_their_own_command() -> Result<()> {
         assert_eq!(f.received().await?, "", "nothing went into the box");
         f.close().await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_that_join_a_turn_keep_their_order() -> Result<()> {
+    use axon_proto::v1::SessionStatus;
+    use serde_json::json;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+    let service = DispatchService::new(mesh.store.clone());
+    let sessions = SessionService::new(mesh.store.clone());
+    let record = || Ok::<_, anyhow::Error>(sessions.by_instance(id.as_str())?.expect("a session"));
+    let send = async |text: &str, mode: &str| -> Result<String> {
+        let (text, mode) = (text.to_owned(), mode.to_owned());
+        let origin = "iphone".to_owned();
+        let sent = crate::interaction::deliver(mesh, record()?, text, mode, origin, vec![]);
+        Ok(sent.await?["deliveryApplied"].as_str().unwrap().to_owned())
+    };
+    f.report(SessionStatus::Running)?;
+    let got = mesh.mailboxes.full_reader(id);
+    let take = async || -> Vec<String> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut got = got.lock().unwrap();
+        got.drain(..).map(|(text, _)| text).collect()
+    };
+
+    // Held up for a while, they go in the order in which they were written.
+    service.pause(key)?;
+    assert_eq!(send("one", "").await?, "queued");
+    assert_eq!(send("later", "queue").await?, "queued");
+    assert_eq!(send("two", "").await?, "queued");
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    service.resume(key)?;
+    assert_eq!(send("three", "").await?, "queued", "others go first");
+    for text in ["one", "two", "three"] {
+        assert!(mesh.deliver_pane(key, &[]).await?);
+        assert_eq!(take().await, [text]);
+    }
+    // Only the user wants this one to wait.
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert_eq!(send("four", "").await?, "sent");
+    assert_eq!(take().await, ["four"]);
+
+    // A command waits for the end of the turn, and what follows waits for it.
+    assert_eq!(send("/compact", "").await?, "queued");
+    assert_eq!(send("five", "").await?, "queued");
+    assert!(!mesh.deliver_pane(key, &[]).await?);
+    assert!(take().await.is_empty());
+
+    // Nothing goes to an agent that asks something.
+    f.hook(json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": {"command": "a"}
+    }))?;
+    let outcome = mesh.put(id, &Route::Mailbox, "six", false, Kind::Prompt);
+    assert_eq!(outcome.await, WriteOutcome::ZeroWritten);
+    assert!(take().await.is_empty());
+    f.close().await;
     Ok(())
 }
 

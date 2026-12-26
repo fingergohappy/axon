@@ -28,14 +28,28 @@ struct Dialog {
 /// How long an agent may take to close a dialog that the phone has answered.
 const CLOSING: Duration = Duration::from_secs(3);
 
+/// How late Claude may report a question for the second time.
+const LATE: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 struct State {
     open: Vec<Dialog>,
     /// The user allowed these. The agent will report that their tools have run.
     /// Until then nothing proves that the key has closed the dialog.
     answered: Vec<Dialog>,
+    /// Questions that were over a moment ago.
+    over: Vec<(Dialog, Instant)>,
     /// The agent itself has ended its turn. Its subagents may go on.
     turn_over: bool,
+}
+
+impl State {
+    fn note_over(&mut self, dialog: Dialog) {
+        self.over.retain(|(_, at)| at.elapsed() < LATE);
+        if dialog.kind == Event::Question {
+            self.over.push((dialog, Instant::now()));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -119,7 +133,9 @@ impl Dialogs {
                     list.retain(|d| !d.tool.is_empty() || d.agent != agent && !d.is_stray(over));
                 }
                 let id = payload["tool_use_id"].as_str().unwrap_or_default();
-                if !close_id(&mut state.answered, &mut state.open, id) {
+                if let Some(d) = close_id(&mut state.answered, &mut state.open, id) {
+                    state.note_over(d);
+                } else {
                     close(&mut state.answered, &mut state.open, &dialog);
                 }
             }
@@ -170,7 +186,8 @@ impl Dialogs {
         let open = state.open.len();
         for call in payload["tool_calls"].as_array().into_iter().flatten() {
             let id = call["tool_use_id"].as_str().unwrap_or_default();
-            if close_id(&mut state.answered, &mut state.open, id) {
+            if let Some(d) = close_id(&mut state.answered, &mut state.open, id) {
+                state.note_over(d);
                 continue;
             }
             let (tool, input) = tool(call);
@@ -196,14 +213,15 @@ impl Dialogs {
         let (tool, input) = tool(payload);
         let agent = agent(payload);
         let state = self.0.get(instance)?;
-        let find = |list: &[Dialog]| {
-            list.iter()
-                .filter(|d| d.kind == Event::Question && !d.id.is_empty())
+        let find = |list: &mut dyn Iterator<Item = &Dialog>| {
+            list.filter(|d| d.kind == Event::Question && !d.id.is_empty())
                 .find(|d| d.agent == agent && d.tool == tool && d.input == *input)
                 .map(|d| d.id.clone())
         };
-        let open = find(&state.open).map(|id| (id, true));
-        open.or_else(|| find(&state.answered).map(|id| (id, false)))
+        let open = find(&mut state.open.iter()).map(|id| (id, true));
+        let over = state.over.iter().filter(|(_, at)| at.elapsed() < LATE);
+        let mut closed = state.answered.iter().chain(over.map(|(d, _)| d));
+        open.or_else(|| find(&mut closed).map(|id| (id, false)))
     }
 
     /// Whether the phone shows any question.
@@ -307,6 +325,14 @@ impl Dialogs {
         subagent
     }
 
+    /// The process that had shown this question has refused it for the user. No
+    /// tool will run.
+    pub fn refused(&mut self, instance: &InstanceId, id: &str) {
+        if let Some(state) = self.0.get_mut(instance) {
+            close_id(&mut state.answered, &mut state.open, id);
+        }
+    }
+
     pub fn clear(&mut self, instance: &InstanceId) {
         self.0.remove(instance);
     }
@@ -320,15 +346,14 @@ impl Dialogs {
     }
 }
 
-/// Remove the dialog of this call. False if none is known by this id.
-fn close_id(answered: &mut Vec<Dialog>, open: &mut Vec<Dialog>, id: &str) -> bool {
+/// Remove the dialog of this call. None if none is known by this id.
+fn close_id(answered: &mut Vec<Dialog>, open: &mut Vec<Dialog>, id: &str) -> Option<Dialog> {
     for list in [answered, open] {
         if let Some(i) = list.iter().position(|d| !id.is_empty() && d.id == id) {
-            list.remove(i);
-            return true;
+            return Some(list.remove(i));
         }
     }
-    false
+    None
 }
 
 /// Remove the dialog of a tool that has run.
@@ -476,7 +501,13 @@ mod tests {
         third["tool_use_id"] = "5".into();
         assert!(!d.report(&id, Event::ToolUse, &third));
         assert!(!d.report(&id, Event::ToolUse, &done));
-        assert_eq!(d.question(&id, &question("")), None);
+        // Its second report can come after the answer.
+        assert_eq!(d.question(&id, &question("")), Some(("5".into(), false)));
+        // Refused from the phone, no tool runs that would close it.
+        assert!(d.report(&id, Event::Question, &question("6")));
+        d.settled(&id, Event::Question, "6");
+        d.refused(&id, "6");
+        assert!(!d.was_answered(&id, "6") && !d.is_open(&id));
 
         // The daemon has restarted.
         let mut d = Dialogs::default();

@@ -93,7 +93,7 @@ async fn submit(
         ..Default::default()
     };
     let paste = checked_paste(&paste)?;
-    let mut prompt = Prompt {
+    let prompt = Prompt {
         text: paste,
         delivery_mode: mode,
     };
@@ -109,12 +109,10 @@ async fn submit(
     };
     let is_direct = route.is_some();
     // Such an agent keeps it until its next step, like one typed during a turn.
-    if is_direct
+    let joins = is_direct
         && mode == PromptDeliveryMode::Auto
-        && provider(m, &r)?.accepts_input_while_running()
-    {
-        prompt.delivery_mode = PromptDeliveryMode::CutIn;
-    }
+        && observed.state == GateState::Running
+        && provider(m, &r)?.accepts_input_while_running();
     let g = observed.clone();
     let context = PromptContext {
         session_id: r.session.id.clone(),
@@ -123,11 +121,18 @@ async fn submit(
     };
     let (record, claim, id) = m
         .db(move |m| {
-            current(m, &r)?;
+            let now = current(m, &r)?;
+            // It can have asked something while a way was looked for.
+            let is_asking = is_direct
+                && (now.session.status == SessionStatus::Waiting || m.has_dialog(&g.instance_id));
             let d = DispatchService::new(m.store.clone());
             let (decision, id) = d.submit_session_prompt(&key, &prompt, &g, Some(&context))?;
             let id = id.ok_or_else(|| error(ERR_CONFLICT, "agent waiting or unavailable"))?;
-            let claim = if decision == Decision::Deliver {
+            let claim = if is_asking {
+                None
+            } else if joins {
+                d.claim_prompt_joining(&key, &g.instance_id, id)?
+            } else if decision == Decision::Deliver {
                 match is_direct {
                     true => d.claim_prompt_direct(&key, &g, id, force)?,
                     false => d.claim_prompt(&key, &g, id, force)?,

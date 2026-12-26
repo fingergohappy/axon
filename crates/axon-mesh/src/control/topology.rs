@@ -220,7 +220,9 @@ impl Mesh {
                 pane.pane_tty = root.tty.clone();
                 pane.fg_command = fg.comm.clone();
                 let mut started = pane.pane_pid;
-                if let gate::Foreground::Agent(agent) = gate::foreground(&rows) {
+                if let gate::Foreground::Agent(agent) | gate::Foreground::Busy(agent) =
+                    gate::foreground(&rows)
+                {
                     if pane.provider == AgentProvider::Shell {
                         pane.provider = runtime::provider(agent.provider_id);
                     }

@@ -48,6 +48,8 @@ pub struct Direct {
     pub tasks: bool,
     /// What the user has written elsewhere.
     pub prompts: bool,
+    /// The agent keeps what the user writes during a turn until its next step.
+    pub joins: bool,
 }
 
 /// Commands are for the input box. No other way knows them.
@@ -342,7 +344,31 @@ impl DispatchService {
         way: Direct,
     ) -> Result<Option<Claim>> {
         self.0.write(|tx| {
-            let next = next_direct(tx, target, instance, way)?;
+            let next = direct_items(tx, target, instance, way)?.into_iter().next();
+            next.map(|item| take(tx, item, Utc::now().timestamp()))
+                .transpose()
+        })
+    }
+
+    /// The same for this message of the user, during a turn that it may join. None
+    /// if another one goes first.
+    pub fn claim_prompt_joining(
+        &self,
+        target: &PaneKey,
+        instance: &InstanceId,
+        id: i64,
+    ) -> Result<Option<Claim>> {
+        let way = Direct {
+            idle: false,
+            tasks: false,
+            prompts: true,
+            joins: true,
+        };
+        self.0.write(|tx| {
+            let next = direct_items(tx, target, instance, way)?
+                .into_iter()
+                .find(|item| matches!(item.delivery, Delivery::Prompt(_)))
+                .filter(|item| item.id == id);
             next.map(|item| take(tx, item, Utc::now().timestamp()))
                 .transpose()
         })
@@ -351,7 +377,7 @@ impl DispatchService {
     /// Whether `claim_direct` has something to take.
     pub fn has_direct(&self, target: &PaneKey, instance: &InstanceId, way: Direct) -> Result<bool> {
         self.0
-            .read(|tx| Ok(next_direct(tx, target, instance, way)?.is_some()))
+            .read(|tx| Ok(!direct_items(tx, target, instance, way)?.is_empty()))
     }
 
     fn claim_next(
@@ -540,39 +566,49 @@ fn take(tx: &Transaction<'_>, mut item: QueueItem, now: i64) -> Result<Claim> {
     Ok(Claim { item })
 }
 
-fn next_direct(
+/// What can go past the input box now, in its order.
+fn direct_items(
     tx: &Transaction<'_>,
     target: &PaneKey,
     instance: &InstanceId,
     way: Direct,
-) -> Result<Option<QueueItem>> {
+) -> Result<Vec<QueueItem>> {
     if direct_blocked(tx, target, instance)? || !crate::tree::allows_delivery(tx, target, instance)?
     {
-        return Ok(None);
+        return Ok(vec![]);
     }
     let tasks = way.tasks && !write_blocked(tx, target, instance)?;
     let mut prompts = way.prompts;
-    let next = load_items(tx, target, "queued", -1, None)?
+    let joins = way.joins && !way.idle;
+    let items = load_items(tx, target, "queued", -1, None)?
         .into_iter()
         .filter(|item| item.instance_id == *instance)
-        .find(|item| match &item.delivery {
+        .filter(|item| match &item.delivery {
             Delivery::Dispatch(req) => {
                 (tasks || super::is_notice_dispatch_id(&req.dispatch_id))
                     && (way.idle
                         || dispatch_decision(delivery_mode(req), GateState::Running, true)
                             == Decision::Deliver)
             }
+            // The user wants this one to wait, but not the others.
+            Delivery::Prompt(prompt)
+                if joins && prompt.delivery_mode == PromptDeliveryMode::Queue =>
+            {
+                false
+            }
             Delivery::Prompt(prompt) => {
                 // Those behind one that has to wait, wait for it.
                 prompts = prompts
                     && !is_command(&prompt.text)
                     && (way.idle
+                        || joins
                         || prompt_decision(prompt.delivery_mode, GateState::Running)
                             == Decision::Deliver);
                 prompts
             }
-        });
-    Ok(next)
+        })
+        .collect();
+    Ok(items)
 }
 
 fn load_items(

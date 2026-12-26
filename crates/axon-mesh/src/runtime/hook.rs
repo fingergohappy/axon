@@ -97,7 +97,10 @@ pub(crate) async fn hook(
         .and_then(|p| p.get("hook_event_name"))
         .or_else(|| request.fields.get("hook_event_name"))
         .and_then(Value::as_str);
+    let is_question =
+        request.fields.get("payload").unwrap_or(&Value::Null)["tool_name"] == "AskUserQuestion";
     let popup_snapshot = if matches!(hook_event_name, Some("Notification" | "PermissionRequest"))
+        && !is_question
         && let Some(pane_id) = target_pane.as_deref()
         && let Ok(raw_screen) = mesh.mux.peek_capture(pane_id, 40, true).await
     {

@@ -798,36 +798,41 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         verify_prompt_screen(m, &r, |clean| question_matches_screen(clean, &question)).await?;
         Some(writer)
     };
-    let (r, req) = m
+    let by_hook = writer.is_none();
+    let reply = by_hook.then(|| match plan {
+        Some(_) => Reply::Answers(replies(&question, &req.answers)),
+        None => Reply::Deny,
+    });
+    let asking = instance.clone();
+    let (r, req, taken) = m
         .db(move |m| {
-            QuestionService::new(m.store.clone()).claim(&r.session.id, &r.run_id, &req.ask_id)?;
-            Ok((r, req))
+            let q = QuestionService::new(m.store.clone());
+            q.claim(&r.session.id, &r.run_id, &req.ask_id)?;
+            // Only one request can have claimed the question, so no other takes it.
+            let taken = reply.map(|reply| {
+                m.askers
+                    .take(&asking, &req.ask_id)
+                    .and_then(|asker| asker.send(reply).ok())
+                    .ok_or_else(|| error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting"))
+            });
+            // At once: what was said in the terminal may be reported next.
+            if let Some(Err(_)) = &taken {
+                q.lost(&r.session.id, &r.run_id, &req.ask_id)?;
+            }
+            Ok((r, req, taken))
         })
         .await?;
-    let by_hook = writer.is_none();
     let sent = match (writer, plan) {
         (Some(writer), Some(plan)) => plan.execute(&r, &writer, &question, esc).await,
         (Some(writer), None) => dismiss(&writer, esc).await,
-        // Only one request can have claimed the question, so no other takes it.
-        (None, plan) => {
-            let reply = match plan {
-                Some(_) => Reply::Answers(replies(&question, &req.answers)),
-                None => Reply::Deny,
-            };
-            m.askers
-                .take(&instance, &req.ask_id)
-                .and_then(|asker| asker.send(reply).ok())
-                .ok_or_else(|| error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting"))
-        }
+        (None, _) => taken.unwrap_or(Ok(())),
     };
     m.db(move |m| {
         let r = current(m, &r)?;
         let q = QuestionService::new(m.store.clone());
         let id = &req.ask_id;
         if let Err(err) = sent {
-            if by_hook {
-                q.lost(&r.session.id, &r.run_id, id)?;
-            } else {
+            if !by_hook {
                 q.cancel(&r.session.id, &r.run_id, id)?;
             }
             if r.session.status == SessionStatus::Waiting {
@@ -849,6 +854,9 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         let running = {
             let mut dialogs = m.dialogs.lock().unwrap();
             let subagent = dialogs.settled(&instance, Event::Question, id);
+            if by_hook && req.cancel {
+                dialogs.refused(&instance, id);
+            }
             !req.cancel || subagent && !dialogs.turn_is_over(&instance)
         };
         m.dialog_closed(&instance, true)?;
