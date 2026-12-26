@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use super::resolve_config_dirs;
 use crate::{EnvMap, HookInstallContext, HookInstallReport, ProviderId, hook_fs};
 
-pub(super) const NAME: &str = "axon-inbox";
+pub(crate) const NAME: &str = "axon-inbox";
 const MARKER: &str = "// axon managed Claude plugin";
 const MODULE: &str = "hooks/register.ts";
 const SOURCE: &str = include_str!("inbox.ts");
@@ -116,6 +116,13 @@ pub(crate) fn configure(ctx: &HookInstallContext, install: bool) -> Vec<HookInst
         .collect()
 }
 
+pub(crate) fn script_in_use(ctx: &HookInstallContext) -> bool {
+    let script = serde_json::to_string(&ctx.hook_script_path).unwrap_or_default();
+    folders(&ctx.env)
+        .iter()
+        .any(|dir| matches!(load(dir), Ok(Some(text)) if text.contains(&script)))
+}
+
 /// See `hook_fs::maintain`.
 pub(crate) fn maintain(ctx: &HookInstallContext) -> Vec<HookInstallReport> {
     let script = serde_json::to_string(&ctx.hook_script_path).unwrap_or_default();
@@ -146,7 +153,9 @@ fn only_our_own_plugin_is_written_and_removed() {
     fs::write(path(".claude-work/settings.json"), "{}").unwrap();
     std::os::unix::fs::symlink(path(".claude/skills"), path(".claude-work/skills")).unwrap();
     assert_eq!(action(false), "unchanged");
+    assert!(!script_in_use(&ctx));
     assert_eq!(action(true), "created");
+    assert!(script_in_use(&ctx));
     assert_eq!(action(true), "unchanged");
     let module = path(".claude/skills/axon-inbox/hooks/register.ts");
     let text = fs::read_to_string(&module).unwrap();
@@ -158,7 +167,7 @@ fn only_our_own_plugin_is_written_and_removed() {
     // One that calls another script is left to who installed it.
     let mut other = ctx.clone();
     other.hook_script_path = "/other.sh".into();
-    assert!(maintain(&other).is_empty());
+    assert!(maintain(&other).is_empty() && !script_in_use(&other));
     assert_eq!(maintain(&ctx)[0].action, "unchanged");
 
     fs::write(path(".claude/skills/axon-inbox/notes.md"), "mine").unwrap();

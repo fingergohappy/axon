@@ -31,7 +31,11 @@ fn install_idempotent_and_uninstall_all() {
     let root = tmp.path();
     let wrapper = root.join("state/axon-hook.sh");
     let reports = run(&mut setup(root));
-    assert_eq!(reports.len(), 5);
+    // Claude also gets a plugin.
+    assert_eq!(reports.len(), 6);
+    let module = root.join(".claude/skills/axon-inbox/hooks/register.ts");
+    let source = fs::read_to_string(&module).unwrap();
+    assert!(source.contains(wrapper.to_str().unwrap()));
     for name in ["agy", "claude", "codex", "pi", "opencode"] {
         let r = reports.iter().find(|r| r["provider"] == name).unwrap();
         if name != "opencode" {
@@ -52,14 +56,15 @@ fn install_idempotent_and_uninstall_all() {
             .iter()
             .filter(|r| r["action"] == "unchanged")
             .count(),
-        5
+        6
     );
     let reports = run(setup(root).arg("--uninstall"));
     assert_eq!(
         reports.iter().filter(|r| r["action"] == "removed").count(),
-        4
+        5
     );
     assert!(!root.join(".pi/agent/extensions/axon-hook.ts").exists());
+    assert!(!root.join(".claude/skills/axon-inbox").exists());
     for path in [
         ".claude/settings.json",
         ".gemini/config/hooks.json",
@@ -89,7 +94,7 @@ fn custom_script_executes_quoted_path_and_survives_partial_uninstall() {
     assert!(!root.join("state").exists());
     for r in reports
         .iter()
-        .filter(|r| r["action"] == "created" && r["provider"] != "pi")
+        .filter(|r| r["action"] == "created" && r["path"].as_str().unwrap().ends_with(".json"))
     {
         let doc: Value =
             serde_json::from_slice(&fs::read(r["path"].as_str().unwrap()).unwrap()).unwrap();
@@ -190,7 +195,7 @@ fn claude_installs_once_per_real_profile() {
     cmd.env("CLAUDE_CONFIG_DIR", "~/profile")
         .args(["--provider", "claude"]);
     let installed = run(&mut cmd);
-    assert_eq!(installed.len(), 3);
+    assert_eq!(installed.len(), 6);
     assert!(installed.iter().all(|r| r["provider"] == "claude"));
     let merged: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     let groups = &merged["hooks"]["PreToolUse"];
@@ -198,7 +203,7 @@ fn claude_installs_once_per_real_profile() {
     assert_eq!(groups[1]["matcher"], "AskUserQuestion");
     assert!(run(&mut cmd).iter().all(|r| r["action"] == "unchanged"));
     let removed = run(cmd.arg("--uninstall"));
-    assert_eq!(removed.len(), 3);
+    assert_eq!(removed.len(), 6);
     assert!(removed.iter().all(|r| r["action"] == "removed"));
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(settings).unwrap()).unwrap(),

@@ -468,6 +468,8 @@ pub fn update_profiles(ctx: &HookInstallContext, reports: &[HookInstallReport]) 
         };
         if !crate::get_env(&ctx.env, key).trim().is_empty()
             && report.action != "skipped"
+            // The settings of the same account are listed, and stand for it.
+            && !Path::new(&report.path).ends_with(crate::claude::plugin::NAME)
             && profile_in_use(Path::new(&report.path), ctx)
         {
             refs.insert(PathBuf::from(&report.path));
@@ -514,6 +516,7 @@ pub fn script_in_use(ctx: &HookInstallContext) -> bool {
         .into_iter()
         .flat_map(|id| paths(id, ctx))
         .any(|path| json_in_use(&path, ctx))
+        || crate::claude::plugin::script_in_use(ctx)
 }
 
 fn contains(v: &Value, needle: &str) -> bool {
