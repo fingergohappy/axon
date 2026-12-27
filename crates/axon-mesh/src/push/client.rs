@@ -1,6 +1,10 @@
 //! Per-node push transports. Keep credentials, notification bodies and URLs
 //! (including reqwest errors that can contain them) out of diagnostics.
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 use anyhow::{Result, ensure};
 use axon_proto::{config::NodeConfig, v1::DeviceRecord};
@@ -8,6 +12,10 @@ use http::StatusCode;
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::time::Instant;
+
+/// The longest pause that a relay can ask for. Its limits are for one day.
+const MAX_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 
 mod apns;
 #[cfg(test)]
@@ -61,6 +69,8 @@ pub(super) struct PushClient {
     http: Client,
     relay: Option<Url>,
     relay_token: String,
+    /// Device tokens that the relay takes nothing for until then.
+    paused: Mutex<HashMap<String, Instant>>,
     bark: Option<Url>,
 }
 
@@ -81,6 +91,16 @@ fn endpoint(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn relay_endpoint(raw: &str) -> Result<Url> {
+    let mut url = endpoint(raw)?;
+    ensure!(url.query().is_none(), "unexpected relay URL query");
+    url.path_segments_mut()
+        .unwrap()
+        .pop_if_empty()
+        .extend(["v1", "notify"]);
+    Ok(url)
+}
+
 fn builder() -> Result<reqwest::ClientBuilder> {
     Ok(crate::tls::http_client_builder()?
         .no_proxy()
@@ -90,23 +110,22 @@ fn builder() -> Result<reqwest::ClientBuilder> {
 
 impl PushClient {
     pub(super) fn new(cfg: &NodeConfig) -> Result<Self> {
-        let relay = if cfg.push_relay_url.trim().is_empty() {
-            None
-        } else {
-            let mut url = endpoint(&cfg.push_relay_url)?;
-            ensure!(url.query().is_none(), "unexpected relay URL query");
-            url.path_segments_mut()
-                .unwrap()
-                .pop_if_empty()
-                .extend(["v1", "notify"]);
-            Some(url)
+        let configured = cfg.push_relay();
+        // No test may reach the relay that is in use.
+        #[cfg(test)]
+        let configured =
+            configured.filter(|(url, _)| *url != axon_proto::config::DEFAULT_PUSH_RELAY_URL);
+        let (relay, relay_token) = match configured {
+            None => (None, String::new()),
+            Some((url, token)) => (Some(relay_endpoint(url)?), token.to_owned()),
         };
         Ok(Self {
             apns: apns::Apns::load(cfg)?,
             sandbox: cfg.apns_sandbox,
             http: builder()?.build()?,
             relay,
-            relay_token: cfg.push_relay_token.trim().to_owned(),
+            relay_token,
+            paused: Mutex::default(),
             bark: (!cfg.bark_url.trim().is_empty())
                 .then(|| endpoint(&cfg.bark_url))
                 .transpose()?,
@@ -234,6 +253,9 @@ impl PushClient {
         let Some(url) = &self.relay else {
             return Outcome::Skipped;
         };
+        if self.is_paused(token) {
+            return Outcome::Skipped;
+        }
         let body = match message {
             Message::Alert(n) => json!({
                 "kind": "alert", "environment": env, "apnsToken": token, "notification": n,
@@ -246,7 +268,23 @@ impl PushClient {
         if !self.relay_token.is_empty() {
             request = request.bearer_auth(&self.relay_token);
         }
-        post(request, true).await
+        let outcome = post(request, true).await;
+        if let Outcome::Limited(Some(pause)) = outcome {
+            self.pause(token, pause);
+        }
+        outcome
+    }
+
+    fn is_paused(&self, token: &str) -> bool {
+        let paused = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
+        paused.get(token).is_some_and(|end| Instant::now() < *end)
+    }
+
+    fn pause(&self, token: &str, pause: Duration) {
+        let now = Instant::now();
+        let mut paused = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
+        paused.retain(|_, end| now < *end);
+        paused.insert(token.to_owned(), now + pause.min(MAX_PAUSE));
     }
 }
 
@@ -261,6 +299,8 @@ enum Outcome {
     Accepted,
     Invalid,
     Failed,
+    /// Too many requests, and how long to wait if the reply says so.
+    Limited(Option<Duration>),
 }
 
 async fn post(request: RequestBuilder, relay: bool) -> Outcome {
@@ -279,6 +319,20 @@ async fn post(request: RequestBuilder, relay: bool) -> Outcome {
     }
     if status == StatusCode::GONE {
         return Outcome::Invalid;
+    }
+    // Says nothing about the device token, whatever is in the body.
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let pause = response
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+            .map(Duration::from_secs);
+        tracing::warn!(
+            relay,
+            seconds = pause.map(|p| p.as_secs()),
+            "push limit reached"
+        );
+        return Outcome::Limited(pause);
     }
     // Bound untrusted rejection details, including chunked replies.
     let mut body = Vec::new();

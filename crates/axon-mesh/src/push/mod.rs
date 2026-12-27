@@ -75,16 +75,16 @@ impl Worker {
 }
 
 pub(super) fn setup(config: &NodeConfig) -> Result<(Option<Queue>, Option<Worker>)> {
-    if [
-        &config.apns_key_path,
-        &config.apns_key_id,
-        &config.apns_team_id,
-        &config.apns_bundle_id,
-        &config.push_relay_url,
-        &config.bark_url,
-    ]
-    .iter()
-    .all(|v| v.trim().is_empty())
+    if config.push_relay().is_none()
+        && [
+            &config.apns_key_path,
+            &config.apns_key_id,
+            &config.apns_team_id,
+            &config.apns_bundle_id,
+            &config.bark_url,
+        ]
+        .iter()
+        .all(|v| v.trim().is_empty())
     {
         return Ok((None, None));
     }

@@ -363,3 +363,120 @@ async fn accepted_token_survives_conflicting_response_and_untrusted_paths_are_no
     let diagnostic = PushClient::new(&cfg).err().unwrap();
     assert!(!format!("{diagnostic:?}").contains("secret"));
 }
+
+#[test]
+fn only_a_configured_way_to_push_replaces_the_default_relay() {
+    use axon_proto::config::DEFAULT_PUSH_RELAY_URL;
+    assert_eq!(
+        relay_endpoint(DEFAULT_PUSH_RELAY_URL).unwrap().as_str(),
+        format!("{DEFAULT_PUSH_RELAY_URL}/v1/notify")
+    );
+    let relay = |cfg: &NodeConfig| cfg.push_relay().map(|(url, _)| url.to_owned());
+    let dir = TempDir::new().unwrap();
+    let (direct, _) = config(&dir, "http://127.0.0.1:1");
+    assert_eq!(relay(&direct), None);
+    let client = PushClient::new(&direct).unwrap();
+    assert!(client.apns.is_some() && client.relay.is_none());
+
+    let off = NodeConfig {
+        push_relay_url: "off".into(),
+        ..Default::default()
+    };
+    assert!(!PushClient::new(&off).unwrap().has_device_backend());
+    assert!(super::super::setup(&off).unwrap().0.is_none());
+
+    let own = NodeConfig {
+        push_relay_url: "http://127.0.0.1:1/x".into(),
+        push_relay_token: "secret".into(),
+        ..Default::default()
+    };
+    let client = PushClient::new(&own).unwrap();
+    assert_eq!(
+        client.relay.unwrap().as_str(),
+        "http://127.0.0.1:1/x/v1/notify"
+    );
+    assert_eq!(client.relay_token, "secret");
+
+    // The queue exists by default, so that a phone gets its notifications.
+    let default = NodeConfig::default();
+    assert_eq!(relay(&default).as_deref(), Some(DEFAULT_PUSH_RELAY_URL));
+    assert!(super::super::setup(&default).unwrap().0.is_some());
+    // But no test sends any there.
+    assert!(!PushClient::new(&default).unwrap().has_device_backend());
+}
+
+#[tokio::test]
+async fn a_limit_pauses_one_device_token_and_never_removes_it() {
+    let (tx, mut calls) = mpsc::unbounded_channel();
+    let router = Router::new().fallback(post(
+        move |headers: HeaderMap, Json(body): Json<Value>| async move {
+            let token = body["apnsToken"]
+                .as_str()
+                .or(body["liveActivityToken"].as_str())
+                .unwrap()
+                .to_owned();
+            tx.send((token.clone(), headers.contains_key(AUTHORIZATION)))
+                .unwrap();
+            // Even a body that calls the token invalid does not count.
+            let refusal = Json(json!({"error":"daily_limit","invalidToken":true,"apnsStatus":410}));
+            match token.as_str() {
+                "full" => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(http::header::RETRY_AFTER, "3600")],
+                    refusal,
+                )
+                    .into_response(),
+                "forever" => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(http::header::RETRY_AFTER, u64::MAX.to_string())],
+                    refusal,
+                )
+                    .into_response(),
+                "vague" => (StatusCode::TOO_MANY_REQUESTS, refusal).into_response(),
+                _ => StatusCode::OK.into_response(),
+            }
+        },
+    ));
+    let cfg = NodeConfig {
+        push_relay_url: serve(router).await,
+        ..Default::default()
+    };
+    let client = PushClient::new(&cfg).unwrap();
+    let device = |apns: &str, live: &str| DeviceRecord {
+        apns_token: apns.into(),
+        live_activity_token: live.into(),
+        ..Default::default()
+    };
+    let mut sent = async |apns: &str, activity: &str| {
+        let gone = client
+            .send(&device(apns, activity), &alert(), Some(&live()))
+            .await;
+        assert!(!gone.apns && !gone.live, "{apns} {activity}");
+        let mut tokens = Vec::new();
+        while let Ok((token, authorized)) = calls.try_recv() {
+            assert!(!authorized);
+            tokens.push(token);
+        }
+        tokens.sort();
+        tokens
+    };
+    // One request, no second try. The other token of the phone goes on.
+    assert_eq!(sent("full", "activity").await, ["activity", "full"]);
+    assert_eq!(sent("full", "activity").await, ["activity"]);
+    assert_eq!(sent("other", "").await, ["other"]);
+    assert_eq!(sent("forever", "").await, ["forever"]);
+    assert!(sent("forever", "").await.is_empty());
+    // Without a time to wait for, the next notification may try.
+    assert_eq!(sent("vague", "").await, ["vague"]);
+    assert_eq!(sent("vague", "").await, ["vague"]);
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3590)).await;
+    assert!(client.is_paused("full"));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert!(!client.is_paused("full") && client.is_paused("forever"));
+    tokio::time::advance(MAX_PAUSE).await;
+    assert!(!client.is_paused("forever"));
+    client.pause("next", Duration::from_secs(1));
+    assert_eq!(client.paused.lock().unwrap().len(), 1);
+}

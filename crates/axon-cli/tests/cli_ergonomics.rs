@@ -66,6 +66,7 @@ cluster_secret = \"{SECRET}\"\n\
 tls_cert = \"{}\"\n\
 tls_key = \"{}\"\n\
 allowed_workspaces = [\"{}\"]\n\
+push_relay_url = \"off\"\n\
 db_path = \"{}/axon.db\"\n\
 unix_socket = \"{}/axon.sock\"\n",
             cert_path.display(),

@@ -24,6 +24,8 @@ apns_bundle_id = ""
 apns_sandbox = false
 # Leave empty for Apple's API. Override only in isolated tests.
 apns_endpoint = ""
+# Empty: the relay of the project, unless apns_* or bark_url is set.
+# "off": none. Or the address of your own, with its bearer token below.
 push_relay_url = ""
 push_relay_token = ""
 bark_url = ""

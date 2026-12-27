@@ -270,6 +270,19 @@ axon mac script 'tell application "Notes" to activate'
 - An action is never repeated by itself. If its outcome is lost, the command fails with `unknown`.
 - Axon logs the action, the caller, the time and the error code, never what was typed or seen.
 
+### 6. Notifications on the Phone
+
+SiliGo from the App Store gets notifications without any setup. They go through a relay ([`deploy/push-relay`](./deploy/push-relay)), which passes the title and a preview of at most 160 characters on to Apple and does not store them. Each device token gets 1000 notifications a day.
+
+To change this, set one of these in `~/.config/axon/config.toml` and run `axon service restart`:
+
+```toml
+push_relay_url = "off"                       # no relay
+push_relay_url = "https://push.example.com"  # your own, with push_relay_token as its bearer token
+```
+
+With your own APNs key (`apns_*`) or Bark (`bark_url`), the relay is not used unless `push_relay_url` names one.
+
 ## Workspace Crates
 
 | Crate | Responsibility |

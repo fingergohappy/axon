@@ -383,7 +383,7 @@ fn daemon_adds_hooks_to_a_new_account_until_they_are_uninstalled() {
     fs::write(
         &config,
         format!(
-            "node_id = \"n\"\nlisten = \"127.0.0.1:0\"\nunix_socket = \"{0}/axon.sock\"\ndb_path = \"{0}/axon.db\"\n",
+            "node_id = \"n\"\nlisten = \"127.0.0.1:0\"\npush_relay_url = \"off\"\nunix_socket = \"{0}/axon.sock\"\ndb_path = \"{0}/axon.db\"\n",
             state.display()
         ),
     )

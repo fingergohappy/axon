@@ -21,6 +21,10 @@ use crate::{
 
 pub const DEFAULT_MAX_HEADLESS_WORKERS: usize = 4;
 
+/// Forwards to APNs for the App Store build of SiliGo. See `deploy/push-relay`.
+pub const DEFAULT_PUSH_RELAY_URL: &str =
+    "https://siligo-push-relay.finger-private-121b45be.workers.dev";
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
     // Avoid propagating source lines that may contain credentials.
@@ -160,6 +164,7 @@ pub struct NodeConfig {
     pub apns_sandbox: bool,
     #[serde(default)]
     pub apns_endpoint: String,
+    /// Empty for the default, "off" for none. See [`NodeConfig::push_relay`].
     #[serde(default)]
     pub push_relay_url: String,
     #[serde(default)]
@@ -300,6 +305,26 @@ impl NodeConfig {
 
     pub fn tls_enabled(&self) -> bool {
         !self.tls_cert.trim().is_empty() && !self.tls_key.trim().is_empty()
+    }
+
+    /// The address and bearer token of the relay for phone notifications. The
+    /// default one serves nodes that have set up no other way to push, and
+    /// never gets a token: whichever is configured belongs to another relay.
+    pub fn push_relay(&self) -> Option<(&str, &str)> {
+        match self.push_relay_url.trim() {
+            "" => [
+                &self.apns_key_path,
+                &self.apns_key_id,
+                &self.apns_team_id,
+                &self.apns_bundle_id,
+                &self.bark_url,
+            ]
+            .iter()
+            .all(|v| v.trim().is_empty())
+            .then_some((DEFAULT_PUSH_RELAY_URL, "")),
+            url if url.eq_ignore_ascii_case("off") => None,
+            url => Some((url, self.push_relay_token.trim())),
+        }
     }
 
     /// As in siligod, pairing is unavailable when client authentication is off.
@@ -623,6 +648,47 @@ mod tests {
             &cfg.bark_url,
         ] {
             assert!(!format!("{cfg:?}").contains(secret));
+        }
+    }
+
+    #[test]
+    fn the_default_push_relay_serves_only_nodes_without_another_way_to_push() {
+        let relay = |toml: &str| {
+            let cfg: NodeConfig = toml.parse().unwrap();
+            cfg.push_relay()
+                .map(|(url, token)| (url.to_owned(), token.to_owned()))
+        };
+        let default = Some((DEFAULT_PUSH_RELAY_URL.to_owned(), String::new()));
+        for unset in [
+            "",
+            "push_relay_url = ''",
+            "push_relay_url = ' '\nbark_url = ' '",
+            "apns_sandbox = true",
+            // Not for this relay, which would refuse it.
+            "push_relay_token = 'secret'",
+        ] {
+            assert_eq!(relay(unset), default, "{unset}");
+        }
+        for other in [
+            "push_relay_url = 'off'",
+            "push_relay_url = ' OFF '\npush_relay_token = 'secret'",
+            "apns_key_path = 'key.p8'\napns_key_id = 'K'\napns_team_id = 'T'\napns_bundle_id = 'B'",
+            // Incomplete. The daemon reports it instead of using the relay.
+            "apns_key_id = 'K'",
+            "bark_url = 'https://bark.example/key'",
+        ] {
+            assert_eq!(relay(other), None, "{other}");
+        }
+        let own = "push_relay_url = ' https://push.example/x '\npush_relay_token = ' secret '";
+        for more in [
+            "",
+            "\napns_key_id = 'K'",
+            "\nbark_url = 'https://bark.example/key'",
+        ] {
+            assert_eq!(
+                relay(&format!("{own}{more}")),
+                Some(("https://push.example/x".into(), "secret".into()))
+            );
         }
     }
 

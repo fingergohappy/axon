@@ -270,6 +270,19 @@ axon mac script 'tell application "Notes" to activate'
 - 动作绝不自动重做。结果丢失时，命令以 `unknown` 失败。
 - Axon 的日志只记动作名、调用者、耗时和错误码，不记输入或看到的内容。
 
+### 6. 手机通知
+
+App Store 版的 SiliGo 不用任何设置就能收到通知。通知经过一个中转（[`deploy/push-relay`](./deploy/push-relay)），它把标题和最多 160 字的预览交给 Apple，不保存。每个设备令牌每天最多 1000 次。
+
+要改的话，在 `~/.config/axon/config.toml` 里写下面其中一行，再运行 `axon service restart`：
+
+```toml
+push_relay_url = "off"                       # 不用中转
+push_relay_url = "https://push.example.com"  # 换成自己的，口令写在 push_relay_token
+```
+
+配了自己的 APNs 密钥（`apns_*`）或 Bark（`bark_url`）时不走这个中转，除非用 `push_relay_url` 写明一个。
+
 ## Workspace 模块结构
 
 | Crate | 职责 |

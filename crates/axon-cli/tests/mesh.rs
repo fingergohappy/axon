@@ -117,6 +117,7 @@ listen = "{addr}"
 auth_token = "{TOKEN}"
 cluster_secret = "{SECRET}"
 allowed_workspaces = [{dir:?}]
+push_relay_url = "off"
 db_path = "{}/axon.db"
 unix_socket = "{}/axon.sock"
 "#,
