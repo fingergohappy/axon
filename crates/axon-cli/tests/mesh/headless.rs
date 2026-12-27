@@ -68,6 +68,10 @@ case $(word RUN) in
     "$FAKE_AXON" worker spawn "$HOME/docs/axon-channel/other.md" hi --provider codex >> "$HOME/nested.log" 2>&1 \
       && echo ALLOWED >> "$HOME/nested.log"
     "$FAKE_AXON" new --cmd true >> "$HOME/nested.log" 2>&1 && echo ALLOWED >> "$HOME/nested.log"
+    curl -s -o /dev/null -w '%{http_code}' --max-time 2 --unix-socket "$HOME/axon.sock" \
+      -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+      -H 'Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==' http://localhost/internal/adapter \
+      > "$HOME/adapter.log"
     # An orphan without the variable is still in the session of the turn.
     ( (
       sleep 0.5
@@ -389,6 +393,9 @@ env = { CLAUDE_CONFIG_DIR = "~/.claude-gone" }
         log.contains("cannot dispatch") && log.matches("cannot start windows").count() == 2,
         "{log}"
     );
+    // Nor can it be the app that the calls of `axon mac` go to.
+    let status = fs::read_to_string(a.dir.join("adapter.log")).unwrap();
+    assert_eq!(status, "403");
     let log = fs::read_to_string(a.dir.join("orphan.log")).unwrap();
     assert!(
         log.contains("cannot dispatch") && !log.contains("ALLOWED"),

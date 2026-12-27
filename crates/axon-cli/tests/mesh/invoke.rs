@@ -382,6 +382,38 @@ fn agents_use_the_desktop_of_another_node() {
     assert!(line.contains("type") && line.contains("a:p-"), "{line}");
 }
 
+/// What a program gets that wants to be an adapter. 101 means that it is one.
+const ADAPT: &str = "curl -s -o body -w '%{http_code}' --max-time 2 --unix-socket \"$SOCK\" \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+    -H 'Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==' http://localhost/internal/adapter >code.new
+mv code.new code";
+
+#[test]
+fn an_agent_cannot_take_the_place_of_the_app() {
+    let tmp = root();
+    let mut b = single(tmp.path());
+    b.start();
+    // In a session of its own and without its parent, as an app is that `open`
+    // starts on macOS.
+    let apart = "exec perl -MPOSIX -e \
+        'fork and exit; POSIX::setsid(); select undef, undef, undef, 0.5; exec @ARGV' sh adapt.sh";
+    for (name, command, expected) in [
+        ("pane", "sh adapt.sh; exec cat", "403"),
+        ("apart", &format!("({apart}); exec cat"), "101"),
+    ] {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let sock = b.dir.join("axon.sock");
+        fs::write(dir.join("adapt.sh"), format!("SOCK={sock:?}\n{ADAPT}\n")).unwrap();
+        fs::write(dir.join("run.sh"), format!("cd {dir:?}\n{command}\n")).unwrap();
+        let command = format!("exec sh {}", dir.join("run.sh").display());
+        b.cli(None, &["new", "--cmd", &command]);
+        eventually("an answer of the daemon", || dir.join("code").exists());
+        let code = fs::read_to_string(dir.join("code")).unwrap();
+        assert_eq!(code, expected, "{name}");
+    }
+}
+
 #[test]
 fn an_app_that_does_not_read_is_disconnected() {
     let tmp = root();
