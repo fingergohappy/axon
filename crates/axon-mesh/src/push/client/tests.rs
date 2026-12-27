@@ -469,14 +469,4 @@ async fn a_limit_pauses_one_device_token_and_never_removes_it() {
     // Without a time to wait for, the next notification may try.
     assert_eq!(sent("vague", "").await, ["vague"]);
     assert_eq!(sent("vague", "").await, ["vague"]);
-
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(3590)).await;
-    assert!(client.is_paused("full"));
-    tokio::time::advance(Duration::from_secs(20)).await;
-    assert!(!client.is_paused("full") && client.is_paused("forever"));
-    tokio::time::advance(MAX_PAUSE).await;
-    assert!(!client.is_paused("forever"));
-    client.pause("next", Duration::from_secs(1));
-    assert_eq!(client.paused.lock().unwrap().len(), 1);
 }

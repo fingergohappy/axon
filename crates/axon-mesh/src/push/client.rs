@@ -1,10 +1,6 @@
 //! Per-node push transports. Keep credentials, notification bodies and URLs
 //! (including reqwest errors that can contain them) out of diagnostics.
-use std::{
-    collections::HashMap,
-    sync::{Mutex, PoisonError},
-    time::Duration,
-};
+use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use axon_proto::{config::NodeConfig, v1::DeviceRecord};
@@ -12,12 +8,9 @@ use http::StatusCode;
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::time::Instant;
-
-/// The longest pause that a relay can ask for. Its limits are for one day.
-const MAX_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
 
 mod apns;
+mod pause;
 #[cfg(test)]
 mod tests;
 
@@ -69,8 +62,7 @@ pub(super) struct PushClient {
     http: Client,
     relay: Option<Url>,
     relay_token: String,
-    /// Device tokens that the relay takes nothing for until then.
-    paused: Mutex<HashMap<String, Instant>>,
+    paused: pause::Pauses,
     bark: Option<Url>,
 }
 
@@ -125,7 +117,7 @@ impl PushClient {
             http: builder()?.build()?,
             relay,
             relay_token,
-            paused: Mutex::default(),
+            paused: Default::default(),
             bark: (!cfg.bark_url.trim().is_empty())
                 .then(|| endpoint(&cfg.bark_url))
                 .transpose()?,
@@ -253,7 +245,7 @@ impl PushClient {
         let Some(url) = &self.relay else {
             return Outcome::Skipped;
         };
-        if self.is_paused(token) {
+        if self.paused.contains(token, pause::Now::read()) {
             return Outcome::Skipped;
         }
         let body = match message {
@@ -269,22 +261,10 @@ impl PushClient {
             request = request.bearer_auth(&self.relay_token);
         }
         let outcome = post(request, true).await;
-        if let Outcome::Limited(Some(pause)) = outcome {
-            self.pause(token, pause);
+        if let Outcome::Limited(Some(length)) = outcome {
+            self.paused.insert(token, length, pause::Now::read());
         }
         outcome
-    }
-
-    fn is_paused(&self, token: &str) -> bool {
-        let paused = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
-        paused.get(token).is_some_and(|end| Instant::now() < *end)
-    }
-
-    fn pause(&self, token: &str, pause: Duration) {
-        let now = Instant::now();
-        let mut paused = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
-        paused.retain(|_, end| now < *end);
-        paused.insert(token.to_owned(), now + pause.min(MAX_PAUSE));
     }
 }
 
