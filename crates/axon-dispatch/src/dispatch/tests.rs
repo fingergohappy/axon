@@ -1260,6 +1260,7 @@ fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()
                 active: true,
                 deferred_done_at: None,
                 state_known: false,
+                process: String::new(),
             }
         };
     let is_paused = |store: &Store, key: &PaneKey| -> Result<bool> {

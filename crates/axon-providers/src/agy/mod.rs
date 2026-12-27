@@ -171,9 +171,12 @@ impl AgentProvider for AgyProvider {
         cursor_shown
     }
 
-    // Seen only for the question about the folder.
+    // Measured with 1.6.4: the request to run a command, also while it is
+    // amended, the question about the folder, those of `ask_question`, and the
+    // menus of `/model`, `/permissions`, `/resume`, `/settings`, `/rewind` and
+    // `/mcp`. Only a free text as the answer to a question shows the cursor.
     fn menus(&self) -> Menus {
-        Menus::MayHideCursor
+        Menus::HideCursor
     }
 
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {

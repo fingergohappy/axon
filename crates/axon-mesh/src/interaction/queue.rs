@@ -185,7 +185,10 @@ async fn submit(
     let key = r.pane_key.parse()?;
     let interrupt = mode == PromptDeliveryMode::Interrupt;
     let (route, observed) = if mode == PromptDeliveryMode::Queue {
-        (None, m.gate(&key, &r.instance_id.parse()?).await)
+        (
+            None,
+            m.gate(&key, &r.instance_id.parse()?, Sender::User).await,
+        )
     } else {
         match m.way_for_prompt(&r, &prompt.text, interrupt).await? {
             Some((route, observed)) => (Some(route), observed),
@@ -236,7 +239,8 @@ async fn submit(
                 d.delete_prompts(&key, &g.instance_id, Some(id))?;
                 return Err(error(ERR_CONFLICT, "delivery blocked"));
             }
-            Ok(Some((current(m, &r)?, claim, id.to_string())))
+            // It is in the queue or on its way now, whatever the agent has begun.
+            Ok(Some((settled_session(m, &r, true)?, claim, id.to_string())))
         })
         .await?;
     let Some((record, claim, id)) = accepted else {
@@ -303,13 +307,13 @@ async fn apply(
     };
     let key = &claim.item().target;
     // The user has chosen that it shall not wait.
-    let forced = matches!(
-        dispatch,
-        DispatchDeliveryMode::CutIn | DispatchDeliveryMode::Interrupt
-    );
+    let sender = match dispatch {
+        DispatchDeliveryMode::CutIn | DispatchDeliveryMode::Interrupt => Sender::UserNow,
+        _ => Sender::User,
+    };
     let text = &prompt.text;
     let outcome = match route {
-        None => m.inject_prompt(key, observed, text, dispatch, forced).await,
+        None => m.inject_prompt(key, observed, text, dispatch, sender).await,
         Some(route) => {
             let idle = observed.state == GateState::Idle;
             let interrupt = mode == PromptDeliveryMode::Interrupt;
@@ -321,7 +325,7 @@ async fn apply(
                 && discard_unsent
                 && let Ok(gate) = gate(m, &r).await
             {
-                outcome = m.inject_prompt(key, &gate, text, dispatch, forced).await;
+                outcome = m.inject_prompt(key, &gate, text, dispatch, sender).await;
             }
             outcome
         }
@@ -346,7 +350,8 @@ async fn apply(
                     Err(err) => return Err(err.into()),
                 }
             }
-            Ok(current(m, &r)?.session)
+            let written = outcome != WriteOutcome::ZeroWritten;
+            Ok(settled_session(m, &r, written)?.session)
         })
         .await?;
     if outcome == WriteOutcome::UnknownPartialWrite {

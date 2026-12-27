@@ -3,6 +3,7 @@
 #[path = "gate.rs"]
 pub(crate) mod gate;
 pub use gate::Observer;
+use gate::Sender;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -648,9 +649,12 @@ impl Mesh {
         }
         // The input box is left. Back in the queue, the message would stop
         // another turn later.
-        let gate = self.gate(&key, &instance).await;
+        let gate = self.gate(&key, &instance, Sender::UserNow).await;
         let mode = DispatchDeliveryMode::CutIn;
-        match self.inject_prompt(&key, &gate, text, mode, true).await {
+        match self
+            .inject_prompt(&key, &gate, text, mode, Sender::UserNow)
+            .await
+        {
             WriteOutcome::ZeroWritten => WriteOutcome::UnknownPartialWrite,
             outcome => outcome,
         }
@@ -730,7 +734,7 @@ impl Mesh {
             }
         } else {
             let mut last = self.last_sent.lock().unwrap();
-            last.insert(instance.clone(), crate::Sent::now());
+            last.insert(instance.clone(), Utc::now());
         }
         outcome
     }
@@ -781,21 +785,25 @@ impl Mesh {
         let instance = physical.instance_id.clone();
         // pending_panes also lists quarantined writes. Do not poll the
         // physical process or try to drain them until they are settled.
-        let (quarantined, given_up) = self
+        let (quarantined, given_up, has_prompt) = self
             .db(move |m| {
                 let given_up = m.give_up_lost(&pane, &instance)?;
+                let queued = DispatchService::new(m.store.clone()).pending(&pane)?;
+                let has_prompt = queued.iter().any(|item| {
+                    item.instance_id == instance && matches!(item.delivery, Delivery::Prompt(_))
+                });
                 let has_unknown_item = DispatchService::new(m.store.clone())
                     .unknown(&pane)?
                     .iter()
                     .any(|claim| claim.item().instance_id == instance);
                 if has_unknown_item {
-                    return Ok((true, given_up));
+                    return Ok((true, given_up, has_prompt));
                 }
                 let has_unknown_alert = WatchdogService::new(m.store.clone())
                     .quarantined_for_pane(&pane)?
                     .iter()
                     .any(|a| a.sender_instance.as_ref() == Some(&instance));
-                Ok((has_unknown_alert, given_up))
+                Ok((has_unknown_alert, given_up, has_prompt))
             })
             .await?;
         for request in given_up {
@@ -804,12 +812,20 @@ impl Mesh {
         if quarantined {
             return Ok(false);
         }
+        let sender = if has_prompt {
+            Sender::User
+        } else {
+            Sender::Agent
+        };
         let gate::GateSample {
             gate,
             block_kind,
             takes_input,
             last_output_changed,
-        } = self.gate_with_meta(key, &physical.instance_id).await;
+            only_for_user,
+        } = self
+            .gate_with_meta(key, &physical.instance_id, sender)
+            .await;
         if let Some(kind @ (gate::DeferBlockKind::Draft | gate::DeferBlockKind::StateUnknown)) =
             block_kind
         {
@@ -881,7 +897,7 @@ impl Mesh {
             return Ok(false);
         }
         // A stale sender launch must not block the current launch.
-        for alert in alerts {
+        for alert in alerts.iter().filter(|_| !only_for_user) {
             let id = alert.alert.dispatch_id.clone();
             let kind = alert.alert.kind;
             let observed = gate.clone();
@@ -919,7 +935,9 @@ impl Mesh {
         if let Some(claim) = self
             .db(move |m| {
                 let service = DispatchService::new(m.store.clone());
-                let claim = if takes_input {
+                let claim = if only_for_user {
+                    service.claim_from_user(&pane, &observed)?
+                } else if takes_input {
                     service.claim_during_turn(&pane, &observed)?
                 } else {
                     service.claim(&pane, &observed)?
@@ -942,9 +960,10 @@ impl Mesh {
             let is_prompt = matches!(claim.item().delivery, Delivery::Prompt(_));
             let outcome = match &pointer {
                 Ok((text, mode)) if is_prompt => {
-                    self.inject_prompt(key, &gate, text, *mode, false).await
+                    self.inject_prompt(key, &gate, text, *mode, Sender::User)
+                        .await
                 }
-                Ok((text, mode)) => self.inject(key, &gate, text, *mode).await,
+                Ok((text, mode)) => self.inject(key, &gate, text, *mode, Sender::Agent).await,
                 Err(_) => WriteOutcome::ZeroWritten,
             };
             let dispatch = match &claim.item().delivery {
@@ -1211,7 +1230,7 @@ impl Mesh {
                 let state = if pane.lifecycle_state == PaneLifecycleState::Exited {
                     TargetState::Exited
                 } else if connected {
-                    let gate = mesh.gate(&pane.pane_key, &id).await;
+                    let gate = mesh.gate(&pane.pane_key, &id, Sender::Agent).await;
                     if gate.source.eq_ignore_ascii_case("shell") {
                         TargetState::Shell
                     } else {
@@ -1628,7 +1647,7 @@ async fn an_agent_that_the_user_has_used_is_not_taken_for_a_new_one() -> Result<
         assert_eq!(used(), sends, "{keys:?}");
     }
     tokio::time::sleep(crate::runtime::screen::STOPPED_QUIET).await;
-    let gate = async || f.mesh.gate(&f.pane.pane_key, id).await.state;
+    let gate = async || f.mesh.gate(&f.pane.pane_key, id, Sender::User).await.state;
     gate().await;
     assert_eq!(gate().await, axon_proto::v2::GateState::Idle);
     let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
@@ -1667,7 +1686,7 @@ async fn a_new_conversation_is_ready_like_a_new_agent() -> Result<()> {
         .note_prompt_report(id, provider, kind, &serde_json::json!({}))?;
     let quiet = crate::runtime::screen::STOPPED_QUIET;
     tokio::time::sleep(quiet + Duration::from_millis(200)).await;
-    let gate = async || f.mesh.gate(&f.pane.pane_key, id).await.state;
+    let gate = async || f.mesh.gate(&f.pane.pane_key, id, Sender::User).await.state;
     let covered = async || Ok::<_, anyhow::Error>(f.mesh.input_draft(id).await?.has_text);
     let began = |id: &str, at| {
         f.mesh
@@ -2456,11 +2475,11 @@ async fn a_message_of_unknown_fate_holds_up_the_others_only_for_a_while() -> Res
     let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
     let service = DispatchService::new(mesh.store.clone());
     f.report(SessionStatus::Idle)?;
-    let gate = mesh.gate_settled(key, id).await;
+    let gate = mesh.gate_settled(key, id, Sender::User).await;
     let lose = async |d: &str| -> Result<()> {
         mesh.submit(&f.dispatch(d, DispatchDeliveryMode::Safe)?)
             .await?;
-        let gate = mesh.gate_settled(key, id).await;
+        let gate = mesh.gate_settled(key, id, Sender::User).await;
         let claim = service.claim(key, &gate)?.expect("a task");
         service.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
         Ok(())
@@ -2480,7 +2499,7 @@ async fn a_message_of_unknown_fate_holds_up_the_others_only_for_a_while() -> Res
     };
     let (_, prompt) = service.submit_session_prompt(key, &prompt, &gate, None)?;
     let prompt = prompt.expect("it is in the queue");
-    let gate = mesh.gate_settled(key, id).await;
+    let gate = mesh.gate_settled(key, id, Sender::User).await;
     assert!(service.claim(key, &gate)?.is_none());
     assert!(service.claim_prompt(key, &gate, prompt, false)?.is_none());
     let claim = service.claim_prompt(key, &gate, prompt, true)?;
