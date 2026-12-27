@@ -34,6 +34,7 @@ const FILES: &[(&str, &str)] = files![
     "agent-crew/scripts/tools/zcode.py",
     "axon/SKILL.md",
     "axon-dispatch/SKILL.md",
+    "axon-mac/SKILL.md",
     "axon-name/SKILL.md",
     "axon-name/agents/openai.yaml",
     "lane-lead/SKILL.md",
