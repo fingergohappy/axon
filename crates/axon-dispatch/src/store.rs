@@ -71,6 +71,7 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::registry::CONVERSATION_MIGRATION],
     &[crate::templates::SCHEMA],
     &[crate::agent_messages::SCHEMA],
+    &[crate::session::PROCESS_MIGRATION],
 ];
 
 /// The events are a queue to the clients and peers that are connected, not a

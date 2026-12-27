@@ -67,26 +67,12 @@ struct DraftState {
     steps: [Option<chrono::DateTime<chrono::Utc>>; 2],
     /// The conversation that the agent began last, and when.
     conversation: Option<(String, chrono::DateTime<chrono::Utc>)>,
-}
-
-/// Something that was sent to an agent.
-#[derive(Debug, Clone, Copy)]
-struct Sent {
-    /// For a command the time before it was written: it can begin a
-    /// conversation before the daemon hears that it has arrived.
-    at: chrono::DateTime<chrono::Utc>,
-    /// It was a command of the daemon that may have opened a menu. Those that
-    /// the user types are followed in `DraftState`.
-    opens_menu: bool,
-}
-
-impl Sent {
-    fn now() -> Self {
-        Self {
-            at: chrono::Utc::now(),
-            opens_menu: false,
-        }
-    }
+    /// When the daemon last wrote a command that may open a menu. The tracker
+    /// only follows those that the user types.
+    commanded: Option<chrono::DateTime<chrono::Utc>>,
+    /// When it was last known that no menu is open: at a new turn, or after Esc.
+    /// A report can come before the daemon hears that its command has arrived.
+    menu_closed: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// What the hooks of an agent have reported since the daemon started.
@@ -106,7 +92,28 @@ impl DraftState {
             passed: None,
             steps: [None; 2],
             conversation: None,
+            commanded: None,
+            menu_closed: None,
         }
+    }
+
+    /// Whether a command that the daemon has sent may have opened a menu that is
+    /// still there.
+    fn may_be_in_a_menu(&self) -> bool {
+        self.commanded
+            .is_some_and(|at| self.menu_closed.is_none_or(|closed| closed < at))
+    }
+
+    /// The agent reported a new turn or the end of a command.
+    fn reported(&mut self) {
+        self.tracker.reported();
+        self.menu_closed = Some(chrono::Utc::now());
+    }
+
+    /// The box was sent, so nothing covers it.
+    fn prompted(&mut self) {
+        self.tracker.prompted();
+        self.menu_closed = Some(chrono::Utc::now());
     }
 
     /// Whether the last thing that the user did has begun a conversation, which
@@ -297,14 +304,22 @@ struct Inner {
         Mutex<HashMap<(String, workers::gate::DeferBlockKind), axon_proto::address::PaneKey>>,
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
     pane_output_activity: Mutex<HashMap<axon_proto::address::InstanceId, OutputActivity>>,
-    /// What was last sent in a pane, by the user or the daemon.
-    last_sent: Mutex<HashMap<axon_proto::address::InstanceId, Sent>>,
+    /// When something was last sent in a pane, by the user or the daemon. For a
+    /// command of the daemon the time before it was written: it can begin a
+    /// conversation before the daemon hears that it has arrived.
+    last_sent: Mutex<HashMap<axon_proto::address::InstanceId, chrono::DateTime<chrono::Utc>>>,
+    /// The terminal modes that were looked up, and the amount of output then.
+    /// Only output can change them.
+    modes_read: Mutex<HashMap<axon_proto::address::InstanceId, (u64, axon_mux::proc::TermModes)>>,
     /// How long an agent that has not reported a state must draw nothing to
     /// count as idle.
     unreported_quiet_ms: std::sync::atomic::AtomicU64,
     /// Takes the shims for old ones, which do not report terminal modes.
     #[cfg(test)]
     old_shims: std::sync::atomic::AtomicBool,
+    /// How many snapshots were taken for the terminal modes.
+    #[cfg(test)]
+    snapshots: std::sync::atomic::AtomicUsize,
     started: chrono::DateTime<chrono::Utc>,
     /// When the daemon last began to write a message to this agent.
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
@@ -591,9 +606,12 @@ impl Mesh {
             ),
             pane_output_activity: Mutex::default(),
             last_sent: Mutex::default(),
+            modes_read: Mutex::default(),
             unreported_quiet_ms: std::sync::atomic::AtomicU64::new(10_000),
             #[cfg(test)]
             old_shims: Default::default(),
+            #[cfg(test)]
+            snapshots: Default::default(),
             started: chrono::Utc::now(),
             drafts: Mutex::default(),
             hook_reports: Mutex::default(),
@@ -692,6 +710,7 @@ impl Mesh {
         absent.extend(self.statuses.lock().unwrap().keys().cloned());
         absent.extend(self.histories_read.lock().unwrap().keys().cloned());
         absent.extend(self.last_sent.lock().unwrap().keys().cloned());
+        absent.extend(self.modes_read.lock().unwrap().keys().cloned());
         absent.extend(self.courier.instances());
         absent.retain(|id| !live.contains_key(id));
         if absent.is_empty() {
@@ -716,6 +735,7 @@ impl Mesh {
         self.starting.lock().unwrap().retain(|id, _| kept(id));
         self.histories_read.lock().unwrap().retain(|id, _| kept(id));
         self.last_sent.lock().unwrap().retain(|id, _| kept(id));
+        self.modes_read.lock().unwrap().retain(|id, _| kept(id));
         self.courier.forget(|id| exited.contains(id));
         Ok(())
     }
@@ -815,6 +835,9 @@ impl Mesh {
                 // That command is over, and no menu is open.
                 d.tracker.reported();
             }
+            if d.commanded.is_some_and(|sent| sent < at) {
+                d.menu_closed = Some(at);
+            }
             d.conversation = Some((id, at));
         })
     }
@@ -870,7 +893,7 @@ impl Mesh {
         self.courier.forget(|id| id == instance);
         self.settle_input(instance, |d| {
             d.dialog = Default::default();
-            d.tracker.prompted();
+            d.prompted();
             d.not_interrupted();
         })
     }
@@ -1019,10 +1042,10 @@ impl Mesh {
                 }
                 d.dialog = Default::default();
                 if interrupted {
-                    d.tracker.reported();
+                    d.reported();
                 } else {
                     // Whatever was in the box has been sent, or is gone.
-                    d.tracker.prompted();
+                    d.prompted();
                     d.not_interrupted();
                 }
             })?;
@@ -1165,10 +1188,14 @@ impl Mesh {
                 };
                 if enter && (status.is_none() || keys.is_none() || !state.tracker.is_clean()) {
                     let mut last = self.last_sent.lock().unwrap();
-                    last.insert(instance.clone(), Sent::now());
+                    last.insert(instance.clone(), chrono::Utc::now());
                 }
                 let (submits, menu) = (state.tracker.submits(), state.tracker.has_menu());
+                let exits = state.tracker.exits();
                 state.tracker.feed(bytes);
+                if state.tracker.exits() != exits {
+                    state.menu_closed = state.last_key;
+                }
                 let opened = !menu && state.tracker.has_menu();
                 match state.tracker.submits().wrapping_sub(submits) {
                     0 if !opened => {}

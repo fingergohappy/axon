@@ -241,6 +241,7 @@ impl Mesh {
                     Some(old) if old.session.provider == agent.provider_id => old.clone(),
                     _ => self.providers.new_session(&pane, agent.provider_id)?,
                 };
+                follow_process(&mut record, agent.pid);
                 // A freshly discovered CLI pane need not have emitted a hook.
                 if record.session.cwd.is_empty() {
                     let pid = agent.pid;
@@ -440,10 +441,11 @@ impl Mesh {
                 return Ok(());
             }
             // The agent has ended, or another one runs in the same shell.
-            if before
-                .as_ref()
-                .is_some_and(|b| !record.active || b.session.provider != record.session.provider)
-            {
+            if before.as_ref().is_some_and(|b| {
+                !record.active
+                    || b.session.provider != record.session.provider
+                    || b.is_replaced_by(&record.process)
+            }) {
                 m.forget_agent(&pane.instance_id)?;
             }
             if let Some((id, at)) = &began
@@ -484,6 +486,33 @@ impl Mesh {
     }
 }
 
+/// Notes which process the agent is. One that was started again in the same
+/// shell knows nothing of the last conversation, unless it says so itself.
+/// Returns whether it was.
+pub(super) fn follow_process(record: &mut SessionRecord, pid: u32) -> bool {
+    let Some(start) = axon_mux::proc::read_start_time(pid) else {
+        return false;
+    };
+    let process = format!("{pid}:{start}");
+    let is_new = record.is_replaced_by(&process);
+    record.process = process;
+    if is_new {
+        begin_run(record);
+        record.native_session_id.clear();
+        record.transcript_path.clear();
+    }
+    is_new
+}
+
+fn begin_run(record: &mut SessionRecord) {
+    record.run_id = super::fresh_id();
+    record.state_known = false;
+    record.session.background_tasks.clear();
+    record.deferred_done_at = None;
+    record.session.preview.clear();
+    record.session.status = SessionStatus::Idle;
+}
+
 fn apply_native_session(record: &mut SessionRecord, native: NativeSession) {
     if native.session_id.is_empty() {
         if record.transcript_path.is_empty() && !native.transcript_path.is_empty() {
@@ -504,14 +533,9 @@ fn apply_native_session(record: &mut SessionRecord, native: NativeSession) {
         }
         return;
     }
-    record.run_id = super::fresh_id();
-    record.state_known = false;
+    begin_run(record);
     record.native_session_id = native.session_id;
     record.transcript_path = native.transcript_path;
-    record.session.background_tasks.clear();
-    record.deferred_done_at = None;
-    record.session.preview.clear();
-    record.session.status = SessionStatus::Idle;
 }
 
 fn update_model(record: &mut SessionRecord, model: ModelStateSnapshot) {

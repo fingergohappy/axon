@@ -275,7 +275,7 @@ impl Mesh {
         let mut completed = false;
         for entry in update.entries {
             if entry.role == axon_providers::COMMAND_DONE {
-                self.settle_input(&pane.instance_id, |d| d.tracker.reported())?;
+                self.settle_input(&pane.instance_id, |d| d.reported())?;
                 continue;
             }
             record.state_known = true;
@@ -286,7 +286,7 @@ impl Mesh {
                 self.settle_input(&pane.instance_id, |d| {
                     d.interrupted = false;
                     d.dialog = Default::default();
-                    d.tracker.reported();
+                    d.reported();
                     d.tracker.forget_esc();
                 })?;
                 self.dialogs.lock().unwrap().clear(&pane.instance_id);
@@ -319,10 +319,10 @@ impl Mesh {
                             // whatever covers its box.
                             let last = d.last_key.map(|t| t.timestamp());
                             if !claude && at.is_some() && at >= last {
-                                d.tracker.prompted();
+                                d.prompted();
                                 d.not_interrupted();
                             } else {
-                                d.tracker.reported();
+                                d.reported();
                             }
                         })?;
                         saw_activity_or_bg_finish = true;

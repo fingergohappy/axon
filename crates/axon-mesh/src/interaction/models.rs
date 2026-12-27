@@ -139,12 +139,14 @@ pub(super) async fn models(m: &Mesh, mut r: SessionRecord, body: Option<Value>) 
         if !matches!(g.state, GateState::Idle | GateState::Done) {
             return Err(error(ERR_CONFLICT, "agent not idle"));
         }
-        if m.inject(&key, &g, command, DispatchDeliveryMode::Safe)
+        if m.inject(&key, &g, command, DispatchDeliveryMode::Safe, Sender::User)
             .await
             != WriteOutcome::Delivered
         {
             return Err(error(ERR_PROVIDER_ERROR, "model command failed"));
         }
+        // It names the model, so it asks nothing.
+        m.no_menu(&g.instance_id);
         // Record each delivered command, even if the next one is blocked.
         let mut applied = r.clone();
         if i + 1 < commands.len() {

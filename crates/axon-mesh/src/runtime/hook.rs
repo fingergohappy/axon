@@ -256,8 +256,20 @@ impl Mesh {
         let old = sessions
             .by_instance(instance_id.as_str())?
             .filter(|r| r.active);
+        // The process that runs the hook belongs to the agent in the foreground.
+        let agent = caller
+            .as_ref()
+            .and_then(|c| match gate::foreground(c.pane_processes.as_deref()?) {
+                Foreground::Agent(agent) | Foreground::Busy(agent) => Some(agent),
+                _ => None,
+            })
+            .filter(|agent| agent.provider_id == event.provider_id);
+        let mut replaced = false;
         let mut record = match old {
             Some(mut old) if old.session.provider == event.provider_id => {
+                if let Some(agent) = &agent {
+                    replaced = super::screen::follow_process(&mut old, agent.pid);
+                }
                 if !event.session_id.is_empty()
                     && !old.native_session_id.is_empty()
                     && event.session_id != old.native_session_id
@@ -275,7 +287,13 @@ impl Mesh {
             }
             Some(_) if event.event_type != Event::SessionStart => anyhow::bail!("stale provider"),
             None if event.event_type == Event::SessionEnd => return Ok(Taken::default()),
-            _ => self.providers.new_session(&pane, event.provider_id)?,
+            _ => {
+                let mut new = self.providers.new_session(&pane, event.provider_id)?;
+                if let Some(agent) = &agent {
+                    super::screen::follow_process(&mut new, agent.pid);
+                }
+                new
+            }
         };
         if !event.session_id.is_empty() {
             record.native_session_id.clone_from(&event.session_id);
@@ -354,6 +372,10 @@ impl Mesh {
         }
         let kind = event.event_type;
         record.state_known = true;
+        if replaced {
+            // What the last one has reported says nothing about this one.
+            self.forget_agent(&instance_id)?;
+        }
         self.note_prompt_report(&instance_id, req.provider, kind, &payload)?;
         let (was_open, open, turn_over, gone) = {
             let mut dialogs = self.dialogs.lock().unwrap();

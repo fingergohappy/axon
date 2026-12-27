@@ -8,6 +8,7 @@ use crate::{
     Mesh,
     compat::{encode_keys, encode_shortcut_keys},
     rest::error,
+    workers::gate::Sender,
 };
 use anyhow::{Result, ensure};
 use axon_dispatch::{SessionRecord, SessionService};
@@ -46,9 +47,22 @@ fn current(m: &Mesh, r: &SessionRecord) -> Result<SessionRecord> {
         .ok_or_else(|| error(ERR_CONFLICT, "session run changed"))
 }
 
+/// The session after a message was written or put back. The agent may have begun
+/// another conversation since, and `/exit` may have ended it: that does not undo
+/// what was `written`.
+fn settled_session(m: &Mesh, r: &SessionRecord, written: bool) -> Result<SessionRecord> {
+    SessionService::new(m.store.clone())
+        .get(&r.session.id)?
+        .filter(|s| {
+            let same = s.instance_id == r.instance_id && !r.is_replaced_by(&s.process);
+            written || s.active && same
+        })
+        .ok_or_else(|| error(ERR_CONFLICT, "the agent has ended"))
+}
+
 async fn gate(m: &Mesh, r: &SessionRecord) -> Result<GateObservation> {
     let gate = m
-        .gate_settled(&r.pane_key.parse()?, &r.instance_id.parse()?)
+        .gate_settled(&r.pane_key.parse()?, &r.instance_id.parse()?, Sender::User)
         .await;
     if m.observer.is_none()
         && !gate

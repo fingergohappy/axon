@@ -13,6 +13,7 @@ fn session(store: &Store) -> Result<SessionRecord> {
         active: true,
         deferred_done_at: None,
         state_known: false,
+        process: String::new(),
         transcript_path: "/private/transcript".into(),
         session: serde_json::from_value(json!({
             "id": "node:s", "title": "", "shortTitle": "", "taskTitle": "", "provider": "codex",
@@ -189,6 +190,114 @@ fn what_waits_goes_into_the_next_conversation_of_the_same_agent() -> Result<()> 
     record.active = false;
     sessions.upsert(&record)?;
     assert!(d.pending(&target)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn what_waits_is_only_for_the_process_that_it_was_written_for() -> Result<()> {
+    use crate::dispatch::{Prompt, PromptContext, WriteOutcome};
+    use axon_proto::v1::PromptDeliveryMode;
+    use axon_proto::v2::{DispatchStatus, GateObservation, GateState};
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    record.session.status = SessionStatus::Idle;
+    let sessions = SessionService::new(store.clone());
+    sessions.upsert(&record)?;
+    let d = DispatchService::new(store.clone());
+    let target = "node:p".parse()?;
+    let gate = GateObservation {
+        instance_id: "i".parse()?,
+        run_id: None,
+        state: GateState::Idle,
+        source: "test".into(),
+        observed_at: chrono::Utc::now(),
+    };
+    let submit = |id: &str| -> Result<()> {
+        let context = PromptContext {
+            session_id: "node:s".into(),
+            run_id: "run".into(),
+            item: TimelineItem {
+                id: id.into(),
+                text: id.into(),
+                ..Default::default()
+            },
+        };
+        let prompt = Prompt {
+            text: id.into(),
+            delivery_mode: PromptDeliveryMode::Queue,
+        };
+        d.submit_session_prompt(&target, &prompt, &gate, Some(&context))?;
+        Ok(())
+    };
+    let started = |process: &str| -> Result<()> {
+        let mut now = sessions.get("node:s")?.expect("a session");
+        now.process = process.into();
+        sessions.upsert(&now)
+    };
+    let waiting = || Ok::<_, Error>(sessions.get("node:s")?.expect("a session").session.queue);
+
+    // An older version has not noted the process.
+    submit("m-1")?;
+    started("10:1")?;
+    assert_eq!(waiting()?.len(), 1);
+    // One that does not know it says nothing either.
+    started("")?;
+    started("10:1")?;
+    assert_eq!(waiting()?.len(), 1);
+
+    // The PID may be used again, and the run may be called the same.
+    submit("m-2")?;
+    let claim = d.claim(&target, &gate)?.expect("m-1");
+    started("10:2")?;
+    assert!(waiting()?.is_empty());
+    let status = d.finish(&claim, WriteOutcome::ZeroWritten, 1)?;
+    assert_eq!(status, DispatchStatus::PaneNotFound);
+    assert!(d.pending(&target)?.is_empty());
+    assert!(waiting()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn what_was_found_to_have_arrived_counts_for_the_present_conversation() -> Result<()> {
+    use crate::dispatch::{Prompt, PromptContext, WriteOutcome};
+    use axon_proto::v2::{GateObservation, GateState};
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    record.session.status = SessionStatus::Idle;
+    let sessions = SessionService::new(store.clone());
+    sessions.upsert(&record)?;
+    let d = DispatchService::new(store.clone());
+    let target = "node:p".parse()?;
+    let gate = GateObservation {
+        instance_id: "i".parse()?,
+        run_id: None,
+        state: GateState::Idle,
+        source: "test".into(),
+        observed_at: chrono::Utc::now(),
+    };
+    let context = PromptContext {
+        session_id: "node:s".into(),
+        run_id: "run".into(),
+        item: TimelineItem {
+            id: "m-1".into(),
+            text: "m-1".into(),
+            ..Default::default()
+        },
+    };
+    let prompt: Prompt = serde_json::from_value(json!({"text": "m-1"}))?;
+    d.submit_session_prompt(&target, &prompt, &gate, Some(&context))?;
+    let claim = d.claim(&target, &gate)?.expect("m-1");
+    d.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
+    record = sessions.get("node:s")?.expect("a session");
+    record.run_id = "next".into();
+    sessions.upsert(&record)?;
+
+    let claim = d.unknown(&target)?.pop().expect("m-1");
+    d.reconcile_unknown(&claim, WriteOutcome::ZeroWritten, 2)?;
+    let claim = d.claim(&target, &gate)?.expect("it waits again");
+    d.finish(&claim, WriteOutcome::Delivered, 3)?;
+    let now = sessions.get("node:s")?.expect("a session").session;
+    assert_eq!((now.status, &*now.preview), (SessionStatus::Running, "m-1"));
     Ok(())
 }
 
