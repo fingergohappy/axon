@@ -78,11 +78,15 @@ fn text(message: &impl serde::Serialize) -> Message {
 struct Lease {
     request: AdapterRegisterRequest,
     conn: Conn,
+    /// Whether the connection has ever declared a capability. Answers may still
+    /// arrive after it has taken that back.
+    may_answer: bool,
 }
 
 /// A call that was sent and has no answer yet.
 struct Call {
     conn: Conn,
+    capability: String,
     /// The room for its `cancel`, so that this can always be sent.
     cancel: Slot,
     answer: oneshot::Sender<InvokeOutcome>,
@@ -131,8 +135,12 @@ impl Registry {
             return false;
         }
         self.max_lease_gen.insert(id.clone(), generation);
+        if current {
+            self.end_withdrawn(conn, &request.capabilities);
+        }
         let id = id.clone();
         let lease = Lease {
+            may_answer: !request.capabilities.is_empty() || current && self.may_answer(conn),
             request,
             conn: conn.clone(),
         };
@@ -143,6 +151,21 @@ impl Registry {
             self.lose_calls(&old.conn);
         }
         true
+    }
+
+    /// The adapter goes on without a capability. It stops what it does for
+    /// that, and the callers need not wait for the answers.
+    fn end_withdrawn(&mut self, conn: &Conn, capabilities: &[String]) {
+        let withdrawn = |_: &String, call: &mut Call| {
+            call.conn.is(conn) && !capabilities.contains(&call.capability)
+        };
+        for (id, call) in self.calls.extract_if(withdrawn) {
+            call.cancel.send(text(&ToAdapter::Cancel { id: &id }));
+            let _ = call.answer.send(InvokeOutcome::Error(error(
+                "disabled",
+                "it was turned off during the action, which may be partly done",
+            )));
+        }
     }
 
     fn disconnect(&mut self, conn: &Conn) -> bool {
@@ -157,10 +180,10 @@ impl Registry {
         self.calls.retain(|_, call| !call.conn.is(conn));
     }
 
-    fn has_capabilities(&self, conn: &Conn) -> bool {
+    fn may_answer(&self, conn: &Conn) -> bool {
         self.active
             .values()
-            .any(|lease| lease.conn.is(conn) && !lease.request.capabilities.is_empty())
+            .any(|lease| lease.conn.is(conn) && lease.may_answer)
     }
 
     /// Sends the call and returns where the answer arrives. The channel closes
@@ -191,6 +214,7 @@ impl Registry {
         self.sent.insert(invoke.id.clone(), Instant::now());
         let call = Call {
             conn,
+            capability: invoke.capability.clone(),
             cancel,
             answer,
         };
@@ -231,8 +255,8 @@ impl Registration {
     /// False ends the connection.
     async fn receive(&self, message: &str) -> bool {
         let Self(mesh, conn) = self;
-        let has_capabilities = mesh.adapters.lock().unwrap().has_capabilities(conn);
-        if has_capabilities && let Ok(message) = serde_json::from_str::<FromAdapter>(message) {
+        let may_answer = mesh.adapters.lock().unwrap().may_answer(conn);
+        if may_answer && let Ok(message) = serde_json::from_str::<FromAdapter>(message) {
             mesh.adapters.lock().unwrap().finish(conn, message.result);
             return true;
         }
@@ -408,6 +432,35 @@ mod tests {
         assert_eq!(next(&mut messages), json!({"cancel": {"id": "2"}}));
         registry.finish(&conn, result("2"));
         assert!(answer.try_recv().is_err());
+    }
+
+    #[test]
+    fn calls_end_with_their_capability() {
+        let mut registry = Registry::default();
+        let (conn, revoked, mut messages) = Conn::new();
+        assert!(registry.register(&conn, desktop("nekox", 1)));
+        let mut ended = registry.call(&invoke("1")).ok().unwrap();
+        next(&mut messages);
+        // The same capability again changes nothing.
+        assert!(registry.register(&conn, desktop("nekox", 1)));
+        assert!(ended.try_recv() == Err(oneshot::error::TryRecvError::Empty));
+
+        assert!(registry.register(&conn, registration("nekox", 1, "a")));
+        let Ok(InvokeOutcome::Error(error)) = ended.try_recv() else {
+            panic!("the caller still waits");
+        };
+        assert_eq!(error.code, "disabled");
+        assert_eq!(next(&mut messages), json!({"cancel": {"id": "1"}}));
+        assert_eq!(code(registry.call(&invoke("2"))), "unavailable");
+        // What it answers late is an answer still, however often it registers.
+        assert!(registry.register(&conn, registration("nekox", 1, "b")));
+        assert!(registry.may_answer(&conn));
+        registry.finish(&conn, result("1"));
+        assert!(!*revoked.borrow());
+        // Not so for one that never had a capability.
+        let (other, _, _other) = Conn::new();
+        assert!(registry.register(&other, registration("tabs", 1, "c")));
+        assert!(!registry.may_answer(&other));
     }
 
     #[test]
