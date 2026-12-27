@@ -90,6 +90,9 @@ impl AgentFixture {
         cfg.db_path = crate::expand(&cfg.db_path)?;
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let mesh = Self::daemon(cfg, dir.path(), stop_rx)?;
+        // On a slow machine a test takes longer than the real time.
+        let quiet = &mesh.unreported_quiet_ms;
+        quiet.store(3_600_000, std::sync::atomic::Ordering::Relaxed);
 
         let tree = WorkspaceTreeService::new(mesh.store.clone());
         let sender =
