@@ -243,6 +243,24 @@ impl AgentProvider for PiProvider {
         Menus::FromCommands
     }
 
+    // Seen with 1.10.0. The others print something or begin a turn.
+    fn opens_menu(&self, command: &str) -> bool {
+        crate::commands::is_one_of(
+            command,
+            &[
+                "/model",
+                "/thinking",
+                "/settings",
+                "/scoped-models",
+                "/tree",
+                "/fork",
+                "/resume",
+                "/login",
+                "/logout",
+            ],
+        )
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         hooks::normalize(raw)
     }
