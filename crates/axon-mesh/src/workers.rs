@@ -650,7 +650,7 @@ impl Mesh {
         // another turn later.
         let gate = self.gate(&key, &instance).await;
         let mode = DispatchDeliveryMode::CutIn;
-        match self.inject_prompt(&key, &gate, text, mode).await {
+        match self.inject_prompt(&key, &gate, text, mode, true).await {
             WriteOutcome::ZeroWritten => WriteOutcome::UnknownPartialWrite,
             outcome => outcome,
         }
@@ -729,8 +729,8 @@ impl Mesh {
                 starting.remove(instance);
             }
         } else {
-            let now = Utc::now();
-            self.last_sent.lock().unwrap().insert(instance.clone(), now);
+            let mut last = self.last_sent.lock().unwrap();
+            last.insert(instance.clone(), crate::Sent::now());
         }
         outcome
     }
@@ -941,7 +941,9 @@ impl Mesh {
             }
             let is_prompt = matches!(claim.item().delivery, Delivery::Prompt(_));
             let outcome = match &pointer {
-                Ok((text, mode)) if is_prompt => self.inject_prompt(key, &gate, text, *mode).await,
+                Ok((text, mode)) if is_prompt => {
+                    self.inject_prompt(key, &gate, text, *mode, false).await
+                }
                 Ok((text, mode)) => self.inject(key, &gate, text, *mode).await,
                 Err(_) => WriteOutcome::ZeroWritten,
             };

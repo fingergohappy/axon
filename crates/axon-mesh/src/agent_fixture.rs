@@ -88,18 +88,8 @@ impl AgentFixture {
         .parse()?;
         cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
         cfg.db_path = crate::expand(&cfg.db_path)?;
-        let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
-        let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
-        let mux = axon_mux::NativePtyBackend::new(
-            &cfg.node_id,
-            dir.path().join("shims"),
-            &cfg.unix_socket,
-            crate::tests::axon_test_binary()
-                .to_string_lossy()
-                .into_owned(),
-        )?;
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
-        let (mesh, _) = Mesh::new(cfg, Default::default(), store, channels, mux, stop_rx, None)?;
+        let mesh = Self::daemon(cfg, dir.path(), stop_rx)?;
 
         let tree = WorkspaceTreeService::new(mesh.store.clone());
         let sender =
@@ -161,6 +151,33 @@ impl AgentFixture {
             _undertaker: undertaker,
             _dir: dir,
         })
+    }
+
+    fn daemon(
+        cfg: crate::NodeConfig,
+        dir: &Path,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Mesh> {
+        let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
+        let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
+        let mux = axon_mux::NativePtyBackend::new(
+            &cfg.node_id,
+            dir.join("shims"),
+            &cfg.unix_socket,
+            crate::tests::axon_test_binary()
+                .to_string_lossy()
+                .into_owned(),
+        )?;
+        Ok(Mesh::new(cfg, Default::default(), store, channels, mux, stop, None)?.0)
+    }
+
+    /// Another daemon takes the place of this one. The agent goes on.
+    pub async fn restart(&mut self) -> Result<()> {
+        let cfg = self.mesh.config.clone();
+        self.mesh = Self::daemon(cfg, self._dir.path(), self._stop.subscribe())?;
+        let shims = self.mesh.mux.reconcile_shims().await?;
+        ensure!(shims.live.len() == 1, "the agent is gone: {shims:?}");
+        Ok(())
     }
 
     /// The agent reports this status through a hook.

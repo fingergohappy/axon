@@ -1,5 +1,5 @@
 use super::*;
-use crate::courier::Route;
+use crate::{courier::Route, workers::gate::Refusal};
 use axon_dispatch::{
     DispatchService,
     dispatch::{Accepted, Claim, Decision, Delivery, Prompt, PromptContext, WriteOutcome},
@@ -86,6 +86,28 @@ pub(crate) async fn earlier_result(
         Ok(Some(result))
     })
     .await
+}
+
+/// The user wants it sent now, so tell why it was not.
+async fn refused(m: &Mesh, r: &SessionRecord, otherwise: &str) -> anyhow::Error {
+    let (Ok(key), Ok(instance)) = (r.pane_key.parse(), r.instance_id.parse()) else {
+        return error(ERR_CONFLICT, otherwise);
+    };
+    match m.refusal(&key, &instance).await {
+        Some(refusal) => refusal_error(refusal),
+        None => error(ERR_CONFLICT, otherwise),
+    }
+}
+
+fn refusal_error(refusal: Refusal) -> anyhow::Error {
+    match refusal {
+        Refusal::Menu => error(ERR_MENU_OPEN, "a menu is open in the terminal"),
+        Refusal::MaybeMenu => error(
+            ERR_MENU_UNKNOWN,
+            "cannot tell whether a menu is open in the terminal",
+        ),
+        Refusal::Starting => error(ERR_AGENT_STARTING, "the agent is still starting"),
+    }
 }
 
 fn outcome_unknown() -> anyhow::Error {
@@ -194,7 +216,10 @@ async fn submit(
             if decision == Decision::Known {
                 return Ok(None);
             }
-            let id = id.ok_or_else(|| error(ERR_CONFLICT, "agent waiting or unavailable"))?;
+            let id = id.ok_or_else(|| match g.state {
+                GateState::Waiting => refusal_error(Refusal::Menu),
+                _ => error(ERR_CONFLICT, "agent waiting or unavailable"),
+            })?;
             let claim = if is_asking {
                 None
             } else if joins {
@@ -222,10 +247,11 @@ async fn submit(
         return result.ok_or_else(|| error(ERR_CONFLICT, "message is gone"));
     };
     if let Some(claim) = claim {
+        let r = record.clone();
         let (session, item, done) = apply(m, record, claim, &observed, route, mode, force).await?;
         if force {
             if !done {
-                return Err(error(ERR_CONFLICT, "delivery deferred"));
+                return Err(refused(m, &r, "delivery deferred").await);
             }
             return Ok(json!({"ok":true,"session":session,"mode":"cut_in_text","item":item}));
         }
@@ -276,8 +302,14 @@ async fn apply(
         _ => DispatchDeliveryMode::Auto,
     };
     let key = &claim.item().target;
+    // The user has chosen that it shall not wait.
+    let forced = matches!(
+        dispatch,
+        DispatchDeliveryMode::CutIn | DispatchDeliveryMode::Interrupt
+    );
+    let text = &prompt.text;
     let outcome = match route {
-        None => m.inject_prompt(key, observed, &prompt.text, dispatch).await,
+        None => m.inject_prompt(key, observed, text, dispatch, forced).await,
         Some(route) => {
             let idle = observed.state == GateState::Idle;
             let interrupt = mode == PromptDeliveryMode::Interrupt;
@@ -289,7 +321,7 @@ async fn apply(
                 && discard_unsent
                 && let Ok(gate) = gate(m, &r).await
             {
-                outcome = m.inject_prompt(key, &gate, &prompt.text, dispatch).await;
+                outcome = m.inject_prompt(key, &gate, text, dispatch, forced).await;
             }
             outcome
         }
@@ -374,6 +406,9 @@ async fn send_item(
         Some((route, observed)) => (Some(route), observed),
         None => (None, gate(m, &r).await?),
     };
+    if observed.state == GateState::Waiting {
+        return Err(refusal_error(Refusal::Menu));
+    }
     let g = observed.clone();
     let (r, claim) = m
         .db(move |m| {
@@ -390,9 +425,10 @@ async fn send_item(
             Ok((r, claim))
         })
         .await?;
+    let again = r.clone();
     let (session, item, sent) = apply(m, r, claim, &observed, route, mode, false).await?;
     if !sent {
-        return Err(error(ERR_CONFLICT, "delivery deferred"));
+        return Err(refused(m, &again, "delivery deferred").await);
     }
     Ok(
         json!({"ok":true,"session":session,"mode":"cut_in_queue","item":item,"consumedQueueItemId":qid}),

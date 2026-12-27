@@ -367,7 +367,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         || post("send-now", json!({"text":"never-deliver"})),
     );
     assert_eq!(failed.0, StatusCode::CONFLICT, "{failed:?}");
-    assert_eq!(failed.1["error"]["message"], "delivery deferred");
+    assert_eq!(failed.1["error"]["code"], "menu_open");
     assert!(!owner.exists(
         "SELECT 1 FROM delivery_queue WHERE pane_key=?",
         &key.to_string()
