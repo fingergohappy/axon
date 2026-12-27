@@ -116,6 +116,7 @@ dependencies = [
  "axon-mux",
  "axon-proto",
  "axon-providers",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "libc",

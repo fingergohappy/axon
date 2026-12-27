@@ -260,6 +260,31 @@ axon send /abs/path/to/plan.md            # 在 Nekox 的文档窗口里阅读
 axon leave
 ```
 
+### 5. 让 Agent 操作 Mac 桌面
+
+Pane 里的 Agent 可以查看和操作一台运行着 Nekox 的 Mac。能不能做由 Nekox 决定，并在那台 Mac 上询问用户。桌面控制默认关闭，要用户在 Nekox 里打开。
+
+```bash
+axon mac status --host mac-mini
+axon mac windows --host mac-mini
+axon mac tree --host mac-mini                      # 当前窗口的控件和 ID
+axon mac press <id> --snapshot <s> --host mac-mini
+axon mac set <id> "文字" --snapshot <s>            # 不写 --host 就是本机
+axon mac shot [--window <id>] [-o screen.png]      # 打印图片文件的路径
+axon mac click 640 400
+axon mac scroll 640 400 --dy -300
+axon mac type "文字"
+axon mac key cmd+shift+p
+axon mac open https://example.com | --app Notes
+axon mac shortcut "名称" --input "文字"
+axon mac script 'tell application "Notes" to activate'
+```
+
+- 只能由 Axon Pane 里的进程使用，因为用户必须看得出是谁在请求。只有客户端 token 不行。
+- `--timeout` 默认 90 秒，最多 300 秒。按 Ctrl-C 会取消 Mac 上的动作。
+- 动作绝不自动重做。结果丢失时，命令以 `unknown` 失败。
+- Axon 的日志只记动作名、调用者、耗时和错误码，不记输入或看到的内容。
+
 ## Workspace 模块结构
 
 | Crate | 职责 |

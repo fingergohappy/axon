@@ -233,6 +233,7 @@ _axon_subcommands() {
     'template:List and edit templates, kept per host'
     'start:Start a template in a new window'
     'worker:Run an agent without a terminal, one process per turn'
+    'mac:See and operate the desktop of a Mac'
     'dispatch:Dispatch a Markdown task document to a target pane or headless worker'
     'reply:Append a report section and notify the dispatching pane'
     'channel:Manage shared Markdown dispatch channels'
@@ -428,6 +429,120 @@ _axon_worker() {
           ;;
         help)
           _describe -t commands 'worker action' subcmds
+          ;;
+      esac
+      ;;
+  esac
+}
+
+(( $+functions[_axon_mac] )) ||
+_axon_mac() {
+  local -a global_opts=(
+    "$@"
+    '--host=[The Mac]:host:_axon_hosts'
+    '--timeout=[Give up and cancel after this many seconds]:seconds:'
+  )
+  local -a subcmds=(
+    'status:Whether desktop control is on, what macOS allows, and the app in front'
+    'windows:List the open windows'
+    'shot:Save a picture of a window or display and print its path'
+    'tree:Print the elements of a window with their IDs'
+    'press:Press an element of a tree'
+    'set:Replace the text of an element of a tree'
+    'click:Click at a point of the screen'
+    'scroll:Scroll at a point of the screen'
+    'type:Type text where the keyboard focus is'
+    'key:Press a key or a combination'
+    'open:Open an app or a URL'
+    'shortcut:Run a shortcut of the Shortcuts app'
+    'script:Run AppleScript'
+    'help:Print help for a mac subcommand'
+  )
+  local context state state_descr line
+  typeset -A opt_args
+  _arguments -s -S \
+    "${global_opts[@]}" \
+    '1:mac action:->action' \
+    '*::arg:->args' && return 0
+
+  case $state in
+    action)
+      _describe -t commands 'mac action' subcmds
+      ;;
+    args)
+      case $line[1] in
+        status|windows)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--json[Output raw JSON response]'
+          ;;
+        shot)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '(--display)--window=[Window ID]:window id:' \
+            '(--window)--display=[Display number]:display:' \
+            '(-o --output)'{-o+,--output=}'[File to write]:file:_files'
+          ;;
+        tree)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--window=[Window ID]:window id:' \
+            '--depth=[Levels to descend]:depth:' \
+            '--json[Output raw JSON response]'
+          ;;
+        press)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--snapshot=[Snapshot ID of the tree]:snapshot:' \
+            '--action=[Another action of the element]:action:' \
+            '1:element id:'
+          ;;
+        set)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--snapshot=[Snapshot ID of the tree]:snapshot:' \
+            '1:element id:' \
+            '2:text:'
+          ;;
+        click)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--button=[Mouse button]:button:(left right middle)' \
+            '--count=[Number of clicks]:count:(1 2 3)' \
+            '1:x:' \
+            '2:y:'
+          ;;
+        scroll)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--dx=[Horizontal distance]:points:' \
+            '--dy=[Vertical distance]:points:' \
+            '1:x:' \
+            '2:y:'
+          ;;
+        type)
+          _arguments -s -S "${global_opts[@]}" '1:text:'
+          ;;
+        key)
+          _arguments -s -S "${global_opts[@]}" '1:keys:'
+          ;;
+        open)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '(1)--app=[App name]:app:' \
+            '(--app)1:url:_urls'
+          ;;
+        shortcut)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--input=[Text for the shortcut]:text:' \
+            '1:shortcut:'
+          ;;
+        script)
+          _arguments -s -S "${global_opts[@]}" '1:source or -:'
+          ;;
+        help)
+          _describe -t commands 'mac action' subcmds
           ;;
       esac
       ;;
@@ -761,6 +876,9 @@ _axon() {
           ;;
         worker)
           _axon_worker "${global_opts[@]}"
+          ;;
+        mac)
+          _axon_mac "${global_opts[@]}"
           ;;
         channel)
           _axon_channel "${global_opts[@]}"

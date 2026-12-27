@@ -5,6 +5,7 @@ use axon_proto::{
     address::{PaneKey, validate_node_name},
     layout::SplitAxis,
     topology::TopologyResponse,
+    v2::{InvokeError, InvokeOutcome, InvokeRequest},
 };
 use reqwest::{
     Client, Method, StatusCode,
@@ -391,6 +392,46 @@ impl ApiClient {
             .timeout(Duration::from_secs(60))
             .multipart(form);
         Self::response(req.send().await.map_err(sanitize_reqwest_error)?).await
+    }
+
+    /// Asks an adapter to do something. Not repeated, whatever happens.
+    pub(crate) async fn invoke(&self, request: &InvokeRequest) -> Result<InvokeOutcome> {
+        ensure!(
+            !self.is_remote(),
+            "this goes through the Axon daemon of this machine. Leave out --url and unset AXON_URL"
+        );
+        // The daemons on the way give up before, and say why.
+        let limit = Duration::from_millis(request.timeout_ms) + Duration::from_secs(20);
+        let sent = self
+            .build_request(Method::POST, "/internal/invoke", None)?
+            .timeout(limit)
+            .json(request)
+            .send()
+            .await;
+        let lost = |_| {
+            InvokeOutcome::Error(InvokeError {
+                code: "unknown".into(),
+                message: "the connection to the Axon daemon was lost".into(),
+            })
+        };
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) if error.is_connect() => return Err(sanitize_reqwest_error(error)),
+            Err(error) => return Ok(lost(error)),
+        };
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.json().await.unwrap_or_else(lost));
+        }
+        let body = response.text().await.unwrap_or_default();
+        ensure!(
+            status != StatusCode::NOT_FOUND || !body.is_empty(),
+            "the Axon daemon of this machine is too old for this"
+        );
+        let text = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|body| body["error"].as_str().map(str::to_owned));
+        bail!(text.unwrap_or_else(|| format!("{status} {body}")))
     }
 
     pub(crate) async fn resolve_parent(

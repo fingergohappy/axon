@@ -9,6 +9,8 @@ mod files;
 mod headless;
 #[path = "mesh/interaction.rs"]
 mod interaction;
+#[path = "mesh/invoke.rs"]
+mod invoke;
 #[path = "mesh/retention.rs"]
 mod retention;
 #[path = "mesh/siligo.rs"]

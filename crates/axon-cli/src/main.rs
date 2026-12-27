@@ -7,6 +7,7 @@ mod attach;
 mod client;
 mod history;
 mod hook;
+mod mac;
 mod search;
 mod service;
 mod setup;
@@ -298,6 +299,8 @@ enum Command {
     /// Run an agent without a terminal, one process per turn.
     #[command(subcommand)]
     Worker(worker::Action),
+    /// See and operate the desktop of a Mac, through the Nekox app there.
+    Mac(mac::Mac),
     /// Send a task document to a pane, or the next turn to a headless worker.
     Dispatch {
         /// Target pane (exact key, unique prefix, or [host:]session/window) or headless worker.
@@ -555,6 +558,9 @@ async fn run(cli: Cli) -> Result<()> {
     if let History(options) = cli.command {
         return options.run(&api).await;
     }
+    if let Mac(options) = cli.command {
+        return options.run(&api).await;
+    }
     if let Wrap(options) = cli.command {
         return options.run_with_client(&api).await;
     }
@@ -586,7 +592,8 @@ async fn run(cli: Cli) -> Result<()> {
         | Service(_)
         | Pair { .. }
         | Grep(_)
-        | History(_) => {
+        | History(_)
+        | Mac(_) => {
             unreachable!()
         }
         Peers { json } => {

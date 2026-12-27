@@ -260,6 +260,31 @@ axon send /abs/path/to/plan.md            # opens in the document window of Neko
 axon leave
 ```
 
+### 5. Desktop of a Mac, for Agents
+
+An agent in a pane can see and operate a Mac on which Nekox runs. Nekox decides what is allowed and asks the user there. Desktop control is off until the user turns it on in Nekox.
+
+```bash
+axon mac status --host mac-mini
+axon mac windows --host mac-mini
+axon mac tree --host mac-mini                      # elements of the front window with their IDs
+axon mac press <id> --snapshot <s> --host mac-mini
+axon mac set <id> "text" --snapshot <s>            # without --host: this machine
+axon mac shot [--window <id>] [-o screen.png]      # prints the path of the file
+axon mac click 640 400
+axon mac scroll 640 400 --dy -300
+axon mac type "text"
+axon mac key cmd+shift+p
+axon mac open https://example.com | --app Notes
+axon mac shortcut "Name" --input "text"
+axon mac script 'tell application "Notes" to activate'
+```
+
+- It works only from a process in an Axon pane, because the user must be able to tell who asks. A client token is not enough.
+- `--timeout` is 90 seconds by default and 300 at most. Ctrl-C cancels the action on the Mac.
+- An action is never repeated by itself. If its outcome is lost, the command fails with `unknown`.
+- Axon logs the action, the caller, the time and the error code, never what was typed or seen.
+
 ## Workspace Crates
 
 | Crate | Responsibility |
