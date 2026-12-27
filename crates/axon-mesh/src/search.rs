@@ -15,19 +15,18 @@ use axum::{
     Extension, Json,
     extract::{Query, State},
 };
-use futures_util::{StreamExt, future::join_all, stream};
+use futures_util::{Stream, StreamExt, future::join_all, stream};
 use regex::{Regex, RegexBuilder};
 use serde::{
     Deserialize, Deserializer,
     de::{Error as _, IntoDeserializer},
 };
 use std::{cmp::Reverse, collections::HashMap, time::Duration};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 const PER_SOURCE: usize = 5;
 const SNIPPET: usize = 240;
 const JSONL_SEARCH_PER_SESSION: usize = 500;
-const JSONL_SEARCH_MAX_ITEMS: usize = 5000;
 const JSONL_SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
@@ -345,6 +344,19 @@ fn rank(hits: &mut Vec<SearchHit>, limit: usize) -> bool {
     truncated
 }
 
+/// What the stream gave until the deadline, and whether there was more to come.
+async fn collect_until<T>(stream: impl Stream<Item = T>, deadline: Instant) -> (Vec<T>, bool) {
+    let mut stream = std::pin::pin!(stream);
+    let mut items = Vec::new();
+    loop {
+        match timeout_at(deadline, stream.next()).await {
+            Ok(Some(item)) => items.push(item),
+            Ok(None) => return (items, false),
+            Err(_) => return (items, true),
+        }
+    }
+}
+
 #[derive(Default)]
 struct TimelineMatches {
     counts: HashMap<String, usize>,
@@ -548,19 +560,14 @@ impl Mesh {
                         Some((sid, items))
                     })
                     .buffer_unordered(4);
-                let collected = timeout(JSONL_SEARCH_TIMEOUT, fetches.collect::<Vec<_>>()).await;
-                match collected {
-                    Ok(results) => {
-                        for entry in results.into_iter().flatten() {
-                            if !entry.1.is_empty() {
-                                jsonl_by_session.push(entry);
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        jsonl_timed_out = true;
-                    }
-                }
+                let (results, timed_out) =
+                    collect_until(fetches, Instant::now() + JSONL_SEARCH_TIMEOUT).await;
+                jsonl_timed_out = timed_out;
+                jsonl_by_session = results
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, items)| !items.is_empty())
+                    .collect();
             }
 
             let timeline = tokio::task::spawn_blocking(move || -> Result<TimelineMatches> {
@@ -593,8 +600,6 @@ impl Mesh {
                         visit(record, Some(&item));
                     }
                 }
-                let mut scanned_jsonl = 0usize;
-                let mut jsonl_truncated = false;
                 for (id, items) in jsonl_by_session {
                     let Some(record) = rows.sessions.get(&id) else {
                         continue;
@@ -608,18 +613,12 @@ impl Mesh {
                         None => items,
                     };
                     for item in deduped.into_iter().rev() {
-                        if scanned_jsonl >= JSONL_SEARCH_MAX_ITEMS {
-                            jsonl_truncated = true;
-                            break;
-                        }
-                        scanned_jsonl += 1;
                         visit(record, Some(&item));
                     }
                 }
                 for record in rows.sessions.values() {
                     visit(record, None);
                 }
-                result.truncated |= jsonl_truncated;
                 Ok(result)
             })
             .await??;
@@ -1043,6 +1042,68 @@ mod tests {
         let result = mesh.local_search(&oldest, oldest.matcher()?).await?;
         assert!(result.hits.is_empty());
         assert!(result.truncated && result.hosts[0].truncated);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_session_does_not_cost_the_results_of_the_others() {
+        let after = |ms| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            ms
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let fetches = stream::iter([after(10), after(60_000), after(20)]).buffer_unordered(4);
+        assert_eq!(collect_until(fetches, deadline).await, (vec![10, 20], true));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let fetches = stream::iter([after(20), after(10)]).buffer_unordered(4);
+        assert_eq!(
+            collect_until(fetches, deadline).await,
+            (vec![10, 20], false)
+        );
+    }
+
+    #[tokio::test]
+    async fn every_active_session_is_searched_however_many_there_are() -> Result<()> {
+        let (tmp, mesh) = fixture()?;
+        let service = SessionService::new(mesh.store.clone());
+        for n in 0..14 {
+            let transcript = tmp.path().join(format!("{n}.jsonl"));
+            let lines: String = (0..JSONL_SEARCH_PER_SESSION)
+                .map(|i| {
+                    let text = if i == 0 { "the-needle" } else { "hay" };
+                    format!(
+                        r#"{{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"{text} {i}"}}],"stop_reason":"end_turn"}}}}"#
+                    ) + "\n"
+                })
+                .collect();
+            std::fs::write(&transcript, lines)?;
+            let mut record = mesh.providers.new_session(
+                &PaneInstance {
+                    pane_key: format!("a:p{n}").parse()?,
+                    instance_id: format!("launch{n}").parse()?,
+                    window_id: "w".into(),
+                    pane_index: 1,
+                    lifecycle_state: PaneLifecycleState::Live,
+                    operation_id: format!("spawn{n}"),
+                    boot_id: None,
+                    child_pid: None,
+                    child_start_time: None,
+                    control_gen: None,
+                    exit_code: None,
+                    exit_reason: None,
+                    final_offset: None,
+                    exited_at: None,
+                },
+                ProviderId::Claude,
+            )?;
+            record.transcript_path = transcript.display().to_string();
+            service.upsert(&record)?;
+        }
+        let p = params("q=the-needle&scope=timeline&limit=200");
+        let result = mesh.local_search(&p, p.matcher()?).await?;
+        assert_eq!(result.hits.len(), 14);
+        assert!(!result.truncated);
         Ok(())
     }
 
