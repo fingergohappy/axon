@@ -38,6 +38,26 @@ impl WorkspaceTreeService {
         })
     }
 
+    /// Like `mark_live` for each of them. Returns which were accepted. Nearly
+    /// always all of them are known, and then nothing is written.
+    pub fn mark_all_live(&self, hellos: &[&ShimHandshake]) -> Result<Vec<bool>> {
+        let known = self.store.read(|tx| {
+            let mut known = Vec::with_capacity(hellos.len());
+            for hello in hellos {
+                known.push(match matching(tx, hello)? {
+                    Some(pane) => (pane.control_gen == Some(hello.control_gen)).then_some(true),
+                    None => Some(false),
+                });
+            }
+            Ok(known)
+        })?;
+        Ok(hellos
+            .iter()
+            .zip(known)
+            .map(|(hello, known)| known.unwrap_or_else(|| self.mark_live(hello).is_ok()))
+            .collect())
+    }
+
     /// Safe to ACK the mux record after success, including an exact replay.
     pub fn record_exit(&self, record: &ShimExitRecord) -> Result<()> {
         self.store.write(|tx| {
@@ -157,7 +177,8 @@ impl WorkspaceTreeService {
     }
 }
 
-fn accept_handshake(tx: &Transaction<'_>, h: &ShimHandshake) -> Result<Option<PaneInstance>> {
+/// The instance that this handshake is of, unless they contradict each other.
+fn matching(tx: &Transaction<'_>, h: &ShimHandshake) -> Result<Option<PaneInstance>> {
     if h.validate().is_err()
         || h.min_protocol_version > SHIM_PROTOCOL_MAX_VERSION
         || h.max_protocol_version < SHIM_PROTOCOL_VERSION
@@ -185,6 +206,13 @@ fn accept_handshake(tx: &Transaction<'_>, h: &ShimHandshake) -> Result<Option<Pa
     {
         return Ok(None);
     }
+    Ok(Some(pane))
+}
+
+fn accept_handshake(tx: &Transaction<'_>, h: &ShimHandshake) -> Result<Option<PaneInstance>> {
+    let Some(pane) = matching(tx, h)? else {
+        return Ok(None);
+    };
     if pane.control_gen == Some(h.control_gen) {
         return Ok(Some(pane));
     }

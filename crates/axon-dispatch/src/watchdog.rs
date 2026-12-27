@@ -1,5 +1,7 @@
 //! Durable supervision of delivered v2 requests. Observations, RPCs and PTY
 //! writes belong to the caller. Alerts never enter the dispatch queue.
+use std::collections::HashMap;
+
 use axon_proto::{
     address::InstanceId,
     v2::{
@@ -124,7 +126,7 @@ pub enum PeerReconciliation {
     InstanceMissing,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 struct State {
     last_observed: Option<i64>,
     waiting_since: Option<i64>,
@@ -218,7 +220,7 @@ impl Task {
     // Only an authenticated target push may prove delivery ahead of the
     // receipt. Do not persist the transition until all identities match.
     fn load_task(tx: &Transaction<'_>, id: &str, allow_queued: bool) -> Result<(Self, bool)> {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT request_json, target_instance_id, coalesce(delivered_at,unixepoch()),
                     last_activity_at, state_json, status='queued'
              FROM dispatches LEFT JOIN watchdog_state USING(dispatch_id)
@@ -391,7 +393,14 @@ impl WatchdogService {
     /// Watchdog workers only need delivered tasks without a confirmed exit
     /// or both reply confirmations. Pending alerts have a separate lifecycle.
     pub fn active_dispatches(&self) -> Result<Vec<(DispatchRequest, InstanceId)>> {
-        self.store.read(|tx| dispatch::list_delivered(tx, true))
+        let tasks = self.store.read(|tx| dispatch::list_delivered(tx, true))?;
+        self.last_looks()?
+            .retain(|id, _| tasks.iter().any(|(task, _)| task.dispatch_id == *id));
+        Ok(tasks)
+    }
+
+    fn last_looks(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, i64>>> {
+        self.store.last_looks.lock().map_err(|_| Error::Poisoned)
     }
 
     /// Returns newly persisted alerts only. Drain pending work after a restart.
@@ -400,40 +409,19 @@ impl WatchdogService {
         id: &str,
         observation: &TargetObservation<'_>,
     ) -> Result<Vec<WatchdogAlert>> {
+        // This comes several times a second for every open task, and most of the
+        // time it says what the last one did.
+        if self
+            .store
+            .read(|tx| self.is_old_news(tx, id, observation))?
+        {
+            return Ok(Vec::new());
+        }
         self.store.write(|tx| {
-            let mut task = Task::load(tx, id)?;
-            task.check(observation.instance_id, observation.round)?;
-            if task.request.target.node_id() != self.store.owner() {
-                return Err(Error::Forbidden);
-            }
-            let now = observation.observed_at;
-            if task.state.completed()
-                || task.state.exited
-                || now < task.delivered_at
-                || task.state.last_observed.is_some_and(|last| last > now)
-            {
+            let Some(mut task) = self.observed_task(tx, id, observation)? else {
                 return Ok(Vec::new());
-            }
-            // The report exists, although its channel does not have it yet.
-            if matches!(
-                observation.state,
-                TargetState::Exited
-                    | TargetState::Shell
-                    | TargetState::Gate(GateState::Idle | GateState::Done)
-            ) {
-                let reply_in_flight: bool = tx.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM reply_outbox
-                        WHERE status IN ('pending_owner', 'acked')
-                          AND json_extract(report_json, '$.dispatchId') = ?1
-                    )",
-                    [id],
-                    |row| row.get(0),
-                )?;
-                if reply_in_flight {
-                    return Ok(Vec::new());
-                }
-            }
+            };
+            let now = observation.observed_at;
             let previous_activity = task.last_activity;
             let causes = task.observe(observation);
             task.state.save(tx, id)?;
@@ -465,6 +453,88 @@ impl WatchdogService {
             }
             Ok(alerts)
         })
+    }
+
+    /// The task that this observation is for. None if it needs no supervision
+    /// any more, or if the observation is late.
+    fn observed_task(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+        observation: &TargetObservation<'_>,
+    ) -> Result<Option<Task>> {
+        let task = Task::load(tx, id)?;
+        task.check(observation.instance_id, observation.round)?;
+        if task.request.target.node_id() != self.store.owner() {
+            return Err(Error::Forbidden);
+        }
+        let now = observation.observed_at;
+        if task.state.completed()
+            || task.state.exited
+            || now < task.delivered_at
+            || task.state.last_observed.is_some_and(|last| last > now)
+            || self.last_looks()?.get(id).is_some_and(|last| *last > now)
+        {
+            return Ok(None);
+        }
+        // The report exists, although its channel does not have it yet.
+        if matches!(
+            observation.state,
+            TargetState::Exited
+                | TargetState::Shell
+                | TargetState::Gate(GateState::Idle | GateState::Done)
+        ) {
+            let reply_in_flight: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM reply_outbox
+                        WHERE status IN ('pending_owner', 'acked')
+                          AND json_extract(report_json, '$.dispatchId') = ?1
+                    )",
+                )?
+                .query_row([id], |row| row.get(0))?;
+            if reply_in_flight {
+                return Ok(None);
+            }
+        }
+        Ok(Some(task))
+    }
+
+    /// Whether nothing would change but the time of the last observation, which
+    /// alone is not worth a write.
+    fn is_old_news(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+        observation: &TargetObservation<'_>,
+    ) -> Result<bool> {
+        let Some(mut task) = self.observed_task(tx, id, observation)? else {
+            return Ok(true);
+        };
+        let (mut before, activity) = (task.state.clone(), task.last_activity);
+        // The first one says that the task is being watched.
+        if before.last_observed.is_none() {
+            return Ok(false);
+        }
+        let causes = task.observe(observation);
+        before.last_observed = task.state.last_observed;
+        if before != task.state || activity != task.last_activity {
+            return Ok(false);
+        }
+        for kind in causes {
+            let is_known: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM watchdog_dedup
+                     WHERE dispatch_id=? AND alert_kind=?)",
+                )?
+                .query_row(params![id, kind_key(kind)?], |row| row.get(0))?;
+            if !is_known {
+                return Ok(false);
+            }
+        }
+        self.last_looks()?
+            .insert(id.to_owned(), observation.observed_at);
+        Ok(true)
     }
 
     /// Both confirmations are sticky and scoped to this exact round.

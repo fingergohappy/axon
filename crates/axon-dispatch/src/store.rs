@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     sync::{Arc, Mutex},
@@ -111,6 +112,9 @@ pub struct Store {
     wake: broadcast::Sender<()>,
     owner_wake: broadcast::Sender<()>,
     pruned_target_log: Arc<Mutex<PrunedTargetLog>>,
+    /// When the watchdog looked at an open task last and found nothing new. A
+    /// time that is only here is lost with a restart, and nothing is wrong then.
+    pub(crate) last_looks: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 enum TransactionKind {
@@ -218,6 +222,7 @@ impl Store {
                 proven_since: initial_proven_since,
                 entries: Vec::new(),
             })),
+            last_looks: Default::default(),
         })
     }
 

@@ -1100,8 +1100,10 @@ impl Mesh {
                 {
                     *counts.entry(id).or_insert(0) += 1;
                 }
-                for hello in &report.live {
-                    if counts[&hello.instance_id] == 1 && tree.mark_live(hello).is_ok() {
+                let mut hellos: Vec<_> = report.live.iter().collect();
+                hellos.retain(|h| counts[&h.instance_id] == 1);
+                for (hello, is_live) in hellos.iter().zip(tree.mark_all_live(&hellos)?) {
+                    if is_live {
                         live.insert(hello.instance_id.clone(), hello.output_offset);
                     }
                 }

@@ -1000,3 +1000,42 @@ fn an_alert_reaches_a_busy_sender_only_if_it_takes_input() -> Result<()> {
     assert!(claim(Running, true)?.is_some());
     Ok(())
 }
+
+#[test]
+fn an_observation_without_news_writes_nothing_and_still_counts() -> Result<()> {
+    let svc = target()?;
+    let saved = || -> Result<Option<i64>> {
+        svc.store
+            .read(|tx| Ok(Task::load(tx, "d1")?.state.last_observed))
+    };
+    tick(&svc, 1, Gate(Running), true)?;
+    tick(&svc, 2, Gate(Idle), false)?;
+    for t in [3, 20, 31] {
+        assert!(tick(&svc, t, Gate(Idle), false)?.is_empty());
+    }
+    assert_eq!(saved()?, Some(START + 2));
+    // It is older than one that was not written down.
+    assert!(tick(&svc, 25, Gate(Running), true)?.is_empty());
+    assert_eq!(saved()?, Some(START + 2));
+    // The idle time goes on from its beginning.
+    assert_eq!(
+        tick(&svc, 32, Gate(Idle), false)?,
+        [Kind::IdleWithoutReport]
+    );
+    // An alert that is there already is no news either.
+    assert!(tick(&svc, 40, Gate(Idle), false)?.is_empty());
+    assert_eq!(saved()?, Some(START + 32));
+    assert_eq!(svc.pending()?.len(), 1);
+    // What matters is written at once.
+    tick(&svc, 41, Gate(Running), false)?;
+    assert_eq!(saved()?, Some(START + 41));
+    tick(&svc, 42, Gate(Running), true)?;
+    assert_eq!(saved()?, Some(START + 42));
+    // The times of tasks that are over are forgotten.
+    tick(&svc, 43, Gate(Running), false)?;
+    assert_eq!(svc.last_looks()?.len(), 1);
+    tick(&svc, 44, Exited, false)?;
+    assert!(svc.active_dispatches()?.is_empty());
+    assert!(svc.last_looks()?.is_empty());
+    Ok(())
+}
