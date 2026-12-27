@@ -1906,6 +1906,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_process_is_known_to_be_in_a_pane_that_is_still_being_created() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(":memory:", "a")?;
+        let (mesh, _) = Mesh::new(
+            NodeConfig {
+                node_id: "a".into(),
+                cluster_secret: "test-secret".into(),
+                ..Default::default()
+            },
+            HashMap::new(),
+            store.clone(),
+            ChannelService::new_unrestricted(store.clone())?,
+            NativePtyBackend::new(
+                "a",
+                dir.path().join("shims"),
+                dir.path().join("socket"),
+                "unused",
+            )?,
+            tokio::sync::watch::channel(false).1,
+            None,
+        )?;
+        let pid = std::process::id();
+        assert!(mesh.caller_pane(pid).await?.is_none());
+
+        // As `spawn` does it. This process stands for the command in the pane.
+        let guard = mesh.lifecycle.lock().await;
+        let tree = WorkspaceTreeService::new(store.clone());
+        let pane = tree.create_initial_window("s1", Some("S1"), "w1", "W1", "p-new", (80, 24))?;
+        let asked = tokio::spawn({
+            let mesh = mesh.clone();
+            async move { mesh.caller_pane(pid).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!asked.is_finished());
+        tree.mark_live(&axon_proto::v2::ShimHandshake {
+            min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+            max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+            boot_id: axon_mux::boot_id(),
+            pane_id: "p-new".into(),
+            instance_id: pane.instance_id.clone(),
+            child_pid: pid,
+            child_start_time: axon_mux::read_start_time(pid).unwrap(),
+            output_offset: 0,
+            control_gen: 1,
+        })?;
+        drop(guard);
+        assert_eq!(asked.await??.unwrap().pane_key, pane.pane_key);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn incomplete_snapshot_still_syncs_peer_events_without_false_pane_removal() -> Result<()>
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

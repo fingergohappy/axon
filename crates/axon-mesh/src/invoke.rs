@@ -141,7 +141,7 @@ impl Mesh {
     /// must be able to tell who asks.
     async fn invoke_caller(&self, caller: Caller) -> Result<InvokeCaller> {
         let pane = match caller.and_then(|Extension(info)| info.0.pid) {
-            Some(pid) => self.db(move |m| m.caller_pane_sync(pid, false)).await?,
+            Some(pid) => self.caller_pane(pid).await?,
             None => None,
         };
         let Some(pane) = pane else {
