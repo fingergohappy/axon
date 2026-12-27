@@ -68,7 +68,7 @@ pub(crate) async fn handle(
             .collect();
     match action {
         "dirs" => return dirs(m, req, params).await,
-        "doc" | "docs" | "picture" => {
+        "doc" | "docs" | "picture" | "nvim" => {
             return document::handle(m, action, req, params).await;
         }
         "media" => {

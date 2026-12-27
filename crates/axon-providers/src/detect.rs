@@ -659,6 +659,13 @@ mod tests {
             assert_eq!((hit.provider_id, hit.confidence), (provider, score));
         }
         assert!(detect_best_signature(&context(vec![proc(1, "vim", "vim /bin/agy")])).is_none());
+        // As the document window starts it: the path is not in the arguments of the shell.
+        let editor = context(vec![
+            proc(1, "sh", "/bin/sh -c nvim -- \"$@\" || { code=$?; } /bin/sh"),
+            proc(2, "nvim", "nvim -- /w/.claude/claude plan.md"),
+            proc(3, "nvim", "nvim --embed -- /w/.claude/claude plan.md"),
+        ]);
+        assert!(detect_best_signature(&editor).is_none());
     }
     #[test]
     fn skip_unusable_rows_even_when_fg_command_matches() {

@@ -2,6 +2,7 @@
 //! them. Nothing else can be read or written here: both the name asked for and
 //! the file behind it have to be Markdown. The one exception are the pictures
 //! that a document shows, see `picture`.
+mod editor;
 mod picture;
 mod save;
 
@@ -81,6 +82,9 @@ pub(super) async fn handle(
 ) -> Result<Response> {
     let roots = m.config.allowed_workspaces.iter().map(PathBuf::from);
     let roots: Vec<_> = roots.collect();
+    if action == "nvim" {
+        return editor::start(m, roots, req, params).await;
+    }
     let text = if req.method() == Method::PUT {
         let body = to_bytes(req.into_body(), MAX_SIZE as usize).await;
         Some(body.map_err(|_| too_large())?)

@@ -50,6 +50,7 @@ pub const ERR_DOCUMENT_NOT_FOUND: &str = "document_not_found";
 /// The file is read-only, or replacing it would lose its owner or a hard link.
 pub const ERR_DOCUMENT_NOT_WRITABLE: &str = "document_not_writable";
 pub const ERR_DISK_FULL: &str = "disk_full";
+pub const ERR_EDITOR_NOT_FOUND: &str = "editor_not_found";
 pub const ERR_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 pub const ERR_PROVIDER_ERROR: &str = "provider_error";
 pub const ERR_INTERNAL: &str = "internal_error";

@@ -31,6 +31,7 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/machines/{host}/dirs", get(handle).post(handle))
         .route("/machines/{host}/doc", get(handle).put(handle))
         .route("/machines/{host}/doc/picture", get(handle))
+        .route("/machines/{host}/doc/nvim", post(handle))
         .route("/machines/{host}/docs", get(handle))
         .route("/machines/{host}/tmux/{resource}", get(handle).post(handle))
         .route(
@@ -119,6 +120,7 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
         | ERR_QUESTION_NOT_FOUND
         | ERR_MEDIA_NOT_FOUND
         | ERR_DOCUMENT_NOT_FOUND
+        | ERR_EDITOR_NOT_FOUND
         | ERR_QUEUE_ITEM_NOT_FOUND => StatusCode::NOT_FOUND,
         ERR_CONFLICT | ERR_SCREEN_UNAVAILABLE | ERR_PROMPT_NOT_WAITING | ERR_PROMPT_MISMATCH => {
             StatusCode::CONFLICT
@@ -239,7 +241,7 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
             return compat::handle(m, resource, target, op, req).await;
         }
         let action = match req.uri().path().rsplit('/').next() {
-            Some(action @ ("doc" | "docs" | "picture")) => action.to_owned(),
+            Some(action @ ("doc" | "docs" | "picture" | "nvim")) => action.to_owned(),
             _ => "dirs".to_owned(),
         };
         return files::handle(m, None, &action, None, req).await;

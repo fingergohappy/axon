@@ -164,6 +164,65 @@ fn show_picture(owner: &Node, repo: &Path, get: &impl Fn(&str, &[(&str, &str)]) 
 }
 
 /// A stand-in that writes down its arguments and then ends.
+fn start_nvim(gateway: &Node, owner: &Node, repo: &Path, plan: &Path, machine: &str) {
+    let start = |path: &Path| {
+        let request = gateway.http.post(format!("{machine}/doc/nvim"));
+        let request = request.query(&[("path", path.to_str().unwrap())]);
+        request.bearer_auth(TOKEN).json(&json!({})).send().unwrap()
+    };
+    let program = owner.dir.join("bin/nvim");
+    let missing = expect(start(plan), StatusCode::NOT_FOUND);
+    assert_eq!(missing["error"]["code"], "editor_not_found");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let out = owner.dir.join("nvim-args");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > '{0}.new'\nmv '{0}.new' '{0}'\nwhile [ -e '{0}' ]; do sleep 0.05; done\n",
+        out.display()
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let refused = expect(start(&repo.join("docs/config.md")), StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"]["code"], "bad_request");
+    // The name of an agent in the path does not make it one.
+    let doc = repo.join("docs/claude plan's $(id).md");
+    fs::write(&doc, "x").unwrap();
+    let folder = repo.join("docs").canonicalize().unwrap();
+    let started = expect(start(&doc), StatusCode::OK);
+    assert_eq!(started["windowName"], "claude plan's $(id).md");
+    let key: PaneKey = started["paneKey"].as_str().unwrap().parse().unwrap();
+    super::eventually("nvim runs", || out.exists());
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        format!("{}\n--\n{}\n", folder.display(), doc.display())
+    );
+    let panes = || owner.cli(None, &["panes", "--json"]);
+    fn pane<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+        match value {
+            Value::Object(map) if map.contains_key("provider") && map.values().any(|v| v == id) => {
+                Some(value)
+            }
+            Value::Object(map) => map.values().find_map(|v| pane(v, id)),
+            Value::Array(list) => list.iter().find_map(|v| pane(v, id)),
+            _ => None,
+        }
+    }
+    // Long enough for the search for agents to come by.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let tree: Value = serde_json::from_str(&owner.cli(None, &["tree", "--json"])).unwrap();
+    let found = pane(&tree, key.pane_id()).or_else(|| pane(&tree, &key.to_string()));
+    let found = found.unwrap_or_else(|| panic!("no pane in {tree}"));
+    assert_eq!(found["provider"], "shell", "{found}");
+    fs::remove_file(&out).unwrap();
+    super::eventually("the window closes with nvim", || {
+        !panes().contains(key.pane_id())
+    });
+}
+
+/// Read through the gateway. Returns the address of a document on the owner.
 fn documents(gateway: &Node, owner: &Node, repo: &Path, session: &str) -> String {
     let machine = format!("http://{}/v1/machines/{}", gateway.addr, owner.id);
     let get = |action: &str, pairs: &[(&str, &str)]| {
@@ -233,6 +292,7 @@ fn documents(gateway: &Node, owner: &Node, repo: &Path, session: &str) -> String
     );
     write_document(gateway, owner, repo, &plan, &machine);
     show_picture(owner, repo, &get);
+    start_nvim(gateway, owner, repo, &plan, &machine);
     assert_eq!(
         gateway
             .http
@@ -309,7 +369,16 @@ pub(super) fn exercise(root: &Path) {
             &format!("{}/axon.db", alias.display()),
         );
     fs::write(config, content).unwrap();
-    owner.start();
+    // Without nvim at first, whatever this machine has.
+    let tools = owner.dir.join("tools");
+    fs::create_dir(&tools).unwrap();
+    for name in ["cat", "git", "mv", "ps", "sleep", "stty"] {
+        let folders = ["/usr/bin", "/bin"].map(|folder| Path::new(folder).join(name));
+        let program = folders.iter().find(|path| path.exists()).unwrap();
+        symlink(program, tools.join(name)).unwrap();
+    }
+    let path = format!("{}:{}", owner.dir.join("bin").display(), tools.display());
+    owner.start_with(&[("PATH", &path)]);
     gateway.start();
     let base = format!("http://{}/v1", gateway.addr);
     let repo = alias.join("work");

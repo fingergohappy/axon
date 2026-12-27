@@ -174,17 +174,25 @@ pub(crate) async fn start(
 
 const PROMPT_ENV: &str = "AXON_TEMPLATE_PROMPT";
 
+pub(crate) fn runner(shell: &str) -> (&str, &'static str) {
+    match shell.rsplit('/').next() {
+        Some("zsh" | "bash") => (shell, "-ic"),
+        _ => ("/bin/sh", "-c"),
+    }
+}
+
 /// Runs the command in the user's interactive shell, which is the one that
 /// knows aliases such as `clt`. Only zsh and bash do so, others get `/bin/sh`.
 /// The prompt becomes an argument of its own, so nothing in it is ever run or
 /// expanded. It comes by the environment, as the startup files of the shell
 /// see the arguments, and could change them. If the command cannot be run, the
 /// window stays open as a shell that shows the message.
-fn launch(shell: &str, command: &str, prompt: &str) -> (Vec<String>, BTreeMap<String, String>) {
-    let (runner, flags) = match shell.rsplit('/').next() {
-        Some("zsh" | "bash") => (shell, "-ic"),
-        _ => ("/bin/sh", "-c"),
-    };
+pub(crate) fn launch(
+    shell: &str,
+    command: &str,
+    prompt: &str,
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let (runner, flags) = runner(shell);
     let (before, arguments) = if prompt.is_empty() {
         (String::new(), "")
     } else {
