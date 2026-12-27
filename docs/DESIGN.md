@@ -142,6 +142,9 @@
 #### 可选适配器：Nekox 本地原生 Tab 桥接（`/internal/adapter` 仅限私有 Unix Socket）
 - 后台 `axon daemon` 无法直接持有 `Nekox.app` 进程里 `⌘T` 纯本地临时 Tab（不经 `axon-shim`）的私有 PTY master fd。
 - `/internal/adapter` **仅监听私有 Unix Domain Socket**（目录 `0700`、socket `0600`，校验对端 UID），直接复用该已认证双工连接做双向控制（**取消任意路径 `callbackSocket`**）；注册携带连接代次 `leaseGen` 与每 surface 能力声明（`canInput`/`canPeek`/`canResize`，不支持 native 杀树），GUI 断开即自动撤销全部关联 surface。
+- 登记时可带 `capabilities`（目前只有 `desktop`，一种能力同时只归一个 adapter）。`GET /v1/health` 的 `adapterCapabilities` 说明 daemon 支持哪些；旧 daemon 没有这个字段，见到 `capabilities` 会断开。登记后 daemon 可在同一条连接上发 `invoke` / `cancel`，adapter 回 `result`，单条消息上限从 1 MiB 放宽到 12 MiB。
+- **调用路径**：`axon mac` → 本机 `/internal/invoke` →（跨机时）`/peer/v1/invoke` → adapter。发起节点按 PID 祖先链认出调用者的 pane，认不出就拒绝；`caller` 随已签名的正文过去，目标节点核对它属于发来请求的 peer。Axon 不解析也不保存内容，允许与否由 adapter 决定。
+- **不重试**：调用一旦发出就不会再发。同一 `id` 只执行一次；连接断开、超时或 daemon 停止时回 `unknown`。调用方断开时，请求在沿途每个节点被丢弃，最后一个节点发出 `cancel`。
 
 ### 2.3 `axon-mux` 纯原生架构（`NativePtyBackend` / `axon-shim`，与用户 `tmux` 完全隔离）
 
@@ -288,7 +291,7 @@ url = "http://100.z.z.z:7420"
 | `GET /v1/health` | 公开 | 连通性与 RTT 探测，不泄露会话数据 |
 | `/v1/*`（含 `/v1/ws`、`/v1/ws/term`、`/v1/topology`、`/v1/dispatch`、`/v1/channels/*`） | `Authorization: Bearer <auth_token>` | 常量时间比对（`/v1/media/{id}` 与 WS 兼容 `?token=` 兜底并在日志脱敏）；**`NodeConfig::validate()` 强制非 loopback 监听必须配置非空 `auth_token`**，空令牌仅允许本机回环 / UDS 开发模式 |
 | `/peer/v1/*` | Peer 规范化 HMAC-SHA256 | Header：`X-Axon-Node-ID`、`X-Axon-Timestamp`、`X-Axon-Nonce`、`X-Axon-Signature: sha256=<hex>`；签名原文对 9 字段（`version`、`purpose`、`sender`、`target`、`method`、`path_query`、`body_sha256`、`ts`、`nonce`）逐项按 `<utf8_byte_len>:<val>` 长度前缀拼接（消除分隔符歧义），±5 分钟防重放 + 接收端轻量 TTL Nonce 去重表（Tailscale 个人集群沿用共享 `cluster_secret`） |
-| `/internal/hook`、`/internal/send`、`/internal/session`、`/internal/adapter` | 私有 Unix Socket（`0700`/`0600` + UID 校验）或 Loopback HMAC | `/internal/adapter` 仅限私有 UDS 双工连接，不暴露 TCP |
+| `/internal/hook`、`/internal/send`、`/internal/session`、`/internal/adapter`、`/internal/invoke` | 私有 Unix Socket（`0700`/`0600` + UID 校验）或 Loopback HMAC | `/internal/adapter` 仅限私有 UDS 双工连接，不暴露 TCP；`/internal/invoke` 还要求调用进程在某个 pane 里 |
 
 ---
 

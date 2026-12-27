@@ -198,6 +198,10 @@ pub struct HealthResponse {
     pub version: String,
     pub protocol_version: i64,
     pub latest_seq: i64,
+    /// What an adapter on the private socket may register for. Older daemons
+    /// do not say, and close the connection of one that does.
+    #[serde(default)]
+    pub adapter_capabilities: Vec<String>,
 }
 
 /// Sequence numbers identify events within one gateway projection.
@@ -793,8 +797,12 @@ mod tests {
                 version: "1.2.3".into(),
                 protocol_version: 1,
                 latest_seq: 0,
+                adapter_capabilities: vec!["desktop".into()],
             },
-            json!({"ok": true, "version": "1.2.3", "protocolVersion": 1, "latestSeq": 0}),
+            json!({
+                "ok": true, "version": "1.2.3", "protocolVersion": 1, "latestSeq": 0,
+                "adapterCapabilities": ["desktop"]
+            }),
         );
     }
 

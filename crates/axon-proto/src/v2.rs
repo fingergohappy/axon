@@ -394,6 +394,122 @@ pub struct AdapterRegisterRequest {
     pub adapter_id: String,
     pub lease_gen: u64,
     pub surfaces: Vec<AdapterSurface>,
+    /// What the adapter does when it is asked to, such as "desktop".
+    #[serde(
+        default,
+        deserialize_with = "deserialize_capabilities",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub capabilities: Vec<String>,
+}
+
+/// The capabilities that this daemon can pass calls to. `/v1/health` lists
+/// them, as an older daemon refuses a registration that names any.
+pub const ADAPTER_CAPABILITIES: &[&str] = &["desktop"];
+
+fn deserialize_capabilities<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<String>, D::Error> {
+    let all = Vec::<String>::deserialize(de)?;
+    if all.len() > 16 {
+        return Err(serde::de::Error::custom("too many capabilities"));
+    }
+    for id in &all {
+        validate_id(id).map_err(serde::de::Error::custom)?;
+    }
+    Ok(all)
+}
+
+/// Who asks for an action. Only the node of the caller can tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeCaller {
+    #[serde(deserialize_with = "deserialize_node_name")]
+    pub node: String,
+    pub pane_key: PaneKey,
+    pub name: String,
+    pub provider: AgentProvider,
+}
+
+pub const MIN_INVOKE_TIMEOUT_MS: u64 = 1_000;
+/// The user may have to allow the action first.
+pub const DEFAULT_INVOKE_TIMEOUT_MS: u64 = 90_000;
+pub const MAX_INVOKE_TIMEOUT_MS: u64 = 300_000;
+
+/// One call of an adapter. Without `Debug`, as `params` must not get into a log.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Invoke {
+    #[serde(deserialize_with = "deserialize_id")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_id")]
+    pub capability: String,
+    #[serde(deserialize_with = "deserialize_id")]
+    pub action: String,
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub caller: InvokeCaller,
+    pub timeout_ms: u64,
+}
+
+/// What a process asks its own daemon for. The daemon finds out who it is.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InvokeRequest {
+    /// The node of the adapter, or none for this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(deserialize_with = "deserialize_id")]
+    pub capability: String,
+    #[serde(deserialize_with = "deserialize_id")]
+    pub action: String,
+    #[serde(default)]
+    pub params: serde_json::Map<String, serde_json::Value>,
+    #[serde(default = "default_invoke_timeout")]
+    pub timeout_ms: u64,
+}
+
+fn default_invoke_timeout() -> u64 {
+    DEFAULT_INVOKE_TIMEOUT_MS
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvokeError {
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// `{"value": ...}` or `{"error": {"code": ..., "message": ...}}`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InvokeOutcome {
+    Value(serde_json::Value),
+    Error(InvokeError),
+}
+
+/// What an adapter answers to an `Invoke`.
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct InvokeResult {
+    pub id: String,
+    #[serde(default)]
+    pub value: serde_json::Value,
+    #[serde(default)]
+    pub error: Option<InvokeError>,
+}
+
+/// Messages to an adapter, apart from the acknowledgement of a registration.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToAdapter<'a> {
+    Invoke(&'a Invoke),
+    Cancel { id: &'a str },
+}
+
+/// The one message of an adapter that is not a registration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FromAdapter {
+    pub result: InvokeResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -697,10 +813,52 @@ mod tests {
             "surfaceId":"tab1", "title":"Terminal", "cwd":"work", "provider":"shell", "state":"idle"
         }]);
         round_trip::<AdapterRegisterRequest>(adapter.clone());
+        let mut capable = adapter.clone();
+        capable["capabilities"] = json!(["desktop"]);
+        round_trip::<AdapterRegisterRequest>(capable.clone());
+        capable["capabilities"] = json!(["a b"]);
+        assert!(from_value::<AdapterRegisterRequest>(capable).is_err());
         let mut old = adapter.clone();
         old["callbackSocket"] = json!("test.sock");
         assert!(from_value::<AdapterRegisterRequest>(old).is_err());
         adapter["surfaces"][0]["surfaceId"] = json!("../tab");
         assert!(from_value::<AdapterRegisterRequest>(adapter).is_err());
+    }
+
+    #[test]
+    fn invoke_snapshots() {
+        let invoke = json!({
+            "id":"i1", "capability":"desktop", "action":"click", "params":{"x":1.5},
+            "caller":{"node":"ffl","paneKey":"ffl:p1","name":"fix","provider":"claude"},
+            "timeoutMs":90000
+        });
+        let decoded: Invoke = from_value(invoke.clone()).unwrap();
+        assert_eq!(
+            to_value(ToAdapter::Invoke(&decoded)).unwrap(),
+            json!({"invoke": invoke})
+        );
+        assert_eq!(
+            to_value(ToAdapter::Cancel { id: "i1" }).unwrap(),
+            json!({"cancel":{"id":"i1"}})
+        );
+        for (outcome, wire) in [
+            (InvokeOutcome::Value(json!({})), json!({"value":{}})),
+            (
+                InvokeOutcome::Error(InvokeError {
+                    code: "denied".into(),
+                    message: String::new(),
+                }),
+                json!({"error":{"code":"denied","message":""}}),
+            ),
+        ] {
+            assert_eq!(to_value(&outcome).unwrap(), wire);
+            assert!(from_value::<InvokeOutcome>(wire).unwrap() == outcome);
+        }
+        let result: FromAdapter = from_value(json!({"result":{"id":"i1"}})).unwrap();
+        assert!(result.result.value.is_null() && result.result.error.is_none());
+        // Anything in the name of an action would reach the log.
+        let mut bad = invoke;
+        bad["action"] = json!("type secret");
+        assert!(from_value::<Invoke>(bad).is_err());
     }
 }
