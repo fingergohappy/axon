@@ -465,10 +465,10 @@ mod tests {
         fs::create_dir_all(home.path(".codex")).unwrap();
         fs::create_dir_all(home.path(".pi/agent")).unwrap();
         let created = home.maintain("created");
-        assert_eq!(created.len(), 12);
+        assert_eq!(created.len(), 14);
         assert_eq!(created[0], ".agents/skills/agent-crew");
-        assert_eq!(created[6], ".claude/skills/agent-crew");
-        assert_eq!(home.maintain("unchanged").len(), 12);
+        assert_eq!(created[7], ".claude/skills/agent-crew");
+        assert_eq!(home.maintain("unchanged").len(), 14);
 
         // The daemon with another script leaves them to this one.
         let mut other = home.1.clone();
@@ -476,7 +476,7 @@ mod tests {
         assert!(maintain(&other, &[]).unwrap().is_empty());
         let off = [ProviderId::Claude, ProviderId::Codex];
         let left = maintain(&home.1, &off).unwrap();
-        assert_eq!(home.those(left, "unchanged").len(), 6);
+        assert_eq!(home.those(left, "unchanged").len(), 7);
     }
 
     #[test]
@@ -485,7 +485,7 @@ mod tests {
         fs::write(home.path(".claude/skills/axon/SKILL.md"), "mine").unwrap();
         fs::write(home.path("mine/SKILL.md"), "mine").unwrap();
         symlink(home.path("mine"), home.path(".claude/skills/lane-lead")).unwrap();
-        assert_eq!(home.maintain("created").len(), 4);
+        assert_eq!(home.maintain("created").len(), 5);
         let theirs = [".claude/skills/axon", ".claude/skills/lane-lead"];
         assert_eq!(home.maintain("kept"), theirs);
 
@@ -496,7 +496,7 @@ mod tests {
         assert!(!home.path(".claude/skills/axon-name").exists());
         // Only the one that was removed comes back when the user asks for it.
         let created = home.setup(true, "created");
-        assert_eq!(created[6..], [".claude/skills/axon-name"]);
+        assert_eq!(created[7..], [".claude/skills/axon-name"]);
         assert_eq!(fs::read_to_string(&changed).unwrap(), "changed");
 
         let kept = home.setup(false, "kept");
@@ -525,7 +525,7 @@ mod tests {
         assert!(yaml.exists());
         assert_eq!(home.maintain("updated"), [folder]);
         assert!(!home.path(folder).join("old").exists());
-        assert_eq!(home.maintain("unchanged").len(), 6);
+        assert_eq!(home.maintain("unchanged").len(), 7);
         assert!(!home.path(".claude/skills/retired/SKILL.md").exists());
         assert!(home.path(".claude/skills/retired/notes.md").exists());
 
@@ -539,7 +539,7 @@ mod tests {
         // The same files without the list, as after `cp -R`.
         home.setup(true, "created");
         fs::remove_file(index_file(&home.1.env)).unwrap();
-        assert_eq!(home.maintain("unchanged").len(), 5);
-        assert_eq!(home.setup(false, "removed").len(), 5);
+        assert_eq!(home.maintain("unchanged").len(), 6);
+        assert_eq!(home.setup(false, "removed").len(), 6);
     }
 }

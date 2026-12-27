@@ -626,12 +626,14 @@ async fn a_connected_shim_is_not_asked_again_too_soon_and_its_end_is_noticed() {
         loop {
             let r = b.reconcile_shims_within(long).await.unwrap();
             if let [exit] = &r.exits[..] {
-                assert!(r.live.is_empty(), "{r:?}");
                 assert_eq!(
                     (&exit.instance_id, exit.exit_code),
                     (&h.instance_id, Some(3))
                 );
-                break;
+                // It writes this down before it goes.
+                if r.live.is_empty() {
+                    break;
+                }
             }
             sleep(SHORT).await;
         }

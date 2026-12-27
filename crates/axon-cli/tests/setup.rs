@@ -93,8 +93,8 @@ fn skills_come_and_go_with_the_hooks() {
         assert_eq!(all, reports.len(), "{reports:?}");
         all
     };
-    assert_eq!(count(&run_all(&mut setup(root)).1, "created"), 12);
-    assert_eq!(count(&run_all(&mut setup(root)).1, "unchanged"), 12);
+    assert_eq!(count(&run_all(&mut setup(root)).1, "created"), 14);
+    assert_eq!(count(&run_all(&mut setup(root)).1, "unchanged"), 14);
     for folder in [".claude/skills", ".agents/skills"] {
         let script = root.join(folder).join("agent-crew/scripts/crew-models.py");
         assert_eq!(
@@ -108,11 +108,11 @@ fn skills_come_and_go_with_the_hooks() {
     let (_, skills) = run_all(setup(root).args(["--uninstall", "--provider", "pi"]));
     assert!(skills.is_empty());
     let (_, skills) = run_all(setup(root).args(["--uninstall", "--provider", "claude"]));
-    assert_eq!(count(&skills, "removed"), 6);
+    assert_eq!(count(&skills, "removed"), 7);
     assert!(root.join(".agents/skills/axon/SKILL.md").exists());
     assert_eq!(
         count(&run_all(setup(root).arg("--uninstall")).1, "removed"),
-        6
+        7
     );
     for folder in [".claude/skills", ".agents/skills"] {
         assert_eq!(fs::read_dir(root.join(folder)).unwrap().count(), 0);
