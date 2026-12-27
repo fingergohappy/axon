@@ -23,6 +23,13 @@ export interface ApnsCall {
   body: any;
 }
 
+export interface Stored {
+  day: number;
+  admitted: number;
+  unaccepted: number;
+  tokens: Map<string, { last: number; pushes: number }>;
+}
+
 export interface Options {
   /** Other values for what wrangler.toml sets. */
   vars?: Record<string, string>;
@@ -49,7 +56,9 @@ export async function start(options: Options = {}, entry = "test/worker.ts") {
   const config = workerOptions as any;
   const calls: ApnsCall[] = [];
   const logs: string[] = [];
-  const apns = { reply: () => new Response(null, { status: 200, headers: { "apns-id": "id" } }) };
+  const apns: { reply: (call: ApnsCall) => Response | Promise<Response> } = {
+    reply: () => new Response(null, { status: 200, headers: { "apns-id": "id" } }),
+  };
   const perMinute = options.perMinute ?? 1_000_000;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
@@ -70,12 +79,13 @@ export async function start(options: Options = {}, entry = "test/worker.ts") {
       ratelimits: { IP_LIMIT: { ...config.ratelimits.IP_LIMIT, simple: { limit: perMinute, period: 60 } } },
       // Everything that the Worker fetches ends here, never on the network.
       outboundService: async (request: any) => {
-        calls.push({
+        const call = {
           url: request.url,
           headers: Object.fromEntries(request.headers),
           body: await request.json(),
-        });
-        return apns.reply();
+        };
+        calls.push(call);
+        return apns.reply(call);
       },
       handleStructuredLogs: (log: unknown) => logs.push(JSON.stringify(log)),
       handleUncaughtError: (error: Error) => logs.push(`${error.stack}`),
@@ -102,7 +112,7 @@ export async function start(options: Options = {}, entry = "test/worker.ts") {
   }
 
   /** What the counting object has stored. */
-  async function stored(): Promise<[string, { day: number; admitted: number; tokens: Map<string, number> }][]> {
+  async function stored(): Promise<[string, Stored][]> {
     return (await quota()).dump();
   }
   /** Forgets everything that is not stored. */
@@ -125,6 +135,14 @@ export async function earlyInTheMinute() {
   if (left < 8000) {
     await new Promise((resolve) => setTimeout(resolve, left + 50));
   }
+}
+
+/** What APNs says to an invented token, 30 ms later. Real ones contain "aaaa". */
+export async function refuseInvented(call: ApnsCall): Promise<Response> {
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  return call.url.includes("aaaaaaaa")
+    ? new Response(null, { status: 200 })
+    : Response.json({ reason: "BadDeviceToken" }, { status: 400 });
 }
 
 /** A device token of its own for every number. */

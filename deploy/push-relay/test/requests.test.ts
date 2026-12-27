@@ -69,6 +69,19 @@ test("the request selects neither topic, priority nor payload", async () => {
 });
 
 test("anything unusual is refused before APNs", async () => {
+  // Just small enough as a request, but APNs would get a little more.
+  const padded = (permId: string) => ({
+    kind: "alert",
+    apnsToken: token(1),
+    notification: {
+      category: "SILIGO_ERROR",
+      title: "\u0001".repeat(200),
+      body: "\u0001".repeat(160),
+      sessionId: "\u0001".repeat(256),
+      permId,
+    },
+  });
+  const largest = padded("x".repeat(4096 - JSON.stringify(padded("")).length));
   const cases: [number, string, unknown, Record<string, string>?][] = [
     [400, "invalid_json", "{"],
     [400, "invalid_json", "null"],
@@ -89,6 +102,7 @@ test("anything unusual is refused before APNs", async () => {
     [400, "invalid_stepText", live(token(1), { stepText: "x".repeat(81) })],
     [413, "body_too_large", alert(token(1), { body: "x".repeat(100_000) })],
     [413, "body_too_large", { ...alert(token(1)), padding: "x".repeat(4096) }],
+    [413, "payload_too_large", largest],
     [415, "json_required", alert(token(1)), { "content-type": "text/plain" }],
   ];
   for (const [status, error, body, headers] of cases) {

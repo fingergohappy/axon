@@ -30,11 +30,10 @@ export interface Env {
 /** The period of IP_LIMIT in wrangler.toml. */
 const IP_PERIOD_SECONDS = 60;
 const QUOTA_TIMEOUT_MS = 3000;
-/**
- * What a device token that APNs refuses costs its sender, on top of the request
- * itself. Four of them use up the 60 requests of a minute.
- */
-const INVALID_TOKEN_COST = 14;
+/** Less than the 8 seconds that Axon waits, to hear what became of a new token. */
+const PUBLIC_APNS_TIMEOUT_MS = 6000;
+/** The tokens that are in the way are often accepted within a second. */
+const SOURCE_RETRY_SECONDS = 10;
 
 /** The end of the day whose public limit is reached, to save asking again. */
 let publicFullUntil = 0;
@@ -73,11 +72,12 @@ function limited(error: string, retryAfterSeconds: number): Response {
   return jsonResponse({ ok: false, error }, 429, { "retry-after": String(retryAfterSeconds) });
 }
 
+/** What APNs said about the device token. "failed" if it said nothing. */
 type Outcome = "accepted" | "invalid" | "failed";
 
 interface Admitted {
   body: NotifyRequest;
-  /** Hears what APNs said about the device token. */
+  /** Not for new tokens that APNs refuses: they stay open for a while. */
   settle(outcome: Outcome): Promise<void>;
 }
 
@@ -106,9 +106,9 @@ async function admitPublic(request: Request, env: Env, now: number): Promise<Adm
   // Without a count nothing is sent. Otherwise whoever uses up what the account
   // may count in a day would get rid of the limits too.
   const uncounted = () => jsonResponse({ ok: false, error: "quota_unavailable" }, 503);
-  const key = addressKey(request.headers.get("cf-connecting-ip") ?? "");
+  const address = addressKey(request.headers.get("cf-connecting-ip") ?? "");
   try {
-    if (!(await inTime(env.IP_LIMIT.limit({ key }))).success) {
+    if (!(await inTime(env.IP_LIMIT.limit({ key: address }))).success) {
       return limited("too_many_requests", IP_PERIOD_SECONDS);
     }
   } catch {
@@ -125,11 +125,11 @@ async function admitPublic(request: Request, env: Env, now: number): Promise<Adm
   const token = (body.kind === "alert" ? body.apnsToken : body.liveActivityToken) ?? "";
   // Anything but a number allows nothing.
   const publicLimit = Number(env.PUBLIC_DAILY_LIMIT) || 0;
-  const hash = await sha256Hex(token);
-  let admission: Admission;
+  const [hash, source] = await Promise.all([sha256Hex(token), sha256Hex(address)]);
   const quota = () => env.QUOTA.get(env.QUOTA.idFromName("public"));
+  let admission: Admission;
   try {
-    admission = await inTime(Promise.resolve(quota().admit(hash, now, publicLimit)));
+    admission = await inTime(Promise.resolve(quota().admit(hash, source, now, publicLimit)));
   } catch {
     return uncounted();
   }
@@ -137,16 +137,17 @@ async function admitPublic(request: Request, env: Env, now: number): Promise<Adm
     if (admission.verdict === "public_limit") {
       publicFullUntil = midnight;
     }
-    return limited(admission.verdict, untilMidnight);
+    const wait = admission.verdict === "source_limit" ? SOURCE_RETRY_SECONDS : untilMidnight;
+    return limited(admission.verdict, wait);
   }
-  const { unconfirmed } = admission;
+  const { ticket } = admission;
   return {
     body,
     settle: async (outcome) => {
-      if (outcome === "invalid") {
-        await env.IP_LIMIT.limit({ key, delta: INVALID_TOKEN_COST });
-      } else if (outcome === "accepted" && unconfirmed !== null) {
-        await quota().confirm(hash, unconfirmed);
+      if (ticket && outcome === "accepted") {
+        await quota().confirm(ticket);
+      } else if (ticket && outcome === "failed") {
+        await quota().release(ticket);
       }
     },
   };
@@ -181,15 +182,20 @@ async function respond(
     return jsonResponse({ ok: false, error: "not_found" }, 404);
   }
 
-  let body: NotifyRequest;
-  let settle: Admitted["settle"] = async () => {};
   const authHeader = request.headers.get("authorization");
   if (authHeader === null) {
     const admitted = await admitPublic(request, env, now);
     if (admitted instanceof Response) {
       return admitted;
     }
-    ({ body, settle } = admitted);
+    let outcome: Outcome = "failed";
+    try {
+      const signal = AbortSignal.timeout(PUBLIC_APNS_TIMEOUT_MS);
+      return await send(admitted.body, env, (heard) => (outcome = heard), signal);
+    } finally {
+      // The answer does not wait for it, and stays the same if it fails.
+      ctx.waitUntil(admitted.settle(outcome).catch(() => {}));
+    }
   } else {
     const expectedToken = (env.RELAY_AUTH_TOKEN ?? "").trim();
     if (!expectedToken) {
@@ -198,13 +204,22 @@ async function respond(
     if (!(await constantTimeBearerMatch(authHeader, expectedToken))) {
       return jsonResponse({ ok: false, error: "unauthorized" }, 401);
     }
+    let body: NotifyRequest;
     try {
       body = (await request.json()) as NotifyRequest;
     } catch {
       return jsonResponse({ ok: false, error: "invalid_json" }, 400);
     }
+    return send(body, env, () => {});
   }
+}
 
+async function send(
+  body: NotifyRequest,
+  env: Env,
+  report: (outcome: Outcome) => void,
+  signal?: AbortSignal
+): Promise<Response> {
   const baseBundleId = (env.APNS_BUNDLE_ID ?? "com.siligo.ios.SiliGo").trim() || "com.siligo.ios.SiliGo";
   const isSandbox = String(body.environment ?? "").trim().toLowerCase() === "sandbox";
   const apnsHost = isSandbox ? "https://api.sandbox.push.apple.com" : "https://api.push.apple.com";
@@ -252,13 +267,11 @@ async function respond(
         "content-type": "application/json",
       },
       body: JSON.stringify(apnsPayload),
+      signal,
     });
   } catch {
     return jsonResponse({ ok: false, error: "apns_unreachable" }, 502);
   }
-
-  // The answer does not wait for it, and stays the same if it fails.
-  const report = (outcome: Outcome) => ctx.waitUntil(settle(outcome).catch(() => {}));
 
   if (apnsResp.status === 200) {
     report("accepted");
@@ -276,11 +289,9 @@ async function respond(
     reason = "";
   }
 
-  // The last one is a real token, but not one of this app.
-  if (
-    apnsResp.status === 410 ||
-    ["Unregistered", "BadDeviceToken", "DeviceTokenNotForTopic"].includes(reason)
-  ) {
+  // Except for these two, a 4xx is about the request. Whoever sends one that
+  // APNs does not take should not be able to try the next one at once.
+  if (apnsResp.status < 500 && apnsResp.status !== 403 && apnsResp.status !== 429) {
     report("invalid");
   }
 

@@ -1,6 +1,12 @@
-import type { AlertNotification, LiveActivityUpdate, NotifyRequest } from "./apns.ts";
+import {
+  type AlertNotification,
+  buildAlertPayload,
+  buildLiveActivityPayload,
+  type LiveActivityUpdate,
+  type NotifyRequest,
+} from "./apns.ts";
 
-/** Apple's own limit for a payload. A request of Axon stays well below it. */
+/** Apple's own limit for a payload. What Axon sends stays well below it. */
 export const MAX_BODY_BYTES = 4096;
 
 export class Refused extends Error {
@@ -87,6 +93,13 @@ function liveActivity(from: Fields): LiveActivityUpdate {
   };
 }
 
+/** APNs could refuse a payload for its size before it looks at the token. */
+function checkSize(payload: Record<string, unknown>): void {
+  if (new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_BODY_BYTES) {
+    throw new Refused(413, "payload_too_large");
+  }
+}
+
 async function readBody(request: Request): Promise<string> {
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -130,20 +143,18 @@ export async function readPublicRequest(request: Request): Promise<NotifyRequest
   const body = fields(parsed, "json");
   const environment = matching(body, "environment", /^(?:production|sandbox)?$/);
   switch (body.kind) {
-    case "alert":
-      return {
-        kind: "alert",
-        environment,
-        apnsToken: deviceToken(body, "apnsToken"),
-        notification: alert(fields(body.notification, "notification")),
-      };
-    case "liveactivity":
-      return {
-        kind: "liveactivity",
-        environment,
-        liveActivityToken: deviceToken(body, "liveActivityToken"),
-        update: liveActivity(fields(body.update, "update")),
-      };
+    case "alert": {
+      const apnsToken = deviceToken(body, "apnsToken");
+      const notification = alert(fields(body.notification, "notification"));
+      checkSize(buildAlertPayload(notification));
+      return { kind: "alert", environment, apnsToken, notification };
+    }
+    case "liveactivity": {
+      const liveActivityToken = deviceToken(body, "liveActivityToken");
+      const update = liveActivity(fields(body.update, "update"));
+      checkSize(buildLiveActivityPayload(update));
+      return { kind: "liveactivity", environment, liveActivityToken, update };
+    }
     default:
       throw new Refused(400, "unsupported kind");
   }

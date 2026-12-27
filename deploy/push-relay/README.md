@@ -20,23 +20,31 @@ Without the bearer token:
 - **50,000 pushes a UTC day for all of them together**
   (`PUBLIC_DAILY_LIMIT` in `wrangler.toml`), then `429 public_limit`. Both
   limits send `Retry-After` up to midnight.
-- **60 requests per minute and address**, then `429 too_many_requests` with
-  `Retry-After: 60`. That is ten events a minute for three phones with a Live
-  Activity each. A device token that APNs refuses costs 15 of the 60, so an
-  address can try four of them a minute. IPv6 counts by `/56`, which is what a
-  home usually gets. Cloudflare counts approximately, and separately in each of
-  its locations.
-- Bodies up to 4096 bytes, `application/json` only, known fields with a maximum
-  length each. Unknown fields are dropped. Topic, priority and sound are fixed.
+- **8 new device tokens at a time per address.** A token is new if APNs has not
+  accepted it within the last 7 days. It takes one of the 8 places before the
+  push. The place is free again when APNs accepts the token or does not answer
+  about it, and after ten minutes otherwise. So one address gets at most 8
+  invented tokens to APNs in ten minutes, also when it sends them all at once.
+  More are refused with `429 source_limit`. Known tokens need no place.
+- **10,000 pushes a day to new tokens that APNs has not accepted**, a fifth of
+  the public limit, then `429 new_token_limit` for new ones. The rest of the
+  public limit is for known tokens only.
+- **300 requests per minute and address**, then `429 too_many_requests` with
+  `Retry-After: 60`. It only stops floods. Cloudflare counts approximately, and
+  separately in each of its locations.
+- An address is a `/56` for IPv6, which is what a home usually gets.
+- Bodies up to 4096 bytes, as a request and as what APNs gets, `application/json`
+  only, known fields with a maximum length each. Unknown fields are dropped. Topic, priority and sound are fixed.
 - If a push cannot be counted, it is not sent: `503 quota_unavailable`.
 
 ## What it keeps
 
-For each device token that APNs has accepted today, the first half of its
-SHA-256 and a number. The first push of the next day deletes them all. No
-tokens, titles or texts, nothing about tokens that APNs has not accepted, and
-nothing is logged. Keep observability off in `wrangler.toml`: traces record the
-URL of requests to APNs, which contains the device token.
+For each device token that APNs has accepted, the first half of its SHA-256, the
+day of its last push and a number. The first push of a day deletes those without
+a push for more than 7 days. No tokens, titles or texts, nothing about tokens
+that APNs has not accepted, and nothing is logged. Hashes of addresses are only
+in memory. Keep observability off in `wrangler.toml`: traces record the URL of
+requests to APNs, which contains the device token.
 
 ## Capacity
 
@@ -49,15 +57,16 @@ a day, together with everything else in it.
 | Request | Worker | Durable Object | Rows written |
 | :--- | ---: | ---: | ---: |
 | with the bearer token | 1 | 0 | 0 |
-| public push | 1 | 1 | 1 |
-| first one that APNs accepts for a token on a day | 1 | 2 | 2 |
-| device token that APNs refuses | 1 | 1 | 1 |
-| over the limit of its token | 1 | 1 | 0 |
-| over the public limit, or refused for its address or content | 1 | 0 | 0 |
+| push to a known token | 1 | 1 | 1 |
+| new token that APNs accepts | 1 | 2 | 2 |
+| new token that APNs refuses | 1 | 1 | 1 |
+| new token, and no answer of APNs about it | 1 | 2 | 1 |
+| over the limit of the token, of new tokens or of the address for them | 1 | 1 | 0 |
+| public limit reached, over 300 a minute, or refused for its content | 1 | 0 | 0 |
 
-A new day deletes at most 32 rows. So 50,000 public pushes to 1000 device tokens
-take 50,000 Worker requests, 51,000 Durable Object requests and about 51,000
-rows, and leave 50,000 Worker requests.
+A new day rewrites at most 32 rows. So 50,000 public pushes, 1000 of them to new
+tokens, take 50,000 Worker requests, 51,000 Durable Object requests and about
+51,000 rows, and leave 50,000 Worker requests.
 
 ### What this does not prevent
 
@@ -68,9 +77,13 @@ rows, and leave 50,000 Worker requests.
   billed. A [spending limit](https://developers.cloudflare.com/workers/platform/spend-management/)
   stops that, and every Worker of the account with it. Only a node with its own
   APNs key does not depend on the relay.
-- About ten addresses that each send invented device tokens as fast as they may
-  use up the 50,000 in a day. The public pushes then stop until midnight.
-- The minute limit is approximate. A burst can get more through than it says.
+- One address gets at most 1,152 invented tokens a day to APNs. About nine that do
+  nothing else use up the 10,000 of new tokens. Phones that are new then get
+  nothing until midnight. Known ones go on.
+- Many invented tokens could make Apple slow down the APNs key, which the pushes
+  with the bearer token use as well. The 10,000 a day are the most that it sees.
+- When the object that counts restarts, for example with a deployment, it forgets
+  which places are taken.
 
 Workers KV would allow 1,000 writes a day
 ([limits](https://developers.cloudflare.com/kv/platform/limits/)), and the
@@ -111,6 +124,9 @@ the counts and keeps the logs off:
 old=$(mktemp -d)
 first=$(git log --diff-filter=A --format=%H -- src/index.ts | tail -1)
 git archive "$first" . | tar -x -C "$old"
+sed -i.bak '/^compatibility_date/a\
+preview_urls = false
+' "$old/wrangler.toml"
 cat >> "$old/wrangler.toml" <<'EOF'
 
 [exports.DailyQuota]
