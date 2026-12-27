@@ -48,7 +48,7 @@ pub(crate) const STATE_KNOWN_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN state_known INTEGER NOT NULL DEFAULT 0;";
 
 /// Includes the sessions that are over, unlike `active_session_per_pane`.
-pub(crate) const BY_PANE: &str = "CREATE INDEX session_pane ON sessions(pane_key);";
+pub(crate) const BY_PANE: &str = "CREATE INDEX IF NOT EXISTS session_pane ON sessions(pane_key);";
 
 pub(crate) const PROCESS_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN process TEXT NOT NULL DEFAULT '';

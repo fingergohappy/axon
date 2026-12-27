@@ -73,8 +73,11 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::templates::SCHEMA],
     &[crate::agent_messages::SCHEMA],
     &[crate::session::PROCESS_MIGRATION],
-    &[outbox::BY_DISPATCH, crate::session::BY_PANE],
 ];
+
+/// Not a migration: an index changes nothing for an older version, which could
+/// not open the database any more after a migration.
+const INDEXES: &[&str] = &[outbox::BY_DISPATCH, crate::session::BY_PANE];
 
 /// The events are a queue to the clients and peers that are connected, not a
 /// record: what agents say is in their own files, the state of everything else
@@ -187,6 +190,9 @@ impl Store {
                 tx.execute_batch(sql)?;
             }
             tx.pragma_update(None, "user_version", index + 1)?;
+        }
+        for sql in INDEXES {
+            tx.execute_batch(sql)?;
         }
         if version == 0 {
             // Seed new files independently of OS boot, so replacing a lost

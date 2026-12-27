@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 17),
+            ("user_version", 16),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -342,7 +342,7 @@ fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
     store.read(|tx| {
         assert_eq!(
             tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            17
+            16
         );
         for table in [
             "persisted_agents",
@@ -731,4 +731,41 @@ fn frequent_lookups_use_an_index() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// A database may come from the version before, from one that has all migrations
+/// but not the indexes, or from this one. That it stays at 16 lets the version
+/// without the indexes open it again.
+#[test]
+fn indexes_are_added_to_any_database_and_keep_its_version() -> Result<()> {
+    const LAST_MIGRATION: usize = 16;
+    let dir = tempfile::tempdir()?;
+    for from in [15, 16] {
+        let path = dir.path().join(format!("v{from}.db"));
+        let conn = Connection::open(&path)?;
+        for sql in MIGRATIONS[..from].iter().copied().flatten() {
+            conn.execute_batch(sql)?;
+        }
+        conn.pragma_update(None, "user_version", from)?;
+        conn.execute(
+            "INSERT INTO meta(singleton,owner_node_id,log_epoch,latest_seq) VALUES(1,'node',7,0)",
+            [],
+        )?;
+        drop(conn);
+        for _ in 0..2 {
+            Store::open(&path, "node")?.read(|tx| {
+                let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                assert_eq!(version, LAST_MIGRATION);
+                let indexes: i64 = tx.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='index'
+                     AND name IN ('reply_dispatch','session_pane')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(indexes, 2);
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }
