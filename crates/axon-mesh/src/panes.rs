@@ -291,6 +291,27 @@ impl Mesh {
             axon_mux::read_start_time,
         ))
     }
+    /// The live pane that the process runs in. A pane starts its command before
+    /// the daemon has stored which process that is, so this waits for panes that
+    /// are being created.
+    pub(crate) async fn caller_pane(&self, pid: u32) -> Result<Option<PaneInstance>> {
+        let (pane, is_creating) = self
+            .db(move |m| {
+                // First, so that none can become live in between unseen.
+                let is_creating = WorkspaceTreeService::new(m.store.clone())
+                    .snapshot()?
+                    .pane_instances
+                    .iter()
+                    .any(|p| p.lifecycle_state == Life::Creating);
+                Ok((m.caller_pane_sync(pid, false)?, is_creating))
+            })
+            .await?;
+        if pane.is_some() || !is_creating {
+            return Ok(pane);
+        }
+        drop(self.lifecycle.lock().await);
+        self.db(move |m| m.caller_pane_sync(pid, false)).await
+    }
     pub(super) fn window(&self, key: &PaneKey) -> Result<WindowRecord> {
         let id = self.lookup(key)?.window_id;
         WorkspaceTreeService::new(self.store.clone())

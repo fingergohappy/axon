@@ -19,7 +19,7 @@ impl Asked {
         fs::write(
             &script,
             format!(
-                "cd {dir:?}\n{AXON} mac {args} >out 2>err\necho $? >code.new\nmv code.new code\nexec cat\n"
+                "cd {dir:?}\n{AXON} mac {args} >out 2>err\necho $? >code.new\nmv code.new code\n"
             ),
         )
         .unwrap();
@@ -52,6 +52,16 @@ impl Asked {
     }
 }
 
+/// A test that waits for the app in vain needs what the command said.
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let read = |name| fs::read_to_string(self.dir.join(name));
+            eprintln!("axon mac: {:?} {:?}", read("code"), read("err"));
+        }
+    }
+}
+
 type App = WebSocket<UnixStream>;
 
 fn app(node: &Node, generation: u64) -> App {
@@ -64,6 +74,7 @@ fn app(node: &Node, generation: u64) -> App {
     ws
 }
 
+#[track_caller]
 fn receive(app: &mut App) -> Value {
     serde_json::from_str(app.read().unwrap().to_text().unwrap()).unwrap()
 }
@@ -111,6 +122,13 @@ fn post(to: &Node, from: &str, body: &Value) -> reqwest::blocking::Response {
         .unwrap()
 }
 
+fn root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("i")
+        .tempdir_in(short_temp_dir().canonicalize().unwrap())
+        .unwrap()
+}
+
 /// Its log goes to a file.
 fn start_logged(node: &mut Node) {
     let log = fs::File::create(node.dir.join("daemon.log")).unwrap();
@@ -154,19 +172,16 @@ fn assert_not_kept(node: &Node, text: &str) {
 
 #[test]
 fn agents_use_the_desktop_of_another_node() {
-    let tmp = tempfile::Builder::new()
-        .prefix("i")
-        .tempdir_in(short_temp_dir())
-        .unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let tmp = root();
+    let root = tmp.path();
     let ports = [free_tcp(), free_tcp()];
     let peers: String = ["a", "b"]
         .iter()
         .zip(&ports)
         .map(|(id, p)| format!("[[peers]]\nid = \"{id}\"\nurl = \"http://{p}\"\n"))
         .collect();
-    let mut a = Node::configure(&root, "a", ports[0], &peers);
-    let mut b = Node::configure(&root, "b", ports[1], &peers);
+    let mut a = Node::configure(root, "a", ports[0], &peers);
+    let mut b = Node::configure(root, "b", ports[1], &peers);
     start_logged(&mut b);
     start_logged(&mut a);
     eventually("both nodes online", || a.host("b")["online"] == true);
