@@ -303,6 +303,7 @@ axon mac script 'tell application "Notes" to activate'
 - **[skills/axon/SKILL.md](./skills/axon/SKILL.md)** — Agent skill for managing Axon workspaces, persistence, search, and history
 - **[skills/axon-name/SKILL.md](./skills/axon-name/SKILL.md)** — Agent skill for naming the own pane after its task
 - **[skills/axon-dispatch/SKILL.md](./skills/axon-dispatch/SKILL.md)** — Agent skill for dispatching a task to another pane or node and replying to one
+- **[skills/axon-mac/SKILL.md](./skills/axon-mac/SKILL.md)** — Agent skill for seeing and operating the desktop of a Mac
 - **[skills/agent-crew/SKILL.md](./skills/agent-crew/SKILL.md)** — Agent skill for running codex / pi / agy side by side to do, split, duplicate or review work
 - **[skills/lane-lead/SKILL.md](./skills/lane-lead/SKILL.md)** — Agent skill for leading Claude Code workers, one window per job
 - **[skills/ui-test-lead/SKILL.md](./skills/ui-test-lead/SKILL.md)** — Agent skill for leading manual UI tests done by a tester agent in a real browser
