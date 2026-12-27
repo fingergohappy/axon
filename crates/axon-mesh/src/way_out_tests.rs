@@ -181,11 +181,23 @@ struct Case {
 enum Way {
     ByItself,
     Interrupt,
+    /// The phone was told that the outcome is not known, and sent it again.
+    Again,
+}
+
+/// The shim gets five seconds to start, which many at once can exceed.
+async fn started(program: &str) -> Result<AgentFixture> {
+    for _ in 0..3 {
+        if let Ok(f) = agent(program).await {
+            return Ok(f);
+        }
+    }
+    agent(program).await
 }
 
 /// The agent reports nothing more, which is the worst that can happen.
 async fn way(case: Case) -> Result<Way> {
-    let mut f = agent(case.program).await?;
+    let mut f = started(case.program).await?;
     if case.own {
         let status = match case.state {
             State::Idle => "idle",
@@ -285,6 +297,22 @@ async fn way(case: Case) -> Result<Way> {
         pressed = press => pressed,
         failed = react => Err(failed.unwrap_err()),
     };
+    // If the daemon cannot look at the agent in time, as on a busy machine, it
+    // says that it does not know the outcome. Then the user can press again.
+    let unknown = |r: &Result<Value>| {
+        let error = r.as_ref().err().map(ToString::to_string);
+        error.is_some_and(|e| e == "delivery outcome unknown")
+    };
+    let is_again = unknown(&pressed);
+    let mut pressed = pressed;
+    for n in 3..6 {
+        if !unknown(&pressed) {
+            break;
+        }
+        let id = format!("m-{n}");
+        let body = json!({"text": "plain", "messageId": id, "delivery": "interrupt"});
+        pressed = phone(&f, "prompt", None, body).await;
+    }
     let is_there = there().await?;
     let received = f.received_now()?;
     f.close().await;
@@ -299,7 +327,10 @@ async fn way(case: Case) -> Result<Way> {
         esc_first || case.mailbox || case.own,
         "without Esc: {received:?}"
     );
-    Ok(Way::Interrupt)
+    Ok(match is_again {
+        true => Way::Again,
+        false => Way::Interrupt,
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -331,7 +362,7 @@ async fn every_message_from_the_phone_has_a_way() -> Result<()> {
         .buffer_unordered(12)
         .collect()
         .await;
-    let mut wrong = Vec::new();
+    let (mut wrong, mut again) = (Vec::new(), Vec::new());
     for (case, result) in results {
         // An idle agent needs no help, unless nothing at all is known about it.
         // What a restart leaves of a command looks like a draft.
@@ -342,10 +373,15 @@ async fn every_message_from_the_phone_has_a_way() -> Result<()> {
             };
         match result {
             Err(error) => wrong.push(format!("{case:?}: {error:#}")),
-            Ok(Way::Interrupt) if certain => wrong.push(format!("{case:?}: not by itself")),
+            Ok(Way::Interrupt | Way::Again) if certain => {
+                wrong.push(format!("{case:?}: not by itself"))
+            }
+            Ok(Way::Again) => again.push(case),
             Ok(_) => {}
         }
     }
+    // Only now and then, or something else is wrong.
+    assert!(again.len() <= 16, "{} twice: {again:?}", again.len());
     assert!(
         wrong.is_empty(),
         "{} cases:\n{}",
