@@ -150,8 +150,9 @@ export async function readPublicRequest(request: Request): Promise<NotifyRequest
 }
 
 /**
- * What the short limit counts. One IPv6 customer gets at least a /64, so single
- * addresses would be no limit at all.
+ * What the limit for one minute counts. Providers usually give a home a /56, so
+ * anything narrower would leave it 256 counts. A /48 would put many small
+ * servers together, because hosters divide one among their customers.
  */
 export function addressKey(ip: string): string {
   if (!ip.includes(":")) {
@@ -159,6 +160,6 @@ export function addressKey(ip: string): string {
   }
   const [head, tail] = ip.split("::").map((part) => (part ? part.split(":") : []));
   const zeros = tail ? Array(Math.max(0, 8 - head.length - tail.length)).fill("0") : [];
-  const groups = [...head, ...zeros, ...(tail ?? [])].slice(0, 4);
-  return `${groups.map((g) => parseInt(g, 16).toString(16)).join(":")}::/64`;
+  const [a, b, c, d] = [...head, ...zeros, ...(tail ?? [])].map((group) => parseInt(group, 16));
+  return `${[a, b, c, d & 0xff00].map((group) => group.toString(16)).join(":")}::/56`;
 }

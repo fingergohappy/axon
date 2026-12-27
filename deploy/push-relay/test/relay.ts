@@ -68,7 +68,6 @@ export async function start(options: Options = {}, entry = "test/worker.ts") {
         ...options.vars,
       },
       ratelimits: { IP_LIMIT: { ...config.ratelimits.IP_LIMIT, simple: { limit: perMinute, period: 60 } } },
-      unsafeInspectDurableObjects: true,
       // Everything that the Worker fetches ends here, never on the network.
       outboundService: async (request: any) => {
         calls.push({
@@ -102,10 +101,31 @@ export async function start(options: Options = {}, entry = "test/worker.ts") {
     return (await post(body, { ...headers, "x-test-repeat": String(count) })).json;
   }
 
-  return { mf, post, many, calls, logs, apns, config };
+  /** What the counting object has stored. */
+  async function stored(): Promise<[string, { day: number; admitted: number; tokens: Map<string, number> }][]> {
+    return (await quota()).dump();
+  }
+  /** Forgets everything that is not stored. */
+  async function restart() {
+    await (await quota()).restart().catch(() => {});
+  }
+  async function quota() {
+    const namespace = (await mf.getDurableObjectNamespace("QUOTA")) as any;
+    return namespace.get(namespace.idFromName("public"));
+  }
+
+  return { mf, post, many, stored, restart, calls, logs, apns, config };
 }
 
 export const withSecret = { authorization: `Bearer ${SECRET}` };
+
+/** The limits of an address begin again every minute. Not in the middle of a test. */
+export async function earlyInTheMinute() {
+  const left = 60_000 - (Date.now() % 60_000);
+  if (left < 8000) {
+    await new Promise((resolve) => setTimeout(resolve, left + 50));
+  }
+}
 
 /** A device token of its own for every number. */
 export const token = (n: number) => n.toString(16).padStart(64, "a");

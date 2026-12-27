@@ -6,7 +6,7 @@ import {
   sha256Hex,
 } from "./apns.ts";
 import { addressKey, readPublicRequest, Refused } from "./public.ts";
-import { DAY_MS, type DailyQuota } from "./quota.ts";
+import { type Admission, DAY_MS, type DailyQuota } from "./quota.ts";
 
 export { DailyQuota } from "./quota.ts";
 
@@ -21,6 +21,8 @@ export interface Env {
   RELAY_AUTH_TOKEN: string;
   /** Requests without the token are served only while this is "on". */
   PUBLIC_ACCESS?: string;
+  /** Pushes without the token in one UTC day, all together. */
+  PUBLIC_DAILY_LIMIT?: string;
   QUOTA: DurableObjectNamespace<DailyQuota>;
   IP_LIMIT: RateLimit;
 }
@@ -28,6 +30,14 @@ export interface Env {
 /** The period of IP_LIMIT in wrangler.toml. */
 const IP_PERIOD_SECONDS = 60;
 const QUOTA_TIMEOUT_MS = 3000;
+/**
+ * What a device token that APNs refuses costs its sender, on top of the request
+ * itself. Four of them use up the 60 requests of a minute.
+ */
+const INVALID_TOKEN_COST = 14;
+
+/** The end of the day whose public limit is reached, to save asking again. */
+let publicFullUntil = 0;
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -63,34 +73,42 @@ function limited(error: string, retryAfterSeconds: number): Response {
   return jsonResponse({ ok: false, error }, 429, { "retry-after": String(retryAfterSeconds) });
 }
 
-/** The answer to a request over a limit, or null after it has been counted. */
-async function overLimit(env: Env, token: string, now: number): Promise<Response | null> {
-  const quota = env.QUOTA.get(env.QUOTA.idFromName(await sha256Hex(token)));
+type Outcome = "accepted" | "invalid" | "failed";
+
+interface Admitted {
+  body: NotifyRequest;
+  /** Hears what APNs said about the device token. */
+  settle(outcome: Outcome): Promise<void>;
+}
+
+async function inTime<T>(work: Promise<T>): Promise<T> {
   let timer: number | null = null;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error("quota timeout")), QUOTA_TIMEOUT_MS);
   });
   try {
-    if (await Promise.race([quota.take(now), late])) {
-      return null;
-    }
+    return await Promise.race([work, late]);
   } finally {
     clearTimeout(timer);
   }
-  return limited("daily_limit", Math.ceil((DAY_MS - (now % DAY_MS)) / 1000));
 }
 
 /** Reads and counts a request without a bearer token. */
-async function admitPublic(request: Request, env: Env, now: number): Promise<NotifyRequest | Response> {
+async function admitPublic(request: Request, env: Env, now: number): Promise<Admitted | Response> {
   if ((env.PUBLIC_ACCESS ?? "").trim() !== "on") {
     return jsonResponse({ ok: false, error: "public_access_off" }, 403);
+  }
+  const midnight = now - (now % DAY_MS) + DAY_MS;
+  const untilMidnight = Math.ceil((midnight - now) / 1000);
+  if (now < publicFullUntil) {
+    return limited("public_limit", untilMidnight);
   }
   // Without a count nothing is sent. Otherwise whoever uses up what the account
   // may count in a day would get rid of the limits too.
   const uncounted = () => jsonResponse({ ok: false, error: "quota_unavailable" }, 503);
+  const key = addressKey(request.headers.get("cf-connecting-ip") ?? "");
   try {
-    const key = addressKey(request.headers.get("cf-connecting-ip") ?? "");
-    if (!(await env.IP_LIMIT.limit({ key })).success) {
+    if (!(await inTime(env.IP_LIMIT.limit({ key }))).success) {
       return limited("too_many_requests", IP_PERIOD_SECONDS);
     }
   } catch {
@@ -104,23 +122,55 @@ async function admitPublic(request: Request, env: Env, now: number): Promise<Not
       ? jsonResponse({ ok: false, error: err.code }, err.status)
       : jsonResponse({ ok: false, error: "invalid_body" }, 400);
   }
+  const token = (body.kind === "alert" ? body.apnsToken : body.liveActivityToken) ?? "";
+  // Anything but a number allows nothing.
+  const publicLimit = Number(env.PUBLIC_DAILY_LIMIT) || 0;
+  const hash = await sha256Hex(token);
+  let admission: Admission;
+  const quota = () => env.QUOTA.get(env.QUOTA.idFromName("public"));
   try {
-    const token = body.kind === "alert" ? body.apnsToken : body.liveActivityToken;
-    return (await overLimit(env, token ?? "", now)) ?? body;
+    admission = await inTime(Promise.resolve(quota().admit(hash, now, publicLimit)));
   } catch {
     return uncounted();
   }
+  if (admission.verdict !== "ok") {
+    if (admission.verdict === "public_limit") {
+      publicFullUntil = midnight;
+    }
+    return limited(admission.verdict, untilMidnight);
+  }
+  const { unconfirmed } = admission;
+  return {
+    body,
+    settle: async (outcome) => {
+      if (outcome === "invalid") {
+        await env.IP_LIMIT.limit({ key, delta: INVALID_TOKEN_COST });
+      } else if (outcome === "accepted" && unconfirmed !== null) {
+        await quota().confirm(hash, unconfirmed);
+      }
+    },
+  };
 }
 
-export async function handle(request: Request, env: Env, now: number): Promise<Response> {
+export async function handle(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  now: number
+): Promise<Response> {
   try {
-    return await respond(request, env, now);
+    return await respond(request, env, ctx, now);
   } catch {
     return jsonResponse({ ok: false, error: "internal_error" }, 500);
   }
 }
 
-async function respond(request: Request, env: Env, now: number): Promise<Response> {
+async function respond(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  now: number
+): Promise<Response> {
   const url = new URL(request.url);
 
   if (request.method === "GET" && url.pathname === "/v1/health") {
@@ -132,13 +182,14 @@ async function respond(request: Request, env: Env, now: number): Promise<Respons
   }
 
   let body: NotifyRequest;
+  let settle: Admitted["settle"] = async () => {};
   const authHeader = request.headers.get("authorization");
   if (authHeader === null) {
     const admitted = await admitPublic(request, env, now);
     if (admitted instanceof Response) {
       return admitted;
     }
-    body = admitted;
+    ({ body, settle } = admitted);
   } else {
     const expectedToken = (env.RELAY_AUTH_TOKEN ?? "").trim();
     if (!expectedToken) {
@@ -206,7 +257,11 @@ async function respond(request: Request, env: Env, now: number): Promise<Respons
     return jsonResponse({ ok: false, error: "apns_unreachable" }, 502);
   }
 
+  // The answer does not wait for it, and stays the same if it fails.
+  const report = (outcome: Outcome) => ctx.waitUntil(settle(outcome).catch(() => {}));
+
   if (apnsResp.status === 200) {
+    report("accepted");
     return jsonResponse({
       ok: true,
       apnsId: apnsResp.headers.get("apns-id") ?? "",
@@ -219,6 +274,14 @@ async function respond(request: Request, env: Env, now: number): Promise<Respons
     reason = String(errJson?.reason ?? "");
   } catch {
     reason = "";
+  }
+
+  // The last one is a real token, but not one of this app.
+  if (
+    apnsResp.status === 410 ||
+    ["Unregistered", "BadDeviceToken", "DeviceTokenNotForTopic"].includes(reason)
+  ) {
+    report("invalid");
   }
 
   if (apnsResp.status === 410 || reason === "Unregistered" || reason === "BadDeviceToken") {
@@ -245,5 +308,5 @@ async function respond(request: Request, env: Env, now: number): Promise<Respons
 }
 
 export default {
-  fetch: (request, env) => handle(request, env, Date.now()),
+  fetch: (request, env, ctx) => handle(request, env, ctx, Date.now()),
 } satisfies ExportedHandler<Env>;
