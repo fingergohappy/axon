@@ -1,0 +1,334 @@
+//! `axon mac` from an agent on A to a stand-in for the Nekox app on B.
+use super::*;
+use axon_proto::auth::PEER_AUTH_PURPOSE_RPC;
+use base64::{Engine, prelude::BASE64_STANDARD};
+
+/// A command that runs in a pane of its own, as an agent would run it.
+struct Asked {
+    key: PaneKey,
+    dir: PathBuf,
+}
+
+impl Asked {
+    /// `args` go through a file outside the directory of the node, which must
+    /// not get to know them.
+    fn new(node: &Node, args: &str) -> Self {
+        let dir = node.dir.parent().unwrap().join(Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let script = dir.join("ask.sh");
+        fs::write(
+            &script,
+            format!(
+                "cd {dir:?}\n{AXON} mac {args} >out 2>err\necho $? >code.new\nmv code.new code\nexec cat\n"
+            ),
+        )
+        .unwrap();
+        let command = format!("exec sh {}", script.display());
+        let key = node.cli(None, &["new", "--window", "asker", "--cmd", &command]);
+        Self {
+            key: key.parse().unwrap(),
+            dir,
+        }
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join(name)).unwrap()
+    }
+
+    /// The exit code, stdout and stderr.
+    #[track_caller]
+    fn end(&self) -> (i32, String, String) {
+        eventually("end of axon mac", || self.dir.join("code").exists());
+        let code = self.read("code").trim().parse().unwrap();
+        (code, self.read("out"), self.read("err"))
+    }
+
+    #[track_caller]
+    fn fails_with(&self, code: &str) -> String {
+        let (status, out, err) = self.end();
+        assert_eq!((status, out.as_str()), (1, ""), "{err}");
+        assert!(err.contains(&format!("{code}: ")), "{err}");
+        err
+    }
+}
+
+type App = WebSocket<UnixStream>;
+
+fn app(node: &Node, generation: u64) -> App {
+    let mut ws = adapter(node);
+    register(
+        &mut ws,
+        &json!({"adapterId":"nekox-desktop","leaseGen":generation,"surfaces":[],
+            "capabilities":["desktop"]}),
+    );
+    ws
+}
+
+fn receive(app: &mut App) -> Value {
+    serde_json::from_str(app.read().unwrap().to_text().unwrap()).unwrap()
+}
+
+fn answer(app: &mut App, call: &Value, key: &str, value: Value) {
+    let id = &call["invoke"]["id"];
+    let text = json!({"result":{"id":id, key:value}}).to_string();
+    app.send(Message::Text(text.into())).unwrap();
+}
+
+/// Nothing arrives for a while.
+fn assert_silent(app: &mut App) {
+    let limit = |ws: &App, time| ws.get_ref().set_read_timeout(Some(time)).unwrap();
+    limit(app, Duration::from_millis(300));
+    let got = app.read();
+    assert!(got.is_err(), "{got:?}");
+    limit(app, WAIT);
+}
+
+fn post(to: &Node, from: &str, body: &Value) -> reqwest::blocking::Response {
+    let path = "/peer/v1/invoke";
+    let body = body.to_string();
+    let ts = chrono::Utc::now().timestamp().to_string();
+    let nonce = Uuid::new_v4().to_string();
+    let canonical = canonical_peer_message(
+        auth::PEER_AUTH_VERSION,
+        PEER_AUTH_PURPOSE_RPC,
+        from,
+        to.id,
+        "POST",
+        path,
+        &sha256_hex(&body),
+        &ts,
+        &nonce,
+    );
+    to.http
+        .post(format!("http://{}{path}", to.addr))
+        .header(auth::HEADER_NODE_ID, from)
+        .header(auth::HEADER_TIMESTAMP, ts)
+        .header(auth::HEADER_NONCE, nonce)
+        .header(auth::HEADER_SIGNATURE, compute_hmac(SECRET, canonical))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .unwrap()
+}
+
+/// Its log goes to a file.
+fn start_logged(node: &mut Node) {
+    let log = fs::File::create(node.dir.join("daemon.log")).unwrap();
+    node.daemon = Some(
+        node.command()
+            .args(["daemon", "--config", "config.toml"])
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    eventually("daemon", || {
+        node.dir.join("axon.sock").exists()
+            && node
+                .http
+                .get(format!("http://{}/v1/health", node.addr))
+                .send()
+                .is_ok_and(|r| r.status().is_success())
+    });
+}
+
+/// No file of the node, such as its log or database, has this text.
+fn assert_not_kept(node: &Node, text: &str) {
+    let mut dirs = vec![node.dir.clone()];
+    let mut files = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file()
+                && let Ok(data) = fs::read(entry.path())
+            {
+                files += 1;
+                let found = data.windows(text.len()).any(|part| part == text.as_bytes());
+                assert!(!found, "{text} is in {:?}", entry.path());
+            }
+        }
+    }
+    assert!(files > 3);
+}
+
+#[test]
+fn agents_use_the_desktop_of_another_node() {
+    let tmp = tempfile::Builder::new()
+        .prefix("i")
+        .tempdir_in(short_temp_dir())
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let ports = [free_tcp(), free_tcp()];
+    let peers: String = ["a", "b"]
+        .iter()
+        .zip(&ports)
+        .map(|(id, p)| format!("[[peers]]\nid = \"{id}\"\nurl = \"http://{p}\"\n"))
+        .collect();
+    let mut a = Node::configure(&root, "a", ports[0], &peers);
+    let mut b = Node::configure(&root, "b", ports[1], &peers);
+    start_logged(&mut b);
+    start_logged(&mut a);
+    eventually("both nodes online", || a.host("b")["online"] == true);
+
+    let health = format!("http://{}/v1/health", b.addr);
+    let health: Value = b.http.get(health).send().unwrap().json().unwrap();
+    assert_eq!(health["adapterCapabilities"], json!(["desktop"]));
+
+    // Nothing is connected yet.
+    let err = Asked::new(&a, "status --host b").fails_with("unavailable");
+    assert!(err.contains("on b"), "{err}");
+
+    // An adapter without capabilities may not send as much, and gets no calls.
+    let mut old = adapter(&b);
+    register(
+        &mut old,
+        &json!({"adapterId":"tabs","leaseGen":1,"surfaces":[]}),
+    );
+    Asked::new(&b, "status").fails_with("unavailable");
+    let long = json!({"adapterId":"tabs","leaseGen":1,"surfaces":[],"x":"x".repeat(2 << 20)});
+    let _ = old.send(Message::Text(long.to_string().into()));
+    assert_disconnected(&mut old);
+
+    let mut nekox = app(&b, 1);
+
+    // From an agent on the same machine.
+    let asked = Asked::new(&b, "windows --json");
+    let call = receive(&mut nekox);
+    let id = call["invoke"]["id"].as_str().unwrap();
+    assert_eq!(
+        call,
+        json!({"invoke":{"id":id,"capability":"desktop","action":"windows","params":{},
+            "caller":{"node":"b","paneKey":asked.key,"name":"asker","provider":"shell"},
+            "timeoutMs":90000}})
+    );
+    answer(&mut nekox, &call, "value", json!([{"windowId":7}]));
+    assert_eq!(
+        asked.end(),
+        (0, "[{\"windowId\":7}]\n".into(), String::new())
+    );
+
+    // From another one, with a picture that is as big as they get.
+    let picture: Vec<u8> = (0..8 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let asked = Asked::new(&a, "shot --host b --window 7");
+    let call = receive(&mut nekox);
+    assert_eq!(call["invoke"]["action"], "screenshot");
+    assert_eq!(call["invoke"]["params"], json!({"windowId":7}));
+    assert_eq!(call["invoke"]["caller"]["node"], "a");
+    assert_eq!(call["invoke"]["caller"]["paneKey"], json!(asked.key));
+    let data = BASE64_STANDARD.encode(&picture);
+    let value = json!({"mimeType":"image/png","data":data,"width":2000,"height":1000,"scale":2});
+    answer(&mut nekox, &call, "value", value);
+    let (code, out, err) = asked.end();
+    assert_eq!(code, 0, "{err}");
+    let path = Path::new(out.trim_end());
+    assert!(path.is_absolute() && out.ends_with(".png\n"), "{out}");
+    assert!(fs::read(path).unwrap() == picture);
+    fs::remove_file(path).unwrap();
+
+    // The user refuses. Neither the text nor the answer is kept anywhere.
+    let asked = Asked::new(&a, "type --host b my-typed-secret");
+    let call = receive(&mut nekox);
+    assert_eq!(call["invoke"]["params"], json!({"text":"my-typed-secret"}));
+    let error = json!({"code":"denied","message":"my-answered-secret"});
+    answer(&mut nekox, &call, "error", error);
+    let err = asked.fails_with("denied");
+    assert!(err.contains("my-answered-secret"), "{err}");
+
+    // The agent stops waiting, by Ctrl-C and by its end.
+    for (node, args) in [(&a, "status --host b"), (&b, "status")] {
+        let asked = Asked::new(node, args);
+        let call = receive(&mut nekox);
+        node.cli(
+            None,
+            &["interrupt", &asked.key.to_string(), "--kind", "ctrl_c"],
+        );
+        let cancel = json!({"cancel":{"id":call["invoke"]["id"]}});
+        assert_eq!(receive(&mut nekox), cancel);
+        // It comes too late, and does no harm.
+        answer(&mut nekox, &call, "value", json!({}));
+    }
+
+    let asked = Asked::new(&a, "status --host b --timeout 1");
+    let call = receive(&mut nekox);
+    assert_eq!(call["invoke"]["timeoutMs"], 1000);
+    assert_eq!(receive(&mut nekox)["cancel"]["id"], call["invoke"]["id"]);
+    let err = asked.fails_with("unknown");
+    assert!(err.contains("no answer within 1 s"), "{err}");
+
+    // Another app takes over. What the old one still says does not count.
+    let asked = Asked::new(&a, "status --host b");
+    let call = receive(&mut nekox);
+    let mut newer = app(&b, 2);
+    let late = json!({"result":{"id":call["invoke"]["id"],"value":{}}});
+    let _ = nekox.send(Message::Text(late.to_string().into()));
+    assert_disconnected(&mut nekox);
+    asked.fails_with("unknown");
+
+    // The connection ends.
+    let asked = Asked::new(&a, "status --host b");
+    receive(&mut newer);
+    drop(newer);
+    asked.fails_with("unknown");
+
+    let mut nekox = app(&b, 3);
+    // Not from a pane, not with the token of a client, not for somebody else.
+    let request = json!({"capability":"desktop","action":"status"});
+    let local = Client::builder()
+        .unix_socket(b.dir.join("axon.sock"))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let refused = local
+        .post("http://localhost/internal/invoke")
+        .json(&request)
+        .send()
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    for path in ["/internal/invoke", "/v1/invoke", "/internal/cli/invoke"] {
+        let refused = b
+            .http
+            .post(format!("http://{}{path}", b.addr))
+            .bearer_auth(TOKEN)
+            .json(&request)
+            .send()
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let mut call = json!({
+        "id":"once","capability":"desktop","action":"status","params":{},"timeoutMs":5000,
+        "caller":{"node":"b","paneKey":"b:p1","name":"x","provider":"claude"}
+    });
+    assert_eq!(post(&b, "a", &call).status(), StatusCode::FORBIDDEN);
+    call["caller"]["node"] = json!("a");
+    assert_eq!(post(&b, "a", &call).status(), StatusCode::FORBIDDEN);
+    assert_silent(&mut nekox);
+
+    // The same call again is not made again.
+    call["caller"]["paneKey"] = json!("a:p1");
+    let results: Vec<Value> = std::thread::scope(|scope| {
+        let first = scope.spawn(|| post(&b, "a", &call).json().unwrap());
+        let got = receive(&mut nekox);
+        assert_eq!(got["invoke"]["id"], "once");
+        let second = post(&b, "a", &call).json().unwrap();
+        answer(&mut nekox, &got, "value", json!({"done":true}));
+        vec![first.join().unwrap(), second]
+    });
+    assert_eq!(results[0], json!({"value":{"done":true}}));
+    assert_eq!(results[1]["error"]["code"], "unknown");
+    assert_silent(&mut nekox);
+
+    // The node of the app goes away during a call.
+    let asked = Asked::new(&a, "status --host b");
+    receive(&mut nekox);
+    b.stop(true);
+    asked.fails_with("unknown");
+
+    for node in [&a, &b] {
+        assert_not_kept(node, "my-typed-secret");
+        assert_not_kept(node, "my-answered-secret");
+    }
+    let log = fs::read_to_string(b.dir.join("daemon.log")).unwrap();
+    let line = log.lines().find(|l| l.contains("denied")).unwrap();
+    assert!(line.contains("type") && line.contains("a:p-"), "{line}");
+}

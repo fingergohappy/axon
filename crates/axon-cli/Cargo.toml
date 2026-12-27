@@ -18,6 +18,7 @@ axon-providers = { path = "../axon-providers" }
 axon-dispatch = { path = "../axon-dispatch" }
 axon-mesh = { path = "../axon-mesh" }
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 libc.workspace = true
 reqwest.workspace = true
