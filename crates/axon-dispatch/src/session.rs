@@ -47,6 +47,9 @@ pub(crate) const DEFERRED_DONE_MIGRATION: &str =
 pub(crate) const STATE_KNOWN_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN state_known INTEGER NOT NULL DEFAULT 0;";
 
+pub(crate) const PROCESS_MIGRATION: &str =
+    "ALTER TABLE sessions ADD COLUMN process TEXT NOT NULL DEFAULT '';";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     pub session: AgentSession,
@@ -60,6 +63,17 @@ pub struct SessionRecord {
     /// Whether `session.status` comes from the agent itself (its hooks or its
     /// session file) in this run. Otherwise the status is only a default.
     pub state_known: bool,
+    /// The process of the agent: its PID and when it was started. Empty as long
+    /// as it is not known.
+    pub process: String,
+}
+
+impl SessionRecord {
+    /// Whether that is another process than this one, as after the agent was
+    /// started again in the same shell.
+    pub fn is_replaced_by(&self, process: &str) -> bool {
+        !self.process.is_empty() && !process.is_empty() && self.process != process
+    }
 }
 
 pub const AXON_TIMELINE_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
@@ -69,10 +83,10 @@ pub struct SessionService(Store);
 
 const MAX_ROWS: usize = 5000;
 const ACTIVE_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process
      FROM sessions INDEXED BY active_session_per_pane WHERE active=1 ORDER BY pane_key LIMIT ?";
 const CLOSED_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process
      FROM sessions WHERE active=0 ORDER BY rowid DESC LIMIT ?";
 const ACTIVE_ORDINAL: &str = "SELECT ordinal FROM timeline_items INDEXED BY timeline_page
      WHERE session_id=?1 AND ordinal<=?2 ORDER BY ordinal DESC LIMIT 1";
@@ -153,6 +167,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
         active: r.get("active")?,
         deferred_done_at: r.get("deferred_done_at")?,
         state_known: r.get("state_known")?,
+        process: r.get("process")?,
     })
 }
 
@@ -499,17 +514,26 @@ impl SessionService {
             {
                 return Err(Error::Conflict("session identity changed"));
             }
-            if old.session.id != s.id || old.run_id != record.run_id || !record.active {
+            let is_replaced = old.is_replaced_by(&record.process);
+            if old.session.id != s.id
+                || old.run_id != record.run_id
+                || !record.active
+                || is_replaced
+            {
                 // The same agent with another conversation, as after `/new`.
                 let goes_on = old.active
                     && record.active
                     && old.session.id == s.id
-                    && old.session.provider == s.provider;
+                    && old.session.provider == s.provider
+                    && !is_replaced;
                 if goes_on {
                     let (pane, run) = (&record.pane_key, &record.run_id);
                     crate::dispatch::move_prompts(tx, pane, &record.instance_id, run)?;
                 } else if old.active {
-                    crate::dispatch::retire_prompts(tx, &old.pane_key, &old.instance_id)?;
+                    let (pane, instance) = (&old.pane_key, &old.instance_id);
+                    crate::dispatch::retire_prompts(tx, pane, instance)?;
+                    // What is on its way belongs to no run any more.
+                    crate::dispatch::move_prompts(tx, pane, instance, "")?;
                     s.queue.clear();
                     s.queue_paused = false;
                 }
@@ -526,11 +550,12 @@ impl SessionService {
             }
         }
         tx.execute(
-                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known)
-                 VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
+                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known,process)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
                  native_session_id=excluded.native_session_id,transcript_path=excluded.transcript_path,
                  active=excluded.active,session_json=excluded.session_json,
-                 deferred_done_at=excluded.deferred_done_at,state_known=excluded.state_known",
+                 deferred_done_at=excluded.deferred_done_at,state_known=excluded.state_known,
+                 process=excluded.process",
                 params![
                     s.id,
                     record.pane_key,
@@ -541,7 +566,8 @@ impl SessionService {
                     record.active,
                     serde_json::to_string(s)?,
                     record.deferred_done_at,
-                    record.state_known
+                    record.state_known,
+                    record.process
                 ],
             )?;
         if record.active {

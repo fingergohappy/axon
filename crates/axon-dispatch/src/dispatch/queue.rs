@@ -16,31 +16,10 @@ impl PromptContext {
         key: &PaneKey,
         instance: &InstanceId,
     ) -> Result<bool> {
-        self.is_active(tx, key, instance, Some(&self.run_id))
-    }
-
-    /// The same agent is still there, maybe with another conversation.
-    fn has_agent(
-        &self,
-        tx: &Transaction<'_>,
-        key: &PaneKey,
-        instance: &InstanceId,
-    ) -> Result<bool> {
-        self.is_active(tx, key, instance, None)
-    }
-
-    fn is_active(
-        &self,
-        tx: &Transaction<'_>,
-        key: &PaneKey,
-        instance: &InstanceId,
-        run: Option<&str>,
-    ) -> Result<bool> {
         Ok(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE active=1 AND id=?1 AND pane_key=?2
-             AND instance_id=?3 AND (?4 IS NULL OR run_id=?4))",
-            params![self.session_id, key.to_string(), instance.as_str(), run],
-            |row| row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE active=1 AND id=? AND run_id=? AND pane_key=? AND instance_id=?)",
+            params![self.session_id,self.run_id,key.to_string(),instance.as_str()],
+            |row|row.get(0),
         )?)
     }
 }
@@ -356,7 +335,7 @@ impl DispatchService {
     /// An idle drain may consume explicit Queue work. A new instance cannot
     /// inherit old work, even when it has the same pane key.
     pub fn claim(&self, target: &PaneKey, gate: &GateObservation) -> Result<Option<Claim>> {
-        self.claim_next(target, gate, None, false)
+        self.claim_next(target, gate, None, false, false)
     }
 
     /// Like `claim`, for an agent that keeps messages arriving during a turn.
@@ -367,7 +346,17 @@ impl DispatchService {
         target: &PaneKey,
         gate: &GateObservation,
     ) -> Result<Option<Claim>> {
-        self.claim_next(target, gate, None, true)
+        self.claim_next(target, gate, None, true, false)
+    }
+
+    /// Like `claim`, but only what the user has written. It goes past the tasks
+    /// of other agents, which wait for better evidence that the agent is idle.
+    pub fn claim_from_user(
+        &self,
+        target: &PaneKey,
+        gate: &GateObservation,
+    ) -> Result<Option<Claim>> {
+        self.claim_next(target, gate, None, false, true)
     }
 
     /// An explicit send may select a specific queued prompt even when
@@ -386,7 +375,7 @@ impl DispatchService {
             immediate,
             direct,
         };
-        self.claim_next(target, gate, Some(requested), false)
+        self.claim_next(target, gate, Some(requested), false, false)
     }
 
     /// The same for an agent that gets it past its input box. An uncertain write
@@ -404,7 +393,7 @@ impl DispatchService {
             immediate,
             direct,
         };
-        self.claim_next(target, gate, Some(requested), false)
+        self.claim_next(target, gate, Some(requested), false, false)
     }
 
     /// The next message for an agent that gets it past its input box, whatever
@@ -460,6 +449,7 @@ impl DispatchService {
         gate: &GateObservation,
         requested: Option<Requested>,
         takes_input: bool,
+        from_user: bool,
     ) -> Result<Option<Claim>> {
         self.0.write(|tx| {
             let selected = requested.as_ref().and_then(|r| r.immediate.then_some(r.id));
@@ -494,6 +484,9 @@ impl DispatchService {
                 }
                 if item.instance_id != gate.instance_id {
                     settle(tx, &item, Status::PaneNotFound, now)?;
+                    continue;
+                }
+                if from_user && !matches!(item.delivery, Delivery::Prompt(_)) {
                     continue;
                 }
                 let decision = match &item.delivery {
@@ -545,8 +538,8 @@ impl DispatchService {
             // The agent may end mid-write. Never requeue the old input for
             // another one after a confirmed zero-byte failure.
             if status == Status::Queued
-                && let Some(context) = &claim.item.context
-                && !context.has_agent(tx, &claim.item.target, &claim.item.instance_id)?
+                && claim.item.context.is_some()
+                && !still_belongs(tx, claim.item.id)?
             {
                 status = Status::PaneNotFound;
             }
@@ -821,8 +814,23 @@ pub(crate) fn retire_prompts(tx: &Transaction<'_>, pane: &str, instance: &str) -
     Ok(())
 }
 
+/// Whether the agent that this prompt was written for is still there, maybe with
+/// another conversation: `move_prompts` follows it, but not to another process.
+fn still_belongs(tx: &Transaction<'_>, id: i64) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_queue q JOIN sessions s
+             ON s.id=q.prompt_json ->> '$.context.session_id'
+             AND s.run_id=q.prompt_json ->> '$.context.run_id'
+             AND s.pane_key=q.pane_key AND s.instance_id=q.instance_id
+         WHERE q.id=? AND s.active=1)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
 /// The agent has begun another conversation. What the user has written and was
-/// not delivered yet goes into that one.
+/// not delivered yet goes into that one. So does what may have been delivered,
+/// if somebody finds that it was not.
 pub(crate) fn move_prompts(
     tx: &Transaction<'_>,
     pane: &str,
@@ -832,7 +840,7 @@ pub(crate) fn move_prompts(
     tx.execute(
         "UPDATE delivery_queue SET prompt_json=json_set(prompt_json,'$.context.run_id',?3)
          WHERE pane_key=?1 AND instance_id=?2 AND dispatch_id IS NULL
-         AND status IN ('queued','applying')
+         AND status IN ('queued','applying','unknown')
          AND json_type(prompt_json,'$.context') IS NOT NULL",
         [pane, instance, run],
     )?;

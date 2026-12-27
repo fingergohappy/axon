@@ -590,7 +590,7 @@ impl Input {
     async fn waiting(m: &Mesh, r: &SessionRecord) -> Result<Self> {
         let key: PaneKey = r.pane_key.parse()?;
         let instance: InstanceId = r.instance_id.parse()?;
-        let initial = m.gate_settled(&key, &instance).await;
+        let initial = m.gate_settled(&key, &instance, Sender::User).await;
         if initial.state == GateState::Unknown {
             return Err(error(ERR_SCREEN_UNAVAILABLE, "unverified foreground agent"));
         }
@@ -619,7 +619,7 @@ impl Input {
     async fn verify(&self, _r: &SessionRecord, dismissed: bool) -> Result<()> {
         let g = self
             .mesh
-            .gate_settled(&self.key, &self.initial.instance_id)
+            .gate_settled(&self.key, &self.initial.instance_id, Sender::User)
             .await;
         if g.state == GateState::Unknown {
             return Err(error(ERR_SCREEN_UNAVAILABLE, "terminal screen unavailable"));
@@ -1572,6 +1572,7 @@ mod tests {
             active: true,
             deferred_done_at: None,
             state_known: false,
+            process: String::new(),
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",
@@ -1680,6 +1681,7 @@ mod tests {
             active: true,
             deferred_done_at: None,
             state_known: false,
+            process: String::new(),
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",

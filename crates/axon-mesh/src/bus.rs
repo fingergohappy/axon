@@ -1124,7 +1124,11 @@ impl Mesh {
             return self.submit_worker(req).await;
         }
         let gate = match self.live_pane(&req.target).await {
-            Ok(p) => Some(self.gate_settled(&req.target, &p.instance_id).await),
+            Ok(p) => {
+                let sender = crate::workers::gate::Sender::Agent;
+                let gate = self.gate_settled(&req.target, &p.instance_id, sender);
+                Some(gate.await)
+            }
             Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::NotFound)) => None,
             Err(e) => return Err(e),
         };

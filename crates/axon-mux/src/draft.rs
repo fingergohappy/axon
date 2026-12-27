@@ -29,6 +29,7 @@ pub struct DraftTracker {
     in_paste: bool,
     /// How often the box was sent.
     submits: u32,
+    exits: u32,
     /// An escape sequence that continues in the next chunk.
     pending: Vec<u8>,
 }
@@ -46,6 +47,7 @@ impl Default for DraftTracker {
             lines: false,
             in_paste: false,
             submits: 0,
+            exits: 0,
             pending: Vec::new(),
         }
     }
@@ -138,6 +140,11 @@ impl DraftTracker {
         self.submits
     }
 
+    /// How often Esc or Ctrl+C was pressed, which close a menu.
+    pub fn exits(&self) -> u32 {
+        self.exits
+    }
+
     pub fn during_turn(&mut self, turn: bool) {
         self.turn = turn;
     }
@@ -219,6 +226,7 @@ impl DraftTracker {
     }
 
     fn esc(&mut self) {
+        self.exits = self.exits.wrapping_add(1);
         if self.transcript {
             self.transcript = false;
         } else if self.menu {
@@ -267,6 +275,7 @@ impl DraftTracker {
             b'\r' => self.enter(),
             b'\n' => self.new_line(),
             0x03 => {
+                self.exits = self.exits.wrapping_add(1);
                 self.clear();
                 self.transcript = false;
             }

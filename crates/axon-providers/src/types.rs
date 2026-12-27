@@ -14,9 +14,8 @@ pub enum Menus {
     /// The input box shows the cursor, and all menus hide it. This was measured
     /// for those that ask for permission and those that commands open.
     HideCursor,
-    /// The same, but this was not measured for all.
-    MayHideCursor,
-    /// Only commands open one: it never asks for permission.
+    /// Commands open one. It does not ask for permission itself, but its
+    /// extensions can ask something during a turn.
     FromCommands,
     /// Nothing tells.
     Unseen,
