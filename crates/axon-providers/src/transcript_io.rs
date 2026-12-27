@@ -620,7 +620,8 @@ pub(crate) fn save_cursors(path: &Path, doc: &impl Serialize) -> io::Result<()> 
         .unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut tmp, doc)?;
+    // The serializer would write every number and every quote by itself.
+    io::Write::write_all(&mut tmp, &serde_json::to_vec(doc)?)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())
