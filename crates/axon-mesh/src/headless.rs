@@ -1058,11 +1058,11 @@ pub(crate) fn explain_peer(node: &str, feature: &str, error: anyhow::Error) -> a
     }
 }
 
-/// A peer's refusal that is safe to show, with its original status.
+/// A refusal that is safe to show, with its status, such as that of a peer.
 #[derive(Debug)]
 pub(crate) struct PeerRefusal {
     pub status: reqwest::StatusCode,
-    text: String,
+    pub text: String,
 }
 
 impl std::fmt::Display for PeerRefusal {

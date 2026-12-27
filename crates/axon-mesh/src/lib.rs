@@ -17,6 +17,7 @@ mod focus;
 mod headless;
 mod history;
 mod interaction;
+mod invoke;
 mod mailbox;
 #[cfg(test)]
 mod naming_tests;
@@ -119,6 +120,7 @@ use axon_proto::{
     address::ChannelId,
     config::{NodeConfig, PeerEntry, PeersConfig},
     v1::HealthResponse,
+    v2::ADAPTER_CAPABILITIES,
 };
 use axum::{
     Extension, Json, Router,
@@ -472,6 +474,7 @@ async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
         version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: 1,
         latest_seq: m.db(|m| Ok(m.store.cursor()?.seq)).await?,
+        adapter_capabilities: ADAPTER_CAPABILITIES.iter().map(|&c| c.into()).collect(),
     }))
 }
 /// Whether a prompt that the agent got (without spaces) holds this message. The
@@ -1222,6 +1225,11 @@ impl Mesh {
                     get(presence::get).post(presence::update),
                 )
                 .route("/internal/adapter", get(adapter::upgrade))
+                // Only here: a bearer token does not say which agent asks.
+                .route(
+                    "/internal/invoke",
+                    post(invoke::request).layer(DefaultBodyLimit::max(invoke::MAX_REQUEST)),
+                )
                 .layer(Extension(Private))
         } else {
             clients.route_layer(middleware::from_fn_with_state(self.clone(), auth::client))
@@ -1242,6 +1250,10 @@ impl Mesh {
             .route("/peer/v1/channels/{owner}/{id}/append", post(bus::append))
             .route("/peer/v1/channels/{owner}/{id}/accept", post(bus::accept))
             .route("/peer/v1/watchdog/alert", post(bus::push))
+            .route(
+                "/peer/v1/invoke",
+                post(invoke::receive).layer(DefaultBodyLimit::max(invoke::MAX_REQUEST)),
+            )
             .route("/peer/v1/term", get(term::peer))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::peer));
         clients
