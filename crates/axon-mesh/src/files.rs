@@ -68,7 +68,9 @@ pub(crate) async fn handle(
             .collect();
     match action {
         "dirs" => return dirs(m, req, params).await,
-        "doc" | "docs" => return document::handle(m, action == "docs", params).await,
+        "doc" | "docs" | "picture" => {
+            return document::handle(m, action, req, params).await;
+        }
         "media" => {
             return media::serve(m, media_id.context("missing media id")?, req, params).await;
         }

@@ -1,8 +1,13 @@
-//! Markdown documents anywhere on this host, for a client that shows them.
-//! Nothing else can be read here: both the name asked for and the file behind
-//! it have to be Markdown.
+//! Markdown documents anywhere on this host, for a client that shows and edits
+//! them. Nothing else can be read or written here: both the name asked for and
+//! the file behind it have to be Markdown. The one exception are the pictures
+//! that a document shows, see `picture`.
+mod picture;
+mod save;
+
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     fs::File,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -16,6 +21,9 @@ use axon_proto::{
 };
 use axum::{
     Json,
+    body::to_bytes,
+    extract::Request,
+    http::Method,
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -65,16 +73,31 @@ struct Listing {
     truncated: bool,
 }
 
-pub(super) async fn handle(m: &Mesh, list: bool, params: Params) -> Result<Response> {
+pub(super) async fn handle(
+    m: &Mesh,
+    action: &str,
+    req: Request,
+    params: Params,
+) -> Result<Response> {
     let roots = m.config.allowed_workspaces.iter().map(PathBuf::from);
     let roots: Vec<_> = roots.collect();
+    let text = if req.method() == Method::PUT {
+        let body = to_bytes(req.into_body(), MAX_SIZE as usize).await;
+        Some(body.map_err(|_| too_large())?)
+    } else {
+        None
+    };
+    let action = action.to_owned();
     let host = m.config.node_id.clone();
+    // Once it has begun, a client that goes away does not stop it.
     tokio::task::spawn_blocking(move || {
         let param = |key: &str| params.get(key).map_or("", String::as_str);
-        Ok(if list {
-            Json(listing(host, &roots, param("dir"))?).into_response()
-        } else {
-            Json(read(host, &roots, param("path"), param("known"))?).into_response()
+        let path = param("path");
+        Ok(match (action.as_str(), text) {
+            ("docs", _) => Json(listing(host, &roots, param("dir"))?).into_response(),
+            ("picture", _) => picture::read(&roots, path, param("src"))?,
+            (_, Some(text)) => save::save(host, &roots, path, param("version"), &text)?,
+            _ => Json(read(host, &roots, path, param("known"))?).into_response(),
         })
     })
     .await?
@@ -132,7 +155,16 @@ fn below_root(real: &Path) -> Result<(File, &Path)> {
     Ok((open_root(Path::new("/"))?, real.strip_prefix("/")?))
 }
 
-fn open(roots: &[PathBuf], raw: &str) -> Result<(PathBuf, File)> {
+struct Opened {
+    /// As asked for.
+    path: PathBuf,
+    file: File,
+    /// Where the file really is.
+    dir: File,
+    name: OsString,
+}
+
+fn open(roots: &[PathBuf], raw: &str) -> Result<Opened> {
     // Before anything is looked up: this is no way to find out which other files exist.
     if !is_document(Path::new(raw.trim())) {
         return Err(bad("not a Markdown document"));
@@ -141,12 +173,44 @@ fn open(roots: &[PathBuf], raw: &str) -> Result<(PathBuf, File)> {
     if !is_document(&real) {
         return Err(bad("not a Markdown document"));
     }
-    let (root, relative) = below_root(&real)?;
-    let file = regular(&root, relative).map_err(|e| match e.kind() {
+    let failed = |e: io::Error| match e.kind() {
         io::ErrorKind::NotFound => missing(),
         _ => bad("cannot read this document"),
-    })?;
-    Ok((path, file))
+    };
+    let (dir, name) = parent(&real).map_err(failed)?;
+    let file = regular(&dir, Path::new(&name)).map_err(failed)?;
+    Ok(Opened {
+        path,
+        file,
+        dir,
+        name,
+    })
+}
+
+/// The directory of a file, opened, and the name of the file in it.
+fn parent(real: &Path) -> io::Result<(File, OsString)> {
+    let parent = real.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = real.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let relative = parent.strip_prefix("/").map_err(io::Error::other)?;
+    let dir = walk(open_root(Path::new("/"))?, relative, false)?;
+    Ok((dir, name.to_owned()))
+}
+
+fn too_large() -> anyhow::Error {
+    error(ERR_PAYLOAD_TOO_LARGE, "document exceeds 4 MiB")
+}
+
+fn content(file: &File) -> Result<Vec<u8>> {
+    if file.metadata()?.len() > MAX_SIZE {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    // It can have grown since.
+    file.take(MAX_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SIZE {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 fn time(time: impl Into<DateTime<Utc>>) -> String {
@@ -154,19 +218,9 @@ fn time(time: impl Into<DateTime<Utc>>) -> String {
 }
 
 fn read(host_id: String, roots: &[PathBuf], raw: &str, known: &str) -> Result<Document> {
-    let (path, file) = open(roots, raw)?;
-    let too_large = || error(ERR_PAYLOAD_TOO_LARGE, "document exceeds 4 MiB");
-    let meta = file.metadata()?;
-    if meta.len() > MAX_SIZE {
-        return Err(too_large());
-    }
-    let modified_at = time(meta.modified()?);
-    let mut bytes = Vec::new();
-    // It can have grown since.
-    file.take(MAX_SIZE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SIZE {
-        return Err(too_large());
-    }
+    let Opened { path, file, .. } = open(roots, raw)?;
+    let modified_at = time(file.metadata()?.modified()?);
+    let bytes = content(&file)?;
     let version = sha256_hex(&bytes);
     let size = bytes.len() as u64;
     let (content, lossy) = match String::from_utf8(bytes) {

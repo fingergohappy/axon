@@ -71,7 +71,99 @@ fn check_git_drivers(repo: &Path, diff: impl Fn() -> Response) {
     fs::remove_file(repo.join(".gitattributes")).unwrap();
 }
 
-/// Read through the gateway. Returns the address of a document on the owner.
+/// Through the gateway, and only the version the client knows.
+fn write_document(gateway: &Node, owner: &Node, repo: &Path, plan: &Path, machine: &str) {
+    let put = |path: &Path, version: &str, text: &str| {
+        let query = [("path", path.to_str().unwrap()), ("version", version)];
+        let request = gateway.http.put(format!("{machine}/doc")).query(&query);
+        let request = request.bearer_auth(TOKEN).body(text.to_owned());
+        request.send().unwrap()
+    };
+    let version = |text: &str| axon_proto::auth::sha256_hex(text);
+    fs::write(plan, "# 旧\r\n").unwrap();
+    let saved = expect(put(plan, &version("# 旧\r\n"), "# 新\r\n"), StatusCode::OK);
+    assert_eq!(saved["version"], version("# 新\r\n"));
+    assert_eq!(saved["path"], plan.to_str().unwrap());
+    assert_eq!(fs::read_to_string(plan).unwrap(), "# 新\r\n");
+    let refused = expect(put(plan, &version("# 旧\r\n"), "x"), StatusCode::CONFLICT);
+    assert_eq!(refused["error"]["code"], "conflict");
+    assert_eq!(refused["error"]["details"]["version"], version("# 新\r\n"));
+
+    // Clients of both nodes at once: each version is replaced once.
+    let known = version("# 新\r\n");
+    let codes: Vec<_> = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..6)
+            .map(|n| {
+                let node = [gateway, owner][n % 2];
+                let known = &known;
+                scope.spawn(move || {
+                    let url = format!("http://{}/v1/machines/{}/doc", node.addr, owner.id);
+                    let query = [("path", plan.to_str().unwrap()), ("version", known)];
+                    let request = node.http.put(url).query(&query).bearer_auth(TOKEN);
+                    let response = request.body(format!("writer {n}\n")).send().unwrap();
+                    (response.status(), format!("writer {n}\n"))
+                })
+            })
+            .collect();
+        writers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    let won: Vec<_> = codes.iter().filter(|(c, _)| *c == StatusCode::OK).collect();
+    assert_eq!(won.len(), 1, "{codes:?}");
+    assert_eq!(fs::read_to_string(plan).unwrap(), won[0].1);
+
+    for (path, status, code) in [
+        ("docs/new.md", StatusCode::NOT_FOUND, "document_not_found"),
+        ("docs/config.md", StatusCode::BAD_REQUEST, "bad_request"),
+        ("docs/outside.md", StatusCode::BAD_REQUEST, "bad_request"),
+        ("work/extra", StatusCode::BAD_REQUEST, "bad_request"),
+    ] {
+        let refused = expect(put(&repo.join(path), &version("outside"), "x"), status);
+        assert_eq!(refused["error"]["code"], code, "{path}");
+    }
+    let big = "a".repeat((4 << 20) + 1);
+    let current = version(&won[0].1);
+    let refused = expect(put(plan, &current, &big), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(refused["error"]["code"], "payload_too_large");
+    let whole = "é".repeat(2 << 20);
+    expect(put(plan, &current, &whole), StatusCode::OK);
+    assert!(!repo.join("docs/new.md").exists());
+    assert_eq!(
+        fs::read_to_string(gateway.dir.join("outside.md")).unwrap(),
+        "outside"
+    );
+    let url = format!("{machine}/doc?path=/a.md&version=x");
+    assert_eq!(
+        gateway.http.put(&url).send().unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    fs::write(plan, "# 方案二\n").unwrap();
+}
+
+fn show_picture(owner: &Node, repo: &Path, get: &impl Fn(&str, &[(&str, &str)]) -> Response) {
+    let doc = repo.join("docs/pictures.md");
+    let png = b"\x89PNG\r\n\x1a\n rest";
+    fs::write(&doc, "![a](%E5%9B%BE.png) ![b](../../config.toml)").unwrap();
+    fs::write(repo.join("docs/图.png"), png).unwrap();
+    fs::write(repo.join("docs/other.png"), png).unwrap();
+    let picture = |source| {
+        let path = ("path", doc.to_str().unwrap());
+        get("doc/picture", &[path, ("src", source)])
+    };
+    let shown = picture("%E5%9B%BE.png");
+    assert_eq!(shown.status(), StatusCode::OK, "{}", owner.id);
+    assert_eq!(shown.headers()["content-type"], "image/png");
+    assert_eq!(shown.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(&shown.bytes().unwrap()[..], png);
+    for source in ["other.png", "../../config.toml"] {
+        assert_eq!(
+            picture(source).status(),
+            StatusCode::BAD_REQUEST,
+            "{source}"
+        );
+    }
+}
+
+/// A stand-in that writes down its arguments and then ends.
 fn documents(gateway: &Node, owner: &Node, repo: &Path, session: &str) -> String {
     let machine = format!("http://{}/v1/machines/{}", gateway.addr, owner.id);
     let get = |action: &str, pairs: &[(&str, &str)]| {
@@ -139,6 +231,8 @@ fn documents(gateway: &Node, owner: &Node, repo: &Path, session: &str) -> String
         gateway.http.get(&url).send().unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
+    write_document(gateway, owner, repo, &plan, &machine);
+    show_picture(owner, repo, &get);
     assert_eq!(
         gateway
             .http

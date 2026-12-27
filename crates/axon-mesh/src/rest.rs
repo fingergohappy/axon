@@ -29,7 +29,8 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/sessions/{id}/{action}", get(handle).post(handle))
         .route("/sessions/{id}/queue/{qid}", post(handle).delete(handle))
         .route("/machines/{host}/dirs", get(handle).post(handle))
-        .route("/machines/{host}/doc", get(handle))
+        .route("/machines/{host}/doc", get(handle).put(handle))
+        .route("/machines/{host}/doc/picture", get(handle))
         .route("/machines/{host}/docs", get(handle))
         .route("/machines/{host}/tmux/{resource}", get(handle).post(handle))
         .route(
@@ -123,6 +124,8 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
             StatusCode::CONFLICT
         }
         ERR_MACHINE_OFFLINE => StatusCode::SERVICE_UNAVAILABLE,
+        ERR_DOCUMENT_NOT_WRITABLE => StatusCode::FORBIDDEN,
+        ERR_DISK_FULL => StatusCode::INSUFFICIENT_STORAGE,
         ERR_PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
         ERR_PROVIDER_ERROR => StatusCode::BAD_GATEWAY,
         ERR_INTERNAL => StatusCode::INTERNAL_SERVER_ERROR,
@@ -236,11 +239,10 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
             return compat::handle(m, resource, target, op, req).await;
         }
         let action = match req.uri().path().rsplit('/').next() {
-            Some("doc") => "doc",
-            Some("docs") => "docs",
-            _ => "dirs",
+            Some(action @ ("doc" | "docs" | "picture")) => action.to_owned(),
+            _ => "dirs".to_owned(),
         };
-        return files::handle(m, None, action, None, req).await;
+        return files::handle(m, None, &action, None, req).await;
     }
     if let Some(id) = path.remove("id") {
         let node = owner(&id).map_err(|_| error(ERR_SESSION_NOT_FOUND, "invalid session id"))?;
