@@ -340,7 +340,12 @@ impl State {
                             self.dirty = true;
                             adopted_move = true;
                         }
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
                             moved_cursor = Some(old_cursor.clone());
                         }
                         Ok(None) | Err(_) => {}
@@ -441,6 +446,15 @@ impl State {
                     sub.awaiting_file = false;
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                // Read now, all of it would seem new.
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let kick = self.kick.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(crate::transcript_io::COPY_TIME).await;
+                        kick.notify_one();
+                    });
+                    return;
+                }
                 Ok(None) | Err(_) => {
                     sub.moved_cursor = None;
                     sub.turn.reset();
@@ -1021,6 +1035,31 @@ mod tests {
         let copied = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
         assert_eq!(copied.entries.len(), 1);
         assert_eq!(copied.entries[0].text, "after-copy");
+
+        // 3) The same, seen in the middle of the copy.
+        let dir_d = home.path().join("proj-d");
+        fs::create_dir_all(&dir_d).unwrap();
+        let path_d = dir_d.join(path_c.file_name().unwrap());
+        session.transcript.transcript_path = path_d.display().to_string();
+        let whole = fs::read(&path_c).unwrap();
+        fs::write(&path_d, &whole[..whole.len() / 2]).unwrap();
+        watcher.upsert_target(session.clone()).await.unwrap();
+        assert!(updates.try_recv().is_err(), "half a copy is not new");
+        fs::write(&path_d, &whole).unwrap();
+        append(&path_d, "after-slow-copy");
+        let copied = timeout(WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(copied.entries.len(), 1);
+        assert_eq!(copied.entries[0].text, "after-slow-copy");
+
+        // 4) A short file that stays short is read after all.
+        let dir_e = home.path().join("proj-e");
+        fs::create_dir_all(&dir_e).unwrap();
+        let path_e = dir_e.join(path_c.file_name().unwrap());
+        fs::write(&path_e, line("fresh")).unwrap();
+        session.transcript.transcript_path = path_e.display().to_string();
+        watcher.upsert_target(session.clone()).await.unwrap();
+        let fresh = timeout(3 * WAIT, updates.recv()).await.unwrap().unwrap();
+        assert_eq!(fresh.entries[0].text, "fresh");
 
         watcher.stop().await.unwrap();
     }

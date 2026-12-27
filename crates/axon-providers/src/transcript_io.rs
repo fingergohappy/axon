@@ -8,6 +8,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime},
 };
 
 const CHUNK: u64 = 8 << 20;
@@ -227,6 +228,10 @@ pub(crate) struct IncrementalBatch {
     pub next: StreamCursor,
 }
 
+/// How long a file may take to be copied.
+pub(crate) const COPY_TIME: Duration = Duration::from_secs(2);
+
+/// `WouldBlock`: it is shorter, but may still be on its way.
 pub(crate) fn adopt_moved_cursor(
     path: &Path,
     cursor: &StreamCursor,
@@ -237,7 +242,11 @@ pub(crate) fn adopt_moved_cursor(
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
     if cursor.offset > meta.len() {
-        return Ok(None);
+        let is_new = |at: SystemTime| at.elapsed().is_ok_and(|age| age < COPY_TIME);
+        return match meta.created() {
+            Ok(at) if is_new(at) => Err(io::ErrorKind::WouldBlock.into()),
+            _ => Ok(None),
+        };
     }
     let same_inode = cursor.inode != 0 && cursor.inode == meta.ino() && cursor.device == meta.dev();
     let offset = if cursor.fingerprint.is_empty() {
