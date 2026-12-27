@@ -1573,6 +1573,7 @@ mod tests {
             deferred_done_at: None,
             state_known: false,
             process: String::new(),
+            hook_reported: false,
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",
@@ -1682,6 +1683,7 @@ mod tests {
             deferred_done_at: None,
             state_known: false,
             process: String::new(),
+            hook_reported: false,
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",

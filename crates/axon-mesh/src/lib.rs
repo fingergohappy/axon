@@ -38,6 +38,9 @@ mod search;
 mod templates;
 mod term;
 mod tls;
+mod way_out;
+#[cfg(test)]
+mod way_out_tests;
 mod workers;
 
 pub use term::link::WsTermStream;
@@ -73,6 +76,10 @@ struct DraftState {
     /// When it was last known that no menu is open: at a new turn, or after Esc.
     /// A report can come before the daemon hears that its command has arrived.
     menu_closed: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the user last pressed Enter, which ends most menus.
+    chosen: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the daemon last pressed Esc to close whatever is open.
+    freed: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// What the hooks of an agent have reported since the daemon started.
@@ -94,6 +101,8 @@ impl DraftState {
             conversation: None,
             commanded: None,
             menu_closed: None,
+            chosen: None,
+            freed: None,
         }
     }
 
@@ -139,6 +148,13 @@ impl DraftState {
             has_text: self.tracker.has_text() || self.dialog.holds_text(),
             interrupted: self.interrupted,
         }
+    }
+
+    /// What the next daemon has to know. It cannot tell a menu from a draft.
+    fn stored(&self) -> InputDraft {
+        let mut draft = self.summary();
+        draft.has_text |= self.may_be_in_a_menu();
+        draft
     }
 }
 
@@ -314,6 +330,8 @@ struct Inner {
     /// How long an agent that has not reported a state must draw nothing to
     /// count as idle.
     unreported_quiet_ms: std::sync::atomic::AtomicU64,
+    /// How long an agent gets to act on Esc.
+    esc_rest_ms: std::sync::atomic::AtomicU64,
     /// Takes the shims for old ones, which do not report terminal modes.
     #[cfg(test)]
     old_shims: std::sync::atomic::AtomicBool,
@@ -568,6 +586,8 @@ impl Mesh {
         observer: Option<Arc<dyn Observer>>,
     ) -> Result<(Self, Option<push::Worker>)> {
         let (push, worker) = push::setup(&config)?;
+        // The report that a turn has ended may have come while no daemon ran.
+        SessionService::new(store.clone()).doubt_running()?;
         let mesh = Mesh(Arc::new(Inner {
             config,
             stop,
@@ -608,6 +628,7 @@ impl Mesh {
             last_sent: Mutex::default(),
             modes_read: Mutex::default(),
             unreported_quiet_ms: std::sync::atomic::AtomicU64::new(10_000),
+            esc_rest_ms: std::sync::atomic::AtomicU64::new(1000),
             #[cfg(test)]
             old_shims: Default::default(),
             #[cfg(test)]
@@ -776,9 +797,9 @@ impl Mesh {
                 slot.insert(DraftState::restored(drafts.get(instance.as_str())?))
             }
         };
-        let before = state.summary();
+        let before = state.stored();
         change(state);
-        let after = state.summary();
+        let after = state.stored();
         drop(states);
         if after != before {
             drafts.set(instance.as_str(), after)?;
@@ -846,7 +867,7 @@ impl Mesh {
         let id = instance.clone();
         self.in_background(move |m| {
             // Store what holds now: more keys may have followed.
-            let now = m.drafts.lock().unwrap().get(&id).map(DraftState::summary);
+            let now = m.drafts.lock().unwrap().get(&id).map(DraftState::stored);
             let drafts = DraftService::new(m.store.clone());
             Ok(drafts.set(id.as_str(), now.unwrap_or_default())?)
         });
@@ -888,6 +909,7 @@ impl Mesh {
     /// The agent is gone, and another one may start in the same shell.
     fn forget_agent(&self, instance: &axon_proto::address::InstanceId) -> Result<()> {
         self.hook_reports.lock().unwrap().remove(instance);
+        self.doubt_unsettled(instance)?;
         self.dialogs.lock().unwrap().clear(instance);
         self.histories_read.lock().unwrap().remove(instance);
         self.courier.forget(|id| id == instance);
@@ -896,6 +918,22 @@ impl Mesh {
             d.prompted();
             d.not_interrupted();
         })
+    }
+
+    /// What may have reached the last agent is not in the box of the next one,
+    /// so it need not wait there as long as usual.
+    fn doubt_unsettled(&self, instance: &axon_proto::address::InstanceId) -> Result<()> {
+        let tree = WorkspaceTreeService::new(self.store.clone());
+        let Ok(pane) = tree.instance(instance) else {
+            return Ok(());
+        };
+        for claim in DispatchService::new(self.store.clone()).unknown(&pane.pane_key)? {
+            if claim.item().instance_id == *instance {
+                let mut vanished = self.vanished.lock().unwrap();
+                vanished.entry(claim.item().id).or_default();
+            }
+        }
+        Ok(())
     }
 
     /// The agent reported a message after the delivery had been given up. Then
@@ -1156,7 +1194,12 @@ impl Mesh {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
             state.last_key = Some(chrono::Utc::now());
-            let before = state.summary();
+            let before = state.stored();
+            if bytes.contains(&b'\r')
+                || menu_keys(bytes).is_some_and(|k| k.contains(&MenuKey::Enter))
+            {
+                state.chosen = state.last_key;
+            }
             if status == Some(SessionStatus::Waiting) {
                 // These keys go to the dialog, not into the input box.
                 if state.dialog.is_clean()
@@ -1211,7 +1254,7 @@ impl Mesh {
                 // Esc in an idle agent leaves the box as it is.
                 state.interrupted = state.tracker.escaped() && (state.interrupted || running);
             }
-            state.summary() != before
+            state.stored() != before
         };
         for _ in 0..choices {
             self.note_choice(instance);

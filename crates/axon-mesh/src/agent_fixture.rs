@@ -136,14 +136,19 @@ impl AgentFixture {
         tree.mark_live(&hello)?;
         let pane = tree.instance(&target.instance_id)?;
         let mut tty = String::new();
+        let mut started = false;
         for _ in 0..100 {
             tty = std::fs::read_to_string(&tty_file).unwrap_or_default();
-            if received.is_file() && !tty.trim().is_empty() {
+            // The shell opens the file before it becomes the agent.
+            let rows = mesh.mux.inspect_pane_processes("p-target").await?;
+            let agent = agent.to_string_lossy();
+            started = rows.first().is_some_and(|r| r.args.starts_with(&*agent));
+            if started && received.is_file() && !tty.trim().is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        ensure!(received.is_file(), "the agent stand-in did not start");
+        ensure!(started, "the agent stand-in did not start");
         Ok(Self {
             mesh,
             sender: sender.pane_key,
@@ -206,6 +211,10 @@ impl AgentFixture {
             "the hook was ignored"
         );
         Ok(())
+    }
+
+    pub fn dir(&self) -> &Path {
+        self._dir.path()
     }
 
     pub fn status(&self) -> Result<SessionStatus> {

@@ -137,6 +137,25 @@ pub(crate) fn checked_paste(paste: &str) -> Result<String> {
     Ok(paste)
 }
 
+/// Before a message that shall not wait: closes what keeps it from the input
+/// box. True if Esc was pressed, which has also ended the turn.
+async fn free_box(m: &Mesh, r: &SessionRecord, mode: PromptDeliveryMode) -> Result<bool> {
+    let (key, instance) = (r.pane_key.parse()?, r.instance_id.parse()?);
+    match mode {
+        PromptDeliveryMode::Interrupt => m.free_box(&key, &instance).await?.map_err(refusal_error),
+        PromptDeliveryMode::CutIn => m.close_forgotten_menu(&key, &instance).await,
+        _ => Ok(false),
+    }
+}
+
+/// The turn is over already. A second Esc would do something else.
+fn how(mode: PromptDeliveryMode, freed: bool) -> PromptDeliveryMode {
+    match mode {
+        PromptDeliveryMode::Interrupt if freed => PromptDeliveryMode::CutIn,
+        mode => mode,
+    }
+}
+
 async fn submit(
     m: &Mesh,
     r: SessionRecord,
@@ -183,8 +202,11 @@ async fn submit(
         delivery_mode: mode,
     };
     let key = r.pane_key.parse()?;
-    let interrupt = mode == PromptDeliveryMode::Interrupt;
-    let (route, observed) = if mode == PromptDeliveryMode::Queue {
+    let freed = free_box(m, &r, mode).await?;
+    let interrupt = mode == PromptDeliveryMode::Interrupt && !freed;
+    let (route, observed) = if freed {
+        (None, gate_now(m, &r).await?)
+    } else if mode == PromptDeliveryMode::Queue {
         (
             None,
             m.gate(&key, &r.instance_id.parse()?, Sender::User).await,
@@ -223,14 +245,16 @@ async fn submit(
                 GateState::Waiting => refusal_error(Refusal::Menu),
                 _ => error(ERR_CONFLICT, "agent waiting or unavailable"),
             })?;
+            // It shall not wait behind others either.
+            let at_once = force || mode == PromptDeliveryMode::Interrupt;
             let claim = if is_asking {
                 None
             } else if joins {
                 d.claim_prompt_joining(&key, &g.instance_id, id)?
             } else if decision == Decision::Deliver {
                 match is_direct {
-                    true => d.claim_prompt_direct(&key, &g, id, force)?,
-                    false => d.claim_prompt(&key, &g, id, force)?,
+                    true => d.claim_prompt_direct(&key, &g, id, at_once)?,
+                    false => d.claim_prompt(&key, &g, id, at_once)?,
                 }
             } else {
                 None
@@ -252,7 +276,8 @@ async fn submit(
     };
     if let Some(claim) = claim {
         let r = record.clone();
-        let (session, item, done) = apply(m, record, claim, &observed, route, mode, force).await?;
+        let (session, item, done) =
+            apply(m, record, claim, &observed, route, how(mode, freed), force).await?;
         if force {
             if !done {
                 return Err(refused(m, &r, "delivery deferred").await);
@@ -322,7 +347,7 @@ async fn apply(
             // This one does not stay in the queue, where it would get into the
             // input box in its turn.
             if outcome == WriteOutcome::ZeroWritten
-                && discard_unsent
+                && (discard_unsent || interrupt)
                 && let Ok(gate) = gate(m, &r).await
             {
                 outcome = m.inject_prompt(key, &gate, text, dispatch, sender).await;
@@ -406,9 +431,15 @@ async fn send_item(
         })
         .await?
         .ok_or_else(missing)?;
-    let interrupt = mode == PromptDeliveryMode::Interrupt;
-    let (route, observed) = match m.way_for_prompt(&r, &text, interrupt).await? {
+    let freed = free_box(m, &r, mode).await?;
+    let interrupt = mode == PromptDeliveryMode::Interrupt && !freed;
+    let way = match freed {
+        true => None,
+        false => m.way_for_prompt(&r, &text, interrupt).await?,
+    };
+    let (route, observed) = match way {
         Some((route, observed)) => (Some(route), observed),
+        None if freed => (None, gate_now(m, &r).await?),
         None => (None, gate(m, &r).await?),
     };
     if observed.state == GateState::Waiting {
@@ -431,7 +462,8 @@ async fn send_item(
         })
         .await?;
     let again = r.clone();
-    let (session, item, sent) = apply(m, r, claim, &observed, route, mode, false).await?;
+    let (session, item, sent) =
+        apply(m, r, claim, &observed, route, how(mode, freed), false).await?;
     if !sent {
         return Err(refused(m, &again, "delivery deferred").await);
     }

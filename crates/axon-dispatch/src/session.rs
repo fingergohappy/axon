@@ -48,7 +48,8 @@ pub(crate) const STATE_KNOWN_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN state_known INTEGER NOT NULL DEFAULT 0;";
 
 pub(crate) const PROCESS_MIGRATION: &str =
-    "ALTER TABLE sessions ADD COLUMN process TEXT NOT NULL DEFAULT '';";
+    "ALTER TABLE sessions ADD COLUMN process TEXT NOT NULL DEFAULT '';
+     ALTER TABLE sessions ADD COLUMN hook_reported INTEGER NOT NULL DEFAULT 0;";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
@@ -66,6 +67,9 @@ pub struct SessionRecord {
     /// The process of the agent: its PID and when it was started. Empty as long
     /// as it is not known.
     pub process: String,
+    /// The hooks of this process work: one has reported something. Those that
+    /// ran while the daemon was away are lost, though.
+    pub hook_reported: bool,
 }
 
 impl SessionRecord {
@@ -83,10 +87,10 @@ pub struct SessionService(Store);
 
 const MAX_ROWS: usize = 5000;
 const ACTIVE_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_reported
      FROM sessions INDEXED BY active_session_per_pane WHERE active=1 ORDER BY pane_key LIMIT ?";
 const CLOSED_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_reported
      FROM sessions WHERE active=0 ORDER BY rowid DESC LIMIT ?";
 const ACTIVE_ORDINAL: &str = "SELECT ordinal FROM timeline_items INDEXED BY timeline_page
      WHERE session_id=?1 AND ordinal<=?2 ORDER BY ordinal DESC LIMIT 1";
@@ -168,6 +172,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
         deferred_done_at: r.get("deferred_done_at")?,
         state_known: r.get("state_known")?,
         process: r.get("process")?,
+        hook_reported: r.get("hook_reported")?,
     })
 }
 
@@ -335,6 +340,19 @@ impl SessionService {
                 [session_id, run_id],
                 |r| r.get(0),
             )?)
+        })
+    }
+
+    /// Whether these agents still work has to be found out again.
+    pub fn doubt_running(&self) -> Result<()> {
+        let running = serde_json::to_value(SessionStatus::Running)?;
+        self.0.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET state_known=0
+                 WHERE active=1 AND state_known=1 AND session_json ->> '$.status' = ?",
+                [running.as_str()],
+            )?;
+            Ok(())
         })
     }
 
@@ -550,12 +568,12 @@ impl SessionService {
             }
         }
         tx.execute(
-                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known,process)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
+                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known,process,hook_reported)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
                  native_session_id=excluded.native_session_id,transcript_path=excluded.transcript_path,
                  active=excluded.active,session_json=excluded.session_json,
                  deferred_done_at=excluded.deferred_done_at,state_known=excluded.state_known,
-                 process=excluded.process",
+                 process=excluded.process,hook_reported=excluded.hook_reported",
                 params![
                     s.id,
                     record.pane_key,
@@ -567,7 +585,8 @@ impl SessionService {
                     serde_json::to_string(s)?,
                     record.deferred_done_at,
                     record.state_known,
-                    record.process
+                    record.process,
+                    record.hook_reported
                 ],
             )?;
         if record.active {

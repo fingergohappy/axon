@@ -61,8 +61,17 @@ fn settled_session(m: &Mesh, r: &SessionRecord, written: bool) -> Result<Session
 }
 
 async fn gate(m: &Mesh, r: &SessionRecord) -> Result<GateObservation> {
+    gate_for(m, r, Sender::User).await
+}
+
+/// For a message that shall not wait for anything but a menu.
+async fn gate_now(m: &Mesh, r: &SessionRecord) -> Result<GateObservation> {
+    gate_for(m, r, Sender::UserNow).await
+}
+
+async fn gate_for(m: &Mesh, r: &SessionRecord, sender: Sender) -> Result<GateObservation> {
     let gate = m
-        .gate_settled(&r.pane_key.parse()?, &r.instance_id.parse()?, Sender::User)
+        .gate_settled(&r.pane_key.parse()?, &r.instance_id.parse()?, sender)
         .await;
     if m.observer.is_none()
         && !gate
