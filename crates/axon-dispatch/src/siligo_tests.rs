@@ -93,6 +93,106 @@ fn a_message_is_known_again_after_a_restart() -> Result<()> {
 }
 
 #[test]
+fn what_waits_goes_into_the_next_conversation_of_the_same_agent() -> Result<()> {
+    use crate::dispatch::{Accepted, Prompt, PromptContext, WriteOutcome};
+    use axon_proto::v1::{Attachment, AttachmentKind, PromptDeliveryMode};
+    use axon_proto::v2::{GateObservation, GateState};
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    record.session.status = SessionStatus::Idle;
+    let sessions = SessionService::new(store.clone());
+    sessions.upsert(&record)?;
+    let d = DispatchService::new(store.clone());
+    let target = "node:p".parse()?;
+    let gate = GateObservation {
+        instance_id: "i".parse()?,
+        run_id: None,
+        state: GateState::Idle,
+        source: "test".into(),
+        observed_at: chrono::Utc::now(),
+    };
+    let picture = Attachment {
+        id: "a".into(),
+        kind: AttachmentKind::Image,
+        name: "a.png".into(),
+        mime_type: "image/png".into(),
+        size: 1,
+        url: "/a".into(),
+        local_path: "/tmp/a.png".into(),
+        width: None,
+        height: None,
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        source: None,
+    };
+    let submit = |id: &str, run: &str, attachments: &[Attachment]| -> Result<i64> {
+        let context = PromptContext {
+            session_id: "node:s".into(),
+            run_id: run.into(),
+            item: TimelineItem {
+                id: id.into(),
+                text: id.into(),
+                attachments: attachments.to_vec(),
+                ..Default::default()
+            },
+        };
+        let prompt = Prompt {
+            text: id.into(),
+            delivery_mode: PromptDeliveryMode::Queue,
+        };
+        let (_, id) = d.submit_session_prompt(&target, &prompt, &gate, Some(&context))?;
+        Ok(id.expect("queued"))
+    };
+    let queue = || Ok::<_, Error>(sessions.get("node:s")?.expect("a session").session.queue);
+    let command = submit("/new", "run", &[])?;
+    submit("m-1", "run", std::slice::from_ref(&picture))?;
+    submit("m-2", "run", &[])?;
+    let shown = queue()?;
+    assert_eq!(shown[1].message_id.as_deref(), Some("m-1"));
+    assert_eq!(shown[1].attachments, [picture]);
+    assert_eq!(shown[2].message_id.as_deref(), Some("m-2"));
+    assert!(shown[2].attachments.is_empty());
+
+    // The agent begins the conversation before the command counts as delivered.
+    let claim = d.claim_prompt(&target, &gate, command, true)?.expect("it");
+    record = sessions.get("node:s")?.expect("a session");
+    record.run_id = "next".into();
+    sessions.upsert(&record)?;
+    d.finish(&claim, WriteOutcome::Delivered, 1)?;
+    let now = sessions.get("node:s")?.expect("a session").session;
+    assert_eq!(
+        now.status,
+        SessionStatus::Idle,
+        "nothing was sent to that one"
+    );
+    let ids = |queue: &[axon_proto::v1::QueuedPrompt]| -> Vec<String> {
+        let ids = queue.iter().map(|q| q.message_id.clone());
+        ids.map(Option::unwrap_or_default).collect()
+    };
+    assert_eq!(ids(&now.queue), ["m-1", "m-2"]);
+    let found = d.accepted_prompt(&target, "node:s", "/new")?;
+    assert!(matches!(found, Some(Accepted::Delivered(_))), "{found:?}");
+
+    // Another one begins during a delivery that writes nothing.
+    let claim = d.claim(&target, &gate)?.expect("m-1");
+    record = sessions.get("node:s")?.expect("a session");
+    record.run_id = "third".into();
+    sessions.upsert(&record)?;
+    d.finish(&claim, WriteOutcome::ZeroWritten, 1)?;
+    assert_eq!(ids(&queue()?), ["m-1", "m-2"]);
+    let claim = d.claim(&target, &gate)?.expect("m-1");
+    d.finish(&claim, WriteOutcome::Delivered, 1)?;
+    let now = sessions.get("node:s")?.expect("a session").session;
+    assert_eq!((now.status, &*now.preview), (SessionStatus::Running, "m-1"));
+
+    // It does not outlive the agent.
+    record = sessions.get("node:s")?.expect("a session");
+    record.active = false;
+    sessions.upsert(&record)?;
+    assert!(d.pending(&target)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn approval_only_one_connection_claims_and_restart_never_reopens() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("state.db");

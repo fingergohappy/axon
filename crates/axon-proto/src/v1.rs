@@ -45,6 +45,11 @@ pub const ERR_CONFLICT: &str = "conflict";
 pub const ERR_SCREEN_UNAVAILABLE: &str = "screen_unavailable";
 pub const ERR_PROMPT_NOT_WAITING: &str = "prompt_not_waiting";
 pub const ERR_PROMPT_MISMATCH: &str = "prompt_mismatch";
+/// Enter would choose something in it.
+pub const ERR_MENU_OPEN: &str = "menu_open";
+/// Nothing tells whether one is open.
+pub const ERR_MENU_UNKNOWN: &str = "menu_unknown";
+pub const ERR_AGENT_STARTING: &str = "agent_starting";
 pub const ERR_MEDIA_NOT_FOUND: &str = "media_not_found";
 pub const ERR_DOCUMENT_NOT_FOUND: &str = "document_not_found";
 /// The file is read-only, or replacing it would lose its owner or a hard link.
@@ -117,6 +122,12 @@ pub struct QueuedPrompt {
     pub text: String,
     #[serde(with = "crate::rfc3339_secs")]
     pub created_at: DateTime<Utc>,
+    /// The id of its item in the timeline, once it is delivered. It is the one
+    /// that the client has given to the message, if it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -712,6 +723,8 @@ mod tests {
             id: "q".into(),
             text: "check".into(),
             created_at: DateTime::<Utc>::from_timestamp(0, 123_456_789).unwrap(),
+            message_id: None,
+            attachments: vec![],
         };
         assert_eq!(
             to_value(prompt).unwrap()["createdAt"],
@@ -821,9 +834,17 @@ mod tests {
                 id: "q1".into(),
                 text: "test".into(),
                 created_at: DateTime::UNIX_EPOCH,
+                message_id: None,
+                attachments: vec![],
             },
             json!({"id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z"}),
         );
+        round_trip::<QueuedPrompt>(json!({
+            "id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z", "messageId": "m-1",
+            "attachments": [{"id": "a", "kind": "image", "name": "a.png", "mimeType": "image/png",
+                "size": 1, "url": "/a", "localPath": "/tmp/a.png",
+                "createdAt": "1970-01-01T00:00:00Z"}]
+        }));
         assert_snapshot(
             BackgroundTaskItem {
                 id: "task1".into(),
