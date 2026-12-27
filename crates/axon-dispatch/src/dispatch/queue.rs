@@ -16,10 +16,31 @@ impl PromptContext {
         key: &PaneKey,
         instance: &InstanceId,
     ) -> Result<bool> {
+        self.is_active(tx, key, instance, Some(&self.run_id))
+    }
+
+    /// The same agent is still there, maybe with another conversation.
+    fn has_agent(
+        &self,
+        tx: &Transaction<'_>,
+        key: &PaneKey,
+        instance: &InstanceId,
+    ) -> Result<bool> {
+        self.is_active(tx, key, instance, None)
+    }
+
+    fn is_active(
+        &self,
+        tx: &Transaction<'_>,
+        key: &PaneKey,
+        instance: &InstanceId,
+        run: Option<&str>,
+    ) -> Result<bool> {
         Ok(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE active=1 AND id=? AND run_id=? AND pane_key=? AND instance_id=?)",
-            params![self.session_id,self.run_id,key.to_string(),instance.as_str()],
-            |row|row.get(0),
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE active=1 AND id=?1 AND pane_key=?2
+             AND instance_id=?3 AND (?4 IS NULL OR run_id=?4))",
+            params![self.session_id, key.to_string(), instance.as_str(), run],
+            |row| row.get(0),
         )?)
     }
 }
@@ -521,11 +542,11 @@ impl DispatchService {
                 return Err(Error::Conflict("expired delivery claim"));
             }
             let mut status = outcome.status();
-            // A run may end mid-write. Never requeue the old input into a
-            // replacement run after a confirmed zero-byte failure.
+            // The agent may end mid-write. Never requeue the old input for
+            // another one after a confirmed zero-byte failure.
             if status == Status::Queued
                 && let Some(context) = &claim.item.context
-                && !context.active(tx, &claim.item.target, &claim.item.instance_id)?
+                && !context.has_agent(tx, &claim.item.target, &claim.item.instance_id)?
             {
                 status = Status::PaneNotFound;
             }
@@ -800,6 +821,24 @@ pub(crate) fn retire_prompts(tx: &Transaction<'_>, pane: &str, instance: &str) -
     Ok(())
 }
 
+/// The agent has begun another conversation. What the user has written and was
+/// not delivered yet goes into that one.
+pub(crate) fn move_prompts(
+    tx: &Transaction<'_>,
+    pane: &str,
+    instance: &str,
+    run: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE delivery_queue SET prompt_json=json_set(prompt_json,'$.context.run_id',?3)
+         WHERE pane_key=?1 AND instance_id=?2 AND dispatch_id IS NULL
+         AND status IN ('queued','applying')
+         AND json_type(prompt_json,'$.context') IS NOT NULL",
+        [pane, instance, run],
+    )?;
+    Ok(())
+}
+
 /// Retire queued and unknown delivery_queue rows for an exited pane instance.
 /// Queued dispatches transition to `pane_not_found`; unknown rows are removed
 /// from the queue while keeping their dispatch status as `unknown`.
@@ -963,7 +1002,8 @@ pub(super) fn sync_prompts(
         |r| r.get::<_, bool>(0),
     )?;
     let mut stmt = tx.prepare(
-        "SELECT id,coalesce(prompt_json ->> '$.context.item.text',prompt_json ->> 'text'),created_at
+        "SELECT id,coalesce(prompt_json ->> '$.context.item.text',prompt_json ->> 'text'),created_at,
+         prompt_json ->> '$.context.item.id',prompt_json -> '$.context.item.attachments'
          FROM delivery_queue WHERE pane_key=? AND instance_id=? AND dispatch_id IS NULL
          AND status IN ('queued','applying') ORDER BY position,id",
     )?;
@@ -975,14 +1015,20 @@ pub(super) fn sync_prompts(
                 text: r.get(1)?,
                 created_at: chrono::DateTime::from_timestamp(r.get(2)?, 0)
                     .ok_or(Error::Invalid("queue time"))?,
+                message_id: r.get(3)?,
+                attachments: match r.get::<_, Option<String>>(4)? {
+                    Some(raw) => serde_json::from_str(&raw)?,
+                    None => vec![],
+                },
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    if let Some(context) = delivered.filter(|c| c.session_id == session.id && c.run_id == run) {
+    if let Some(context) = delivered.filter(|c| c.session_id == session.id) {
         let mut item = context.item.clone();
         item.ts = Utc::now();
         crate::TimelineService::insert(tx, &session.id, &item)?;
-        if session.status != SessionStatus::Waiting {
+        // A command such as `/new` may have begun another conversation already.
+        if context.run_id == run && session.status != SessionStatus::Waiting {
             session.status = SessionStatus::Running;
             session.preview = item.text;
         }

@@ -500,7 +500,15 @@ impl SessionService {
                 return Err(Error::Conflict("session identity changed"));
             }
             if old.session.id != s.id || old.run_id != record.run_id || !record.active {
-                if old.active {
+                // The same agent with another conversation, as after `/new`.
+                let goes_on = old.active
+                    && record.active
+                    && old.session.id == s.id
+                    && old.session.provider == s.provider;
+                if goes_on {
+                    let (pane, run) = (&record.pane_key, &record.run_id);
+                    crate::dispatch::move_prompts(tx, pane, &record.instance_id, run)?;
+                } else if old.active {
                     crate::dispatch::retire_prompts(tx, &old.pane_key, &old.instance_id)?;
                     s.queue.clear();
                     s.queue_paused = false;
