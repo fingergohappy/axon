@@ -803,11 +803,12 @@ impl ProcessSnapshot {
     /// process of the system first. None if the root is not what it should be.
     #[cfg(target_os = "linux")]
     fn capture_session(root: u32, short: &str) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
         if session_of(root) != Some(root) {
             return None;
         }
-        let tty = std::fs::metadata(format!("/dev/{short}")).ok()?.rdev();
+        let tty = std::fs::metadata(format!("/dev/{short}")).ok()?;
+        let tty = tty.file_type().is_char_device().then(|| tty.rdev())?;
         let mut snapshot = Self::default();
         for entry in std::fs::read_dir("/proc").ok()?.flatten() {
             let pid = entry
