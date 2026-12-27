@@ -1283,7 +1283,7 @@ impl Mesh {
             .route("/peer/v1/watchdog/alert", post(bus::push))
             .route(
                 "/peer/v1/invoke",
-                post(invoke::receive).layer(DefaultBodyLimit::max(invoke::MAX_REQUEST)),
+                post(invoke::receive).layer(DefaultBodyLimit::max(invoke::MAX_PEER_REQUEST)),
             )
             .route("/peer/v1/term", get(term::peer))
             .route_layer(middleware::from_fn_with_state(self.clone(), auth::peer));

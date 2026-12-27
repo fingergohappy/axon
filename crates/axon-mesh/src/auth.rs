@@ -147,10 +147,13 @@ pub(super) async fn peer(
         .get::<axum::extract::OriginalUri>()
         .map_or(&parts.uri, |original| &original.0);
     let path = uri.path_and_query().ok_or(denied)?.as_str();
-    let limit = if uri.path() == "/peer/v1/agent/send" || uri.path().ends_with("/attachments") {
-        crate::files::MAX_UPLOAD
-    } else {
-        MAX_BODY
+    // Before the signature is checked, as it covers the body.
+    let limit = match uri.path() {
+        "/peer/v1/invoke" => crate::invoke::MAX_PEER_REQUEST,
+        path if path == "/peer/v1/agent/send" || path.ends_with("/attachments") => {
+            crate::files::MAX_UPLOAD
+        }
+        _ => MAX_BODY,
     };
     let body = read_peer_body(&parts.headers, ts, sig, Utc::now().timestamp(), body, limit).await?;
     let msg = canonical_peer_message(
