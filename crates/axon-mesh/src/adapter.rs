@@ -14,12 +14,15 @@ use axum::{
     },
     response::Response,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    oneshot, watch,
+};
 
 /// A message of an adapter with capabilities, which may be a picture.
 const MAX_MESSAGE: usize = 12 * 1024 * 1024;
@@ -28,24 +31,27 @@ const MAX_REGISTRATION: usize = 1024 * 1024;
 
 const MAX_CALLS: usize = 32;
 
+/// A call takes the room for its `cancel` along with its own. The rest is for
+/// ACKs.
+const MAX_QUEUE: usize = 2 * MAX_CALLS + 8;
+
+/// How long one message may take to get into the socket of the adapter.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Longer than a call can take or its signature is valid.
 const REMEMBER: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone)]
 struct Conn {
     revoke: watch::Sender<bool>,
-    /// Bounded by `MAX_CALLS`, as nothing else is sent unasked.
-    out: mpsc::UnboundedSender<Message>,
+    /// Fills up if the adapter does not read.
+    out: mpsc::Sender<Message>,
 }
 
 impl Conn {
-    fn new() -> (
-        Self,
-        watch::Receiver<bool>,
-        mpsc::UnboundedReceiver<Message>,
-    ) {
+    fn new() -> (Self, watch::Receiver<bool>, mpsc::Receiver<Message>) {
         let (revoke, revoked) = watch::channel(false);
-        let (out, messages) = mpsc::unbounded_channel();
+        let (out, messages) = mpsc::channel(MAX_QUEUE);
         (Self { revoke, out }, revoked, messages)
     }
 
@@ -53,10 +59,20 @@ impl Conn {
         self.revoke.same_channel(&other.revoke)
     }
 
-    fn send(&self, message: &impl serde::Serialize) -> bool {
-        serde_json::to_string(message)
-            .is_ok_and(|text| self.out.send(Message::Text(text.into())).is_ok())
+    /// Room for one message, or an error if there is none now.
+    fn slot(&self) -> Result<Slot, InvokeError> {
+        self.out.clone().try_reserve_owned().map_err(|e| match e {
+            TrySendError::Full(_) => error("busy", "the app does not take in new actions"),
+            TrySendError::Closed(_) => error("unavailable", "the app has just disconnected"),
+        })
     }
+}
+
+type Slot = mpsc::OwnedPermit<Message>;
+
+fn text(message: &impl serde::Serialize) -> Message {
+    let text = serde_json::to_string(message).expect("messages have string keys");
+    Message::Text(text.into())
 }
 
 struct Lease {
@@ -67,6 +83,8 @@ struct Lease {
 /// A call that was sent and has no answer yet.
 struct Call {
     conn: Conn,
+    /// The room for its `cancel`, so that this can always be sent.
+    cancel: Slot,
     answer: oneshot::Sender<InvokeOutcome>,
 }
 
@@ -113,11 +131,12 @@ impl Registry {
             return false;
         }
         self.max_lease_gen.insert(id.clone(), generation);
+        let id = id.clone();
         let lease = Lease {
             request,
             conn: conn.clone(),
         };
-        if let Some(old) = self.active.insert(lease.request.adapter_id.clone(), lease)
+        if let Some(old) = self.active.insert(id, lease)
             && !current
         {
             old.conn.revoke.send_replace(true);
@@ -166,19 +185,23 @@ impl Registry {
             return Err(error("busy", "too many actions at the same time"));
         }
         let conn = lease.conn.clone();
-        if !conn.send(&ToAdapter::Invoke(invoke)) {
-            return Err(error("unavailable", "the app has just disconnected"));
-        }
+        let (slot, cancel) = (conn.slot()?, conn.slot()?);
+        slot.send(text(&ToAdapter::Invoke(invoke)));
         let (answer, receiver) = oneshot::channel();
         self.sent.insert(invoke.id.clone(), Instant::now());
-        self.calls.insert(invoke.id.clone(), Call { conn, answer });
+        let call = Call {
+            conn,
+            cancel,
+            answer,
+        };
+        self.calls.insert(invoke.id.clone(), call);
         Ok(receiver)
     }
 
     /// Does nothing if the call has ended.
     pub fn cancel(&mut self, id: &str) {
         if let Some(call) = self.calls.remove(id) {
-            call.conn.send(&ToAdapter::Cancel { id });
+            call.cancel.send(text(&ToAdapter::Cancel { id }));
         }
     }
 
@@ -206,29 +229,53 @@ impl Drop for Registration {
 
 impl Registration {
     /// False ends the connection.
-    fn receive(&self, text: &str) -> bool {
+    async fn receive(&self, message: &str) -> bool {
         let Self(mesh, conn) = self;
-        let is_capable = mesh.adapters.lock().unwrap().has_capabilities(conn);
-        if is_capable && let Ok(message) = serde_json::from_str::<FromAdapter>(text) {
+        let has_capabilities = mesh.adapters.lock().unwrap().has_capabilities(conn);
+        if has_capabilities && let Ok(message) = serde_json::from_str::<FromAdapter>(message) {
             mesh.adapters.lock().unwrap().finish(conn, message.result);
             return true;
         }
-        if text.len() > MAX_REGISTRATION {
+        if message.len() > MAX_REGISTRATION {
             return false;
         }
-        let Ok(r) = serde_json::from_str::<AdapterRegisterRequest>(text) else {
+        let Ok(r) = serde_json::from_str::<AdapterRegisterRequest>(message) else {
             return false;
         };
         let ack = serde_json::json!({"leaseGen":r.lease_gen,"ok":true});
+        // Many registrations in a row wait here until their ACKs are out.
+        let Ok(slot) = conn.out.clone().reserve_owned().await else {
+            return false;
+        };
         {
             let mut adapters = mesh.adapters.lock().unwrap();
             // Under one lock, so that no call comes before the ACK.
-            if !adapters.register(conn, r) || !conn.send(&ack) {
+            if !adapters.register(conn, r) {
                 return false;
             }
+            slot.send(text(&ack));
         }
         mesh.topology_wake.notify_one();
         true
+    }
+}
+
+/// Ends if the adapter does not read. Its calls could wait for minutes before
+/// they learn that.
+async fn write(
+    mut sink: impl Sink<Message> + Unpin,
+    mut messages: mpsc::Receiver<Message>,
+    limit: Duration,
+) {
+    while let Some(message) = messages.recv().await {
+        match tokio::time::timeout(limit, sink.send(message)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break,
+            Err(_) => {
+                tracing::warn!("disconnected an adapter that does not read");
+                break;
+            }
+        }
     }
 }
 
@@ -236,13 +283,13 @@ pub(super) async fn upgrade(State(m): State<Mesh>, ws: WebSocketUpgrade) -> Resp
     ws.max_message_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let mut stop = m.stop.clone();
-            let (conn, mut revoked, mut messages) = Conn::new();
+            let (conn, mut revoked, messages) = Conn::new();
             let guard = Registration(m, conn);
-            let (mut sink, mut stream) = socket.split();
+            let (sink, mut stream) = socket.split();
             let read = async {
                 while let Some(Ok(msg)) = stream.next().await {
                     match msg {
-                        Message::Text(text) if !guard.receive(&text) => break,
+                        Message::Text(text) if !guard.receive(&text).await => break,
                         Message::Close(_) => break,
                         _ => {}
                     }
@@ -250,13 +297,7 @@ pub(super) async fn upgrade(State(m): State<Mesh>, ws: WebSocketUpgrade) -> Resp
             };
             // Apart from reading: an adapter that sends a picture may not read
             // until it is done.
-            let write = async {
-                while let Some(message) = messages.recv().await {
-                    if sink.send(message).await.is_err() {
-                        break;
-                    }
-                }
-            };
+            let write = write(sink, messages, WRITE_TIMEOUT);
             // Cancellation also interrupts an ACK blocked on a slow socket.
             tokio::select! {
                 biased;
@@ -308,7 +349,7 @@ mod tests {
         sent.err().unwrap().code
     }
 
-    fn next(messages: &mut mpsc::UnboundedReceiver<Message>) -> serde_json::Value {
+    fn next(messages: &mut mpsc::Receiver<Message>) -> serde_json::Value {
         serde_json::from_str(messages.try_recv().unwrap().to_text().unwrap()).unwrap()
     }
 
@@ -367,6 +408,47 @@ mod tests {
         assert_eq!(next(&mut messages), json!({"cancel": {"id": "2"}}));
         registry.finish(&conn, result("2"));
         assert!(answer.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_adapter_that_does_not_read_gets_no_more_calls() {
+        let mut registry = Registry::default();
+        let (conn, _, mut messages) = Conn::new();
+        assert!(registry.register(&conn, desktop("nekox", 1)));
+        // Every caller gives up at once, so `MAX_CALLS` is never reached.
+        let mut sent = 0;
+        let refused = loop {
+            let id = sent.to_string();
+            match registry.call(&invoke(&id)) {
+                Ok(_) => registry.cancel(&id),
+                Err(error) => break error,
+            }
+            sent += 1;
+            assert!(sent <= MAX_QUEUE, "the queue has no end");
+        };
+        assert_eq!(refused.code, "busy");
+        assert!(registry.calls.is_empty());
+        // Every `cancel` got through, and there is room again.
+        for id in 0..sent {
+            assert_eq!(next(&mut messages)["invoke"]["id"], id.to_string());
+            assert_eq!(next(&mut messages)["cancel"]["id"], id.to_string());
+        }
+        assert!(messages.try_recv().is_err());
+        assert!(registry.call(&invoke("again")).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_adapter_that_does_not_read_is_disconnected() {
+        let (conn, _, messages) = Conn::new();
+        conn.slot().ok().unwrap().send(Message::Text("1".into()));
+        // A sink that never has room.
+        let stuck = futures_util::sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), std::convert::Infallible>>()
+        });
+        let start = tokio::time::Instant::now();
+        write(Box::pin(stuck), messages, WRITE_TIMEOUT).await;
+        assert_eq!(start.elapsed(), WRITE_TIMEOUT);
+        assert_eq!(conn.slot().err().unwrap().code, "unavailable");
     }
 
     #[test]

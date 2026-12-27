@@ -367,6 +367,40 @@ fn agents_use_the_desktop_of_another_node() {
 }
 
 #[test]
+fn an_app_that_does_not_read_is_disconnected() {
+    let tmp = root();
+    let mut b = single(tmp.path());
+    b.start();
+    // Longer than the daemon waits, shorter than the call may take.
+    let limit = Duration::from_secs(30);
+    b.http = Client::builder().no_proxy().timeout(limit).build().unwrap();
+    let mut stuck = app(&b, 1);
+    // More than fits into the socket. The user would have a minute to allow it.
+    let call = |id: &str, text: &str| {
+        json!({
+            "id":id,"capability":"desktop","action":"type","params":{"text":text},
+            "timeoutMs":60000,
+            "caller":{"node":"a","paneKey":"a:p1","name":"x","provider":"claude"}
+        })
+    };
+    let lost: Value = post(&b, "a", &call("1", &"x".repeat(1_000_000)))
+        .json()
+        .unwrap();
+    assert_eq!(lost["error"]["code"], "unknown", "{lost}");
+    let gone: Value = post(&b, "a", &call("2", "")).json().unwrap();
+    assert_eq!(gone["error"]["code"], "unavailable");
+    // It may come back at once.
+    let mut nekox = app(&b, 2);
+    assert!(std::iter::from_fn(|| stuck.read().ok()).count() < 2);
+    std::thread::scope(|scope| {
+        let sent = scope.spawn(|| post(&b, "a", &call("3", "")).json::<Value>().unwrap());
+        let got = receive(&mut nekox);
+        answer(&mut nekox, &got, "value", json!(1));
+        assert_eq!(sent.join().unwrap(), json!({"value":1}));
+    });
+}
+
+#[test]
 fn a_call_that_is_too_large_is_refused_before_its_signature_is_checked() {
     use std::io::{Read, Write};
     let tmp = root();
