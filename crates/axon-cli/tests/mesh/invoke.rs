@@ -268,6 +268,22 @@ fn agents_use_the_desktop_of_another_node() {
     answer(&mut nekox, &call, "value", json!({"output":""}));
     assert_eq!(asked.end().0, 0);
 
+    // The app goes on without the desktop. Its late answer, too long for a
+    // connection that never had it, does not end the connection.
+    let asked = Asked::new(&a, "status --host b");
+    let call = receive(&mut nekox);
+    let mut registration =
+        json!({"adapterId":"nekox-desktop","leaseGen":1,"surfaces":[],"capabilities":[]});
+    let text = registration.to_string();
+    nekox.send(Message::Text(text.into())).unwrap();
+    assert_eq!(receive(&mut nekox)["cancel"]["id"], call["invoke"]["id"]);
+    assert_eq!(receive(&mut nekox)["ok"], true);
+    asked.fails_with("disabled");
+    answer(&mut nekox, &call, "value", json!("x".repeat(2 << 20)));
+    Asked::new(&a, "status --host b").fails_with("unavailable");
+    registration["capabilities"] = json!(["desktop"]);
+    register(&mut nekox, &registration);
+
     // The agent stops waiting, by Ctrl-C and by its end.
     for (node, args) in [(&a, "status --host b"), (&b, "status")] {
         let asked = Asked::new(node, args);
