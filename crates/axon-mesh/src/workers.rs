@@ -1365,21 +1365,26 @@ async fn held_back_dispatch_says_why_and_arrives_by_itself() -> Result<()> {
     let f = crate::agent_fixture::AgentFixture::new().await?;
     let (mesh, key) = (&f.mesh, &f.pane.pane_key);
     mesh.draft_defer_notify_secs
-        .store(1, std::sync::atomic::Ordering::Relaxed);
+        .store(600, std::sync::atomic::Ordering::Relaxed);
     let dispatches = DispatchService::new(mesh.store.clone());
     let notice = |kind: &str| -> Option<String> {
         let digest = axon_proto::auth::sha256_hex(format!("{kind}:d-1"));
         let id = format!("reply-{}", &digest[..48]);
         dispatches.lookup(&id).ok().map(|(req, _)| req.headline)
     };
-    let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
+    // As if so many seconds had passed, whatever the speed of this machine.
+    let pass = |seconds| {
+        for (_, _, since) in mesh.defer_blocked_since.lock().unwrap().values_mut() {
+            *since = since.checked_sub(Duration::from_secs(seconds)).unwrap();
+        }
+    };
 
     // 1. The agent has not reported anything yet.
     let req = f.dispatch("d-1", DispatchDeliveryMode::Queue)?;
     assert_eq!(mesh.submit(&req).await?.status, DispatchStatus::Queued);
     assert!(!mesh.deliver_pane(key, &[]).await?);
     assert_eq!(notice("state-unknown"), None);
-    pause(1100).await;
+    pass(600);
     assert!(!mesh.deliver_pane(key, &[]).await?);
     assert!(notice("state-unknown").unwrap().contains("没有上报过状态"));
 
@@ -1387,7 +1392,7 @@ async fn held_back_dispatch_says_why_and_arrives_by_itself() -> Result<()> {
     f.report(SessionStatus::Idle)?;
     f.keys("first").await?;
     assert!(!mesh.deliver_pane(key, &[]).await?);
-    pause(700).await;
+    pass(400);
     // Sending it starts a turn and resets the clock.
     f.keys("\r").await?;
     f.report(SessionStatus::Running)?;
@@ -1395,10 +1400,10 @@ async fn held_back_dispatch_says_why_and_arrives_by_itself() -> Result<()> {
     f.report(SessionStatus::Idle)?;
     f.keys("second").await?;
     assert!(!mesh.deliver_pane(key, &[]).await?);
-    pause(500).await;
+    pass(300);
     assert!(!mesh.deliver_pane(key, &[]).await?);
     assert_eq!(notice("draft-deferred"), None);
-    pause(700).await;
+    pass(300);
     assert!(!mesh.deliver_pane(key, &[]).await?);
     assert!(notice("draft-deferred").unwrap().contains("没发出的字"));
     assert_eq!(f.received().await?, "");
