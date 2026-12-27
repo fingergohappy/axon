@@ -328,7 +328,10 @@ impl State {
                             || (old_id.is_empty() && cursor.is_some() && !rotated)
                     });
                 let mut adopted_move = false;
-                let mut moved_cursor = None;
+                // The file can still be missing when the pane reports once more.
+                let mut moved_cursor = same
+                    .filter(|_| same_native)
+                    .and_then(|s| s.moved_cursor.clone());
                 if same_native
                     && rotated
                     && !target.transcript.session_id.is_empty()
@@ -445,8 +448,9 @@ impl State {
                     sub.moved_cursor = None;
                     sub.awaiting_file = false;
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                // Read now, all of it would seem new.
+                // Not there yet. It could come before the read below, which
+                // would take all of it for new.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     let kick = self.kick.clone();
                     tokio::spawn(async move {
@@ -1029,6 +1033,7 @@ mod tests {
         // 2) Cross-dir copy (different inode, identical prefix) with deferred appearance.
         session.transcript.transcript_path = path_c.display().to_string();
         watcher.upsert_target(session.clone()).await.unwrap();
+        watcher.upsert_target(session.clone()).await.unwrap();
         fs::copy(&path_b, &path_c).unwrap();
         append(&path_c, "after-copy");
         watcher.kick();
@@ -1043,6 +1048,7 @@ mod tests {
         session.transcript.transcript_path = path_d.display().to_string();
         let whole = fs::read(&path_c).unwrap();
         fs::write(&path_d, &whole[..whole.len() / 2]).unwrap();
+        watcher.upsert_target(session.clone()).await.unwrap();
         watcher.upsert_target(session.clone()).await.unwrap();
         assert!(updates.try_recv().is_err(), "half a copy is not new");
         fs::write(&path_d, &whole).unwrap();

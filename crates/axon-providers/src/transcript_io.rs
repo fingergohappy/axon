@@ -282,14 +282,22 @@ pub(crate) fn read_batch_until_indexed(
         c.file == path.to_string_lossy()
             && (c.inode == 0 || (c.inode == meta.ino() && c.device == meta.dev()))
     });
+    let mut known = None;
     let start = match same_file.filter(|c| c.offset <= meta.len()) {
         // Legacy cursors sometimes pointed at EOF in the middle of a record.
         Some(c) if c.fingerprint.is_empty() => last_complete_offset(&mut file, c.offset)?,
-        Some(c) if fingerprint(&mut file, c.offset)? == c.fingerprint => c.offset,
+        Some(c) if fingerprint(&mut file, c.offset)? == c.fingerprint => {
+            known = Some(&c.fingerprint);
+            c.offset
+        }
         _ => 0,
     };
     let (lines, offset) = scan_indexed(&mut file, start, meta.len(), CHUNK, pending)?;
     let mut next = checkpoint(path, &mut file, &meta, offset)?;
+    if let Some(known) = known.filter(|_| offset == start) {
+        // The file can have been rewritten just now. Nobody has read that yet.
+        next.fingerprint.clone_from(known);
+    }
     next.last_step_index = same_file.and_then(|c| c.last_step_index);
     let complete_from_start = start == 0
         && (offset == meta.len() || offset >= last_complete_offset(&mut file, meta.len())?);
