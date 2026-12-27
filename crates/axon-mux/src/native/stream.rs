@@ -208,6 +208,7 @@ mod tests {
             path,
             hello: hello.clone(),
             token: Uuid::new_v4(),
+            greeted: std::time::Instant::now(),
         };
         let (controller, _peer) = UnixStream::pair().unwrap();
         backend.controls.lock().unwrap().insert(

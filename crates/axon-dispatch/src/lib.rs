@@ -31,7 +31,8 @@ pub use push_dedup::PushDedupService;
 pub use read_state::ReadStateService;
 pub use registry::{DeviceService, MediaService};
 pub use session::{
-    AXON_TIMELINE_RETENTION_SECS, SessionRecord, SessionService, TimelineService, apply_custom_name,
+    AXON_TIMELINE_RETENTION_SECS, SessionMark, SessionRecord, SessionService, TimelineService,
+    apply_custom_name,
 };
 use store::emit;
 pub use store::{EVENT_RETENTION_SECS, Snapshot, Store, resync_event};

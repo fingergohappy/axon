@@ -54,6 +54,15 @@ pub(crate) const PROCESS_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN process TEXT NOT NULL DEFAULT '';
      ALTER TABLE sessions ADD COLUMN hook_reported INTEGER NOT NULL DEFAULT 0;";
 
+/// Changes with the state of an agent, not with what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMark {
+    run_id: String,
+    status: String,
+    state_known: bool,
+    process: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     pub session: AgentSession,
@@ -291,6 +300,27 @@ impl SessionService {
 
     pub fn list(&self) -> Result<Vec<SessionRecord>> {
         self.0.read(|tx| records(tx, "active=1", [], -1))
+    }
+
+    /// What there is of `list` to notice a change by, without the rest.
+    pub fn marks(&self) -> Result<HashMap<String, SessionMark>> {
+        self.0.read(|tx| {
+            tx.prepare_cached(
+                "SELECT instance_id,run_id,status,state_known,process FROM sessions
+                 WHERE active=1",
+            )?
+            .query([])?
+            .and_then(|r| {
+                let mark = SessionMark {
+                    run_id: r.get(1)?,
+                    status: r.get(2)?,
+                    state_known: r.get(3)?,
+                    process: r.get(4)?,
+                };
+                Ok((r.get(0)?, mark))
+            })
+            .collect()
+        })
     }
 
     /// Snapshot only raw message bodies. The caller decodes and matches them

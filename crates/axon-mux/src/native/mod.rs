@@ -21,7 +21,7 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::UnixStream, time::timeout};
 use uuid::Uuid;
@@ -59,6 +59,8 @@ struct Endpoint {
     path: PathBuf,
     hello: ShimHandshake,
     token: Uuid,
+    /// When the shim last said who it is and how much was printed.
+    greeted: Instant,
 }
 
 async fn connect(path: &Path) -> Result<(UnixStream, ShimHandshake)> {
@@ -190,6 +192,7 @@ impl NativePtyBackend {
                 return reject("changed child identity");
             }
             ep.hello.output_offset = h.output_offset;
+            ep.greeted = Instant::now();
             return Ok(h);
         }
         h.control_gen = h
@@ -205,6 +208,7 @@ impl NativePtyBackend {
             path,
             hello: h.clone(),
             token,
+            greeted: Instant::now(),
         };
         let mut controls = self.controls.lock().unwrap();
         if controls.get(pane).is_some_and(|(old, _)| {
@@ -226,6 +230,53 @@ impl NativePtyBackend {
             return reject("exit identity mismatch");
         }
         Ok(record)
+    }
+
+    /// Like `reconcile_shims`, but shims that are still connected are only asked
+    /// again when their last answer is older than this. Until then the amount of
+    /// output is that of the last answer. What ends is noticed at once.
+    pub async fn reconcile_shims_within(&self, max_age: Duration) -> Result<Reconciliation> {
+        private_dir(&self.dir)?;
+        let mut report = Reconciliation::default();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let result = match path.file_name().and_then(|s| s.to_str()) {
+                Some(name) if name.ends_with(".sock") => {
+                    let pane = name.strip_suffix(".sock").unwrap();
+                    match self.greeted_within(pane, max_age) {
+                        Some(hello) => Ok(hello),
+                        None => timeout(TIMEOUT, self.probe_or_attach(pane, None))
+                            .await
+                            .map_err(MuxError::from)
+                            .and_then(|r| r),
+                    }
+                    .map(|h| report.live.push(h))
+                }
+                Some(name) if name.ends_with(".exit") => {
+                    self.exit(&path).map(|r| report.exits.push(r))
+                }
+                _ => reject("unknown runtime entry"),
+            };
+            if let Err(e) = result {
+                report.isolated.push((path, e.to_string()));
+            }
+        }
+        // Check the actual path, not just the directory iteration: a new
+        // spawn may have inserted a controller while probes were in flight.
+        self.controls
+            .lock()
+            .unwrap()
+            .retain(|_, (ep, _)| match fs::symlink_metadata(&ep.path) {
+                Ok(meta) => meta.file_type().is_socket(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            });
+        Ok(report)
+    }
+
+    fn greeted_within(&self, pane: &str, max_age: Duration) -> Option<ShimHandshake> {
+        let controls = self.controls.lock().unwrap();
+        let (ep, control) = controls.get(pane)?;
+        (ep.greeted.elapsed() < max_age && connected(&control.0)).then(|| ep.hello.clone())
     }
 
     /// Confirm whether the shim for `(pane, instance)` is demonstrably gone
@@ -434,38 +485,7 @@ impl Mux for NativePtyBackend {
     }
 
     async fn reconcile_shims(&self) -> Result<Reconciliation> {
-        private_dir(&self.dir)?;
-        let mut report = Reconciliation::default();
-        for entry in fs::read_dir(&self.dir)? {
-            let path = entry?.path();
-            let result = match path.file_name().and_then(|s| s.to_str()) {
-                Some(name) if name.ends_with(".sock") => {
-                    let pane = name.strip_suffix(".sock").unwrap();
-                    timeout(TIMEOUT, self.probe_or_attach(pane, None))
-                        .await
-                        .map_err(MuxError::from)
-                        .and_then(|r| r)
-                        .map(|h| report.live.push(h))
-                }
-                Some(name) if name.ends_with(".exit") => {
-                    self.exit(&path).map(|r| report.exits.push(r))
-                }
-                _ => reject("unknown runtime entry"),
-            };
-            if let Err(e) = result {
-                report.isolated.push((path, e.to_string()));
-            }
-        }
-        // Check the actual path, not just the directory iteration: a new
-        // spawn may have inserted a controller while probes were in flight.
-        self.controls
-            .lock()
-            .unwrap()
-            .retain(|_, (ep, _)| match fs::symlink_metadata(&ep.path) {
-                Ok(meta) => meta.file_type().is_socket(),
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-            });
-        Ok(report)
+        self.reconcile_shims_within(Duration::ZERO).await
     }
 
     async fn ack_exit_record(&self, pane: &str, id: &InstanceId) -> Result<()> {
