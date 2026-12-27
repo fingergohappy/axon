@@ -46,7 +46,7 @@ pub(crate) fn error(code: &str, message: impl Into<String>) -> InvokeError {
     }
 }
 
-fn refusal(status: StatusCode, text: impl Into<String>) -> anyhow::Error {
+pub(crate) fn refusal(status: StatusCode, text: impl Into<String>) -> anyhow::Error {
     PeerRefusal {
         status,
         text: text.into(),

@@ -2,12 +2,17 @@
 //! ownership prevents the old socket's EOF from deleting its replacement.
 //! An adapter that declares capabilities also gets the calls for them, see
 //! `invoke`.
-use crate::{Mesh, invoke::error};
+use crate::{
+    ApiError, Mesh,
+    headless::Caller,
+    invoke::{error, refusal},
+};
 use axon_proto::v2::{
     AdapterRegisterRequest, AdapterSurface, FromAdapter, Invoke, InvokeError, InvokeOutcome,
     InvokeResult, ToAdapter,
 };
 use axum::{
+    Extension,
     extract::{
         State,
         ws::{Message, WebSocketUpgrade},
@@ -15,6 +20,7 @@ use axum::{
     response::Response,
 };
 use futures_util::{Sink, SinkExt, StreamExt};
+use http::StatusCode;
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
@@ -303,8 +309,30 @@ async fn write(
     }
 }
 
-pub(super) async fn upgrade(State(m): State<Mesh>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(MAX_MESSAGE)
+/// Agents may not take the place of the app. This catches one that tries, not a
+/// process that hides, as `refuse_worker` does. What `open` starts on macOS is
+/// a child of launchd in the session of launchd, so it is in no pane.
+async fn refuse_agent(m: &Mesh, caller: Caller) -> anyhow::Result<()> {
+    let Some(pid) = caller.and_then(|Extension(info)| info.0.pid) else {
+        return Ok(());
+    };
+    if m.db(move |m| m.caller_is_worker(pid)).await? || m.caller_pane(pid).await?.is_some() {
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            "a process in an Axon pane or of a worker cannot be an adapter. Start the app with `open`",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn upgrade(
+    State(m): State<Mesh>,
+    caller: Caller,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    refuse_agent(&m, caller).await?;
+    Ok(ws
+        .max_message_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let mut stop = m.stop.clone();
             let (conn, mut revoked, messages) = Conn::new();
@@ -330,7 +358,7 @@ pub(super) async fn upgrade(State(m): State<Mesh>, ws: WebSocketUpgrade) -> Resp
                 _ = read => {}
                 _ = write => {}
             }
-        })
+        }))
 }
 
 #[cfg(test)]
