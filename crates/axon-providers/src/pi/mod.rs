@@ -17,9 +17,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::{
-    AgentProvider, ChatEntry, EnvMap, HookInstallContext, HookInstallReport, ModelFamilyOption,
-    ModelStateSnapshot, NativeSession, NormalizedHookEvent, ProviderId, SendNowInfo, Shortcut,
-    SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
+    AgentProvider, ChatEntry, EnvMap, HookInstallContext, HookInstallReport, Menus,
+    ModelFamilyOption, ModelStateSnapshot, NativeSession, NormalizedHookEvent, ProviderId,
+    SendNowInfo, Shortcut, SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
     commands::CommandList,
     expand_tilde, get_env,
     shortcuts::{primary, with_controls},
@@ -237,6 +237,10 @@ impl AgentProvider for PiProvider {
     // It asks nothing before it shows the box, and never shows the cursor.
     fn is_ready_at_start(&self, _cursor_shown: bool) -> bool {
         true
+    }
+
+    fn menus(&self) -> Menus {
+        Menus::FromCommands
     }
 
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {

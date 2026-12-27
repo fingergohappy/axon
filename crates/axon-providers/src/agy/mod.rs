@@ -16,7 +16,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::{
-    AgentProvider, ChatEntry, EnvMap, ModelFamilyOption, ModelStateSnapshot, NativeSession,
+    AgentProvider, ChatEntry, EnvMap, Menus, ModelFamilyOption, ModelStateSnapshot, NativeSession,
     NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo, Shortcut,
     SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
     commands::CommandList,
@@ -169,6 +169,11 @@ impl AgentProvider for AgyProvider {
     // The question whether to trust the folder hides the cursor.
     fn is_ready_at_start(&self, cursor_shown: bool) -> bool {
         cursor_shown
+    }
+
+    // Seen only for the question about the folder.
+    fn menus(&self) -> Menus {
+        Menus::MayHideCursor
     }
 
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {

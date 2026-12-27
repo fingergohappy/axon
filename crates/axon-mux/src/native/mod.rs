@@ -4,12 +4,12 @@ pub use stream::{StreamFrame, StreamWriter, Subscription};
 
 use crate::{
     DispatchWriteOutcome, GateObserver, InterruptKind, Mux, MuxError, ProcessInfo, ReapReport,
-    Reconciliation, Result, ShimConfig, SpawnRequest, wire::*,
+    Reconciliation, Result, ShimConfig, SpawnRequest, proc::TermModes, wire::*,
 };
 use async_trait::async_trait;
 use axon_proto::{
-    address::{InstanceId, validate_id, validate_node_name},
-    term_frame::Subscribe,
+    address::{InstanceId, PaneBackend, PaneKey, validate_id, validate_node_name},
+    term_frame::{CURSOR_VISIBLE, Payload, StreamStatus, Subscribe},
     v2::{
         GateObservation, GateState, SHIM_PROTOCOL_MULTILINE_PASTE, ShimExitRecord, ShimHandshake,
     },
@@ -278,6 +278,41 @@ impl NativePtyBackend {
         Ok((screen, offset))
     }
 
+    /// What the program in this pane has set its terminal to, from a snapshot
+    /// like the one that a client gets. Shims that do not report it with the
+    /// processes tell it this way as well, back to the first version.
+    pub async fn terminal_modes(&self, pane: &str) -> Result<TermModes> {
+        let ep = self.endpoint(pane)?;
+        let pane_key = PaneKey::new(&self.node, PaneBackend::Native, pane)
+            .map_err(|e| MuxError::Rejected(e.to_string()))?;
+        let request = Subscribe {
+            pane_key,
+            // It neither writes nor resizes.
+            is_owner: false,
+            cols: 80,
+            rows: 24,
+        };
+        timeout(TIMEOUT, async {
+            let mut stream = Subscription::open(ep, 1, request).await?;
+            loop {
+                let frame = stream.recv().await?.frame;
+                match &frame.payload {
+                    Payload::HydrateSnapshot { raw_bytes, .. } => {
+                        return Ok(TermModes {
+                            bracketed_paste: ends_with_paste_mode(raw_bytes),
+                            cursor_shown: frame.flags & CURSOR_VISIBLE != 0,
+                        });
+                    }
+                    Payload::StreamState(state) if state.state != StreamStatus::Connected => {
+                        return reject("the pane has ended");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await?
+    }
+
     async fn probe_stale_socket(path: &Path) -> Result<bool> {
         match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -336,6 +371,12 @@ impl NativePtyBackend {
             .retain(|key, (ep, _)| key != pane || &ep.hello.instance_id != instance);
         Ok(ForceCloseOutcome::ConfirmedAbsent(report))
     }
+}
+
+/// A snapshot sets the modes after it has drawn everything.
+fn ends_with_paste_mode(snapshot: &[u8]) -> bool {
+    let last = |mode: &[u8]| snapshot.windows(mode.len()).rposition(|w| w == mode);
+    last(b"\x1b[?2004h") > last(b"\x1b[?2004l")
 }
 
 #[async_trait]

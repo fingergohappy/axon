@@ -1073,6 +1073,42 @@ async fn multiline_prompt_preserves_newlines_and_tabs_and_blocks_paste_breakout(
 }
 
 #[tokio::test]
+async fn a_snapshot_tells_the_modes_that_an_old_shim_does_not_report() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    // It draws what it receives.
+    let h = t.start(&b, TEE).await;
+    for (i, (draw, paste, cursor)) in [
+        ("", false, true),
+        ("\x1b[?2004h", true, true),
+        ("\x1b[?25l", true, false),
+        ("\x1b[?1049h", true, false),
+        ("\x1b[?25h", true, true),
+        ("\x1b[?2004l", false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = format!("{draw}step{i}");
+        b.write_control_input("p", &h.instance_id, text.as_bytes())
+            .await
+            .unwrap();
+        captured(&b, &format!("step{i}")).await;
+        let modes = b.terminal_modes("p").await.unwrap();
+        let found = (modes.bracketed_paste, modes.cursor_shown);
+        assert_eq!(found, (paste, cursor), "{draw:?}");
+        let reported = b.inspect_pane_processes("p").await.unwrap()[0].modes;
+        assert_eq!(reported, Some(modes), "{draw:?}");
+    }
+    // It has taken nothing away from a client that writes.
+    let owner = attach(&b, true, 80).await;
+    b.terminal_modes("p").await.unwrap();
+    owner.input(&owner.lease().unwrap(), b"x").await.unwrap();
+    b.kill_pane_tree("p", &h.instance_id, SHORT).await.unwrap();
+    assert!(b.terminal_modes("p").await.is_err());
+}
+
+#[tokio::test]
 async fn legacy_v1_shim_negotiates_v1_and_disables_multiline_paste() {
     use std::os::unix::process::CommandExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

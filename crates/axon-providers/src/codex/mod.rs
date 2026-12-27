@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    AgentProvider, ChatEntry, EnvMap, ModelFamilyOption, ModelStateSnapshot, NativeSession,
+    AgentProvider, ChatEntry, EnvMap, Menus, ModelFamilyOption, ModelStateSnapshot, NativeSession,
     NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo, Shortcut,
     SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef, clip_line, expand_tilde,
     get_env,
@@ -96,6 +96,12 @@ impl AgentProvider for CodexProvider {
     // The dialogs before the input box hide the cursor.
     fn is_ready_at_start(&self, cursor_shown: bool) -> bool {
         cursor_shown
+    }
+
+    // Measured with 0.180.0: the requests for permission, `/model` and
+    // `/permissions`.
+    fn menus(&self) -> Menus {
+        Menus::HideCursor
     }
 
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
