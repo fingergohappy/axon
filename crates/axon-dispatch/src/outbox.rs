@@ -34,6 +34,11 @@ INSERT INTO reply_outbox SELECT * FROM reply_outbox_v1;
 DROP TABLE reply_outbox_v1;
 CREATE INDEX due_replies ON reply_outbox(status,next_retry_at,id);";
 
+/// The reports are large, and the watchdog looks for the one of every open task
+/// several times a second. A query has to use this very expression.
+pub(crate) const BY_DISPATCH: &str = "CREATE INDEX reply_dispatch
+    ON reply_outbox(json_extract(report_json,'$.dispatchId'),status);";
+
 #[derive(Debug, Clone)]
 pub struct PendingReply {
     pub id: i64,

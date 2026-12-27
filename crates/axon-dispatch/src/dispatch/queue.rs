@@ -195,7 +195,7 @@ impl DispatchService {
     /// native workspace. Unknown attempts require explicit reconciliation.
     pub fn pending_panes(&self) -> Result<Vec<PaneKey>> {
         self.0.read(|tx| {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT DISTINCT pane_key FROM delivery_queue
                  WHERE status IN ('queued','unknown') ORDER BY pane_key",
             )?;

@@ -12,7 +12,7 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
         let mode: String = tx.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         assert_eq!(mode, "wal");
         for (name, n) in [
-            ("user_version", 16),
+            ("user_version", 17),
             ("foreign_keys", 1),
             ("busy_timeout", 5000),
             ("synchronous", 1),
@@ -342,7 +342,7 @@ fn migrate_v2_preserves_peer_watermark_local_events_and_meta() -> Result<()> {
     store.read(|tx| {
         assert_eq!(
             tx.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            16
+            17
         );
         for table in [
             "persisted_agents",
@@ -708,4 +708,27 @@ fn events_of_another_connection_are_not_skipped_silently() -> Result<()> {
     }
     assert_eq!(a.events_after(2, 10)?.events[0].seq, 3);
     Ok(())
+}
+
+#[test]
+fn frequent_lookups_use_an_index() -> Result<()> {
+    let db = Store::open(":memory:", "node")?;
+    db.read(|tx| {
+        for (sql, index) in [
+            (
+                "SELECT 1 FROM reply_outbox WHERE status IN ('pending_owner', 'acked')
+                 AND json_extract(report_json, '$.dispatchId') = ?1",
+                "USING COVERING INDEX reply_dispatch",
+            ),
+            (
+                "SELECT * FROM sessions WHERE pane_key=? ORDER BY active DESC",
+                "USING INDEX session_pane",
+            ),
+        ] {
+            let plan: String =
+                tx.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), ["x"], |r| r.get(3))?;
+            assert!(plan.contains(index), "{plan}");
+        }
+        Ok(())
+    })
 }

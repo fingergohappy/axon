@@ -72,6 +72,7 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::templates::SCHEMA],
     &[crate::agent_messages::SCHEMA],
     &[crate::session::PROCESS_MIGRATION],
+    &[outbox::BY_DISPATCH, crate::session::BY_PANE],
 ];
 
 /// The events are a queue to the clients and peers that are connected, not a
@@ -201,6 +202,8 @@ impl Store {
         // the copy, or with the file in use, the next start tries again.
         let _ = shrink(&conn);
         conn.execute_batch(EVENTS)?;
+        // The same few dozen statements run several times a second.
+        conn.set_prepared_statement_cache_capacity(128);
         let initial_proven_since = if has_history {
             Utc::now().timestamp()
         } else {
@@ -622,14 +625,14 @@ fn timestamp(seconds: i64) -> Result<chrono::DateTime<Utc>> {
 }
 
 pub(crate) fn cursor(tx: &Transaction<'_>) -> Result<HostCursor> {
-    Ok(
-        tx.query_row("SELECT log_epoch,latest_seq FROM meta", [], |r| {
+    Ok(tx
+        .prepare_cached("SELECT log_epoch,latest_seq FROM meta")?
+        .query_row([], |r| {
             Ok(HostCursor {
                 log_epoch: r.get(0)?,
                 seq: r.get(1)?,
             })
-        })?,
-    )
+        })?)
 }
 
 pub(crate) fn emit(tx: &Transaction<'_>, kind: &str, payload: Value) -> Result<()> {
