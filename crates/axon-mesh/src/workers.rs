@@ -785,10 +785,11 @@ impl Mesh {
         let instance = physical.instance_id.clone();
         // pending_panes also lists quarantined writes. Do not poll the
         // physical process or try to drain them until they are settled.
-        let (quarantined, given_up, has_prompt) = self
+        let (quarantined, given_up, has_prompt, has_any) = self
             .db(move |m| {
                 let given_up = m.give_up_lost(&pane, &instance)?;
                 let queued = DispatchService::new(m.store.clone()).pending(&pane)?;
+                let has_any = queued.iter().any(|item| item.instance_id == instance);
                 let has_prompt = queued.iter().any(|item| {
                     item.instance_id == instance && matches!(item.delivery, Delivery::Prompt(_))
                 });
@@ -797,19 +798,28 @@ impl Mesh {
                     .iter()
                     .any(|claim| claim.item().instance_id == instance);
                 if has_unknown_item {
-                    return Ok((true, given_up, has_prompt));
+                    return Ok((true, given_up, has_prompt, has_any));
                 }
                 let has_unknown_alert = WatchdogService::new(m.store.clone())
                     .quarantined_for_pane(&pane)?
                     .iter()
                     .any(|a| a.sender_instance.as_ref() == Some(&instance));
-                Ok((has_unknown_alert, given_up, has_prompt))
+                Ok((has_unknown_alert, given_up, has_prompt, has_any))
             })
             .await?;
         for request in given_up {
             self.notify_unknown_sender(&request).await;
         }
         if quarantined {
+            return Ok(false);
+        }
+        // The next round goes on if this has closed something.
+        if (has_any || !alerts.is_empty())
+            && self
+                .close_forgotten_menu(key, &physical.instance_id)
+                .await?
+        {
+            self.notify.notify_one();
             return Ok(false);
         }
         let sender = if has_prompt {

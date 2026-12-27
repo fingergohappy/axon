@@ -210,7 +210,7 @@ impl Mesh {
         Ok(())
     }
 
-    pub(super) fn ingest_entries(&self, update: TranscriptUpdate) -> Result<()> {
+    pub(crate) fn ingest_entries(&self, update: TranscriptUpdate) -> Result<()> {
         let key = axon_proto::address::PaneKey::new(
             self.store.owner(),
             axon_proto::address::PaneBackend::Native,
@@ -276,6 +276,16 @@ impl Mesh {
         for entry in update.entries {
             if entry.role == axon_providers::COMMAND_DONE {
                 self.settle_input(&pane.instance_id, |d| d.reported())?;
+                // Nothing else ends what a command has begun. But one that was
+                // typed during a turn does not end that.
+                if session.status == SessionStatus::Running {
+                    let over = self.dialogs.lock().unwrap().turn_is_over(&pane.instance_id);
+                    match over {
+                        true => session.status = SessionStatus::Idle,
+                        // The next look at the session file tells.
+                        false => record.state_known = false,
+                    }
+                }
                 continue;
             }
             record.state_known = true;

@@ -14,6 +14,7 @@ fn session(store: &Store) -> Result<SessionRecord> {
         deferred_done_at: None,
         state_known: false,
         process: String::new(),
+        hook_reported: false,
         transcript_path: "/private/transcript".into(),
         session: serde_json::from_value(json!({
             "id": "node:s", "title": "", "shortTitle": "", "taskTitle": "", "provider": "codex",
@@ -254,6 +255,14 @@ fn what_waits_is_only_for_the_process_that_it_was_written_for() -> Result<()> {
     assert_eq!(status, DispatchStatus::PaneNotFound);
     assert!(d.pending(&target)?.is_empty());
     assert!(waiting()?.is_empty());
+
+    // Nor is one that may have reached the last process of any use to the next.
+    submit("m-3")?;
+    let claim = d.claim(&target, &gate)?.expect("m-3");
+    d.finish(&claim, WriteOutcome::UnknownPartialWrite, 1)?;
+    assert_eq!(d.unknown(&target)?.len(), 1);
+    started("10:3")?;
+    assert!(d.unknown(&target)?.is_empty());
     Ok(())
 }
 

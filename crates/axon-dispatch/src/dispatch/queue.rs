@@ -795,7 +795,7 @@ pub(crate) fn recover_applying(tx: &Transaction<'_>) -> Result<(usize, Vec<Dispa
 
 pub(crate) fn retire_prompts(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<()> {
     tx.execute(
-        "DELETE FROM delivery_queue WHERE pane_key=? AND instance_id=? AND dispatch_id IS NULL AND status='queued'",
+        "DELETE FROM delivery_queue WHERE pane_key=? AND instance_id=? AND dispatch_id IS NULL AND status IN ('queued','unknown')",
         [pane, instance],
     )?;
     tx.execute(
@@ -1037,7 +1037,11 @@ pub(super) fn sync_prompts(
         crate::TimelineService::insert(tx, &session.id, &item)?;
         // A command such as `/new` may have begun another conversation already.
         if context.run_id == run && session.status != SessionStatus::Waiting {
-            session.status = SessionStatus::Running;
+            // Most commands begin no turn, and then nothing reports an end. The
+            // agent tells if this one did.
+            if !is_command(&item.text) {
+                session.status = SessionStatus::Running;
+            }
             session.preview = item.text;
         }
     } else if queue == session.queue && paused == session.queue_paused {

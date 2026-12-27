@@ -203,6 +203,7 @@ impl Providers {
             deferred_done_at: None,
             state_known: false,
             process: String::new(),
+            hook_reported: false,
             session: AgentSession {
                 id: format!("{}:{}", key.node_id(), fresh_id()),
                 machine_id: key.node_id().to_owned(),
