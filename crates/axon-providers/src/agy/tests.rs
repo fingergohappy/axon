@@ -719,23 +719,14 @@ async fn restored_literal_quotes_and_missing_write_content() {
     assert_eq!(encoded.hunks[0].lines[1].text, "+bar");
 }
 
+/// As in the documentation of the hooks that agy 1.6.4 carries.
 #[test]
-fn a_reply_that_is_still_written_is_not_read() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("transcript.jsonl");
-    let user = json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
-        "status": "DONE", "created_at": "2026-12-27T17:46:15Z", "content": "Fix it"});
-    let reply = |status: &str, text: &str| {
-        json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": status,
-            "created_at": "2026-12-27T17:46:17Z", "content": text})
-    };
-    for (row, expected) in [
-        (reply("RUNNING", "All of"), "Fix it"),
-        (reply("DONE", ""), "Fix it"),
-        (reply("DONE", "All of it."), "All of it."),
-    ] {
-        fs::write(&file, format!("{user}\n{row}\n")).unwrap();
-        let entries = history::recent(&file, 50, "").unwrap().entries;
-        assert_eq!(entries.last().unwrap().text, expected);
-    }
+fn a_call_of_the_model_tells_its_first_step() {
+    let hook = |raw: Value| AgyProvider::default().normalize_hook(&raw).unwrap();
+    let call = hook(json!({"hookEventName": "PreInvocation", "invocationNum": 3,
+        "initialNumSteps": 10, "conversationId": "c", "lastUserInput": "Fix it"}));
+    assert_eq!(call.first_step, Some(10));
+    let stop = hook(json!({"hookEventName": "Stop", "executionNum": 1,
+        "terminationReason": "NO_TOOL_CALL", "fullyIdle": true}));
+    assert_eq!((stop.first_step, &*stop.summary), (None, ""));
 }

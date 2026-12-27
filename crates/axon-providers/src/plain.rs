@@ -1,12 +1,18 @@
 //! Markdown as one line of plain text, for notices that cannot show styles.
+use std::collections::HashMap;
+
 use crate::clip_line;
 
 /// Drops the marks and the addresses of links. Code stays as it is, and so do file patterns such as
-/// `**/*.rs`. Works for text that was cut anywhere.
+/// `**/*.rs`. Works for text that was cut anywhere, and only looks at the start of a long one.
 pub fn plain_line(markdown: &str, limit: usize) -> String {
+    let markdown = markdown.trim_start();
+    // Addresses take room that is not shown.
+    let cut = markdown.char_indices().nth(limit * 4 + 500);
+    let start = cut.map_or(markdown, |(at, _)| &markdown[..at]);
     let mut out = String::new();
     let mut fenced = false;
-    for line in markdown.lines() {
+    for line in start.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             fenced = !fenced;
@@ -16,6 +22,9 @@ pub fn plain_line(markdown: &str, limit: usize) -> String {
             inline(block(trimmed), &mut out);
         }
         out.push('\n');
+    }
+    if cut.is_some() {
+        out.push('…');
     }
     clip_line(&out, limit)
 }
@@ -46,53 +55,86 @@ fn block(mut line: &str) -> &str {
 }
 
 fn inline(line: &str, out: &mut String) {
-    let mut rest = line;
+    let line: Vec<char> = line.chars().collect();
+    let after_link = links(&line);
+    // Where the text of a link ends, and where the line goes on after its address.
+    let mut ends = HashMap::new();
     let mut previous = ' ';
-    while let Some(c) = rest.chars().next() {
-        let run = rest.len() - rest.trim_start_matches(c).len();
-        let (marks, after) = rest.split_at(run);
-        let next = after.chars().next().unwrap_or(' ');
+    let mut at = 0;
+    while let Some(&c) = line.get(at) {
+        if let Some(next) = ends.remove(&at) {
+            at = next;
+            previous = ')';
+            continue;
+        }
+        // One at a time only matters for what can begin or end a link.
+        let run = match c {
+            '`' | '*' | '~' => line[at..].iter().take_while(|next| **next == c).count(),
+            _ => 1,
+        };
+        let after = at + run;
+        let next = line.get(after).copied().unwrap_or(' ');
         match c {
             '`' => {
                 // The code ends with as many of them.
-                let end = after
-                    .match_indices(marks)
-                    .map(|(at, _)| at)
-                    .find(|at| !after[..*at].ends_with('`') && !after[at + run..].starts_with('`'));
-                let code = end.map_or("", |at| &after[..at]);
-                out.push_str(code);
-                rest = end.map_or(after, |at| &after[at + run..]);
-                previous = code.chars().last().unwrap_or(previous);
+                let mut end = after;
+                while end < line.len() {
+                    let same = line[end..].iter().take_while(|next| **next == '`').count();
+                    if same == run {
+                        break;
+                    }
+                    end += same.max(1);
+                }
+                at = after;
+                if end < line.len() {
+                    out.extend(&line[after..end]);
+                    previous = line[end - 1];
+                    at = end + run;
+                }
                 continue;
             }
-            '*' | '~' if is_emphasis(c, run, previous, next) => {
-                rest = after;
-                continue;
+            '*' | '~' if is_emphasis(c, run, previous, next) => {}
+            '!' if after_link.contains_key(&after) => {}
+            '[' if let Some((end, next)) = after_link.get(&at) => {
+                ends.insert(*end, *next);
+                previous = ' ';
             }
-            '!' if run == 1 && link(after).is_some() => {
-                rest = after;
-                continue;
+            _ => {
+                out.extend(&line[at..after]);
+                previous = c;
             }
-            '[' => {
-                if let Some((text, after)) = link(rest) {
-                    inline(text, out);
-                    rest = after;
-                    previous = ')';
-                    continue;
+        }
+        at = after;
+    }
+}
+
+/// By where a link begins: the end of its text, and what follows its address, which may be cut off.
+fn links(line: &[char]) -> HashMap<usize, (usize, usize)> {
+    let (mut texts, mut addresses) = (vec![], vec![]);
+    let (mut links, mut closed) = (HashMap::new(), HashMap::new());
+    for (at, c) in line.iter().enumerate() {
+        match c {
+            '[' => texts.push(at),
+            ']' => {
+                if let Some(start) = texts.pop()
+                    && line.get(at + 1) == Some(&'(')
+                {
+                    links.insert(start, (at, line.len()));
+                }
+            }
+            '(' => addresses.push(at),
+            ')' => {
+                if let Some(start) = addresses.pop() {
+                    closed.insert(start, at + 1);
                 }
             }
             _ => {}
         }
-        // One at a time only matters for what can begin a link.
-        let taken = if matches!(c, '[' | '!') {
-            c.len_utf8()
-        } else {
-            run
-        };
-        out.push_str(&rest[..taken]);
-        rest = &rest[taken..];
-        previous = c;
     }
+    for (end, next) in links.values_mut() {
+        *next = closed.get(&(*end + 1)).copied().unwrap_or(*next);
+    }
+    links
 }
 
 fn is_emphasis(mark: char, run: usize, previous: char, next: char) -> bool {
@@ -112,31 +154,6 @@ fn is_emphasis(mark: char, run: usize, previous: char, next: char) -> bool {
 /// Whether an emphasis can end after this.
 fn can_end(c: char) -> bool {
     !c.is_whitespace() && !matches!(c, '/' | '.' | '(' | '"' | '\'' | ',' | '{')
-}
-
-/// The text of the link at the start, and what follows it. The address may be cut off.
-fn link(text: &str) -> Option<(&str, &str)> {
-    let mut depth = 0;
-    let end = text.char_indices().find_map(|(at, c)| {
-        match c {
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            _ => {}
-        }
-        (depth == 0).then_some(at)
-    })?;
-    let label = text.get(1..end)?;
-    let address = text[end + 1..].strip_prefix('(')?;
-    let mut depth = 1;
-    let close = address.char_indices().find_map(|(at, c)| {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ => {}
-        }
-        (depth == 0).then_some(at)
-    });
-    Some((label, close.map_or("", |at| &address[at + 1..])))
 }
 
 #[test]
@@ -168,9 +185,29 @@ fn marks_and_addresses_are_gone_and_code_stays() {
             "> quote\n\n---\n__init__ snake_case #7",
             "quote __init__ snake_case #7",
         ),
+        ("a](b) foo[(c) !] [[x]](y)", "a](b) foo[(c) !] [x]"),
         ("", ""),
     ] {
         assert_eq!(plain_line(markdown, 160), plain, "{markdown}");
     }
     assert_eq!(plain_line("**一二三四**", 3), "一二…");
+}
+
+#[test]
+fn a_huge_line_takes_no_time() {
+    let nested = format!("{}x{}", "[".repeat(50_000), "](y)".repeat(50_000));
+    for text in [
+        "[".repeat(50_000),
+        "`a``".repeat(50_000),
+        "*a ".repeat(50_000),
+        nested,
+    ] {
+        let began = std::time::Instant::now();
+        assert!(plain_line(&text, 160).chars().count() <= 160);
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_millis(10), "{took:?}");
+    }
+    // An address longer than the notice does not hide that there is more.
+    let text = format!("[log](https://e.com/{}) end", "a".repeat(5000));
+    assert_eq!(plain_line(&text, 160), "log …");
 }

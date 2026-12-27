@@ -5,10 +5,7 @@ mod client;
 use crate::{
     Mesh,
     rest::devices,
-    runtime::{
-        provider,
-        reply::{Source, Turn},
-    },
+    runtime::{provider, reply::End},
 };
 use anyhow::Result;
 use axon_dispatch::{
@@ -33,14 +30,15 @@ use tokio::sync::{Notify, mpsc};
 
 pub(crate) const DEFAULT_WAITING_FALLBACK_DELAY: Duration = Duration::from_secs(20);
 
-/// An agent can say that it is done before it has written its reply. agy took about two seconds.
+/// agy says that it is done about two seconds before it has written its reply.
 const REPLY_WAIT: Duration = Duration::from_secs(5);
-const REPLY_POLL: Duration = Duration::from_millis(250);
 
 pub(crate) enum Notice<'a> {
     Approval(&'a str, i64),
     Question(&'a str, i64),
     Done(u64, i64),
+    /// The same, but the status did not show that it ends now.
+    Ended(i64),
     Error(i64),
     Message(&'a str, i64),
 }
@@ -62,15 +60,10 @@ struct Job {
     kind: PushKind,
     notification: Notification,
     live: LiveActivityUpdate,
-    /// Of a finished turn, until its last words are known.
-    reply: Option<(Turn, Source)>,
-}
-
-impl Job {
-    fn say(&mut self, markdown: &str) {
-        self.notification.body = plain_line(markdown, 160);
-        self.live.step_text = plain_line(markdown, 80);
-    }
+    /// What it says, if that is Markdown.
+    words: Option<String>,
+    /// Those are not known yet: the agent writes them at this step of its session file.
+    step: Option<i64>,
 }
 
 pub(super) struct Queue(mpsc::Sender<Job>);
@@ -169,6 +162,14 @@ impl Mesh {
                 seq,
                 PushKind::Done,
             ),
+            Notice::Ended(seq) => (
+                "SILIGO_TURN_DONE",
+                "session.upsert",
+                format!("ended:{seq}"),
+                None,
+                seq,
+                PushKind::Done,
+            ),
             Notice::Error(seq) => (
                 "SILIGO_ERROR",
                 "session.upsert",
@@ -186,21 +187,19 @@ impl Mesh {
                 PushKind::Message,
             ),
         };
-        let mut reply = None;
-        let turn = (kind == PushKind::Done).then(|| self.providers.turns.get(r));
+        let mut step = None;
         // What the user has to approve stays as it is.
-        let words = match (&turn, &kind) {
-            (Some(turn), _) => Some(turn.words()),
-            (_, PushKind::Error | PushKind::Message) => Some(&*s.preview),
+        let words = match kind {
+            PushKind::Done => {
+                let (end, words) = self.providers.turns.last(r);
+                if let Some(End::Step(from)) = end {
+                    step = Some(from);
+                }
+                Some(words)
+            }
+            PushKind::Error | PushKind::Message => Some(s.preview.clone()),
             _ => None,
         };
-        if let Some(words) = words {
-            n.body = plain_line(words, 160);
-        }
-        if let Some(turn) = turn.filter(|turn| turn.said.is_none() || !turn.is_settled()) {
-            let source = Source::new(r, &turn);
-            reply = source.is_known().then_some((turn, source));
-        }
         n.seq = seq;
         n.category = category.into();
         n.event = event.into();
@@ -232,7 +231,8 @@ impl Mesh {
                 kind,
                 notification: n,
                 live,
-                reply,
+                words,
+                step,
             })
             .is_err()
         {
@@ -258,8 +258,11 @@ impl Mesh {
                 }
                 Some(job) = worker.jobs.recv() => {
                     if let Some((hurry, after)) = held.get_mut(&job.notification.session_id) {
+                        // Another turn that is over can wait as well.
+                        if job.kind != PushKind::Done {
+                            hurry.notify_one();
+                        }
                         after.push_back(job);
-                        hurry.notify_one();
                     } else {
                         ready.push_back(job);
                     }
@@ -272,49 +275,41 @@ impl Mesh {
                 }
             }
             while let Some(mut job) = ready.pop_front() {
-                if let Some((turn, source)) = job.reply.take() {
+                if let Some(step) = job.step.take() {
                     let hurry = Arc::new(Notify::new());
-                    if !ready.is_empty() {
+                    if ready.iter().any(|next| next.kind != PushKind::Done) {
                         hurry.notify_one();
                     }
                     let id = job.notification.session_id.clone();
                     held.insert(id, (hurry.clone(), std::mem::take(&mut ready)));
                     replies.push(async move {
-                        let turn = self.await_reply(job.queued_at, turn, &source, &hurry).await;
-                        job.say(turn.words());
+                        self.await_reply(&mut job, step, &hurry).await;
                         job
                     });
-                } else if self.deliver_push(&worker.client, &job).await.is_err() {
+                    continue;
+                }
+                if let Some(words) = job.words.take() {
+                    job.notification.body = plain_line(&words, 160);
+                    job.live.step_text = plain_line(&words, 80);
+                }
+                if self.deliver_push(&worker.client, &job).await.is_err() {
                     tracing::warn!("push dispatch failed");
                 }
             }
         }
     }
 
-    /// The turn with its reply, or with what is known when it takes too long or `hurry` is told.
-    async fn await_reply(
-        &self,
-        queued_at: tokio::time::Instant,
-        mut turn: Turn,
-        source: &Source,
-        hurry: &Notify,
-    ) -> Turn {
+    /// Until the watcher has read the reply. Keeps the words of the job if that takes too long, or
+    /// if `hurry` is told.
+    async fn await_reply(&self, job: &mut Job, step: i64, hurry: &Notify) {
+        let session = job.notification.session_id.clone();
         let mut stop = self.stop.clone();
-        let deadline = queued_at + REPLY_WAIT;
-        let mut is_last = false;
-        loop {
-            if let Some(read) = self.read_turn(source).await {
-                turn.update(read);
-            }
-            if is_last || turn.is_settled() || tokio::time::Instant::now() >= deadline {
-                return turn;
-            }
-            tokio::select! {
-                biased;
-                _ = stop.wait_for(|v| *v) => return turn,
-                _ = hurry.notified() => is_last = true,
-                _ = tokio::time::sleep(REPLY_POLL) => {},
-            }
+        tokio::select! {
+            biased;
+            words = self.providers.turns.wait_for(&session, &job.run, step) => job.words = Some(words),
+            _ = stop.wait_for(|v| *v) => {},
+            _ = hurry.notified() => {},
+            _ = tokio::time::sleep_until(job.queued_at + REPLY_WAIT) => {},
         }
     }
 

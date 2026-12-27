@@ -186,6 +186,7 @@ impl AgentProvider for ClaudeProvider {
             summary,
             questions,
             fully_idle: None,
+            first_step: None,
             provider_id: self.id(),
             pane_id: field(raw, "paneId").into(),
             session_id: field(raw, "session_id").into(),

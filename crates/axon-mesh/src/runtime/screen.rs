@@ -484,6 +484,7 @@ impl Mesh {
             if before.as_ref() != Some(&record) {
                 let (rev, seq) = m.publish_session(&mut record, done, &[])?;
                 if done {
+                    m.providers.turns.told_late(&record);
                     m.enqueue(&record, crate::push::Notice::Done(rev, seq));
                 }
             }

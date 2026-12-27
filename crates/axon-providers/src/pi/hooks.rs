@@ -33,7 +33,7 @@ pub(super) fn normalize(raw: &Value) -> Option<NormalizedHookEvent> {
             if raw["aborted"] == true {
                 "interrupted"
             } else {
-                ""
+                string(&raw["last_assistant_message"])
             },
         ),
         "ui_prompt_start" => {
@@ -73,9 +73,13 @@ pub(super) fn normalize(raw: &Value) -> Option<NormalizedHookEvent> {
         transcript_path: first(raw, &["transcript_path", "transcriptPath"]).into(),
         cwd: string(&raw["cwd"]).into(),
         event_type: kind,
-        summary: clip_line(summary, 120),
+        summary: match kind {
+            Event::TurnDone => summary.into(),
+            _ => clip_line(summary, 120),
+        },
         questions,
         fully_idle: None,
+        first_step: None,
         ts: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
     })
 }

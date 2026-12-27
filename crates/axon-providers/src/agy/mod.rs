@@ -231,6 +231,7 @@ impl AgentProvider for AgyProvider {
             summary: summary.into(),
             questions,
             fully_idle,
+            first_step: raw["initialNumSteps"].as_i64(),
             ts: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         })
     }
@@ -271,22 +272,6 @@ impl AgentProvider for AgyProvider {
                 return Ok(Default::default());
             };
             history::fetch_page(&file, before.as_ref(), limit, &reference.cwd)
-        })
-        .await?
-    }
-
-    // Unlike the pages of the history, without a reply that is still being written.
-    async fn recent_entries(
-        &self,
-        reference: &TranscriptRef,
-        env: &EnvMap,
-    ) -> anyhow::Result<crate::HistoryPage> {
-        let (reference, env) = (reference.clone(), env.clone());
-        tokio::task::spawn_blocking(move || {
-            let Some(file) = transcript_path(&reference, &env) else {
-                return Ok(Default::default());
-            };
-            history::recent(&file, 50, &reference.cwd)
         })
         .await?
     }

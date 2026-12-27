@@ -82,12 +82,23 @@ function listen(pi: any, wake: () => void) {
 export default function axonPiExtension(pi: any) {
   let stop = () => {};
   let woken = false;
+  let said = "";
+  pi.on("message_end", (e: any) => {
+    const message = e?.message;
+    if (message?.role !== "assistant") return;
+    const parts = Array.isArray(message.content) ? message.content : [];
+    const text = parts.filter((p: any) => p?.type === "text").map((p: any) => p.text).join("\n");
+    // Whole characters only: half of one makes the payload invalid.
+    const start = [...(text.trim() || message.errorMessage || "").slice(0, 8000)].slice(0, 4000).join("");
+    if (start) said = start;
+  });
   pi.on("session_start", (e: any, ctx: any) => {
     void emit(ctx, "session_start", { reason: e?.reason });
     stop();
     if (hasTerminal(ctx) && process.env.AXON_INSTANCE_ID) stop = listen(pi, () => (woken = true));
   });
   pi.on("before_agent_start", (e: any, ctx: any) => {
+    said = "";
     // What the user has typed is still in the editor if a message from axon began the turn.
     if (woken) void emit(ctx, "user_prompt", { by_itself: true });
     else if (e?.messageType !== "custom") void emit(ctx, "user_prompt");
@@ -105,7 +116,8 @@ export default function axonPiExtension(pi: any) {
   });
   pi.on("agent_settled", (e: any, ctx: any) => {
     woken = false;
-    void emit(ctx, "agent_settled", { aborted: e?.aborted });
+    void emit(ctx, "agent_settled", { aborted: e?.aborted, last_assistant_message: said });
+    said = "";
   });
   pi.on("ui_prompt_start", (e: any, ctx: any) => {
     void emit(ctx, "ui_prompt_start", { kind: e?.kind, title: e?.title });

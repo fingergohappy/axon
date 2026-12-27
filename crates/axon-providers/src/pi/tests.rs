@@ -523,3 +523,23 @@ async fn retryable_error_message_is_not_marked_final() {
     assert_eq!(entries[0].is_final, Some(false));
     assert!(entries[0].text.contains("429 rate limited"));
 }
+
+#[test]
+fn the_end_of_a_turn_brings_the_whole_reply() {
+    let long = format!("**Done.**\n\n{}", "word ".repeat(200))
+        .trim()
+        .to_owned();
+    let end = |fields: Value| {
+        let mut raw = json!({"hook_event_name": "agent_settled"});
+        raw.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        PiProvider::default().normalize_hook(&raw).unwrap().summary
+    };
+    assert_eq!(end(json!({"last_assistant_message": long})), long);
+    assert_eq!(end(json!({"last_assistant_message": ""})), "");
+    // An extension from before this field.
+    assert_eq!(end(json!({"aborted": false})), "");
+    let stopped = json!({"aborted": true, "last_assistant_message": "I will"});
+    assert_eq!(end(stopped), "interrupted");
+}

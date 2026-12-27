@@ -272,8 +272,10 @@ impl Mesh {
         let session_id = record.session.id.clone();
         let conv_tag = conversation_tag(&record, &update.source);
         let deferred_before = record.deferred_done_at.is_some();
-        let mut turn = self.providers.turns.get(&record);
-        let turn_before = turn.clone();
+        // How a turn has ended and what the agent has said, for the user. It has no part in the status.
+        let mut ends = vec![];
+        let mut said = None;
+        let run = record.clone();
         let session = &mut record.session;
         let (was, preview) = (session.status, session.preview.clone());
         let mut completed = false;
@@ -293,9 +295,13 @@ impl Mesh {
                 continue;
             }
             record.state_known = true;
-            // Such a one can neither begin nor end the turn of now.
-            let is_old = turn.is_older(&entry);
-            turn.note(&entry);
+            let end = self.providers.turns.entry(&run, &entry);
+            match entry.role.as_str() {
+                "user" if starts_turn(&entry) => said = Some("已完成".to_owned()),
+                "assistant" if !entry.text.trim().is_empty() => said = Some(entry.text.clone()),
+                axon_providers::INTERRUPT => said = Some("已中断".into()),
+                _ => {}
+            }
             if entry.role == axon_providers::INTERRUPT {
                 // Only a turn that had begun to answer leaves this entry. Its
                 // prompt does not return to the input box.
@@ -308,7 +314,10 @@ impl Mesh {
                 })?;
                 self.dialogs.lock().unwrap().clear(&pane.instance_id);
                 // Also ends a question or an approval that was still open.
-                completed |= session.status != SessionStatus::Idle;
+                if session.status != SessionStatus::Idle {
+                    completed = true;
+                    ends.push(end);
+                }
                 session.status = SessionStatus::Idle;
                 continue;
             }
@@ -342,11 +351,10 @@ impl Mesh {
                                 d.reported();
                             }
                         })?;
-                        if !is_old {
-                            saw_activity_or_bg_finish = true;
-                            completed = false;
-                            session.status = SessionStatus::Running;
-                        }
+                        saw_activity_or_bg_finish = true;
+                        completed = false;
+                        ends.clear();
+                        session.status = SessionStatus::Running;
                     }
                     "tool" | "thinking" | "tool_result" => {
                         saw_activity_or_bg_finish = true;
@@ -357,10 +365,14 @@ impl Mesh {
                     "question" if !self.has_reported(&pane.instance_id) => {
                         session.status = SessionStatus::Waiting;
                     }
-                    "assistant" if entry.is_final == Some(true) && !is_old => {
-                        completed |= session.status == SessionStatus::Running
+                    "assistant" if entry.is_final == Some(true) => {
+                        if session.status == SessionStatus::Running
                             || (session.unread_count == 0
-                                && (!deferred_before || saw_activity_or_bg_finish));
+                                && (!deferred_before || saw_activity_or_bg_finish))
+                        {
+                            completed = true;
+                            ends.push(end);
+                        }
                         session.status = SessionStatus::Idle;
                     }
                     _ => {}
@@ -381,31 +393,40 @@ impl Mesh {
             }
             timeline.push(item);
         }
-        // Nobody works any more, so a tool or a prompt says nothing here.
-        if record.session.status == SessionStatus::Idle {
-            record.session.preview = if was == SessionStatus::Idle && turn == turn_before {
-                preview
-            } else {
-                turn.preview()
-            };
-        }
         crate::agent_messages::mark_new(&self.store, &record.pane_key, &mut timeline)?;
+        // Without an entry that ends a turn, this is one that was put off.
+        let mut is_news = ends.is_empty();
+        let end = ends.into_iter().flatten().next_back();
         let completed = super::resolve_turn_completion(
             &mut record,
             completed,
             super::CompletionHint::Observed,
             Utc::now().timestamp(),
         );
+        if completed && let Some(end) = end {
+            self.providers.turns.told(&record, end);
+            is_news = true;
+        } else if completed && is_news {
+            self.providers.turns.told_late(&record);
+        }
+        // Nobody works any more, so a tool or a prompt says nothing here.
+        if record.session.status == SessionStatus::Idle {
+            record.session.preview = if said.is_none() && was == SessionStatus::Idle {
+                preview
+            } else {
+                let words = self.providers.turns.preview(&record).or(said);
+                clip_line(words.as_deref().unwrap_or("已完成"), 160)
+            };
+        }
         let (rev, seq) = self.publish_session_ephemeral(&mut record, completed, &timeline)?;
-        self.providers.turns.set(&record, turn);
-        if completed {
+        if completed && is_news {
             self.enqueue(&record, crate::push::Notice::Done(rev, seq));
         }
         Ok(())
     }
 }
 
-pub(super) fn written(entry: &ChatEntry) -> Option<chrono::DateTime<Utc>> {
+fn written(entry: &ChatEntry) -> Option<chrono::DateTime<Utc>> {
     let at = chrono::DateTime::parse_from_rfc3339(&entry.ts).ok()?;
     Some(at.to_utc())
 }

@@ -236,6 +236,10 @@ pub struct NormalizedHookEvent {
     pub questions: Vec<PromptQuestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fully_idle: Option<bool>,
+    /// Before a call of the model: what it answers gets this number in the session file, or a
+    /// higher one. Only agy tells it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_step: Option<i64>,
     pub ts: String,
 }
 

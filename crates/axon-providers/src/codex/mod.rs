@@ -180,6 +180,7 @@ impl AgentProvider for CodexProvider {
             summary,
             questions,
             fully_idle: None,
+            first_step: None,
             provider_id: self.id(),
             pane_id: first(raw, &["paneId", "pane_id"]).into(),
             session_id: first(raw, &["session_id", "sessionId", "thread-id", "thread_id"]).into(),
