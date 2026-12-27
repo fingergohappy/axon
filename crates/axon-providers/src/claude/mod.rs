@@ -258,6 +258,38 @@ impl AgentProvider for ClaudeProvider {
         session::native(pid, cwd, fallback, env).await
     }
 
+    async fn own_state(&self, pid: u32, transcript: &str, env: &EnvMap) -> Option<crate::OwnState> {
+        session::own_state(pid, transcript, env).await
+    }
+
+    // Only matters for versions that do not note their state. Seen with
+    // 2.1.358, except for the last line.
+    fn opens_menu(&self, command: &str) -> bool {
+        crate::commands::is_one_of(
+            command,
+            &[
+                "/model",
+                "/effort",
+                "/cost",
+                "/usage",
+                "/status",
+                "/help",
+                "/permissions",
+                "/mcp",
+                "/config",
+                "/memory",
+                "/resume",
+                "/rewind",
+                "/export",
+                "/skills",
+                "/agents",
+                "/hooks",
+                "/plugin",
+                "/login",
+            ],
+        )
+    }
+
     fn accepts_input_while_running(&self) -> bool {
         true
     }

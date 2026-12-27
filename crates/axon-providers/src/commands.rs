@@ -1,5 +1,10 @@
 use std::{fs::File, io::Read, path::Path};
 
+/// Whether this is one of these commands. With an argument they ask nothing.
+pub(crate) fn is_one_of(command: &str, names: &[&str]) -> bool {
+    names.contains(&command.trim())
+}
+
 pub fn clip_line(s: &str, limit: usize) -> String {
     let limit = if limit == 0 { 80 } else { limit };
     let mut line = s.split_whitespace().collect::<Vec<_>>().join(" ");

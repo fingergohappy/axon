@@ -5,7 +5,9 @@ use std::{
 };
 
 use super::field;
-use crate::{EnvMap, NativeSession, TranscriptRef, expand_tilde, get_env, user_home};
+use crate::{
+    EnvMap, NativeSession, OwnState, OwnStatus, TranscriptRef, expand_tilde, get_env, user_home,
+};
 
 pub(super) fn sorted_paths(root: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<_> = fs::read_dir(root)
@@ -137,16 +139,8 @@ fn from_metadata(pid: u32, start: Option<u64>, dirs: &[PathBuf]) -> Option<Nativ
         if !valid_id(id) || !(meta["pid"].is_null() || meta["pid"] == pid) {
             continue;
         }
-        if let Some(live) = start
-            && !meta["procStart"].is_null()
-        {
-            let stamped = &meta["procStart"];
-            let value = stamped
-                .as_u64()
-                .or_else(|| stamped.as_str()?.trim().parse().ok());
-            if value != Some(live) {
-                continue;
-            }
+        if !is_of(&meta, start) {
+            continue;
         }
         let path = by_id(std::slice::from_ref(dir), &slug(field(&meta, "cwd")), id);
         return Some(NativeSession {
@@ -193,6 +187,50 @@ fn proc_start(pid: u32, env: &EnvMap) -> Option<u64> {
         .nth(19)?
         .parse()
         .ok()
+}
+
+/// What Claude has noted in `sessions/<pid>.json`, about 0.1 s after the fact.
+/// The question about the folder comes before the file exists.
+pub(super) async fn own_state(pid: u32, transcript: &str, env: &EnvMap) -> Option<OwnState> {
+    let mut dirs: Vec<_> = config_for(transcript, env).into_iter().collect();
+    // On macOS that starts a program, and this is asked often.
+    #[cfg(not(target_os = "macos"))]
+    dirs.extend(process_config(pid, env).await);
+    let env = env.clone();
+    tokio::task::spawn_blocking(move || {
+        dirs.extend(resolve_config_dirs(&env));
+        let start = proc_start(pid, &env);
+        dirs.iter().find_map(|dir| {
+            let meta = super::read_json(&dir.join("sessions").join(format!("{pid}.json")));
+            if meta["pid"] != pid || !is_of(&meta, start) {
+                return None;
+            }
+            let status = match field(&meta, "status") {
+                // A command that it has started goes on in the background.
+                "idle" | "shell" => OwnStatus::Idle,
+                "busy" => OwnStatus::Busy,
+                "waiting" => OwnStatus::Waiting,
+                _ => return None,
+            };
+            let since = meta["statusUpdatedAt"].as_u64()?;
+            Some(OwnState {
+                status,
+                since: std::time::UNIX_EPOCH + std::time::Duration::from_millis(since),
+            })
+        })
+    })
+    .await
+    .ok()?
+}
+
+/// Whether the file is of the process that was started then.
+fn is_of(meta: &serde_json::Value, start: Option<u64>) -> bool {
+    let stamped = &meta["procStart"];
+    let (Some(start), false) = (start, stamped.is_null()) else {
+        return true;
+    };
+    let number = || stamped.as_str()?.trim().parse().ok();
+    stamped.as_u64().or_else(number) == Some(start)
 }
 
 async fn process_config(pid: u32, env: &EnvMap) -> Option<PathBuf> {
@@ -425,6 +463,27 @@ mod tests {
         };
         set_start(111222);
         assert_eq!(native(5555, "", false, &env).await.unwrap().session_id, id);
+        // An older version notes no status.
+        assert_eq!(own_state(5555, "", &env).await, None);
+        for (status, expected) in [
+            ("idle", Some(OwnStatus::Idle)),
+            ("shell", Some(OwnStatus::Idle)),
+            ("busy", Some(OwnStatus::Busy)),
+            ("waiting", Some(OwnStatus::Waiting)),
+            ("something new", None),
+        ] {
+            let text = format!(
+                r#"{{"pid":5555,"sessionId":"{id}","procStart":"111222","status":"{status}","statusUpdatedAt":7000}}"#
+            );
+            fs::write(dir.join("sessions/5555.json"), text).unwrap();
+            let state = own_state(5555, "", &env).await;
+            assert_eq!(state.map(|s| s.status), expected, "{status}");
+            let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(7);
+            assert!(state.is_none_or(|s| s.since == since));
+            set_start(1);
+            assert_eq!(own_state(5555, "", &env).await, None, "another process");
+            set_start(111222);
+        }
         set_start(1);
         assert!(native(5555, "", false, &env).await.is_none());
         std::os::unix::fs::symlink(format!("/tmp/claude-99/demo/{id}/tasks"), fds.join("2"))

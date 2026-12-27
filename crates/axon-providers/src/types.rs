@@ -21,6 +21,21 @@ pub enum Menus {
     Unseen,
 }
 
+/// What an agent notes about itself in a file of its own, hooks or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnState {
+    pub status: OwnStatus,
+    pub since: std::time::SystemTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnStatus {
+    Idle,
+    Busy,
+    /// A menu, a question or a request for permission has the keyboard.
+    Waiting,
+}
+
 #[async_trait]
 pub trait AgentProvider: Send + Sync {
     fn id(&self) -> ProviderId;
@@ -141,6 +156,15 @@ pub trait AgentProvider: Send + Sync {
     /// What tells that a menu has the keyboard, if the agent does not report it.
     fn menus(&self) -> Menus {
         Menus::Unseen
+    }
+    /// None if this agent, or this version of it, notes nothing.
+    async fn own_state(&self, _pid: u32, _transcript: &str, _env: &EnvMap) -> Option<OwnState> {
+        None
+    }
+    /// Whether this command can leave a menu open. Where the terminal tells
+    /// that, it does not matter much.
+    fn opens_menu(&self, _command: &str) -> bool {
+        true
     }
     /// Whether Esc can bring the prompt of a turn back into the input box.
     fn returns_an_interrupted_prompt(&self) -> bool {
