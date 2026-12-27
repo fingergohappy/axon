@@ -825,6 +825,7 @@ async fn an_error_tells_the_reason() -> Result<()> {
 }
 
 /// In a process of its own, whose reads can be counted.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_wait_does_not_read_a_long_session_file() -> Result<()> {
     const NAME: &str = "push::reply_tests::the_wait_does_not_read_a_long_session_file";
