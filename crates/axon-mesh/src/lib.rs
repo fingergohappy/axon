@@ -21,6 +21,8 @@ mod invoke;
 mod mailbox;
 #[cfg(test)]
 mod naming_tests;
+#[cfg(test)]
+mod new_conversation_tests;
 mod origins;
 mod panes;
 mod peers;
@@ -65,6 +67,26 @@ struct DraftState {
     steps: [Option<chrono::DateTime<chrono::Utc>>; 2],
     /// The conversation that the agent began last, and when.
     conversation: Option<(String, chrono::DateTime<chrono::Utc>)>,
+}
+
+/// Something that was sent to an agent.
+#[derive(Debug, Clone, Copy)]
+struct Sent {
+    /// For a command the time before it was written: it can begin a
+    /// conversation before the daemon hears that it has arrived.
+    at: chrono::DateTime<chrono::Utc>,
+    /// It was a command of the daemon that may have opened a menu. Those that
+    /// the user types are followed in `DraftState`.
+    opens_menu: bool,
+}
+
+impl Sent {
+    fn now() -> Self {
+        Self {
+            at: chrono::Utc::now(),
+            opens_menu: false,
+        }
+    }
 }
 
 /// What the hooks of an agent have reported since the daemon started.
@@ -275,8 +297,14 @@ struct Inner {
         Mutex<HashMap<(String, workers::gate::DeferBlockKind), axon_proto::address::PaneKey>>,
     draft_defer_notify_secs: std::sync::atomic::AtomicU64,
     pane_output_activity: Mutex<HashMap<axon_proto::address::InstanceId, OutputActivity>>,
-    /// When something was last sent in a pane, by the user or the daemon.
-    last_sent: Mutex<HashMap<axon_proto::address::InstanceId, chrono::DateTime<chrono::Utc>>>,
+    /// What was last sent in a pane, by the user or the daemon.
+    last_sent: Mutex<HashMap<axon_proto::address::InstanceId, Sent>>,
+    /// How long an agent that has not reported a state must draw nothing to
+    /// count as idle.
+    unreported_quiet_ms: std::sync::atomic::AtomicU64,
+    /// Takes the shims for old ones, which do not report terminal modes.
+    #[cfg(test)]
+    old_shims: std::sync::atomic::AtomicBool,
     started: chrono::DateTime<chrono::Utc>,
     /// When the daemon last began to write a message to this agent.
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
@@ -563,6 +591,9 @@ impl Mesh {
             ),
             pane_output_activity: Mutex::default(),
             last_sent: Mutex::default(),
+            unreported_quiet_ms: std::sync::atomic::AtomicU64::new(10_000),
+            #[cfg(test)]
+            old_shims: Default::default(),
             started: chrono::Utc::now(),
             drafts: Mutex::default(),
             hook_reports: Mutex::default(),
@@ -1133,8 +1164,8 @@ impl Mesh {
                     None => bytes.contains(&b'\r'),
                 };
                 if enter && (status.is_none() || keys.is_none() || !state.tracker.is_clean()) {
-                    let now = chrono::Utc::now();
-                    self.last_sent.lock().unwrap().insert(instance.clone(), now);
+                    let mut last = self.last_sent.lock().unwrap();
+                    last.insert(instance.clone(), Sent::now());
                 }
                 let (submits, menu) = (state.tracker.submits(), state.tracker.has_menu());
                 state.tracker.feed(bytes);

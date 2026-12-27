@@ -122,9 +122,13 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
         | ERR_DOCUMENT_NOT_FOUND
         | ERR_EDITOR_NOT_FOUND
         | ERR_QUEUE_ITEM_NOT_FOUND => StatusCode::NOT_FOUND,
-        ERR_CONFLICT | ERR_SCREEN_UNAVAILABLE | ERR_PROMPT_NOT_WAITING | ERR_PROMPT_MISMATCH => {
-            StatusCode::CONFLICT
-        }
+        ERR_CONFLICT
+        | ERR_SCREEN_UNAVAILABLE
+        | ERR_PROMPT_NOT_WAITING
+        | ERR_PROMPT_MISMATCH
+        | ERR_MENU_OPEN
+        | ERR_MENU_UNKNOWN
+        | ERR_AGENT_STARTING => StatusCode::CONFLICT,
         ERR_MACHINE_OFFLINE => StatusCode::SERVICE_UNAVAILABLE,
         ERR_DOCUMENT_NOT_WRITABLE => StatusCode::FORBIDDEN,
         ERR_DISK_FULL => StatusCode::INSUFFICIENT_STORAGE,
