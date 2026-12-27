@@ -7,7 +7,7 @@ use futures_util::FutureExt;
 use quinn::ConnectionError;
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use serde_json::{Value, json};
-use std::{env, fs, path::Path, process::Stdio};
+use std::{env, fs, os::fd::AsFd, path::Path, process::Stdio};
 use tempfile::TempDir;
 use tokio::{
     net::TcpListener,
@@ -321,6 +321,13 @@ fn isolated(name: &str, run: impl Future<Output = Result<()>>) -> Result<()> {
 #[test]
 fn shim_child() -> Result<()> {
     if let Ok(config) = env::var("AXON_QUIC_SHIM") {
+        // A test that is killed cannot end its shims. This pipe closes with it,
+        // and the pane ends with the shim. Keep it: the shim replaces its stdin.
+        let mut test = fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        std::thread::spawn(move || {
+            let _ = std::io::Read::read(&mut test, &mut [0]);
+            std::process::exit(1);
+        });
         axon_mux::run_shim(serde_json::from_str(&config)?)?;
     }
     Ok(())
@@ -360,6 +367,7 @@ async fn pane(m: &Mesh, dir: &Path, id: &str, script: &str) -> Result<Child> {
     let mut child = tokio::process::Command::new(env::current_exe()?)
         .args(["--exact", "quic::tests::shim_child"])
         .env("AXON_QUIC_SHIM", serde_json::to_string(&cfg)?)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;

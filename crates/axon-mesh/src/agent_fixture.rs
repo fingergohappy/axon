@@ -1,6 +1,11 @@
 //! A Claude stand-in on a real PTY, for tests of delivery. It records every
 //! byte that it receives, and reports only what a test makes it report.
-use std::{path::PathBuf, time::Duration};
+use std::{
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
 
 use anyhow::{Result, ensure};
 use axon_dispatch::{SessionService, WorkspaceTreeService};
@@ -13,6 +18,48 @@ use axon_proto::{
 
 use crate::Mesh;
 
+/// Ends the stand-in when the test is over, however it ends. A shim outlives
+/// the process that started it, so a test that panics or is killed would leave
+/// both behind. The shim ends by itself after its agent.
+///
+/// It is a process of its own, which waits until nobody holds its input open.
+/// That also happens when the test process is killed, and dropping it needs no
+/// runtime.
+struct Undertaker(Child);
+
+impl Undertaker {
+    /// The pane may still be starting when the test ends, so its PID can come
+    /// late. And the PID may belong to another process by then: only the agent
+    /// of this test has the directory of this test in its command.
+    const SCRIPT: &str = r#"
+        cat > /dev/null
+        n=0
+        until [ -s "$1/pid" ] || [ $n -ge 20 ]; do sleep 0.1; n=$((n + 1)); done
+        pid=$(cat "$1/pid") || exit 0
+        case $(/bin/ps -ww -o args= -p "$pid") in *"$1/"*) kill -KILL "$pid" ;; esac
+    "#;
+
+    fn new(dir: &Path) -> Result<Self> {
+        let child = Command::new("/bin/sh")
+            .args(["-c", Self::SCRIPT, "undertaker"])
+            .arg(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Ctrl-C in the terminal of cargo must not reach it.
+            .process_group(0)
+            .spawn()?;
+        Ok(Self(child))
+    }
+}
+
+impl Drop for Undertaker {
+    fn drop(&mut self) {
+        // This closes its input first.
+        let _ = self.0.wait();
+    }
+}
+
 pub(crate) struct AgentFixture {
     pub mesh: Mesh,
     pub sender: PaneKey,
@@ -20,6 +67,8 @@ pub(crate) struct AgentFixture {
     tty: String,
     received: PathBuf,
     _stop: tokio::sync::watch::Sender<bool>,
+    // Before the directory, which it reads.
+    _undertaker: Undertaker,
     _dir: tempfile::TempDir,
 }
 
@@ -68,6 +117,7 @@ impl AgentFixture {
         })?;
         let target = tree.create_window("s", "wt", "target", "p-target")?;
         let (tty_file, received) = (dir.path().join("tty"), dir.path().join("in"));
+        let undertaker = Undertaker::new(dir.path())?;
         let hello = mesh
             .mux
             .spawn_pane(SpawnRequest {
@@ -77,7 +127,8 @@ impl AgentFixture {
                     "/bin/sh".into(),
                     "-c".into(),
                     format!(
-                        "tty > '{}'; stty raw -echo; exec '{}' > '{}'",
+                        "echo $$ > '{}'; tty > '{}'; stty raw -echo; exec '{}' > '{}'",
+                        dir.path().join("pid").display(),
                         tty_file.display(),
                         agent.display(),
                         received.display()
@@ -107,6 +158,7 @@ impl AgentFixture {
             tty: tty.trim().into(),
             received,
             _stop: stop,
+            _undertaker: undertaker,
             _dir: dir,
         })
     }
@@ -226,5 +278,103 @@ impl AgentFixture {
             .mux
             .kill_pane_tree("p-target", &self.pane.instance_id, Duration::from_secs(2))
             .await;
+    }
+}
+
+mod tests {
+    use super::*;
+
+    const CHILD: &str = "AXON_FIXTURE_CHILD";
+
+    /// The stand-in and its shim.
+    async fn processes(f: &AgentFixture) -> Result<[u32; 2]> {
+        let rows = f.mesh.mux.inspect_pane_processes("p-target").await?;
+        Ok([rows[0].pid, rows[0].ppid])
+    }
+
+    fn running(pid: u32) -> bool {
+        let ps = Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    async fn all_end(pids: [u32; 2]) -> bool {
+        for _ in 0..100 {
+            if !pids.into_iter().any(running) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Do not leave behind what this test has found.
+        for pid in pids {
+            // SAFETY: a plain signal to a process that this test has started.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_test_that_panics_leaves_no_processes() -> Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let test = tokio::spawn(async move {
+            let f = AgentFixture::new().await.unwrap();
+            let pids = processes(&f).await.unwrap();
+            assert!(pids.into_iter().all(running));
+            tx.send(pids).unwrap();
+            panic!("on purpose");
+        });
+        let pids = rx.await?;
+        assert!(test.await.unwrap_err().is_panic());
+        assert!(all_end(pids).await, "still running: {pids:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_test_run_that_is_killed_leaves_no_processes() -> Result<()> {
+        if let Some(report) = std::env::var_os(CHILD) {
+            let f = AgentFixture::new().await?;
+            let [agent, shim] = processes(&f).await?;
+            let dir = f.received.parent().unwrap().display();
+            std::fs::write(Path::new(&report), format!("{agent} {shim} {dir}\n"))?;
+            // Until it is killed, or the test that waits for it has failed.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let report = tmp.path().join("report");
+        let mut run = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "agent_fixture::tests::a_test_run_that_is_killed_leaves_no_processes",
+            ])
+            .env(CHILD, &report)
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        let mut line = String::new();
+        for _ in 0..300 {
+            line = std::fs::read_to_string(&report).unwrap_or_default();
+            if line.ends_with('\n') || run.try_wait()?.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The whole group, as when cargo is interrupted.
+        // SAFETY: a plain signal to the group of a child that was not reaped.
+        unsafe { libc::kill(-(run.id() as i32), libc::SIGKILL) };
+        run.wait()?;
+        let mut words = line.trim_end().splitn(3, ' ');
+        let mut word = || words.next().filter(|word| !word.is_empty());
+        let (Some(agent), Some(shim), Some(dir)) = (word(), word(), word()) else {
+            anyhow::bail!("the test run did not start its agent: {line:?}");
+        };
+        let pids = [agent.parse()?, shim.parse()?];
+        let ended = all_end(pids).await;
+        std::fs::remove_dir_all(dir)?;
+        assert!(ended, "still running: {pids:?}");
+        Ok(())
     }
 }
