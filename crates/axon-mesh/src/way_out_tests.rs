@@ -105,23 +105,9 @@ fn has_reported(f: &AgentFixture, program: &str) -> Result<()> {
     let id = &f.pane.instance_id;
     f.mesh
         .note_prompt_report(id, provider(program), Event::ToolUse, &json!({}))?;
-    change(f, |r| r.hook_reported = true)
-}
-
-/// The time passes in which the user presses nothing.
-fn a_minute_passes(f: &AgentFixture) {
-    let past = chrono::Duration::seconds(61);
-    let mut drafts = f.mesh.drafts.lock().unwrap();
-    if let Some(draft) = drafts.get_mut(&f.pane.instance_id) {
-        for time in [&mut draft.commanded, &mut draft.menu_closed] {
-            *time = time.map(|t| t - past);
-        }
-        draft.last_key = draft.last_key.map(|t| t - past);
-    }
-    let mut sent = f.mesh.last_sent.lock().unwrap();
-    if let Some(sent) = sent.get_mut(&f.pane.instance_id) {
-        *sent -= past;
-    }
+    // Before all that its own file tells.
+    let at = Utc::now() - chrono::Duration::hours(1);
+    change(f, |r| r.hook_at = Some(at.timestamp_millis()))
 }
 
 /// What Claude notes about itself.
@@ -231,6 +217,7 @@ async fn way(case: Case) -> Result<Way> {
             && menu
         {
             draft.commanded = Some(now);
+            draft.phone_command = Some(now);
         }
         f.mesh.store_draft(&id);
         f.mesh.db(|_| Ok(())).await?;
@@ -244,7 +231,6 @@ async fn way(case: Case) -> Result<Way> {
     f.mesh
         .gate(&f.pane.pane_key, &id, crate::workers::gate::Sender::User)
         .await;
-    a_minute_passes(&f);
     sleep(Duration::from_millis(400)).await;
 
     let there = async || -> Result<bool> {
@@ -299,9 +285,19 @@ async fn way(case: Case) -> Result<Way> {
     };
     // If the daemon cannot look at the agent in time, as on a busy machine, it
     // says that it does not know the outcome. Then the user can press again.
+    // It can also be queued once more, with the reason.
     let unknown = |r: &Result<Value>| {
+        if let Ok(sent) = r {
+            return sent["deliveryApplied"] == "queued";
+        }
         let error = r.as_ref().err().map(ToString::to_string);
-        error.is_some_and(|e| e == "delivery outcome unknown")
+        let transient = [
+            "delivery outcome unknown",
+            "delivery deferred",
+            "unverified foreground agent",
+            "another program seems to have the terminal",
+        ];
+        error.is_some_and(|e| transient.contains(&&*e))
     };
     let is_again = unknown(&pressed);
     let mut pressed = pressed;
@@ -323,8 +319,10 @@ async fn way(case: Case) -> Result<Way> {
     pressed?;
     let first = received.find('\x1b').map(|at| &received[at..]);
     let esc_first = first.is_some_and(|r| !r.starts_with("\x1b[200~"));
+    // The first attempt may have been seen halfway. That shows a free box.
+    let is_second = received.matches("\x1b[200~plain").count() > 1;
     ensure!(
-        esc_first || case.mailbox || case.own,
+        esc_first || is_second || case.mailbox || case.own,
         "without Esc: {received:?}"
     );
     Ok(match is_again {
@@ -405,6 +403,14 @@ async fn refused(result: Result<Value>) -> Result<String> {
     Ok(body["error"]["code"].as_str().unwrap_or_default().into())
 }
 
+/// The message waits in the queue, and the phone is told why.
+fn waits_because(sent: Result<Value>) -> Result<String> {
+    let sent = sent?;
+    ensure!(sent["deliveryApplied"] == "queued", "{sent}");
+    ensure!(!sent["queuedItem"]["id"].is_null(), "{sent}");
+    Ok(sent["refused"]["code"].as_str().unwrap_or_default().into())
+}
+
 /// An agent that rests, and whose hooks work.
 async fn resting(program: &str) -> Result<AgentFixture> {
     let f = agent(program).await?;
@@ -428,33 +434,6 @@ async fn a_command_without_a_menu_holds_nothing_up() -> Result<()> {
         assert_eq!(sent["deliveryApplied"], "sent", "{program}: {sent}");
         assert!(arrived(&f, "next").await?);
         assert_eq!(record(&f)?.session.status, SessionStatus::Running);
-        f.close().await;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_menu_that_nobody_uses_is_closed_for_what_waits() -> Result<()> {
-    for (program, enter) in [("pi", false), ("pi", true), ("claude", false)] {
-        let f = resting(program).await?;
-        send(&f, "/model", "auto").await?;
-        if enter {
-            f.keys("\r").await?;
-        }
-        let sent = send(&f, "next", "auto").await?;
-        assert_eq!(sent["deliveryApplied"], "queued", "{program}: {sent}");
-        assert!(!deliver(&f).await?, "it may be in use");
-        assert!(f.received().await?.ends_with("\x1b[200~/model\x1b[201~\r"));
-        if enter {
-            sleep(Duration::from_secs(3)).await;
-        } else {
-            a_minute_passes(&f);
-        }
-        assert!(!deliver(&f).await?);
-        let received = f.received().await?;
-        assert!(received.ends_with("\r\x1b"), "{program}: {received:?}");
-        assert!(deliver(&f).await?, "{program}");
-        assert!(arrived(&f, "next").await?);
         f.close().await;
     }
     Ok(())
@@ -498,7 +477,8 @@ async fn what_the_hooks_have_reported_outlives_the_daemon() -> Result<()> {
     phone(&f, "send-now", None, json!({"text": "go"})).await?;
     assert!(arrived(&f, "go").await?);
 
-    // A menu that was open then cannot be told from a draft.
+    // A menu that was open then cannot be told from a draft. To interrupt
+    // still works.
     f.report(SessionStatus::Idle)?;
     send(&f, "/model", "auto").await?;
     f.mesh.db(|_| Ok(())).await?;
@@ -507,11 +487,15 @@ async fn what_the_hooks_have_reported_outlives_the_daemon() -> Result<()> {
     let result = phone(&f, "send-now", None, json!({"text": "two"})).await;
     assert_eq!(refused(result).await?, "menu_unknown");
     assert!(!f.received().await?.contains("two"));
+    send(&f, "two", "interrupt").await?;
+    let received = f.received().await?;
+    assert!(received.ends_with("\x1b\x1b[200~two\x1b[201~\r"));
+    f.report(SessionStatus::Idle)?;
 
     // Another process has reported nothing.
     change(&f, |r| r.process = "1:1".into())?;
     f.mesh.sample_screen(f.pane.clone()).await?;
-    assert!(!record(&f)?.hook_reported);
+    assert!(record(&f)?.hook_at.is_none());
     f.close().await;
     Ok(())
 }
@@ -536,7 +520,7 @@ async fn claude_tells_in_its_file_what_no_hook_reports() -> Result<()> {
     let f = agent("claude").await?;
     let own = OwnFile::of(&f).await?;
     let mut now = record(&f)?;
-    assert!(!now.state_known && !now.hook_reported);
+    assert!(!now.state_known && now.hook_at.is_none());
     own.says("waiting", 60)?;
     let sent = send(&f, "one", "auto").await?;
     assert_eq!(sent["deliveryApplied"], "queued");
@@ -559,7 +543,7 @@ async fn claude_tells_in_its_file_what_no_hook_reports() -> Result<()> {
     assert!(deliver(&f).await?);
     assert!(arrived(&f, "three").await?);
 
-    // The end of a dialog was missed.
+    // It says nothing about a request that a hook has reported.
     now = record(&f)?;
     now.session.status = SessionStatus::Waiting;
     change(&f, |r| *r = now)?;
@@ -572,6 +556,13 @@ async fn claude_tells_in_its_file_what_no_hook_reports() -> Result<()> {
         .report(id, Event::Permission, &asks);
     own.says("idle", 60)?;
     sleep(Duration::from_millis(600)).await;
+    let before = f.received().await?;
+    let result = phone(&f, "send-now", None, json!({"text": "four"})).await;
+    assert_eq!(refused(result).await?, "menu_open");
+    assert!(f.mesh.has_dialog(id));
+    assert_eq!(f.received().await?, before);
+    // The end of the turn does.
+    f.hook(json!({"hook_event_name": "Stop"}))?;
     phone(&f, "send-now", None, json!({"text": "four"})).await?;
     assert!(arrived(&f, "four").await?);
     f.close().await;
@@ -611,7 +602,7 @@ async fn an_interrupt_closes_a_menu_before_it_writes() -> Result<()> {
                 assert_eq!(sent?["deliveryApplied"], "interrupted", "{program}");
                 assert_eq!(received, "\x1b\x1b[200~go\x1b[201~\r", "{program}");
             } else {
-                assert_eq!(refused(sent).await?, "menu_open", "{program}");
+                assert_eq!(waits_because(sent)?, "menu_open", "{program}");
                 assert_eq!(received, "\x1b".repeat(3), "{program}: only Esc");
             }
             f.close().await;
@@ -624,39 +615,18 @@ async fn an_interrupt_closes_a_menu_before_it_writes() -> Result<()> {
 async fn an_interrupt_answers_no_request_that_the_phone_shows() -> Result<()> {
     for program in AGENTS {
         let f = resting(program).await?;
+        asks_for_approval(&f)?;
+        let sent = send(&f, "go", "interrupt").await;
+        assert_eq!(waits_because(sent)?, "menu_open", "{program}");
+        assert_eq!(f.received().await?, "", "{program}");
         let now = record(&f)?;
-        let approval = axon_proto::v1::PendingApproval {
-            perm_id: "p-1".into(),
-            session_id: now.session.id.clone(),
-            command: "touch x".into(),
-            summary: String::new(),
-            description: String::new(),
-            screen_tail: String::new(),
-            status: Default::default(),
-            created_at: Utc::now(),
-            resolved_at: None,
-        };
-        let item = axon_proto::v1::TimelineItem {
-            id: "t-1".into(),
-            item_type: axon_proto::v1::TimelineItemType::Approval,
-            ts: Utc::now(),
-            approval: Some(approval),
-            ..Default::default()
-        };
-        let id = f.pane.instance_id.clone();
-        change(&f, |r| r.session.status = SessionStatus::Waiting)?;
-        f.mesh.publish_session(&mut record(&f)?, false, &[item])?;
-        f.mesh.dialogs.lock().unwrap().report(
-            &id,
-            Event::Permission,
-            &json!({"tool_name": "Bash"}),
-        );
-        let result = send(&f, "go", "interrupt").await;
-        assert_eq!(refused(result).await?, "menu_open", "{program}");
+        let id = now.session.queue[0].id.clone();
+        let press = || phone(&f, "queue", Some(&id), json!({"action": "interrupt"}));
+        assert_eq!(refused(press().await).await?, "menu_open", "{program}");
         assert_eq!(f.received().await?, "", "{program}");
         // Nobody can answer it any more.
         SessionService::new(f.mesh.store.clone()).expire_prompts(&now.session.id, &now.run_id)?;
-        send(&f, "go", "interrupt").await?;
+        press().await?;
         assert!(arrived(&f, "go").await?, "{program}");
         f.close().await;
     }
@@ -766,6 +736,461 @@ async fn an_interrupt_waits_for_no_other_message() -> Result<()> {
     assert_eq!(sent["deliveryApplied"], "interrupted", "{sent}");
     assert!(arrived(&f, "now").await?);
     assert!(!arrived(&f, "first").await?);
+    f.close().await;
+    Ok(())
+}
+
+/// An approval that the user can answer in the phone.
+fn asks_for_approval(f: &AgentFixture) -> Result<()> {
+    let now = record(f)?;
+    let approval = axon_proto::v1::PendingApproval {
+        perm_id: "p-1".into(),
+        session_id: now.session.id.clone(),
+        command: "touch x".into(),
+        created_at: Utc::now(),
+        ..Default::default()
+    };
+    let item = axon_proto::v1::TimelineItem {
+        id: "t-1".into(),
+        item_type: axon_proto::v1::TimelineItemType::Approval,
+        ts: Utc::now(),
+        approval: Some(approval),
+        ..Default::default()
+    };
+    change(f, |r| r.session.status = SessionStatus::Waiting)?;
+    f.mesh.publish_session(&mut record(f)?, false, &[item])?;
+    let id = &f.pane.instance_id;
+    let asks = json!({"tool_name": "Bash"});
+    let mut dialogs = f.mesh.dialogs.lock().unwrap();
+    dialogs.report(id, Event::Permission, &asks);
+    Ok(())
+}
+
+fn vim_comes_to_the_front(mesh: &crate::Mesh) {
+    *mesh.in_front.lock().unwrap() = Some(axon_mux::ProcessInfo {
+        pid: 999_999,
+        ppid: 0,
+        pgid: 999_999,
+        stat: "S+".into(),
+        tty: String::new(),
+        comm: "vim".into(),
+        args: "vim notes".into(),
+        argv: vec!["vim".into(), "notes".into()],
+        holds_tty: Some(true),
+        tty_raw: Some(true),
+        modes: None,
+    });
+}
+
+/// A task that this agent has given to another machine goes wrong there.
+fn alert(f: &AgentFixture) -> Result<Vec<axon_dispatch::watchdog::AlertDelivery>> {
+    use axon_proto::v2::{DispatchReceipt, DispatchStatus, WatchdogAlert, WatchdogAlertKind};
+    let mut request = f.dispatch("elsewhere", axon_proto::v2::DispatchDeliveryMode::Safe)?;
+    request.target = "edge:target".parse()?;
+    request.sender_pane_key = Some(f.pane.pane_key.clone());
+    request.round = None;
+    let receipt = DispatchReceipt {
+        dispatch_id: request.dispatch_id.clone(),
+        status: DispatchStatus::Unknown,
+        target_instance_id: None,
+        target_gate: None,
+    };
+    let origins = f.mesh.origins();
+    let origin = crate::origins::Origin {
+        sender: Some(f.pane.instance_id.clone()),
+        boot_id: String::new(),
+    };
+    origins.record(&request, &receipt, Some(origin))?;
+    let push = axon_proto::v2::WatchdogPushEvent {
+        alert: WatchdogAlert {
+            dispatch_id: request.dispatch_id,
+            pane_key: request.target,
+            kind: WatchdogAlertKind::ProcessExited,
+            tail_lines: vec![],
+            timestamp: Utc::now(),
+        },
+        instance_id: "target".parse()?,
+        round: None,
+        seq: 1,
+    };
+    origins.receive_push("edge", &push)?;
+    let alerts = axon_dispatch::WatchdogService::new(f.mesh.store.clone()).pending()?;
+    assert_eq!(alerts.len(), 1);
+    Ok(alerts)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Busy {
+    Works,
+    AsksForApproval,
+    AsksAQuestion,
+    HasVimInFront,
+    HasAMenuOfTheUser,
+    HasADraft,
+}
+
+/// What the agent receives of messages for which nobody has pressed a button.
+async fn disturbed(program: &'static str, busy: Busy, commanded: bool) -> Result<String> {
+    let f = started(program).await?;
+    has_reported(&f, program)?;
+    change(&f, |r| {
+        r.transcript_path = "/s/2.jsonl".into();
+        r.state_known = true;
+        r.session.status = SessionStatus::Idle;
+    })?;
+    if commanded {
+        let sent = send(&f, "/model", "auto").await?;
+        ensure!(sent["deliveryApplied"] == "sent", "{sent}");
+    }
+    let id = &f.pane.instance_id;
+    match busy {
+        Busy::Works => change(&f, |r| r.session.status = SessionStatus::Running)?,
+        Busy::AsksForApproval => asks_for_approval(&f)?,
+        Busy::AsksAQuestion => {
+            change(&f, |r| r.session.status = SessionStatus::Waiting)?;
+            let asks = json!({"tool_name": "AskUserQuestion"});
+            let mut dialogs = f.mesh.dialogs.lock().unwrap();
+            dialogs.report(id, Event::Question, &asks);
+        }
+        Busy::HasVimInFront => vim_comes_to_the_front(&f.mesh),
+        Busy::HasAMenuOfTheUser => {
+            f.keys("/model\r").await?;
+            if matches!(program, "codex" | "agy") {
+                f.draw(MENU).await?;
+            }
+        }
+        Busy::HasADraft => f.keys("my own text").await?,
+    }
+    let before = f.received().await?.len();
+    let alerts = alert(&f)?;
+    let sent = send(&f, "plain", "auto").await?;
+    // Claude takes this during a turn, at its next step.
+    let takes_all = program == "claude" && busy == Busy::Works;
+    ensure!(takes_all || sent["deliveryApplied"] == "queued", "{sent}");
+    for mode in [
+        axon_proto::v2::DispatchDeliveryMode::Auto,
+        axon_proto::v2::DispatchDeliveryMode::Interrupt,
+    ] {
+        if mode == axon_proto::v2::DispatchDeliveryMode::Interrupt && busy == Busy::Works {
+            // It need not wait for the end of the turn.
+            continue;
+        }
+        let request = f.dispatch(&format!("{mode:?}"), mode)?;
+        f.mesh.submit(&request).await?;
+    }
+    for _ in 0..3 {
+        let work = f.mesh.deliver_pane(&f.pane.pane_key, &alerts);
+        soon("the daemon to deliver", work).await?;
+        sleep(Duration::from_millis(100)).await;
+    }
+    let received = f.received().await?[before..].to_owned();
+    f.close().await;
+    if takes_all {
+        let pasted = received.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        ensure!(commanded || !received.is_empty(), "it takes them");
+        return Ok(pasted.matches(ESC).collect());
+    }
+    Ok(received)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_presses_esc_unless_the_user_does_something() -> Result<()> {
+    let mut cases = Vec::new();
+    for program in AGENTS {
+        for busy in [
+            Busy::Works,
+            Busy::AsksForApproval,
+            Busy::AsksAQuestion,
+            Busy::HasVimInFront,
+            Busy::HasAMenuOfTheUser,
+            Busy::HasADraft,
+        ] {
+            cases.extend([false, true].map(|commanded| (program, busy, commanded)));
+        }
+    }
+    let results: Vec<_> = stream::iter(cases)
+        .map(|case| async move { (case, disturbed(case.0, case.1, case.2).await) })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let is_wrong = |r: &Result<String>| !r.as_ref().is_ok_and(String::is_empty);
+    let wrong: Vec<_> = results.iter().filter(|(_, r)| is_wrong(r)).collect();
+    assert!(wrong.is_empty(), "{} cases: {wrong:#?}", wrong.len());
+    Ok(())
+}
+
+/// The agent shows the menu that a command from the phone has opened.
+async fn with_a_menu(program: &str) -> Result<AgentFixture> {
+    let f = resting(program).await?;
+    send(&f, "/model", "auto").await?;
+    if matches!(program, "codex" | "agy") {
+        f.draw(MENU).await?;
+    }
+    Ok(f)
+}
+
+/// Esc closes it.
+async fn closes(f: &AgentFixture, before: usize) -> Result<()> {
+    esc_arrives(f, before).await?;
+    f.draw(READY).await
+}
+
+#[tokio::test]
+async fn only_the_user_closes_the_menu_that_the_phone_has_opened() -> Result<()> {
+    for program in AGENTS {
+        let f = with_a_menu(program).await?;
+        let before = f.received().await?.len();
+        let alerts = alert(&f)?;
+        let mode = axon_proto::v2::DispatchDeliveryMode::Interrupt;
+        f.mesh.submit(&f.dispatch("task", mode)?).await?;
+        for _ in 0..3 {
+            f.mesh.deliver_pane(&f.pane.pane_key, &alerts).await?;
+        }
+        assert_eq!(f.received().await?.len(), before, "{program}");
+
+        // It would be the first in the queue.
+        axon_dispatch::DispatchService::new(f.mesh.store.clone()).clear(&f.pane.pane_key)?;
+        let (sent, closed) = tokio::join!(send(&f, "next", "auto"), closes(&f, before));
+        closed?;
+        assert_eq!(sent?["deliveryApplied"], "sent", "{program}");
+        let received = f.received().await?[before..].to_owned();
+        assert_eq!(received, "\x1b\x1b[200~next\x1b[201~\r", "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_menu_that_was_used_in_the_terminal_needs_the_button() -> Result<()> {
+    for program in AGENTS {
+        let f = with_a_menu(program).await?;
+        f.keys("\r").await?;
+        let before = f.received().await?.len();
+        let sent = send(&f, "next", "auto").await?;
+        assert_eq!(sent["deliveryApplied"], "queued", "{program}: {sent}");
+        assert!(!deliver(&f).await?);
+        assert_eq!(f.received().await?.len(), before, "{program}");
+        let id = sent["queuedItem"]["id"].as_str();
+        let press = phone(&f, "queue", id, json!({"action": "interrupt"}));
+        let (pressed, closed) = tokio::join!(press, closes(&f, before));
+        closed?;
+        pressed?;
+        let received = f.received().await?[before..].to_owned();
+        assert_eq!(received, "\x1b\x1b[200~next\x1b[201~\r", "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// Lets this happen when the daemon gets there.
+fn at(f: &AgentFixture, point: &'static str, change: impl Future<Output = ()> + Send + 'static) {
+    let mut pauses = f.mesh.pauses.lock().unwrap();
+    pauses.insert(point, Box::pin(change));
+}
+
+#[tokio::test]
+async fn what_happens_right_before_esc_is_noticed() -> Result<()> {
+    for point in ["before the lock", "after the checks"] {
+        for case in 0..4usize {
+            let f = with_a_menu("codex").await?;
+            let before = f.received().await?.len();
+            let (mesh, pane) = (f.mesh.clone(), f.pane.clone());
+            let id = pane.instance_id.clone();
+            let is_late = point == "after the checks";
+            at(&f, point, async move {
+                let sessions = SessionService::new(mesh.store.clone());
+                let mut now = sessions.by_instance(id.as_str()).unwrap().unwrap();
+                match case {
+                    0 => mesh.note_input(&id, b"\x1b[B").await.unwrap(),
+                    1 => {
+                        now.session.status = SessionStatus::Running;
+                        mesh.publish_session(&mut now, false, &[]).unwrap();
+                    }
+                    2 => {
+                        let asks = json!({"tool_name": "Bash"});
+                        let mut dialogs = mesh.dialogs.lock().unwrap();
+                        dialogs.report(&id, Event::Permission, &asks);
+                    }
+                    // This can only be seen by looking at the processes.
+                    _ if is_late => {
+                        vim_comes_to_the_front(&mesh);
+                        mesh.note_input(&id, b"v").await.unwrap();
+                    }
+                    _ => vim_comes_to_the_front(&mesh),
+                }
+            });
+            let sent = send(&f, "next", "auto").await?;
+            assert!(f.mesh.pauses.lock().unwrap().is_empty(), "it got there");
+            assert_eq!(sent["deliveryApplied"], "queued", "{point} {case}: {sent}");
+            let code = ["menu_open", "menu_open", "menu_open", "conflict"][case];
+            assert_eq!(sent["refused"]["code"], code, "{point} {case}: {sent}");
+            assert_eq!(f.received().await?.len(), before, "{point} {case}");
+            f.close().await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_clicks_press_esc_once_and_send_once() -> Result<()> {
+    for program in AGENTS {
+        let f = resting(program).await?;
+        change(&f, |r| r.session.status = SessionStatus::Running)?;
+        let body = json!({"text": "go", "messageId": "m-1", "delivery": "interrupt"});
+        let click = || phone(&f, "prompt", None, body.clone());
+        let (one, two) = tokio::join!(click(), click());
+        one?;
+        two?;
+        // The same for one that waits.
+        change(&f, |r| r.session.status = SessionStatus::Running)?;
+        let received = f.received().await?;
+        assert_eq!(received, "\x1b\x1b[200~go\x1b[201~\r", "{program}");
+        let sent = send(&f, "waits", "queue").await?;
+        let id = sent["queuedItem"]["id"].as_str();
+        let click = || phone(&f, "queue", id, json!({"action": "interrupt"}));
+        let (one, two) = tokio::join!(click(), click());
+        assert!(one.is_ok() != two.is_ok(), "{program}: {one:?} {two:?}");
+        let received = f.received().await?[received.len()..].to_owned();
+        assert_eq!(received, "\x1b\x1b[200~waits\x1b[201~\r", "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_esc_are_never_close_together() -> Result<()> {
+    let f = resting("codex").await?;
+    change(&f, |r| r.session.status = SessionStatus::Running)?;
+    // The user has just pressed it in the terminal.
+    f.keys(ESC).await?;
+    let pressed = std::time::Instant::now();
+    let (sent, arrives) = tokio::join!(send(&f, "go", "interrupt"), async {
+        esc_arrives(&f, 0).await?;
+        Ok::<_, anyhow::Error>(pressed.elapsed())
+    });
+    sent?;
+    assert!(arrives? >= Duration::from_millis(1400));
+
+    // The time is noted when it is written, not when the agent has acted on it.
+    f.mesh.esc_rest_ms.store(3000, Relaxed);
+    f.draw(MENU).await?;
+    let before = f.received().await?.len();
+    let (_, noted) = tokio::join!(send(&f, "more", "interrupt"), async {
+        esc_arrives(&f, before).await?;
+        f.draw(READY).await?;
+        let drafts = f.mesh.drafts.lock().unwrap();
+        let last = drafts.get(&f.pane.instance_id).and_then(|d| d.last_esc);
+        Ok::<_, anyhow::Error>(last.map(|at| Utc::now() - at))
+    });
+    let since = noted?.context("noted")?;
+    assert!(since.num_milliseconds() < 1500, "{since}");
+
+    // Neither if the user presses the key of a client twice.
+    let press = async || {
+        let key = f.mesh.esc_key(&f.pane.pane_key, &f.pane.instance_id).await;
+        f.mesh.press_esc_key(&key).await?;
+        Ok::<_, anyhow::Error>(std::time::Instant::now())
+    };
+    let (one, two) = tokio::join!(press(), press());
+    let (one, two) = (one?, two?);
+    assert!(one.max(two) - one.min(two) >= Duration::from_millis(1400));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_newer_of_hook_and_file_tells_the_state() -> Result<()> {
+    let f = resting("claude").await?;
+    let own = OwnFile::of(&f).await?;
+    let sends = async |text: &str| -> Result<bool> {
+        let sent = send(&f, text, "queue").await?;
+        let id = sent["queuedItem"]["id"].as_str().map(str::to_owned);
+        let done = sent["deliveryApplied"] == "sent" || deliver(&f).await?;
+        if let Some(id) = id.filter(|_| !done) {
+            let remove = json!({"action": "delete"});
+            let item = Some(id);
+            crate::interaction::handle(&f.mesh, record(&f)?, "queue", item, Method::DELETE, remove)
+                .await?;
+        }
+        Ok(done)
+    };
+    let hook_at = |seconds| {
+        let at = Utc::now() - chrono::Duration::seconds(seconds);
+        change(&f, |r| {
+            r.session.status = SessionStatus::Running;
+            r.hook_at = Some(at.timestamp_millis());
+        })
+    };
+    own.says("idle", 30)?;
+    hook_at(10)?;
+    assert!(!sends("early").await?, "a turn has begun since");
+    hook_at(60)?;
+    assert!(sends("late").await?, "it has ended since");
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn to_refuse_a_request_is_an_esc_like_any_other() -> Result<()> {
+    let f = resting("codex").await?;
+    asks_for_approval(&f)?;
+    f.draw("Bash(touch x)\nDo you want to proceed?\n1. Yes\n2. No\n")
+        .await?;
+    let id = &f.pane.instance_id;
+    let before = Utc::now();
+    {
+        let mut drafts = f.mesh.drafts.lock().unwrap();
+        drafts.entry(id.clone()).or_default().last_esc = Some(before);
+    }
+    let deny = json!({"permId": "p-1", "decision": "deny"});
+    phone(&f, "approve", None, deny).await?;
+    assert_eq!(f.received().await?, ESC);
+    let noted = f.mesh.last_esc(id).context("noted")?;
+    assert!((noted - before).num_milliseconds() >= 1500);
+    f.close().await;
+
+    // The user has answered in the terminal meanwhile.
+    let f = resting("codex").await?;
+    let id = &f.pane.instance_id;
+    let looked_at = f.mesh.last_key(id);
+    f.keys("y").await?;
+    let key = f.mesh.esc_key(&f.pane.pane_key, id).await;
+    assert!(!f.mesh.write_esc(&key, looked_at).await?);
+    assert_eq!(f.received().await?, "");
+    f.close().await;
+    Ok(())
+}
+
+/// The process of the agent does not take the message, so that it goes into the
+/// input box.
+#[tokio::test]
+async fn one_esc_ends_a_turn_whatever_way_the_message_takes() -> Result<()> {
+    for program in ["agy", "pi"] {
+        let f = resting(program).await?;
+        let _silent = f.mesh.mailboxes.silent_reader(&f.pane.instance_id);
+        change(&f, |r| r.session.status = SessionStatus::Running)?;
+        send(&f, "go", "interrupt").await?;
+        let received = f.received().await?;
+        assert_eq!(received, "\x1b\x1b[200~go\x1b[201~\r", "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_menu_after_a_turn_is_not_from_the_command_before_it() -> Result<()> {
+    let f = resting("codex").await?;
+    send(&f, "/model", "auto").await?;
+    for status in [SessionStatus::Running, SessionStatus::Idle] {
+        let mut now = record(&f)?;
+        now.session.status = status;
+        f.mesh.publish_session(&mut now, false, &[])?;
+    }
+    f.draw(MENU).await?;
+    let before = f.received().await?;
+    let sent = send(&f, "next", "auto").await?;
+    assert_eq!(sent["deliveryApplied"], "queued", "{sent}");
+    assert_eq!(f.received().await?, before);
     f.close().await;
     Ok(())
 }

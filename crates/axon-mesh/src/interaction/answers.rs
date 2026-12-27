@@ -1,5 +1,5 @@
 use super::*;
-use crate::asker::Reply;
+use crate::{asker::Reply, way_out::EscKey};
 use axon_dispatch::{ApprovalService, PromptState, QuestionService};
 use axon_providers::NormalizedHookEventType as Event;
 use axon_providers::usage::{ScreenActivity, detect_screen_activity, strip_ansi};
@@ -584,12 +584,20 @@ struct Input {
     mesh: Mesh,
     key: PaneKey,
     initial: GateObservation,
+    esc: EscKey,
+    /// Later keys in the terminal may have closed what was looked at.
+    last_key: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Input {
     async fn waiting(m: &Mesh, r: &SessionRecord) -> Result<Self> {
         let key: PaneKey = r.pane_key.parse()?;
         let instance: InstanceId = r.instance_id.parse()?;
+        // Nobody else presses Esc until the answer is given, and it is looked at
+        // the dialog only when Esc can follow at once.
+        let esc = m.esc_key(&key, &instance).await;
+        m.rest_after_esc(&instance).await;
+        let last_key = m.last_key(&instance);
         let initial = m.gate_settled(&key, &instance, Sender::User).await;
         if initial.state == GateState::Unknown {
             return Err(error(ERR_SCREEN_UNAVAILABLE, "unverified foreground agent"));
@@ -609,7 +617,16 @@ impl Input {
             mesh: m.clone(),
             key,
             initial,
+            esc,
+            last_key,
         })
+    }
+
+    async fn press_esc(&self) -> Result<()> {
+        if self.mesh.write_esc(&self.esc, self.last_key).await? {
+            return Ok(());
+        }
+        Err(error(ERR_CONFLICT, "the terminal is in use"))
     }
 
     async fn send(&self, bytes: &[u8]) -> Result<()> {
@@ -703,7 +720,8 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
         })
         .await?;
     let sent = match writer {
-        Some(writer) => writer.send(if allow { b"\r" } else { b"\x1b" }).await,
+        Some(writer) if allow => writer.send(b"\r").await,
+        Some(writer) => writer.press_esc().await,
         // Only one request can have claimed the approval, so no other takes it.
         None => m
             .askers
@@ -824,7 +842,7 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         .await?;
     let sent = match (writer, plan) {
         (Some(writer), Some(plan)) => plan.execute(&r, &writer, &question, esc).await,
-        (Some(writer), None) => dismiss(&writer, esc).await,
+        (Some(writer), None) => dismiss(&r, &writer, esc).await,
         (None, _) => taken.unwrap_or(Ok(())),
     };
     m.db(move |m| {
@@ -984,12 +1002,17 @@ fn replies(q: &PendingQuestion, answers: &QuestionAnswers) -> Map<String, Value>
     all
 }
 
-async fn dismiss(writer: &Input, count: usize) -> Result<()> {
+async fn dismiss(r: &SessionRecord, writer: &Input, count: usize) -> Result<()> {
     for i in 0..count {
-        if i > 0 {
-            sleep(Duration::from_millis(120)).await
+        writer
+            .mesh
+            .rest_after_esc(&writer.initial.instance_id)
+            .await;
+        // The first may have been enough.
+        if i > 0 && writer.verify(r, false).await.is_err() {
+            break;
         }
-        writer.send(b"\x1b").await?;
+        writer.press_esc().await?;
     }
     Ok(())
 }
@@ -1082,7 +1105,7 @@ impl Plan {
             }
             verify().await?;
         }
-        dismiss(writer, count).await?;
+        dismiss(r, writer, count).await?;
         sleep(Duration::from_millis(250)).await;
         // Esc can close the TUI and leave the same agent idle or running.
         writer.verify(r, true).await?;
@@ -1573,7 +1596,7 @@ mod tests {
             deferred_done_at: None,
             state_known: false,
             process: String::new(),
-            hook_reported: false,
+            hook_at: None,
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",
@@ -1683,7 +1706,7 @@ mod tests {
             deferred_done_at: None,
             state_known: false,
             process: String::new(),
-            hook_reported: false,
+            hook_at: None,
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",

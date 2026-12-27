@@ -127,7 +127,11 @@ impl AgentFixture {
                         received.display()
                     ),
                 ],
-                env: Default::default(),
+                env: [(
+                    "CLAUDE_CONFIG_DIR".to_owned(),
+                    dir.path().join("config").display().to_string(),
+                )]
+                .into(),
                 cwd: Some(dir.path().to_path_buf()),
                 cols: 80,
                 rows: 24,

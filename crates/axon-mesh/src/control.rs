@@ -602,17 +602,21 @@ async fn interrupt(
             .await?,
         ));
     }
+    if req.kind == InterruptKind::Esc {
+        let instance = m.live_pane(&key).await?.instance_id;
+        let esc = m.esc_key(&key, &instance).await;
+        m.press_esc_key(&esc).await?;
+        return Ok(Json(json!({"ok":true})));
+    }
     let _guard = m.lifecycle.lock().await;
     m.checked_pid(&key).await?;
-    let (kind, bytes) = match req.kind {
-        InterruptKind::Esc => (axon_mux::InterruptKind::Esc, b"\x1b"),
-        InterruptKind::CtrlC => (axon_mux::InterruptKind::CtrlC, b"\x03"),
-    };
     let instance = m.live_pane(&key).await?.instance_id;
-    if let Err(error) = m.note_input(&instance, bytes).await {
+    if let Err(error) = m.note_input(&instance, b"\x03").await {
         tracing::warn!(%error, "cannot track the input box");
     }
-    m.mux.send_interrupt(key.pane_id(), kind).await?;
+    m.mux
+        .send_interrupt(key.pane_id(), axon_mux::InterruptKind::CtrlC)
+        .await?;
     Ok(Json(json!({"ok":true})))
 }
 

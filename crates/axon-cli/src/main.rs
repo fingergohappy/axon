@@ -310,7 +310,7 @@ enum Command {
         headline: String,
         /// safe (same as auto): at once if the input box is empty, also during a
         /// turn if the agent keeps such messages. queue: after the turn.
-        /// cut_in: during any turn. interrupt: stop the turn first.
+        /// cut_in: during any turn. interrupt: the same, as only the user stops a turn.
         #[arg(long,default_value="safe",value_parser=["safe","auto","queue","cut_in","interrupt"])]
         mode: String,
         /// Report the target after this many seconds without output.

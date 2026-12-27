@@ -372,7 +372,7 @@ impl Mesh {
         }
         let kind = event.event_type;
         record.state_known = true;
-        record.hook_reported = kind != Event::SessionEnd;
+        record.hook_at = (kind != Event::SessionEnd).then(|| Utc::now().timestamp_millis());
         if replaced {
             // What the last one has reported says nothing about this one.
             self.forget_agent(&instance_id)?;

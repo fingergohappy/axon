@@ -498,7 +498,7 @@ pub(super) fn follow_process(record: &mut SessionRecord, pid: u32) -> bool {
     record.process = process;
     if is_new {
         begin_run(record);
-        record.hook_reported = false;
+        record.hook_at = None;
         record.native_session_id.clear();
         record.transcript_path.clear();
     }

@@ -27,7 +27,12 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tracing::warn;
 
-use crate::{Mesh, courier::Route, mailbox::Kind};
+use crate::{
+    Mesh,
+    courier::Route,
+    mailbox::Kind,
+    way_out::{EscKey, Need, Purpose},
+};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Destination {
@@ -501,7 +506,7 @@ impl Mesh {
         let outcome = match (&text, &claim.item().delivery) {
             (Ok(text), Delivery::Prompt(prompt)) => {
                 let interrupt = prompt.delivery_mode == PromptDeliveryMode::Interrupt;
-                self.put_prompt(&record, &route, text, idle, interrupt)
+                self.put_prompt(&record, &route, text, idle, interrupt, None)
                     .await
             }
             (Ok(text), _) => self.put(&instance, &route, text, idle, Kind::News).await,
@@ -617,7 +622,8 @@ impl Mesh {
         Ok(route.await.map(|route| (route, gate)))
     }
 
-    /// `interrupt`: the turn is to end first.
+    /// `interrupt`: the turn is to end first. Claude does that itself. For others
+    /// it takes Esc, which only the user can press.
     pub(crate) async fn put_prompt(
         &self,
         record: &axon_dispatch::SessionRecord,
@@ -625,56 +631,33 @@ impl Mesh {
         text: &str,
         is_idle: bool,
         interrupt: bool,
+        esc: Option<&EscKey>,
     ) -> WriteOutcome {
-        let (Ok(key), Ok(instance)) = (record.pane_key.parse(), record.instance_id.parse()) else {
+        let Ok(instance) = record.instance_id.parse() else {
             return WriteOutcome::ZeroWritten;
         };
-        if !interrupt || is_idle {
-            return self
-                .put(&instance, route, text, is_idle, Kind::Prompt)
-                .await;
-        }
-        if record.session.provider == axon_proto::v1::ProviderId::Claude {
-            return self
-                .put(&instance, route, text, false, Kind::Interrupt)
-                .await;
-        }
-        let Some(is_over) = self.stop_turn(&key, &instance).await else {
-            return WriteOutcome::ZeroWritten;
+        let is_claude = record.session.provider == axon_proto::v1::ProviderId::Claude;
+        let (is_idle, kind) = match esc {
+            _ if !interrupt || is_idle => (is_idle, Kind::Prompt),
+            _ if is_claude => (false, Kind::Interrupt),
+            None => (false, Kind::Prompt),
+            Some(esc) => match self.stop_turn(esc, &instance).await {
+                Some(is_over) => (is_over, Kind::Prompt),
+                None => return WriteOutcome::ZeroWritten,
+            },
         };
-        let sent = self.put(&instance, route, text, is_over, Kind::Prompt);
-        if let outcome @ (WriteOutcome::Delivered | WriteOutcome::UnknownPartialWrite) = sent.await
-        {
-            return outcome;
-        }
-        // The input box is left. Back in the queue, the message would stop
-        // another turn later.
-        let gate = self.gate(&key, &instance, Sender::UserNow).await;
-        let mode = DispatchDeliveryMode::CutIn;
-        match self
-            .inject_prompt(&key, &gate, text, mode, Sender::UserNow)
-            .await
-        {
-            WriteOutcome::ZeroWritten => WriteOutcome::UnknownPartialWrite,
-            outcome => outcome,
-        }
+        self.put(&instance, route, text, is_idle, kind).await
     }
 
-    /// Presses Esc. None if it did not. Else whether the agent said that its
+    /// Presses Esc. None if it must not. Else whether the agent said that its
     /// turn is over: not all do.
-    async fn stop_turn(&self, key: &PaneKey, instance: &InstanceId) -> Option<bool> {
-        {
-            // It goes to a pane by its name. Another launch must not get it.
-            let _guard = self.lifecycle.lock().await;
-            let is_there = self.mux.observe_gate(key.pane_id()).await;
-            if !is_there.is_ok_and(|gate| gate.instance_id == *instance)
-                || self.has_dialog(instance)
-            {
-                return None;
-            }
-            let esc = axon_mux::InterruptKind::Esc;
-            if let Err(error) = self.mux.send_interrupt(key.pane_id(), esc).await {
-                warn!(%key, %error, "cannot stop the turn");
+    async fn stop_turn(&self, esc: &EscKey, instance: &InstanceId) -> Option<bool> {
+        match self.press_esc(esc, Purpose::Interrupt, true).await {
+            Ok(Ok(Need::Nothing)) => return Some(true),
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return None,
+            Err(error) => {
+                warn!(%instance, %error, "cannot stop the turn");
                 return None;
             }
         }
@@ -785,11 +768,10 @@ impl Mesh {
         let instance = physical.instance_id.clone();
         // pending_panes also lists quarantined writes. Do not poll the
         // physical process or try to drain them until they are settled.
-        let (quarantined, given_up, has_prompt, has_any) = self
+        let (quarantined, given_up, has_prompt) = self
             .db(move |m| {
                 let given_up = m.give_up_lost(&pane, &instance)?;
                 let queued = DispatchService::new(m.store.clone()).pending(&pane)?;
-                let has_any = queued.iter().any(|item| item.instance_id == instance);
                 let has_prompt = queued.iter().any(|item| {
                     item.instance_id == instance && matches!(item.delivery, Delivery::Prompt(_))
                 });
@@ -798,28 +780,19 @@ impl Mesh {
                     .iter()
                     .any(|claim| claim.item().instance_id == instance);
                 if has_unknown_item {
-                    return Ok((true, given_up, has_prompt, has_any));
+                    return Ok((true, given_up, has_prompt));
                 }
                 let has_unknown_alert = WatchdogService::new(m.store.clone())
                     .quarantined_for_pane(&pane)?
                     .iter()
                     .any(|a| a.sender_instance.as_ref() == Some(&instance));
-                Ok((has_unknown_alert, given_up, has_prompt, has_any))
+                Ok((has_unknown_alert, given_up, has_prompt))
             })
             .await?;
         for request in given_up {
             self.notify_unknown_sender(&request).await;
         }
         if quarantined {
-            return Ok(false);
-        }
-        // The next round goes on if this has closed something.
-        if (has_any || !alerts.is_empty())
-            && self
-                .close_forgotten_menu(key, &physical.instance_id)
-                .await?
-        {
-            self.notify.notify_one();
             return Ok(false);
         }
         let sender = if has_prompt {
@@ -3205,7 +3178,7 @@ async fn what_the_user_writes_on_the_phone_does_not_need_the_input_box() -> Resu
 
     // Not while the agent asks something.
     f.report(SessionStatus::Waiting)?;
-    assert!(send("six", "").await.is_err());
+    assert_eq!(send("six", "").await?, "queued");
     assert_eq!(all().len(), 5);
 
     // The user has stopped a turn: the input box is the only way until the

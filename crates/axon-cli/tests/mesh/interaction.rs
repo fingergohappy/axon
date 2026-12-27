@@ -204,10 +204,10 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
     hook(json!({"hook_event_name":"PermissionRequest","permId":"perm-a","tool_name":"test"}));
     let missing = post("approve", json!({"permId":"unknown","decision":"deny"}));
     assert_eq!(missing.1["error"]["code"], "approval_not_found");
-    assert_eq!(
-        post("prompt", json!({"text":"unsafe","delivery":"cut_in"})).0,
-        StatusCode::CONFLICT
-    );
+    let waits = ok(post("prompt", json!({"text":"unsafe","delivery":"cut_in"})));
+    assert_eq!(waits["deliveryApplied"], "queued", "{waits}");
+    assert_eq!(waits["refused"]["code"], "menu_open", "{waits}");
+    assert_eq!(queue("clear")["queue"], json!([]));
     let approve = |node: &Node| {
         request(
             node,
@@ -275,34 +275,45 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         )
     };
     question("ask-chat");
-    let answer = ok(at_shim(
-        owner,
-        &key,
-        Boundary::AfterEsc(&|| {
-            show_screen("", "");
-            hook(json!({"hook_event_name":"Stop"}));
-            assert!(owner.exists(
-                "SELECT 1 FROM sessions WHERE id=? AND status='idle'",
-                session["id"].as_str().unwrap()
-            ));
-            let blocked = post("send-now", json!({"text":"never-interleave"}));
-            assert_eq!(blocked.0, StatusCode::CONFLICT, "{blocked:?}");
-            assert_eq!(blocked.1["error"]["message"], "delivery blocked");
-        }),
-        || {
-            post(
-                "answer",
-                json!({"askId":"ask-chat","answers":{"q1":{"selectedIds":["opt-1"],"customText":"note\r\nnext"}}}),
-            )
-        },
-    ));
+    // What is sent meanwhile waits until the answer is complete.
+    let (answer, late) = std::thread::scope(|s| {
+        let late = std::sync::Mutex::new(None);
+        let answer = at_shim(
+            owner,
+            &key,
+            Boundary::AfterEsc(&|| {
+                show_screen("", "");
+                hook(json!({"hook_event_name":"Stop"}));
+                assert!(owner.exists(
+                    "SELECT 1 FROM sessions WHERE id=? AND status='idle'",
+                    session["id"].as_str().unwrap()
+                ));
+                let send = s.spawn(|| post("send-now", json!({"text":"never-interleave"})));
+                std::thread::sleep(Duration::from_millis(500));
+                assert!(!send.is_finished());
+                *late.lock().unwrap() = Some(send);
+            }),
+            || {
+                post(
+                    "answer",
+                    json!({"askId":"ask-chat","answers":{"q1":{"selectedIds":["opt-1"],"customText":"note\r\nnext"}}}),
+                )
+            },
+        );
+        let late = late.into_inner().unwrap().unwrap();
+        (ok(answer), ok(late.join().unwrap()))
+    });
     assert_eq!(answer["question"]["status"], "submitted");
-    eventually("custom note falls back to chat", || {
-        fs::read(&input).unwrap().ends_with(
-            "\x1b\x1b[200~关于刚才的问题，我的选择：1) Pick → one（补充：note；next）\x1b[201~\r"
+    assert_eq!(late["mode"], "cut_in_text", "{late}");
+    eventually(
+        "custom note falls back to chat, then comes the message",
+        || {
+            fs::read(&input).unwrap().ends_with(
+            "\x1b\x1b[200~关于刚才的问题，我的选择：1) Pick → one（补充：note；next）\x1b[201~\r\x1b[200~never-interleave\x1b[201~\r"
                 .as_bytes(),
         )
-    });
+        },
+    );
     question("ask-cancel");
     assert_eq!(
         ok(post("answer", json!({"askId":"ask-cancel","cancel":true})))["question"]["status"],
@@ -546,10 +557,10 @@ fn at_shim(
             let mut client = match listener.accept() {
                 Ok((s, _)) => s,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        start.elapsed() < WAIT && !worker.is_finished(),
-                        "missing {target}"
-                    );
+                    if worker.is_finished() {
+                        panic!("missing {target}: {:?}", worker.join().unwrap());
+                    }
+                    assert!(start.elapsed() < WAIT, "missing {target}");
                     sleep(Duration::from_millis(1));
                     continue;
                 }

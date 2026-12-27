@@ -76,8 +76,10 @@ struct DraftState {
     /// When it was last known that no menu is open: at a new turn, or after Esc.
     /// A report can come before the daemon hears that its command has arrived.
     menu_closed: Option<chrono::DateTime<chrono::Utc>>,
-    /// When the user last pressed Enter, which ends most menus.
-    chosen: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the last command from the phone was written, whatever it opens.
+    phone_command: Option<chrono::DateTime<chrono::Utc>>,
+    /// When Esc was last pressed, here or in the terminal.
+    last_esc: Option<chrono::DateTime<chrono::Utc>>,
     /// When the daemon last pressed Esc to close whatever is open.
     freed: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -101,7 +103,8 @@ impl DraftState {
             conversation: None,
             commanded: None,
             menu_closed: None,
-            chosen: None,
+            phone_command: None,
+            last_esc: None,
             freed: None,
         }
     }
@@ -332,6 +335,14 @@ struct Inner {
     unreported_quiet_ms: std::sync::atomic::AtomicU64,
     /// How long an agent gets to act on Esc.
     esc_rest_ms: std::sync::atomic::AtomicU64,
+    /// Who may press Esc, see `EscKey`.
+    esc_keys: Mutex<HashMap<axon_proto::address::InstanceId, Arc<tokio::sync::Mutex<()>>>>,
+    /// What a test does at a point between the checks and the key.
+    #[cfg(test)]
+    pauses: Mutex<HashMap<&'static str, futures_util::future::BoxFuture<'static, ()>>>,
+    /// Another program that has the terminal, for a test.
+    #[cfg(test)]
+    in_front: Mutex<Option<axon_mux::ProcessInfo>>,
     /// Takes the shims for old ones, which do not report terminal modes.
     #[cfg(test)]
     old_shims: std::sync::atomic::AtomicBool,
@@ -629,6 +640,11 @@ impl Mesh {
             modes_read: Mutex::default(),
             unreported_quiet_ms: std::sync::atomic::AtomicU64::new(10_000),
             esc_rest_ms: std::sync::atomic::AtomicU64::new(1000),
+            esc_keys: Mutex::default(),
+            #[cfg(test)]
+            pauses: Mutex::default(),
+            #[cfg(test)]
+            in_front: Mutex::default(),
             #[cfg(test)]
             old_shims: Default::default(),
             #[cfg(test)]
@@ -1148,6 +1164,10 @@ impl Mesh {
         let instance: axon_proto::address::InstanceId = record.instance_id.parse()?;
         if record.session.status != SessionStatus::Idle {
             self.starting.lock().unwrap().remove(&instance);
+            // What is open after a turn is not from the command before it.
+            if let Some(draft) = self.drafts.lock().unwrap().get_mut(&instance) {
+                draft.phone_command = None;
+            }
         }
         self.statuses
             .lock()
@@ -1195,10 +1215,8 @@ impl Mesh {
             let state = drafts.entry(instance.clone()).or_default();
             state.last_key = Some(chrono::Utc::now());
             let before = state.stored();
-            if bytes.contains(&b'\r')
-                || menu_keys(bytes).is_some_and(|k| k.contains(&MenuKey::Enter))
-            {
-                state.chosen = state.last_key;
+            if axon_mux::draft::has_esc(bytes) {
+                state.last_esc = state.last_key;
             }
             if status == Some(SessionStatus::Waiting) {
                 // These keys go to the dialog, not into the input box.

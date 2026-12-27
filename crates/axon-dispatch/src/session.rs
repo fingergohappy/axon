@@ -52,7 +52,7 @@ pub(crate) const BY_PANE: &str = "CREATE INDEX IF NOT EXISTS session_pane ON ses
 
 pub(crate) const PROCESS_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN process TEXT NOT NULL DEFAULT '';
-     ALTER TABLE sessions ADD COLUMN hook_reported INTEGER NOT NULL DEFAULT 0;";
+     ALTER TABLE sessions ADD COLUMN hook_at INTEGER;";
 
 /// Changes with the state of an agent, not with what it says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,9 +79,10 @@ pub struct SessionRecord {
     /// The process of the agent: its PID and when it was started. Empty as long
     /// as it is not known.
     pub process: String,
-    /// The hooks of this process work: one has reported something. Those that
-    /// ran while the daemon was away are lost, though.
-    pub hook_reported: bool,
+    /// When a hook of this process last reported something, in milliseconds.
+    /// None if its hooks are not known to work. Those that ran while the daemon
+    /// was away are lost.
+    pub hook_at: Option<i64>,
 }
 
 impl SessionRecord {
@@ -99,10 +100,10 @@ pub struct SessionService(Store);
 
 const MAX_ROWS: usize = 5000;
 const ACTIVE_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_reported
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_at
      FROM sessions INDEXED BY active_session_per_pane WHERE active=1 ORDER BY pane_key LIMIT ?";
 const CLOSED_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_reported
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_at
      FROM sessions WHERE active=0 ORDER BY rowid DESC LIMIT ?";
 const ACTIVE_ORDINAL: &str = "SELECT ordinal FROM timeline_items INDEXED BY timeline_page
      WHERE session_id=?1 AND ordinal<=?2 ORDER BY ordinal DESC LIMIT 1";
@@ -184,7 +185,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
         deferred_done_at: r.get("deferred_done_at")?,
         state_known: r.get("state_known")?,
         process: r.get("process")?,
-        hook_reported: r.get("hook_reported")?,
+        hook_at: r.get("hook_at")?,
     })
 }
 
@@ -601,12 +602,12 @@ impl SessionService {
             }
         }
         tx.execute(
-                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known,process,hook_reported)
+                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known,process,hook_at)
                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
                  native_session_id=excluded.native_session_id,transcript_path=excluded.transcript_path,
                  active=excluded.active,session_json=excluded.session_json,
                  deferred_done_at=excluded.deferred_done_at,state_known=excluded.state_known,
-                 process=excluded.process,hook_reported=excluded.hook_reported",
+                 process=excluded.process,hook_at=excluded.hook_at",
                 params![
                     s.id,
                     record.pane_key,
@@ -619,7 +620,7 @@ impl SessionService {
                     record.deferred_done_at,
                     record.state_known,
                     record.process,
-                    record.hook_reported
+                    record.hook_at
                 ],
             )?;
         if record.active {

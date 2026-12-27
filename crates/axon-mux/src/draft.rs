@@ -409,6 +409,34 @@ fn keypad(code: u32) -> u32 {
     }
 }
 
+/// Whether the Esc key itself is among these keys.
+pub fn has_esc(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some(at) = rest.iter().position(|&b| b == 0x1b) {
+        rest = &rest[at..];
+        let Some((seq, len)) = escape(rest) else {
+            return false;
+        };
+        let first = |params: &[u8], n: usize| {
+            let part = params.split(|&b| b == b';').nth(n)?;
+            number(part.split(|&b| b == b':').next()?)
+        };
+        let is_esc = match seq {
+            Escape::Key => true,
+            Escape::Csi(params, b'u') => first(params, 0) == Some(27) && !released(params),
+            Escape::Csi(params, b'~') => {
+                first(params, 0) == Some(27) && first(params, 2) == Some(27)
+            }
+            _ => false,
+        };
+        if is_esc {
+            return true;
+        }
+        rest = &rest[len..];
+    }
+    false
+}
+
 /// What keys do in a dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKey {
@@ -487,6 +515,23 @@ mod tests {
             t.feed(c.as_bytes());
         }
         t.has_text()
+    }
+
+    #[test]
+    fn esc_itself_is_not_the_begin_of_another_key() {
+        for keys in ["\x1b", "a\x1b", "\x1b[A\x1b", "\x1b[27u", "\x1b[27;1:1u"] {
+            assert!(super::has_esc(keys.as_bytes()), "{keys:?}");
+        }
+        for keys in [
+            "",
+            "abc",
+            "\x1b[A",
+            "\x1b[27;1:3u",
+            "\x1b[200~x\x1b[201~",
+            "\x1bm",
+        ] {
+            assert!(!super::has_esc(keys.as_bytes()), "{keys:?}");
+        }
     }
 
     #[test]
