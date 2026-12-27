@@ -1,6 +1,43 @@
 name = "siligo-push-relay"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
+workers_dev = true
+# Earlier versions must not stay reachable under addresses of their own.
+preview_urls = false
 
 [vars]
 APNS_BUNDLE_ID = "com.siligo.ios.SiliGo"
+# "on" serves requests without a bearer token, within the limits below. Any
+# other value refuses them all. Requests with the token are never affected.
+PUBLIC_ACCESS = "on"
+
+# Strict: one object for each device token counts its pushes of the UTC day.
+[[durable_objects.bindings]]
+name = "QUOTA"
+class_name = "DailyQuota"
+
+[exports.DailyQuota]
+type = "durable-object"
+storage = "sqlite"
+
+# Approximate, and separate in each Cloudflare location. Keeps one address from
+# using up what the account gets in a day.
+[[ratelimits]]
+name = "IP_LIMIT"
+namespace_id = "7420"
+
+  [ratelimits.simple]
+  limit = 60
+  period = 60
+
+# Traces record the URL of outgoing requests, and that of APNs ends with the
+# device token. Keep all of these off.
+[observability]
+enabled = false
+
+  [observability.logs]
+  enabled = false
+  invocation_logs = false
+
+  [observability.traces]
+  enabled = false
