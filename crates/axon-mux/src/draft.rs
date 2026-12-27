@@ -106,12 +106,17 @@ impl DraftTracker {
     /// Whether the box may hold text that was not submitted, or a menu may
     /// cover it.
     pub fn has_text(&self) -> bool {
-        self.holds_text() || self.menu || self.transcript
+        self.holds_text() || self.is_covered()
     }
 
     /// Only the text, whatever covers it.
     pub fn holds_text(&self) -> bool {
         self.typed != Some(0)
+    }
+
+    /// Whether something may cover the box.
+    pub fn is_covered(&self) -> bool {
+        self.menu || self.transcript
     }
 
     /// Nothing was typed, and no key or paste is incomplete.

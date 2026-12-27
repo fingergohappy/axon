@@ -7,6 +7,21 @@ pub use axon_proto::v1::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// How to notice a menu of an agent without its report. Enter would choose
+/// something in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menus {
+    /// The input box shows the cursor, and all menus hide it. This was measured
+    /// for those that ask for permission and those that commands open.
+    HideCursor,
+    /// The same, but this was not measured for all.
+    MayHideCursor,
+    /// Only commands open one: it never asks for permission.
+    FromCommands,
+    /// Nothing tells.
+    Unseen,
+}
+
 #[async_trait]
 pub trait AgentProvider: Send + Sync {
     fn id(&self) -> ProviderId;
@@ -123,6 +138,10 @@ pub trait AgentProvider: Send + Sync {
     /// the first prompt, and only as far as it was measured.
     fn is_ready_at_start(&self, _cursor_shown: bool) -> bool {
         false
+    }
+    /// What tells that a menu has the keyboard, if the agent does not report it.
+    fn menus(&self) -> Menus {
+        Menus::Unseen
     }
     /// Whether Esc can bring the prompt of a turn back into the input box.
     fn returns_an_interrupted_prompt(&self) -> bool {
