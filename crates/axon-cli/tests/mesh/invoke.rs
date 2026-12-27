@@ -122,6 +122,12 @@ fn post(to: &Node, from: &str, body: &Value) -> reqwest::blocking::Response {
         .unwrap()
 }
 
+/// Node "b", with a peer "a" that only the test speaks for.
+fn single(root: &Path) -> Node {
+    let peers = format!("[[peers]]\nid = \"a\"\nurl = \"http://{}\"\n", free_tcp());
+    Node::configure(root, "b", free_tcp(), &peers)
+}
+
 fn root() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("i")
@@ -250,6 +256,18 @@ fn agents_use_the_desktop_of_another_node() {
     let err = asked.fails_with("denied");
     assert!(err.contains("my-answered-secret"), "{err}");
 
+    // As much as an agent can say here also gets there.
+    let request = json!({"host":"b","capability":"desktop","action":"script",
+        "params":{"source":""},"timeoutMs":90000});
+    let source = "x".repeat((1 << 20) - request.to_string().len());
+    let file = root.join("source");
+    fs::write(&file, &source).unwrap();
+    let asked = Asked::new(&a, &format!("script --host b - <{}", file.display()));
+    let call = receive(&mut nekox);
+    assert!(call["invoke"]["params"]["source"] == source.as_str());
+    answer(&mut nekox, &call, "value", json!({"output":""}));
+    assert_eq!(asked.end().0, 0);
+
     // The agent stops waiting, by Ctrl-C and by its end.
     for (node, args) in [(&a, "status --host b"), (&b, "status")] {
         let asked = Asked::new(node, args);
@@ -346,4 +364,37 @@ fn agents_use_the_desktop_of_another_node() {
     let log = fs::read_to_string(b.dir.join("daemon.log")).unwrap();
     let line = log.lines().find(|l| l.contains("denied")).unwrap();
     assert!(line.contains("type") && line.contains("a:p-"), "{line}");
+}
+
+#[test]
+fn a_call_that_is_too_large_is_refused_before_its_signature_is_checked() {
+    use std::io::{Read, Write};
+    let tmp = root();
+    let mut b = single(tmp.path());
+    b.start();
+    // No body follows, so the daemon cannot wait for it.
+    let status = |length: usize| {
+        let mut stream = std::net::TcpStream::connect(b.addr).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let head = [
+            "POST /peer/v1/invoke HTTP/1.1".to_owned(),
+            "host: b".into(),
+            "content-type: application/json".into(),
+            format!("content-length: {length}"),
+            format!("{}: a", auth::HEADER_NODE_ID),
+            format!(
+                "{}: {}",
+                auth::HEADER_TIMESTAMP,
+                chrono::Utc::now().timestamp()
+            ),
+            format!("{}: {}", auth::HEADER_NONCE, Uuid::new_v4()),
+            format!("{}: sha256={}", auth::HEADER_SIGNATURE, "0".repeat(64)),
+        ];
+        write!(stream, "{}\r\n\r\n", head.join("\r\n")).unwrap();
+        let mut line = [0; 12];
+        stream.read_exact(&mut line).unwrap();
+        String::from_utf8(line.to_vec()).unwrap()
+    };
+    assert_eq!(status(0), "HTTP/1.1 401");
+    assert_eq!(status(2 << 20), "HTTP/1.1 413");
 }

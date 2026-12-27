@@ -29,6 +29,10 @@ use crate::{
 /// A call is small. Only answers have pictures.
 pub(crate) const MAX_REQUEST: usize = 1024 * 1024;
 
+/// What goes to another node also has an ID and the caller, so whatever one node
+/// takes from its agents fits.
+pub(crate) const MAX_PEER_REQUEST: usize = MAX_REQUEST + 4096;
+
 /// How much longer this node waits than the one with the adapter, whose answer
 /// says more.
 const MARGIN: Duration = Duration::from_secs(10);
@@ -158,7 +162,7 @@ impl Mesh {
         });
         Ok(InvokeCaller {
             node: self.store.owner().into(),
-            name: name.into(),
+            name: plain_name(name),
             provider: row.map_or(AgentProvider::Shell, |p| p.provider),
             pane_key: pane.pane_key,
         })
@@ -260,5 +264,36 @@ mod tests {
     fn a_name_cannot_change_the_text_around_it() {
         assert_eq!(plain_name("修 bug\n\u{202e}x\u{1b}[1m"), "修 bugx[1m");
         assert_eq!(plain_name(&"长".repeat(200)).chars().count(), MAX_NAME);
+    }
+
+    #[test]
+    fn the_largest_request_fits_into_a_message_to_a_peer() {
+        // The CLI writes every field, and these are the shortest names.
+        let text = |n| {
+            format!(
+                r#"{{"capability":"d","action":"a","params":{{"s":"{}"}}}}"#,
+                "x".repeat(n)
+            )
+        };
+        let text = text(MAX_REQUEST - text(0).len());
+        assert_eq!(text.len(), MAX_REQUEST);
+        let request: InvokeRequest = serde_json::from_str(&text).unwrap();
+        let node = "n".repeat(24);
+        let pane = "p".repeat(axon_proto::address::MAX_ID_LEN);
+        let invoke = Invoke {
+            id: Uuid::new_v4().to_string(),
+            capability: request.capability,
+            action: request.action,
+            params: request.params,
+            caller: InvokeCaller {
+                pane_key: format!("{node}:{pane}").parse().unwrap(),
+                node,
+                name: plain_name(&"\u{10ffff}".repeat(200)),
+                provider: AgentProvider::OpenCode,
+            },
+            timeout_ms: MAX_INVOKE_TIMEOUT_MS,
+        };
+        let sent = serde_json::to_vec(&invoke).unwrap().len();
+        assert!(sent > MAX_REQUEST && sent <= MAX_PEER_REQUEST, "{sent}");
     }
 }
