@@ -15,14 +15,18 @@ fn setup(root: &Path) -> Command {
         .arg("setup");
     cmd
 }
-fn run(cmd: &mut Command) -> Vec<Value> {
+/// What it says about the hooks, and about the skills.
+fn run_all(cmd: &mut Command) -> (Vec<Value>, Vec<Value>) {
     let result = cmd.output().unwrap();
     assert!(result.status.success(), "{result:?}");
     String::from_utf8(result.stdout)
         .unwrap()
         .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .partition(|r| r.get("skill").is_none())
+}
+fn run(cmd: &mut Command) -> Vec<Value> {
+    run_all(cmd).0
 }
 
 #[test]
@@ -78,6 +82,42 @@ fn install_idempotent_and_uninstall_all() {
     assert!(!wrapper.exists());
     run(setup(root).arg("--uninstall"));
     assert!(!wrapper.exists());
+}
+
+#[test]
+fn skills_come_and_go_with_the_hooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let count = |reports: &[Value], action: &str| {
+        let all = reports.iter().filter(|r| r["action"] == action).count();
+        assert_eq!(all, reports.len(), "{reports:?}");
+        all
+    };
+    assert_eq!(count(&run_all(&mut setup(root)).1, "created"), 12);
+    assert_eq!(count(&run_all(&mut setup(root)).1, "unchanged"), 12);
+    for folder in [".claude/skills", ".agents/skills"] {
+        let script = root.join(folder).join("agent-crew/scripts/crew-models.py");
+        assert_eq!(
+            script.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(root.join(folder).join("lane-lead/SKILL.md").exists());
+    }
+    // Codex and agy still use the folder that pi shares with them.
+    fs::create_dir_all(root.join(".gemini/antigravity-cli")).unwrap();
+    let (_, skills) = run_all(setup(root).args(["--uninstall", "--provider", "pi"]));
+    assert!(skills.is_empty());
+    let (_, skills) = run_all(setup(root).args(["--uninstall", "--provider", "claude"]));
+    assert_eq!(count(&skills, "removed"), 6);
+    assert!(root.join(".agents/skills/axon/SKILL.md").exists());
+    assert_eq!(
+        count(&run_all(setup(root).arg("--uninstall")).1, "removed"),
+        6
+    );
+    for folder in [".claude/skills", ".agents/skills"] {
+        assert_eq!(fs::read_dir(root.join(folder)).unwrap().count(), 0);
+    }
+    assert!(!root.join(".local/state/axon/skills.json").exists());
 }
 
 #[test]

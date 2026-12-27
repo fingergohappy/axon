@@ -101,6 +101,7 @@
    - **v1 与 v2 投递模式分离**：SiliGo v1 `prompt` 保持原 4 种模式（`auto` 默认 / `queue` / `cut_in` / `interrupt`）；axon v2 `dispatch` 默认 **`safe`**（`safe` / `auto` / `queue` / `cut_in` / `interrupt`），避免污染旧端排队语义。`safe` 与 `auto` 含义相同：前台是 agent、输入框为空、没有等待选择的弹窗时立即送达并提交，**对方正在运行也送**；只有确认过会保留运行中输入的 agent 才这样做（目前是 Claude），其余的等回合结束。不满足时排队，条件满足后自动送达。`queue` 总是等回合结束。`axon reply` 的回报、Axon 的提醒与 watchdog 告警都按 `safe` 投递，并越过排在前面、仍要等回合结束的派单。
    - **状态来源**：agent 的运行 / 等待 / 空闲只来自它自己的 hook 与会话文件，输入框是否有未发出的字来自经过 daemon 的按键记录，**都不解析屏幕内容**。没有任何来源时为“未知”：不自动投递，并告知派单方原因。
    - **hook 的安装**：`axon service install` 只放好 `axon-hook.sh`；daemon 启动时和之后每分钟检查一次，脚本与自己的数据库在同一目录才动手，给本机用过的 agent（含每个 claude 账号）补上缺少或过期的 hook。已经指向其他脚本的 hook 不碰。`axon setup --uninstall` 卸载的 agent 记在 `~/.local/state/axon/hooks-off.json`，daemon 不会再装，直到再次 `axon setup`。
+   - **skill 的安装**（`skills.rs`）：`skills/` 编译进二进制，与 hook 同时安装和维护。每个 claude 账号一份，codex、agy、pi 共用 `~/.agents/skills`，各装一份会重名。写过的文件连同摘要记在 `~/.local/state/axon/skills.json`：摘要对得上才更新或删除；没有记录的同名文件夹、软链接、改过的 skill 都算用户的，不碰；有记录但文件夹没了，说明用户删了它，daemon 不再装。
    - **不经过输入框的投递**：agent 用 `axon hook --wait` 在 `POST /internal/inbox` 上长轮询，每个 `instanceId` 只留最新的一个等待者。有等待者时，消息直接交给它，不看输入框里有没有字。
      - **确认才算送达**：等待者先 `POST /internal/inbox/confirm`，得到 `ok` 才输出消息；3 秒内没有确认就退回队列。
      - **只认前台 agent 自己的 hook**：等待者与前台 agent 之间只允许有运行该 hook 的 shell，其他进程（可能是嵌套的 agent）一律拒绝。

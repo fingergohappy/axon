@@ -155,7 +155,8 @@ impl AgentProvider for AgyProvider {
         let mut commands = CommandList::default();
         let project = (!cwd.trim().is_empty()).then(|| Path::new(cwd).join(".gemini/skills"));
         let global = gemini(env).map(|root| root.join("config/skills"));
-        for root in [project, global].into_iter().flatten() {
+        let shared = Path::new(user_home(env)).join(".agents/skills");
+        for root in [project, global, Some(shared)].into_iter().flatten() {
             commands.skills(&root);
         }
         commands.finish()

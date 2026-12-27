@@ -46,9 +46,9 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
         // The hooks are extra: the service must start without them, too.
         match crate::setup::prepare(&home.join(LOG_DIR), &home) {
             Ok(true) => println!(
-                "The daemon installs the hooks of your agents. To remove them: axon setup --uninstall"
+                "The daemon installs the hooks and skills of your agents. To remove them: axon setup --uninstall"
             ),
-            Ok(false) => println!("Agent hooks are off. To install them: axon setup"),
+            Ok(false) => println!("Agent hooks and skills are off. To install them: axon setup"),
             Err(error) => eprintln!("warning: no agent hooks: {error:#}"),
         }
     }

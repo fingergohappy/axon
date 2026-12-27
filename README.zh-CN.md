@@ -156,11 +156,11 @@ axon service status
 eval "$(axon shell-init zsh)"
 ```
 
-### 2. 安装 Agent Hook
+### 2. 安装 Agent Hook 与 Skill
 
-Axon 靠 hook 知道 agent 在运行、在等你，还是已经做完。不装的话状态可能一直是“未知”，派过去的任务也就不会自动送达。
+Axon 靠 hook 知道 agent 在运行、在等你，还是已经做完。不装的话状态可能一直是“未知”，派过去的任务也就不会自动送达。[skill](#文档与-agent-skills) 教 agent 使用 Axon：派任务、回报结果、给你看图。
 
-用 `axon service install` 装的服务不用管：daemon 会自己装好，并且每分钟检查一次，新账号、新装的 agent、过期的 hook 都会补上。它只处理这台机器上用过的 agent。没用这个服务，或者想手动装：
+用 `axon service install` 装的服务不用管：daemon 会自己装好，并且每分钟检查一次，新账号、新装的 agent、过期的 hook 和 skill 都会补上。它只处理这台机器上用过的 agent。没用这个服务，或者想手动装：
 
 ```bash
 axon setup                      # 装全部；只装一家用 --provider claude
@@ -176,7 +176,14 @@ axon setup --uninstall          # 卸载，之后 daemon 也不会再装
 | pi | `~/.pi/agent/extensions/axon-hook.ts` |
 | opencode | 不需要 |
 
+| Agent | skill 装在哪 |
+| :--- | :--- |
+| claude | `~/.claude/skills/`，以及 `~/.claude-*` 里其他账号的 `skills/` |
+| codex、agy、pi | `~/.agents/skills/`，共用一份；opencode 也会读这里 |
+
 - 你自己的 hook 会保留；重复运行不会改动已经装好的。
+- 你自己的同名 skill 不会动，软链接也一样；Axon 装的 skill 被你改过之后也不会动，这时报告 `kept`。其余的跟着 Axon 版本更新。
+- 不想要哪个 skill，删掉它的文件夹就行，只有再次运行 `axon setup` 才会装回来。
 - 已经在运行的 agent 要重开才会加载 hook。
 - 如果没用 `axon service install`，而是自己启动 daemon，先跑一次 `axon setup`，之后就由 daemon 维护。
 - 手机发来的消息和其他 agent 派来的任务不经过输入框，你打了一半的字不受影响。`/compact` 这类命令仍然走输入框。agy 要先运行过任意一条 `axon` 命令才行。用 Esc 停掉 Claude 或 codex 之后，下一条消息会改走输入框。
@@ -275,7 +282,7 @@ axon leave
 - **[skills/lane-lead/SKILL.md](./skills/lane-lead/SKILL.md)** — 担任总控，一个任务一个 Claude Code 窗口
 - **[skills/ui-test-lead/SKILL.md](./skills/ui-test-lead/SKILL.md)** — 指挥浏览器测试员逐项做 UI 测试
 
-`axon setup` 只安装 hook，不安装这些 skill。复制到各个 Agent 的 skill 目录即可使用，以 Claude Code 为例：
+Axon 会[连同 hook 一起](#2-安装-agent-hook-与-skill)装好它们。v0.2.1 及更早的版本不会，需要自己复制，以 Claude Code 为例：
 
 ```bash
 git clone https://github.com/fingergohappy/axon.git

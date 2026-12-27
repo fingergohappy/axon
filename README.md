@@ -156,11 +156,11 @@ axon service status
 eval "$(axon shell-init zsh)"
 ```
 
-### 2. Install the Agent Hooks
+### 2. Install the Agent Hooks and Skills
 
-Axon learns from hooks whether an agent runs, waits for you or is done. Without them the state can stay unknown, and Axon then does not deliver dispatched tasks by itself.
+Axon learns from hooks whether an agent runs, waits for you or is done. Without them the state can stay unknown, and Axon then does not deliver dispatched tasks by itself. The [skills](#documentation--agent-skills) tell the agents how to use Axon: to hand out tasks, to report back, to show you a picture.
 
-After `axon service install` there is nothing to do: the daemon installs them, and checks every minute for a new account, a new agent or an outdated hook. It only touches agents that were used on this machine. Without the service, or to do it by hand:
+After `axon service install` there is nothing to do: the daemon installs both, and checks every minute for a new account, a new agent or anything outdated. It only touches agents that were used on this machine. Without the service, or to do it by hand:
 
 ```bash
 axon setup                      # all agents; or one of them: --provider claude
@@ -176,7 +176,14 @@ axon setup --uninstall          # remove them, and the daemon leaves them off
 | pi | `~/.pi/agent/extensions/axon-hook.ts` |
 | opencode | needs none |
 
+| Agent | Where the skills go |
+| :--- | :--- |
+| claude | `~/.claude/skills/`, and `skills/` of every other account in `~/.claude-*` |
+| codex, agy, pi | `~/.agents/skills/`, one folder for all of them. opencode reads it, too |
+
 - Your own hooks stay. Running it again changes nothing that is already in place.
+- A skill of yours with the same name stays, also if it is a link. So does one from Axon that you changed: setup reports it as `kept`. The others follow the version of Axon.
+- To do without a skill, delete its folder. Only `axon setup` brings it back.
 - Agents that are already running get the hooks after a restart.
 - If you run the daemon without `axon service install`, run `axon setup` once. From then on the daemon looks after the hooks.
 - Messages from the phone and tasks from other agents reach an agent past its input box, so what you have typed there stays. Commands such as `/compact` still need the box. For agy this works once it has run any `axon` command. After you stop Claude or Codex with Esc, the next message goes through the box again.
@@ -275,7 +282,7 @@ axon leave
 - **[skills/lane-lead/SKILL.md](./skills/lane-lead/SKILL.md)** — Agent skill for leading Claude Code workers, one window per job
 - **[skills/ui-test-lead/SKILL.md](./skills/ui-test-lead/SKILL.md)** — Agent skill for leading manual UI tests done by a tester agent in a real browser
 
-`axon setup` installs the hooks, not these skills. Copy them to the skill directory of your agents, for Claude Code:
+Axon installs them [with the hooks](#2-install-the-agent-hooks-and-skills). Version 0.2.1 and older do not; copy them yourself there, for Claude Code:
 
 ```bash
 git clone https://github.com/fingergohappy/axon.git

@@ -16,6 +16,7 @@ pub mod pi;
 pub mod questions;
 pub mod registry;
 pub mod shortcuts;
+pub mod skills;
 pub mod transcript_io;
 pub mod turn_diff;
 pub mod types;
