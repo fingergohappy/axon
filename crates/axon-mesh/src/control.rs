@@ -605,7 +605,9 @@ async fn interrupt(
     if req.kind == InterruptKind::Esc {
         let instance = m.live_pane(&key).await?.instance_id;
         let esc = m.esc_key(&key, &instance).await;
-        m.press_esc_key(&esc).await?;
+        if !m.refuse_request(&esc).await? {
+            m.press_esc_key(&esc).await?;
+        }
         return Ok(Json(json!({"ok":true})));
     }
     let _guard = m.lifecycle.lock().await;

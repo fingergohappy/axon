@@ -443,6 +443,8 @@ pub enum MenuKey {
     Enter,
     /// `1` to `9`, which take that choice at once.
     Number(u8),
+    /// `n`, which refuses a request where the agent knows that key.
+    No,
     /// Any other key that moves or answers, but writes nothing.
     Other,
 }
@@ -453,7 +455,8 @@ pub fn menu_keys(bytes: &[u8]) -> Option<Vec<MenuKey>> {
     let plain = |code: u32| match code {
         13 => Some(MenuKey::Enter),
         n @ 0x31..=0x39 => Some(MenuKey::Number(n as u8 - b'0')),
-        0x30 | 0x20 | 0x09 | 0x79 | 0x6e => Some(MenuKey::Other),
+        0x6e => Some(MenuKey::No),
+        0x30 | 0x20 | 0x09 | 0x79 => Some(MenuKey::Other),
         _ => None,
     };
     let mut keys = Vec::new();

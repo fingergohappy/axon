@@ -3,6 +3,9 @@
 //! one if the phone itself has left the menu open, or as a key of its own.
 //! Time alone is no reason, and neither is a message of anybody else.
 //!
+//! Esc refuses what the agent asks. That is what an interrupt means, so only
+//! that may press it then, once for each request.
+//!
 //! Whatever is not known about an agent, the user can so make a message arrive.
 use std::{sync::atomic::Ordering::Relaxed, time::Duration};
 
@@ -35,6 +38,14 @@ pub(crate) enum Purpose {
     OwnMenu,
 }
 
+/// What Esc may do now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Allowed {
+    All,
+    Turn,
+    Menu,
+}
+
 /// What Esc would do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Need {
@@ -43,6 +54,17 @@ pub(crate) enum Need {
     Turn,
     /// Close what may cover the input box.
     Menu,
+}
+
+/// What Esc has done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// Something came since, so that nothing is known.
+    Changed,
+    /// Nothing is in the way any more, or the next dialog is.
+    Settled,
+    /// It has refused a subagent, and the agent itself goes on.
+    Works,
 }
 
 /// What was known when Esc was written.
@@ -128,8 +150,9 @@ impl Mesh {
         key: &EscKey,
         purpose: Purpose,
     ) -> Result<std::result::Result<bool, Refusal>> {
+        let mut allowed = Allowed::All;
         for pressed in 0..DEEPEST {
-            let pressed_now = self.press_esc(key, purpose, pressed == 0).await?;
+            let pressed_now = self.press_esc(key, purpose, allowed).await?;
             #[cfg(test)]
             if !matches!(pressed_now, Err(_) | Ok((Need::Nothing, _))) {
                 self.pause("after Esc").await;
@@ -143,13 +166,16 @@ impl Mesh {
             };
             // An agent that Esc ends, such as one that asks whether to trust the
             // folder, must be gone before anything is written to the shell.
-            sleep(Duration::from_millis(self.esc_rest_ms.load(Relaxed))).await;
-            let id = key.instance.clone();
-            let is_settled = self.db(move |m| m.note_esc(&id, &seen)).await?;
+            let after = self.settle_esc(&key.instance, seen, purpose).await?;
             // Another Esc could answer what has come up since.
-            if !is_settled || purpose == Purpose::OwnMenu {
+            if after == After::Changed || purpose == Purpose::OwnMenu {
                 break;
             }
+            // A turn that has begun since is not the one to end.
+            allowed = match after {
+                After::Works => Allowed::All,
+                _ => Allowed::Menu,
+            };
         }
         // Nothing that was known before holds any more.
         Ok(
@@ -161,6 +187,45 @@ impl Mesh {
         )
     }
 
+    /// Lets Esc work, and then notes what it has done.
+    async fn settle_esc(
+        &self,
+        instance: &InstanceId,
+        seen: Seen,
+        purpose: Purpose,
+    ) -> Result<After> {
+        sleep(Duration::from_millis(self.esc_rest_ms.load(Relaxed))).await;
+        let id = instance.clone();
+        self.db(move |m| m.note_esc(&id, &seen, purpose)).await
+    }
+
+    /// The user has pressed nothing but Esc outside of the terminal. Refuses
+    /// what the agent asks, if it does. False if the key has still to be written.
+    pub(crate) async fn refuse_request(&self, key: &EscKey) -> Result<bool> {
+        let id = key.instance.clone();
+        let record = self
+            .db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(id.as_str())?))
+            .await?;
+        let is_asking = self.dialogs.lock().unwrap().is_open(&key.instance);
+        let Some(record) = record.filter(|r| r.active) else {
+            return Ok(false);
+        };
+        if self.observer.is_some() || !is_asking && !self.has_request(&record).await {
+            return Ok(false);
+        }
+        match self
+            .press_esc(key, Purpose::Interrupt, Allowed::Menu)
+            .await?
+        {
+            Ok((Need::Menu, seen)) => {
+                self.settle_esc(&key.instance, seen, Purpose::Interrupt)
+                    .await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Presses Esc if it is needed, and tells what for. Nothing else in the
     /// daemon may press it for a message.
     ///
@@ -170,7 +235,7 @@ impl Mesh {
         &self,
         key: &EscKey,
         purpose: Purpose,
-        may_end_turn: bool,
+        allowed: Allowed,
     ) -> Result<std::result::Result<(Need, Seen), Refusal>> {
         let (pane, instance) = (&key.pane, &key.instance);
         for _ in 0..3 {
@@ -184,7 +249,10 @@ impl Mesh {
                 continue;
             }
             let need = match self.needs_esc(pane, instance, purpose).await {
-                Ok(Need::Turn) if !may_end_turn => return Ok(Ok((Need::Nothing, seen))),
+                Ok(Need::Turn) if allowed == Allowed::Menu => {
+                    return Ok(Ok((Need::Nothing, seen)));
+                }
+                Ok(Need::Menu) if allowed == Allowed::Turn => return Ok(Err(Refusal::Menu)),
                 Ok(Need::Nothing) => return Ok(Ok((Need::Nothing, seen))),
                 Ok(need) => need,
                 Err(refusal) => return Ok(Err(refusal)),
@@ -194,6 +262,11 @@ impl Mesh {
             if self.what_was_done(instance).await? == seen
                 && self.write_esc(key, seen.last_key).await?
             {
+                if need == Need::Menu && seen.has_dialog {
+                    // If too much happens to see now what it does, then later.
+                    let mut dialogs = self.dialogs.lock().unwrap();
+                    dialogs.refuse_first(instance, true);
+                }
                 return Ok(Ok((need, seen)));
             }
         }
@@ -275,44 +348,77 @@ impl Mesh {
     }
 
     /// Esc has closed whatever was open, and has ended the turn if there was one
-    /// after all. False, and nothing is noted, if something was pressed or
-    /// reported since, or if the user has to answer something.
+    /// after all. If the agent had asked something, it has refused the first of
+    /// that. Nothing is noted if something was pressed or reported since, or if
+    /// the user has to answer something that this Esc was not for.
     ///
     /// Call it with the database: reports wait for that too, so that none can
     /// come between the look and the note.
-    fn note_esc(&self, instance: &InstanceId, seen: &Seen) -> Result<bool> {
+    fn note_esc(&self, instance: &InstanceId, seen: &Seen, purpose: Purpose) -> Result<After> {
         let sessions = SessionService::new(self.store.clone());
         let record = sessions
             .by_instance(instance.as_str())?
             .filter(|r| r.active);
         let Some(mut record) = record else {
-            return Ok(false);
+            return Ok(After::Changed);
         };
+        let refuses = purpose == Purpose::Interrupt;
         if seen.record.as_ref() != Some(&Known::of(&record))
             || !seen.has_dialog && self.has_dialog(instance)
-            || sessions.has_pending(&record.session.id, &record.run_id)?
+            || !refuses && sessions.has_pending(&record.session.id, &record.run_id)?
         {
-            return Ok(false);
+            return Ok(After::Changed);
         }
         let mut is_settled = false;
+        let mut refused = None;
+        let mut asks_more = false;
         self.settle_input(instance, |d| {
             // No key can come before the dialogs are gone either.
             if d.last_key != seen.last_key {
                 return;
             }
-            self.dialogs.lock().unwrap().clear(instance);
+            is_settled = true;
             d.dialog = Default::default();
+            let mut dialogs = self.dialogs.lock().unwrap();
+            refused = dialogs.close_first(instance).filter(|_| refuses);
+            asks_more = refused.is_some() && dialogs.is_open(instance);
+            if asks_more {
+                return;
+            }
+            dialogs.clear(instance);
             d.reported();
             d.commanded = None;
             d.freed = d.last_esc;
-            is_settled = true;
         })?;
-        if is_settled && record.session.status != SessionStatus::Idle {
-            self.courier.note_stop(instance, true);
-            record.session.status = SessionStatus::Idle;
+        if !is_settled {
+            return Ok(After::Changed);
+        }
+        let (session, run) = (&record.session.id, &record.run_id);
+        if asks_more {
+            if let Some((id, _)) = refused {
+                sessions.expire_prompt(session, run, &id)?;
+            }
+            return Ok(After::Settled);
+        }
+        if refuses {
+            sessions.expire_prompts(session, run)?;
+        }
+        let goes_on = refused.is_some_and(|(_, goes_on)| goes_on);
+        let status = match goes_on {
+            true => SessionStatus::Running,
+            false => SessionStatus::Idle,
+        };
+        if record.session.status != status {
+            if !goes_on {
+                self.courier.note_stop(instance, true);
+            }
+            record.session.status = status;
             self.publish_session(&mut record, false, &[])?;
         }
-        Ok(is_settled)
+        Ok(match goes_on {
+            true => After::Works,
+            false => After::Settled,
+        })
     }
 
     /// Whether the user has to answer something, and can do so elsewhere.

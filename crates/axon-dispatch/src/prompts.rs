@@ -206,6 +206,25 @@ fn claim<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<P> {
     })
 }
 
+/// Nothing was done about it after all, so it can be answered again.
+fn release<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<()> {
+    store.write(|tx| {
+        let changed = tx.execute(
+            &format!(
+                "UPDATE {} SET status='pending' WHERE session_id=? AND run_id=? AND {}=? AND status='applying'",
+                P::TABLE,
+                P::KEY
+            ),
+            key,
+        )?;
+        if changed != 1 {
+            return Err(Error::Conflict("prompt not applying"));
+        }
+        let (_, item) = get::<P>(tx, key)?.ok_or(Error::NotFound)?;
+        item.emit(tx, key[1], "requested")
+    })
+}
+
 fn resolve<P: Prompt>(store: &Store, key: [&str; 3], apply: impl FnOnce(&mut P)) -> Result<()> {
     store.write(|tx| {
         let (_, mut item) = get::<P>(tx, key)?.ok_or(Error::NotFound)?;
@@ -350,6 +369,9 @@ impl ApprovalService {
     pub fn claim(&self, session: &str, run: &str, permission: &str) -> Result<PendingApproval> {
         claim(&self.0, [session, run, permission])
     }
+    pub fn release(&self, session: &str, run: &str, permission: &str) -> Result<()> {
+        release::<PendingApproval>(&self.0, [session, run, permission])
+    }
     pub fn resolve(
         &self,
         session: &str,
@@ -390,6 +412,9 @@ impl QuestionService {
     }
     pub fn claim(&self, session: &str, run: &str, ask: &str) -> Result<PendingQuestion> {
         claim(&self.0, [session, run, ask])
+    }
+    pub fn release(&self, session: &str, run: &str, ask: &str) -> Result<()> {
+        release::<PendingQuestion>(&self.0, [session, run, ask])
     }
     pub fn cancel(&self, session: &str, run: &str, ask: &str) -> Result<()> {
         resolve(

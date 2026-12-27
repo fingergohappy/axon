@@ -357,7 +357,15 @@ impl Mesh {
             updated_at: session.updated_at,
         };
         let sessions = SessionService::new(self.store.clone());
-        let open = self.askers.of(&record.instance_id.parse()?);
+        let instance = record.instance_id.parse()?;
+        let mut open = self.askers.of(&instance);
+        let new = items.iter().find_map(|i| {
+            let question = i.question.as_ref().map(|q| &q.ask_id);
+            i.approval.as_ref().map(|a| &a.perm_id).or(question)
+        });
+        if let Some(id) = new {
+            open.extend(self.dialogs.lock().unwrap().beside(&instance, id));
+        }
         let seq =
             sessions.ingest_with_options(record, &event, done, items, persist_items, &open)?;
         self.note_status(record)?;
@@ -387,8 +395,18 @@ pub(crate) fn hook_from_agent(
     pane: &axon_dispatch::tree::PaneInstance,
     payload: serde_json::Value,
 ) -> Result<bool> {
+    hook_from(mesh, pane, "claude", payload)
+}
+
+#[cfg(test)]
+pub(crate) fn hook_from(
+    mesh: &Mesh,
+    pane: &axon_dispatch::tree::PaneInstance,
+    provider: &str,
+    payload: serde_json::Value,
+) -> Result<bool> {
     let req = serde_json::from_value(serde_json::json!({
-        "provider": "claude",
+        "provider": provider,
         "paneId": pane.pane_key.pane_id(),
         "instanceId": pane.instance_id.as_str(),
         "payload": payload,

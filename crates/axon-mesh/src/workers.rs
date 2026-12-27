@@ -31,7 +31,7 @@ use crate::{
     Mesh,
     courier::Route,
     mailbox::Kind,
-    way_out::{EscKey, Need, Purpose},
+    way_out::{Allowed, EscKey, Need, Purpose},
 };
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -652,7 +652,9 @@ impl Mesh {
     /// Presses Esc. None if it must not. Else whether the agent said that its
     /// turn is over: not all do.
     async fn stop_turn(&self, esc: &EscKey, instance: &InstanceId) -> Option<bool> {
-        match self.press_esc(esc, Purpose::Interrupt, true).await {
+        // What is open has to be settled, and `free_box` does that.
+        let allowed = Allowed::Turn;
+        match self.press_esc(esc, Purpose::Interrupt, allowed).await {
             Ok(Ok((Need::Nothing, _))) => return Some(true),
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return None,

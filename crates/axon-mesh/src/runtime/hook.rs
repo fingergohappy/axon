@@ -384,6 +384,9 @@ impl Mesh {
             let requests = dialogs.requests(&instance_id);
             if agent_ended {
                 dialogs.agent_ended(&instance_id, &payload);
+            } else if !batch_ended {
+                let is_awaited = |id: &str| self.askers.has(&instance_id, id);
+                dialogs.goes_on(&instance_id, kind, &payload, is_awaited);
             }
             let open = if batch_ended {
                 // Otherwise it says nothing new.

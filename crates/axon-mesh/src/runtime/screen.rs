@@ -321,6 +321,16 @@ impl Mesh {
                 (record, agent.pid)
             }
         };
+        // This look notices when it is gone.
+        let id = &pane.instance_id;
+        let refused = self.dialogs.lock().unwrap().refused_at(id);
+        if refused.is_some() {
+            Box::pin(self.gate(&pane.pane_key, id, gate::Sender::User)).await;
+            if self.dialogs.lock().unwrap().refused_at(id).is_none() {
+                // What was read before is old now.
+                return Ok(());
+            }
+        }
         let (screen, output_offset) = self.mux.capture_with_offset(name, 40, true).await?;
         let (output_quiet, _) = self.record_pane_output(&pane.instance_id, output_offset);
         let adapter = self

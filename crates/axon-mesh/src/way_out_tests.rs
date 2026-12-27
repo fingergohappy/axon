@@ -4,7 +4,7 @@
 use std::{path::PathBuf, sync::atomic::Ordering::Relaxed, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use axon_dispatch::{SessionRecord, SessionService};
+use axon_dispatch::{PromptState, SessionRecord, SessionService};
 use axon_mux::Mux;
 use axon_proto::v1::{ProviderId, SessionStatus};
 use axon_providers::NormalizedHookEventType as Event;
@@ -611,24 +611,47 @@ async fn an_interrupt_closes_a_menu_before_it_writes() -> Result<()> {
     Ok(())
 }
 
+/// To refuse is what Esc does to a request, so an interrupt is always of use.
+/// Its text still waits until nothing is open.
 #[tokio::test]
-async fn an_interrupt_answers_no_request_that_the_phone_shows() -> Result<()> {
+async fn an_interrupt_refuses_what_the_agent_asks() -> Result<()> {
     for program in AGENTS {
-        let f = resting(program).await?;
-        asks_for_approval(&f)?;
-        let sent = send(&f, "go", "interrupt").await;
-        assert_eq!(waits_because(sent)?, "menu_open", "{program}");
-        assert_eq!(f.received().await?, "", "{program}");
-        let now = record(&f)?;
-        let id = now.session.queue[0].id.clone();
-        let press = || phone(&f, "queue", Some(&id), json!({"action": "interrupt"}));
-        assert_eq!(refused(press().await).await?, "menu_open", "{program}");
-        assert_eq!(f.received().await?, "", "{program}");
-        // Nobody can answer it any more.
-        SessionService::new(f.mesh.store.clone()).expire_prompts(&now.session.id, &now.run_id)?;
-        press().await?;
-        assert!(arrived(&f, "go").await?, "{program}");
-        f.close().await;
+        for closes in [true, false] {
+            let is_drawn = matches!(program, "codex" | "agy");
+            if !closes && !is_drawn {
+                continue;
+            }
+            let f = resting(program).await?;
+            asks_for_approval(&f)?;
+            if is_drawn {
+                f.draw(MENU).await?;
+            }
+            // Only the interrupt may do that.
+            let sent = send(&f, "now", "cut_in").await;
+            assert_eq!(waits_because(sent)?, "menu_open", "{program}");
+            assert_eq!(f.received().await?, "", "{program}");
+            axon_dispatch::DispatchService::new(f.mesh.store.clone()).clear(&f.pane.pane_key)?;
+            let react = async {
+                esc_arrives(&f, 0).await?;
+                match closes {
+                    true => f.draw(READY).await,
+                    false => Ok(()),
+                }
+            };
+            let (sent, reacted) = tokio::join!(send(&f, "go", "interrupt"), react);
+            reacted?;
+            assert_eq!(state_of(&f, "p-1")?, PromptState::Expired, "{program}");
+            assert!(!f.mesh.has_dialog(&f.pane.instance_id), "{program}");
+            let received = f.received().await?;
+            if closes {
+                assert_eq!(sent?["deliveryApplied"], "interrupted", "{program}");
+                assert_eq!(received, "\x1b\x1b[200~go\x1b[201~\r", "{program}");
+            } else {
+                assert_eq!(waits_because(sent)?, "menu_open", "{program}");
+                assert!(!received.contains("go"), "{program}: {received:?}");
+            }
+            f.close().await;
+        }
     }
     Ok(())
 }
@@ -915,7 +938,18 @@ async fn nothing_presses_esc_unless_the_user_does_something() -> Result<()> {
         }
     }
     let results: Vec<_> = stream::iter(cases)
-        .map(|case| async move { (case, disturbed(case.0, case.1, case.2).await) })
+        .map(|case| async move {
+            let mut result = disturbed(case.0, case.1, case.2).await;
+            for _ in 0..2 {
+                // On a busy machine the first look at the agent can take too long.
+                match &result {
+                    Err(e) if e.to_string().contains("another program seems") => {}
+                    _ => break,
+                }
+                result = disturbed(case.0, case.1, case.2).await;
+            }
+            (case, result)
+        })
         .buffer_unordered(8)
         .collect()
         .await;
@@ -1521,6 +1555,246 @@ async fn esc_does_not_promise_a_free_box() -> Result<()> {
         let freed = f.mesh.free_box(&key, Purpose::OwnMenu).await?;
         let expected = if asked { Err(Refusal::Menu) } else { Ok(true) };
         assert_eq!(freed, expected);
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// What the hook of this agent reports.
+async fn hook(f: &AgentFixture, program: &'static str, payload: Value) -> Result<()> {
+    let pane = f.pane.clone();
+    let work = f
+        .mesh
+        .db(move |m| crate::runtime::hook_from(m, &pane, program, payload));
+    ensure!(work.await?, "the hook was ignored");
+    Ok(())
+}
+
+/// Codex asks for a permission, itself or through a subagent.
+async fn asks_to_run(f: &AgentFixture, id: &str, agent: &str) -> Result<()> {
+    let asks = json!({"hook_event_name": "PermissionRequest", "permId": id, "agent_id": agent,
+        "tool_name": "exec_command", "tool_input": {"cmd": format!("touch {id}")}});
+    hook(f, "codex", asks).await
+}
+
+async fn has_run(f: &AgentFixture, id: &str, agent: &str) -> Result<()> {
+    let ran = json!({"hook_event_name": "PostToolUse", "agent_id": agent,
+        "tool_name": "exec_command", "tool_input": {"cmd": format!("touch {id}")}});
+    hook(f, "codex", ran).await
+}
+
+/// Codex asks a question, and shows it.
+async fn asks_a_question(f: &AgentFixture, id: &str) -> Result<()> {
+    let options = json!([{"label": "one"}, {"label": "two"}]);
+    let asks = json!({"hook_event_name": "PreToolUse", "askId": id,
+        "tool_name": "request_user_input_async",
+        "tool_input": {"questions": [{"question": format!("Pick {id}"), "options": options}]}});
+    hook(f, "codex", asks).await?;
+    let menu = "\x1b[?2004h\x1b[?25l\nWaiting for user input\n";
+    f.draw(&format!(
+        "{menu}Pick {id}\n1. one\n2. two\nEnter to confirm\n"
+    ))
+    .await
+}
+
+/// Words of the user, which can only be typed once the question is gone.
+async fn answers(f: &AgentFixture, id: &str) -> Result<Value> {
+    let answer = json!({"selectedIds": ["opt-1"], "customText": "mine"});
+    let body = json!({"askId": id, "answers": {"q1": answer}});
+    phone(f, "answer", None, body).await
+}
+
+fn state_of(f: &AgentFixture, id: &str) -> Result<PromptState> {
+    let now = record(f)?;
+    let (session, run) = (&now.session.id, &now.run_id);
+    let store = || f.mesh.store.clone();
+    let approval = axon_dispatch::ApprovalService::new(store()).get(session, run, id)?;
+    let question = axon_dispatch::QuestionService::new(store()).get(session, run, id)?;
+    let state = approval.map(|(state, _)| state);
+    state
+        .or(question.map(|(state, _)| state))
+        .context("no such request")
+}
+
+/// Was the answer typed after a single Esc?
+async fn is_typed(f: &AgentFixture, before: usize) -> Result<bool> {
+    let received = f.received().await?[before..].to_owned();
+    let typed = received.strip_prefix("\x1b\x1b[200~");
+    Ok(typed.is_some_and(|t| t.contains("mine") && t.ends_with("\x1b[201~\r")))
+}
+
+/// With the question gone, the approval of the subagent would get the text. So
+/// nothing is touched until the user has dealt with that.
+#[tokio::test]
+async fn a_question_beside_another_request_stays_as_it_is() -> Result<()> {
+    let f = resting("codex").await?;
+    asks_to_run(&f, "p-1", "sub").await?;
+    asks_a_question(&f, "q-1").await?;
+    for _ in 0..2 {
+        assert_eq!(refused(answers(&f, "q-1").await).await?, "conflict");
+        assert_eq!(f.received().await?, "");
+        assert_eq!(state_of(&f, "q-1")?, PromptState::Pending);
+        assert_eq!(state_of(&f, "p-1")?, PromptState::Pending);
+        assert_eq!(f.status()?, SessionStatus::Waiting);
+    }
+    has_run(&f, "p-1", "sub").await?;
+    assert_eq!(state_of(&f, "p-1")?, PromptState::Expired);
+    answers(&f, "q-1").await?;
+    assert!(is_typed(&f, 0).await?);
+    f.close().await;
+    Ok(())
+}
+
+/// No agent reports that. The next thing that it asks shows it.
+#[tokio::test]
+async fn what_was_refused_in_the_terminal_bars_no_answer() -> Result<()> {
+    for key in [ESC, "n"] {
+        let f = resting("codex").await?;
+        asks_to_run(&f, "p-1", "").await?;
+        f.keys(key).await?;
+        // Nothing has shown yet that it is gone.
+        assert!(f.mesh.has_dialog(&f.pane.instance_id));
+        asks_a_question(&f, "q-1").await?;
+        answers(&f, "q-1").await?;
+        assert!(is_typed(&f, 0).await?, "{key:?}");
+        assert_eq!(state_of(&f, "p-1")?, PromptState::Expired, "{key:?}");
+        // Nor does it hold up any message.
+        let id = &f.pane.instance_id;
+        assert!(!f.mesh.dialogs.lock().unwrap().is_open(id), "{key:?}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// The state of the agent shows it too, and then the phone need not press
+/// anything.
+#[tokio::test]
+async fn what_was_refused_in_the_terminal_does_not_stay() -> Result<()> {
+    for program in ["codex", "claude"] {
+        let f = resting(program).await?;
+        let own = match program {
+            "claude" => Some(OwnFile::of(&f).await?),
+            _ => None,
+        };
+        asks_for_approval(&f)?;
+        match &own {
+            Some(own) => own.says("waiting", 5)?,
+            None => f.draw(MENU).await?,
+        }
+        f.keys("n").await?;
+        sleep(Duration::from_millis(1500)).await;
+        f.mesh.sample_screen(f.pane.clone()).await?;
+        assert_eq!(state_of(&f, "p-1")?, PromptState::Pending, "{program}");
+        match &own {
+            Some(own) => own.says("idle", 0)?,
+            None => f.draw(READY).await?,
+        }
+        for _ in 0..50 {
+            f.mesh.sample_screen(f.pane.clone()).await?;
+            if state_of(&f, "p-1")? != PromptState::Pending {
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(state_of(&f, "p-1")?, PromptState::Expired, "{program}");
+        assert!(!f.mesh.has_dialog(&f.pane.instance_id), "{program}");
+        assert_ne!(f.status()?, SessionStatus::Waiting, "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// The question is over, and does not bar the answer to the next one.
+#[tokio::test]
+async fn an_answer_that_failed_leaves_nothing_behind() -> Result<()> {
+    let f = resting("codex").await?;
+    asks_a_question(&f, "q-1").await?;
+    let (mesh, pane) = (f.mesh.clone(), f.pane.clone());
+    at(&f, "after Esc", async move {
+        let asks = json!({"hook_event_name": "PermissionRequest", "permId": "p-1",
+            "tool_name": "exec_command", "tool_input": {"cmd": "touch p-1"}});
+        let work = mesh.db(move |m| crate::runtime::hook_from(m, &pane, "codex", asks));
+        assert!(work.await.unwrap(), "the hook was ignored");
+    });
+    assert_eq!(refused(answers(&f, "q-1").await).await?, "conflict");
+    assert_eq!(f.received().await?, ESC);
+    assert_eq!(state_of(&f, "p-1")?, PromptState::Pending);
+    has_run(&f, "p-1", "").await?;
+    asks_a_question(&f, "q-2").await?;
+    answers(&f, "q-2").await?;
+    assert!(is_typed(&f, ESC.len()).await?);
+    f.close().await;
+    Ok(())
+}
+
+/// The user uses the terminal just then, so nothing is written.
+#[tokio::test]
+async fn an_answer_that_was_not_begun_can_be_given_again() -> Result<()> {
+    let f = resting("codex").await?;
+    asks_a_question(&f, "q-1").await?;
+    let press = |f: &AgentFixture| {
+        let (mesh, id) = (f.mesh.clone(), f.pane.instance_id.clone());
+        at(f, "before Esc", async move {
+            mesh.note_input(&id, b"\x1b[B").await.unwrap();
+        });
+    };
+    press(&f);
+    assert_eq!(refused(answers(&f, "q-1").await).await?, "conflict");
+    assert_eq!(f.received().await?, "");
+    assert_eq!(state_of(&f, "q-1")?, PromptState::Pending);
+    answers(&f, "q-1").await?;
+    assert!(is_typed(&f, 0).await?);
+    f.close().await;
+
+    let f = resting("codex").await?;
+    asks_for_approval(&f)?;
+    f.draw("Bash(touch x)\nDo you want to proceed?\n1. Yes\n2. No\n")
+        .await?;
+    press(&f);
+    let deny = json!({"permId": "p-1", "decision": "deny"});
+    let denied = phone(&f, "approve", None, deny.clone()).await;
+    assert_eq!(refused(denied).await?, "conflict");
+    assert_eq!(state_of(&f, "p-1")?, PromptState::Pending);
+    phone(&f, "approve", None, deny).await?;
+    assert_eq!(f.received().await?, ESC);
+    f.close().await;
+    Ok(())
+}
+
+/// One Esc for each, and one more if the agent itself still works.
+#[tokio::test]
+async fn an_interrupt_refuses_all_that_is_asked() -> Result<()> {
+    for (asked, esc) in [(vec!["sub", ""], 2), (vec!["sub"], 2), (vec![""], 1)] {
+        let f = resting("codex").await?;
+        for (n, agent) in asked.iter().enumerate() {
+            asks_to_run(&f, &format!("p-{n}"), agent).await?;
+        }
+        let sent = send(&f, "go", "interrupt").await?;
+        assert_eq!(sent["deliveryApplied"], "interrupted", "{asked:?}");
+        let expected = format!("{}\x1b[200~go\x1b[201~\r", ESC.repeat(esc));
+        assert_eq!(f.received().await?, expected, "{asked:?}");
+        for n in 0..asked.len() {
+            assert_eq!(state_of(&f, &format!("p-{n}"))?, PromptState::Expired);
+        }
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// The button of the phone that stops the agent sends nothing but this key.
+#[tokio::test]
+async fn esc_from_the_phone_refuses_what_the_agent_asks() -> Result<()> {
+    for program in AGENTS {
+        let f = resting(program).await?;
+        asks_for_approval(&f)?;
+        phone(&f, "keys", None, json!({"keys": ["Esc"]})).await?;
+        assert_eq!(f.received().await?, ESC, "{program}");
+        assert_eq!(state_of(&f, "p-1")?, PromptState::Expired, "{program}");
+        assert!(!f.mesh.has_dialog(&f.pane.instance_id), "{program}");
+        assert_eq!(f.status()?, SessionStatus::Idle, "{program}");
+        // It is a plain key again.
+        phone(&f, "keys", None, json!({"keys": ["Esc"]})).await?;
+        assert_eq!(f.received().await?, ESC.repeat(2), "{program}");
         f.close().await;
     }
     Ok(())

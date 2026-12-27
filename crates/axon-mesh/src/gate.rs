@@ -13,7 +13,7 @@ use axon_proto::{
     v2::{DispatchDeliveryMode, GateObservation, GateState, PaneLifecycleState},
 };
 use axon_providers::{
-    DetectContext, DetectResult, Menus, OwnStatus, detect_best_signature, is_bare_shell,
+    DetectContext, DetectResult, Menus, OwnState, OwnStatus, detect_best_signature, is_bare_shell,
 };
 use chrono::Utc;
 use tokio::time::{Instant, sleep, timeout};
@@ -297,12 +297,16 @@ impl Mesh {
         if meta.starting {
             return Err(Refusal::Starting);
         }
-        // What the user can answer elsewhere is never answered with Esc.
-        if self.has_request(&record).await {
+        let has_request = self.has_request(&record).await;
+        // What the user can answer elsewhere is refused only with an interrupt.
+        if has_request && purpose != Purpose::Interrupt {
             return Err(Refusal::Menu);
         }
-        let is_asking = meta.dialog_open || meta.dialog_closing;
-        let covered = gate.state == GateState::Waiting || meta.dialog_open || meta.menu_unknown;
+        let is_asking = has_request || meta.dialog_open || meta.dialog_closing;
+        let covered = gate.state == GateState::Waiting
+            || has_request
+            || meta.dialog_open
+            || meta.menu_unknown;
         let rests = meta.idle && meta.state_known && !is_asking && !meta.works;
         match purpose {
             Purpose::Interrupt if covered || meta.dialog_closing || meta.maybe_running => {
@@ -576,9 +580,12 @@ impl Mesh {
                     pane.pane_key == pane_key && pane.lifecycle_state == PaneLifecycleState::Live,
                     "stale instance"
                 );
-                Ok(SessionService::new(m.store.clone())
-                    .by_instance(id.as_str())?
-                    .filter(|r| r.active))
+                let sessions = SessionService::new(m.store.clone());
+                let record = sessions.by_instance(id.as_str())?.filter(|r| r.active);
+                if let Some(record) = &record {
+                    m.drop_settled(record, &id)?;
+                }
+                Ok(record)
             })
             .await;
         let evidence = match record {
@@ -662,6 +669,8 @@ impl Mesh {
                 // Right after something was sent or pressed, it can be old.
                 let own = own.filter(|_| !self.was_touched(instance, OWN_STATE_LATE));
                 meta.own = own.map(|o| o.status);
+                self.look_after_refused(instance, own, cursor_tells, modes)
+                    .await;
                 // Whatever a hook has reported since, the file may not know yet.
                 let is_news = own.is_some_and(|o| {
                     let since = o.since.duration_since(std::time::UNIX_EPOCH);
@@ -826,6 +835,79 @@ impl Mesh {
                 record.transcript_path.is_empty() && !in_menu
             }
             Menus::Unseen => false,
+        }
+    }
+
+    /// Lets no request count that is settled, however that was done.
+    /// Reports wait for the database too, so none is forgotten before it is
+    /// stored.
+    fn drop_settled(&self, record: &SessionRecord, instance: &InstanceId) -> anyhow::Result<()> {
+        let sessions = SessionService::new(self.store.clone());
+        let open = self.dialogs.lock().unwrap().requests(instance);
+        for id in open {
+            if sessions.is_settled(&record.session.id, &record.run_id, &id)? {
+                self.dialogs.lock().unwrap().doubt(instance, &id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The user has refused a request in the terminal, which no agent reports.
+    /// It is gone as soon as the agent is seen not to wait any more.
+    async fn look_after_refused(
+        &self,
+        instance: &InstanceId,
+        own: Option<OwnState>,
+        cursor_tells: bool,
+        modes: Option<TermModes>,
+    ) {
+        let Some(at) = self.dialogs.lock().unwrap().refused_at(instance) else {
+            return;
+        };
+        let since = chrono::DateTime::<Utc>::from;
+        let is_over = match own {
+            Some(own) => own.status != OwnStatus::Waiting && since(own.since) > at,
+            // It has had the time to draw something else.
+            None => {
+                let shows_box = cursor_tells && modes.is_some_and(|m| m.cursor_shown);
+                shows_box && Utc::now() - at > chrono::Duration::seconds(1)
+            }
+        };
+        if !is_over {
+            return;
+        }
+        let (id, own) = (instance.clone(), own.map(|o| o.status));
+        let work = self.db(move |m| {
+            let gone = {
+                let mut dialogs = m.dialogs.lock().unwrap();
+                // Another one may have come up and been refused since.
+                if dialogs.refused_at(&id) != Some(at) {
+                    return Ok(());
+                }
+                dialogs.drop_refused(&id)
+            };
+            let sessions = SessionService::new(m.store.clone());
+            let Some(mut record) = sessions.by_instance(id.as_str())?.filter(|r| r.active) else {
+                return Ok(());
+            };
+            for request in &gone {
+                sessions.expire_prompt(&record.session.id, &record.run_id, request)?;
+            }
+            if m.dialogs.lock().unwrap().is_open(&id) {
+                return Ok(());
+            }
+            m.dialog_closed(&id, false)?;
+            record.session.status = match own {
+                Some(OwnStatus::Idle) => SessionStatus::Idle,
+                _ => SessionStatus::Running,
+            };
+            // The box is there during a turn too.
+            record.state_known = own.is_some();
+            m.publish_session(&mut record, false, &[])?;
+            Ok(())
+        });
+        if let Err(error) = work.await {
+            tracing::warn!(%instance, %error, "cannot note what the user has refused");
         }
     }
 

@@ -377,6 +377,33 @@ impl SessionService {
         })
     }
 
+    /// The approvals and questions that nobody has settled yet, by their ids.
+    pub fn open_requests(&self, session_id: &str, run_id: &str) -> Result<Vec<String>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare_cached(
+                "SELECT permission_id FROM approvals WHERE session_id=?1 AND run_id=?2 AND status IN ('pending','applying')
+                 UNION ALL
+                 SELECT ask_id FROM questions WHERE session_id=?1 AND run_id=?2 AND status IN ('pending','applying')",
+            )?;
+            let ids = stmt.query_map([session_id, run_id], |r| r.get(0))?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Whether this one was open once and is settled now.
+    pub fn is_settled(&self, session_id: &str, run_id: &str, id: &str) -> Result<bool> {
+        self.0.read(|tx| {
+            Ok(tx.query_row(
+                "SELECT count(*) > 0 AND sum(status IN ('pending','applying')) = 0 FROM (
+                 SELECT status FROM approvals WHERE session_id=?1 AND run_id=?2 AND permission_id=?3
+                 UNION ALL
+                 SELECT status FROM questions WHERE session_id=?1 AND run_id=?2 AND ask_id=?3)",
+                [session_id, run_id, id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Whether these agents still work has to be found out again.
     pub fn doubt_running(&self) -> Result<()> {
         let running = serde_json::to_value(SessionStatus::Running)?;

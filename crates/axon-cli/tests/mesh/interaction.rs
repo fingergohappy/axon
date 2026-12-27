@@ -1089,15 +1089,6 @@ fn approval_screen_verification(owner: &Node, gateway: &Node, uds: &Client) {
         fs::read(&input).unwrap() == b"\r\r\r"
     });
 
-    // The requests refused above are still open. Esc on a question would uncover
-    // them, so no answer is typed then. A new turn has none of them.
-    hook(json!({
-        "hook_event_name": "UserPromptSubmit",
-        "session_id": "claude-sess-62",
-        "cwd": owner.dir,
-        "prompt": "next"
-    }));
-
     // 5. #76: Question (`answer`) path distinguishes `prompt_mismatch`, `prompt_not_waiting`,
     //    and already-answered `conflict` (all HTTP 409).
     show_screen(

@@ -1210,6 +1210,8 @@ impl Mesh {
         // Loads what was stored before the daemon started.
         self.input_draft(instance).await?;
         let mut choices = 0;
+        // Whether these keys refuse the dialog, and whether by Esc.
+        let mut refuses = None;
         let changed = {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
@@ -1225,12 +1227,16 @@ impl Mesh {
                 {
                     let takes = |k: &&MenuKey| matches!(k, MenuKey::Enter | MenuKey::Number(1..=3));
                     choices = keys.iter().filter(takes).count();
+                    refuses = keys.contains(&MenuKey::No).then_some(false);
                 } else {
                     let typed = state.dialog.holds_text();
                     state.dialog.feed(bytes);
                     // The text belongs to the choice.
                     let enter = menu_keys(bytes) == Some(vec![MenuKey::Enter]);
                     choices = usize::from(typed && !state.dialog.holds_text() && enter);
+                }
+                if axon_mux::draft::has_esc(bytes) {
+                    refuses = Some(true);
                 }
             } else {
                 if state.dialog.holds_text() {
@@ -1274,6 +1280,9 @@ impl Mesh {
             }
             state.stored() != before
         };
+        if let Some(by_esc) = refuses {
+            self.dialogs.lock().unwrap().refuse_first(instance, by_esc);
+        }
         for _ in 0..choices {
             self.note_choice(instance);
         }
