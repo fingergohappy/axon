@@ -5,7 +5,7 @@ mod client;
 use crate::{
     Mesh,
     rest::devices,
-    runtime::{provider, reply::End},
+    runtime::{provider, reply::Wait},
 };
 use anyhow::Result;
 use axon_dispatch::{
@@ -30,8 +30,9 @@ use tokio::sync::{Notify, mpsc};
 
 pub(crate) const DEFAULT_WAITING_FALLBACK_DELAY: Duration = Duration::from_secs(20);
 
-/// agy says that it is done about two seconds before it has written its reply.
-const REPLY_WAIT: Duration = Duration::from_secs(5);
+/// agy says that it is done about two seconds before it has written its reply. The hook of the
+/// others comes within the same time after it, or is lost.
+const TURN_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) enum Notice<'a> {
     Approval(&'a str, i64),
@@ -39,6 +40,8 @@ pub(crate) enum Notice<'a> {
     Done(u64, i64),
     /// The same, but the status did not show that it ends now.
     Ended(i64),
+    /// Only the session file tells this end.
+    Found(u64, i64),
     Error(i64),
     Message(&'a str, i64),
 }
@@ -62,8 +65,8 @@ struct Job {
     live: LiveActivityUpdate,
     /// What it says, if that is Markdown.
     words: Option<String>,
-    /// Those are not known yet: the agent writes them at this step of its session file.
-    step: Option<i64>,
+    /// What has to be known before.
+    wait: Option<Wait>,
 }
 
 pub(super) struct Queue(mpsc::Sender<Job>);
@@ -131,6 +134,7 @@ impl Mesh {
             provider: provider(s.provider).as_str().into(),
             ..Default::default()
         };
+        let mut wait = None;
         let (category, event, key, action, seq, kind) = match notice {
             Notice::Approval(id, seq) => {
                 n.perm_id = id.into();
@@ -170,6 +174,17 @@ impl Mesh {
                 seq,
                 PushKind::Done,
             ),
+            Notice::Found(id, seq) => {
+                wait = Some(Wait::Hook(id));
+                (
+                    "SILIGO_TURN_DONE",
+                    "session.upsert",
+                    format!("found:{seq}"),
+                    None,
+                    seq,
+                    PushKind::Done,
+                )
+            }
             Notice::Error(seq) => (
                 "SILIGO_ERROR",
                 "session.upsert",
@@ -187,15 +202,13 @@ impl Mesh {
                 PushKind::Message,
             ),
         };
-        let mut step = None;
         // What the user has to approve stays as it is.
         let words = match kind {
             PushKind::Done => {
-                let (end, words) = self.providers.turns.last(r);
-                if let Some(End::Step(from)) = end {
-                    step = Some(from);
+                if wait.is_none() {
+                    wait = Some(Wait::Reply(self.providers.turns.last(r)));
                 }
-                Some(words)
+                None
             }
             PushKind::Error | PushKind::Message => Some(s.preview.clone()),
             _ => None,
@@ -232,7 +245,7 @@ impl Mesh {
                 notification: n,
                 live,
                 words,
-                step,
+                wait,
             })
             .is_err()
         {
@@ -268,29 +281,30 @@ impl Mesh {
                     }
                 }
                 Some(job) = replies.next() => {
-                    let job: Job = job;
-                    let after = held.remove(&job.notification.session_id);
-                    ready.push_back(job);
+                    let (id, job): (String, Option<Job>) = job;
+                    let after = held.remove(&id);
+                    ready.extend(job);
                     ready.extend(after.into_iter().flat_map(|(_, jobs)| jobs));
                 }
             }
             while let Some(mut job) = ready.pop_front() {
-                if let Some(step) = job.step.take() {
+                if let Some(wait) = job.wait.take() {
                     let hurry = Arc::new(Notify::new());
                     if ready.iter().any(|next| next.kind != PushKind::Done) {
                         hurry.notify_one();
                     }
                     let id = job.notification.session_id.clone();
-                    held.insert(id, (hurry.clone(), std::mem::take(&mut ready)));
+                    held.insert(id.clone(), (hurry.clone(), std::mem::take(&mut ready)));
                     replies.push(async move {
-                        self.await_reply(&mut job, step, &hurry).await;
-                        job
+                        job.words = self.await_words(&job, &wait, &hurry).await;
+                        (id, job.words.is_some().then_some(job))
                     });
                     continue;
                 }
                 if let Some(words) = job.words.take() {
-                    job.notification.body = plain_line(&words, 160);
-                    job.live.step_text = plain_line(&words, 80);
+                    let line = |limit| Some(plain_line(&words, limit)).filter(|l| !l.is_empty());
+                    job.notification.body = line(160).unwrap_or("已完成".into());
+                    job.live.step_text = line(80).unwrap_or("已完成".into());
                 }
                 if self.deliver_push(&worker.client, &job).await.is_err() {
                     tracing::warn!("push dispatch failed");
@@ -299,18 +313,19 @@ impl Mesh {
         }
     }
 
-    /// Until the watcher has read the reply. Keeps the words of the job if that takes too long, or
-    /// if `hurry` is told.
-    async fn await_reply(&self, job: &mut Job, step: i64, hurry: &Notify) {
-        let session = job.notification.session_id.clone();
+    /// The words of a turn that is over. None if there is nothing to tell. Takes what is known if
+    /// that takes too long, or if `hurry` is told.
+    async fn await_words(&self, job: &Job, wait: &Wait, hurry: &Notify) -> Option<String> {
+        let (session, turns) = (&job.notification.session_id, &self.providers.turns);
         let mut stop = self.stop.clone();
         tokio::select! {
             biased;
-            words = self.providers.turns.wait_for(&session, &job.run, step) => job.words = Some(words),
+            words = turns.wait_for(session, &job.run, wait) => return words,
             _ = stop.wait_for(|v| *v) => {},
             _ = hurry.notified() => {},
-            _ = tokio::time::sleep_until(job.queued_at + REPLY_WAIT) => {},
+            _ = tokio::time::sleep_until(job.queued_at + TURN_WAIT) => {},
         }
+        turns.give_up(session, &job.run, wait)
     }
 
     fn waiting_fallback_delay(&self) -> Duration {
@@ -636,6 +651,8 @@ fn clear_invalid(
     Ok(Some(svc.merge(&patch)?))
 }
 
+#[cfg(test)]
+mod order_tests;
 #[cfg(test)]
 mod reply_tests;
 #[cfg(test)]

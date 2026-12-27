@@ -273,7 +273,7 @@ impl Mesh {
         let conv_tag = conversation_tag(&record, &update.source);
         let deferred_before = record.deferred_done_at.is_some();
         // How a turn has ended and what the agent has said, for the user. It has no part in the status.
-        let mut ends = vec![];
+        let (mut has_end, mut found) = (false, None);
         let mut said = None;
         let run = record.clone();
         let session = &mut record.session;
@@ -316,8 +316,11 @@ impl Mesh {
                 // Also ends a question or an approval that was still open.
                 if session.status != SessionStatus::Idle {
                     completed = true;
-                    ends.push(end);
+                    found = end;
+                } else if let Some((_, true)) = end {
+                    found = end;
                 }
+                has_end = true;
                 session.status = SessionStatus::Idle;
                 continue;
             }
@@ -353,7 +356,7 @@ impl Mesh {
                         })?;
                         saw_activity_or_bg_finish = true;
                         completed = false;
-                        ends.clear();
+                        (has_end, found) = (false, None);
                         session.status = SessionStatus::Running;
                     }
                     "tool" | "thinking" | "tool_result" => {
@@ -371,8 +374,12 @@ impl Mesh {
                                 && (!deferred_before || saw_activity_or_bg_finish))
                         {
                             completed = true;
-                            ends.push(end);
+                            found = end;
+                        } else if let Some((_, true)) = end {
+                            // The status cannot tell that it went on by itself.
+                            found = end;
                         }
+                        has_end = true;
                         session.status = SessionStatus::Idle;
                     }
                     _ => {}
@@ -394,19 +401,14 @@ impl Mesh {
             timeline.push(item);
         }
         crate::agent_messages::mark_new(&self.store, &record.pane_key, &mut timeline)?;
-        // Without an entry that ends a turn, this is one that was put off.
-        let mut is_news = ends.is_empty();
-        let end = ends.into_iter().flatten().next_back();
         let completed = super::resolve_turn_completion(
             &mut record,
             completed,
             super::CompletionHint::Observed,
             Utc::now().timestamp(),
         );
-        if completed && let Some(end) = end {
-            self.providers.turns.told(&record, end);
-            is_news = true;
-        } else if completed && is_news {
+        let was_put_off = completed && !has_end;
+        if was_put_off {
             self.providers.turns.told_late(&record);
         }
         // Nobody works any more, so a tool or a prompt says nothing here.
@@ -419,8 +421,12 @@ impl Mesh {
             };
         }
         let (rev, seq) = self.publish_session_ephemeral(&mut record, completed, &timeline)?;
-        if completed && is_news {
+        if was_put_off {
             self.enqueue(&record, crate::push::Notice::Done(rev, seq));
+        } else if let Some((id, _)) = found
+            && record.deferred_done_at.is_none()
+        {
+            self.enqueue(&record, crate::push::Notice::Found(id, seq));
         }
         Ok(())
     }

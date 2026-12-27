@@ -640,6 +640,61 @@ async fn a_lost_hook_loses_no_notice() -> Result<()> {
     Ok(())
 }
 
+/// Claude goes on by itself when a task in the background is done, without a hook for that. What it
+/// says before a tool can look like its last words.
+#[tokio::test]
+async fn a_turn_that_nobody_asked_for_is_told() -> Result<()> {
+    let woken = |is_file_first: bool, is_read: bool| async move {
+        let tmp = TempDir::new()?;
+        with(
+            tmp.path(),
+            "claude",
+            |mesh, agent, _, mut phone| async move {
+                agent.write(agent.user("One"));
+                agent.prompted().await?;
+                agent.write(agent.reply("Reply one"));
+                agent.stopped(Some("Reply one")).await?;
+                assert_eq!(phone.body().await, "Reply one");
+                shows(&mesh, &agent, "Reply one").await?;
+                if is_read {
+                    read(&mesh, &agent)?;
+                }
+                agent.write(agent.user(
+                    "<task-notification><task-id>b1</task-id><status>completed</status>\
+                     <summary>Build finished</summary></task-notification>",
+                ));
+                let mut early = agent.reply("I will look at it.");
+                early[0]["message"]["stop_reason"] = Value::Null;
+                agent.write(early);
+                sleep(Duration::from_millis(400)).await;
+                agent.write(agent.tool(""));
+                agent.used_a_tool().await?;
+                if is_file_first {
+                    agent.write(agent.reply("Reply two"));
+                    shows(&mesh, &agent, "Reply two").await?;
+                    agent.stopped(Some("Reply two")).await?;
+                } else {
+                    agent.stopped(Some("Reply two")).await?;
+                    agent.write(agent.reply("Reply two"));
+                }
+                assert_eq!(phone.body().await, "Reply two");
+                phone.is_quiet(5600).await?;
+                assert_eq!(preview(&mesh, &agent)?, "Reply two");
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|e| e.context(format!("file first: {is_file_first}, read: {is_read}")))
+    };
+    tokio::try_join!(
+        woken(true, false),
+        woken(true, true),
+        woken(false, false),
+        woken(false, true)
+    )?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_new_conversation_forgets_the_reply() -> Result<()> {
     let tmp = TempDir::new()?;

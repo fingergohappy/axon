@@ -1,16 +1,16 @@
-//! What an agent said last in a turn, for the notice of its end. Nothing here decides whether a turn
-//! begins or ends. The preview of a session cannot serve: it shows whatever came last, also tools
-//! and their output.
+//! What an agent said last in a turn, for the notice of its end. Nothing here decides the status of
+//! a session. Its preview cannot serve: it shows whatever came last, also tools and their output.
 //!
-//! Each end brings its own words, so those of an earlier turn cannot stay. Where they are read from
-//! the session file, the hook has told their place in it. If in doubt there are none.
+//! Each hook that ends a turn is one end, with the words that it brings. An end that the session
+//! file tells only counts if no hook comes for it, so it has to wait a little. Whether the agent
+//! went on after it is seen in the file, which keeps the order. If in doubt, an end is told: one
+//! notice too many is better than none.
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Mutex,
 };
 
 use axon_dispatch::SessionRecord;
-use axon_proto::v1::ProviderId;
 use axon_providers::{
     ChatEntry, HistoryCursor, NormalizedHookEvent, NormalizedHookEventType as Event, clip_line,
 };
@@ -18,9 +18,12 @@ use tokio::sync::watch;
 
 use super::transcript::starts_turn;
 
-/// How many answers of the model are remembered of a session, and how many characters of each.
-const ANSWERS: usize = 16;
+/// How much is remembered of a session, and how many characters of each reply.
+const ENDS: usize = 16;
+const ROWS: usize = 64;
 const LENGTH: usize = 1000;
+
+const DONE: &str = "已完成";
 
 fn head(text: &str) -> String {
     text.trim().chars().take(LENGTH).collect()
@@ -31,122 +34,155 @@ fn head(text: &str) -> String {
 pub(crate) enum End {
     /// In Markdown. None if the agent said nothing.
     Said(Option<String>),
-    /// The answer of the model at this step of the session file, or at the next one.
-    Step(i64),
+    /// With the reply in the session file at this step or after it. `skip` counts the ends since
+    /// then: the calls of the model after those were not reported.
+    Step {
+        from: i64,
+        skip: usize,
+    },
     Interrupted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Teller {
-    Hook,
-    File,
+/// What a notice has to wait for.
+#[derive(Clone, Debug)]
+pub(crate) enum Wait {
+    /// The words of this end.
+    Reply(End),
+    /// A hook for an end that only the session file has told.
+    Hook(u64),
 }
 
-/// An answer of the model, with its place in the session file.
-struct Answer {
-    step: i64,
-    text: Option<String>,
+/// An end that only the session file has told.
+struct Found {
+    id: u64,
+    end: End,
+    /// The next turn has begun, so no hook comes for it.
+    is_over: bool,
+}
+
+/// At one step the call of the model begins before it replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Row {
+    Start,
+    Reply,
 }
 
 #[derive(Default)]
 struct Turn {
-    /// Its beginning is known from a hook, and nobody has told its end.
-    is_open: bool,
-    told: Option<Teller>,
+    /// Something has happened since the daemon started.
+    is_known: bool,
+    /// The last one.
     end: Option<End>,
     /// The ends that hooks have told and the session file has still to repeat.
     echoes: VecDeque<End>,
-    /// How many prompts hooks have told that the file has still to bring.
-    prompts: usize,
-    /// Where each call of the model began.
-    calls: VecDeque<i64>,
-    answers: VecDeque<Answer>,
+    /// The file has still to repeat the last of them, and nothing has happened since.
+    is_awaited: bool,
+    found: VecDeque<Found>,
+    ids: u64,
+    /// This end was told without its hook, and nothing has happened since.
+    unhooked: Option<End>,
+    /// Where the last call of the model began, and how many turns have ended since.
+    call: Option<(i64, usize)>,
+    rows: BTreeMap<(i64, Row), String>,
+    /// The last step that was read from the file. Hooks tell of calls that it does not have yet.
+    read: i64,
 }
 
 impl Turn {
-    /// What the last turns wrote can be read during this one.
+    /// A turn begins, so the one before is over.
     fn begin(&mut self) {
-        self.is_open = true;
-        self.told = None;
-        self.end = None;
+        self.goes_on();
+        self.found.iter_mut().for_each(|f| f.is_over = true);
+    }
+
+    fn goes_on(&mut self) {
+        self.is_known = true;
+        self.is_awaited = false;
+        self.unhooked = None;
     }
 
     fn call(&mut self, step: i64) {
-        // The conversation went back to an earlier step.
-        self.calls.retain(|s| *s < step);
-        self.answers.retain(|a| a.step < step);
-        self.calls.push_back(step);
-        if self.calls.len() > ANSWERS {
-            self.calls.pop_front();
-        }
+        // The conversation can have gone back to an earlier step.
+        self.rows.retain(|(at, _), _| *at < step);
+        self.echoes
+            .retain(|e| !matches!(e, End::Step { from, .. } if *from >= step));
+        self.read = self.read.min(step - 1);
+        self.row(step, Row::Start, "");
+        self.call = Some((step, 0));
     }
 
-    fn answered(&mut self, step: i64, text: Option<&str>) {
-        if let Some(known) = self.answers.iter_mut().find(|a| a.step == step) {
-            known.text = known.text.take().or(text.map(head));
-            return;
+    /// False if it is known.
+    fn row(&mut self, step: i64, row: Row, text: &str) -> bool {
+        let is_new = self.rows.insert((step, row), head(text)).is_none();
+        if self.rows.len() > ROWS {
+            self.rows.pop_first();
         }
-        let text = text.map(head);
-        self.answers.push_back(Answer { step, text });
-        if self.answers.len() > ANSWERS {
-            self.answers.pop_front();
-        }
+        is_new
     }
 
-    /// What the call that began at this step has said. None if the file does not tell yet.
-    fn answer(&self, from: i64) -> Option<Option<&str>> {
-        let next = self.calls.iter().find(|s| **s > from);
-        let answer = self.answers.iter().find(|a| a.step >= from);
-        match (answer, next) {
-            (Some(a), Some(next)) if a.step >= *next => Some(None),
-            (Some(a), _) => Some(a.text.as_deref()),
-            (None, _) => None,
-        }
-    }
-
-    fn words(&self, end: &End) -> String {
-        match end {
-            End::Said(text) => text.as_deref(),
-            End::Step(from) => self.answer(*from).flatten(),
-            End::Interrupted => Some("已中断"),
-        }
-        .unwrap_or("已完成")
-        .to_owned()
-    }
-
-    /// Whether this only repeats an end that is known, or belongs to an earlier turn.
-    fn repeats(&mut self, entry: &ChatEntry, end: &End) -> bool {
-        let is_echo = self.is_echo(end);
-        match self.told {
-            // It was woken since, without a hook, and then stopped.
-            Some(Teller::Hook) => is_echo || *end != End::Interrupted,
-            Some(Teller::File) => *end != End::Interrupted,
-            None => match step(entry).zip(self.calls.back()) {
-                Some((step, call)) => step < *call,
-                None => is_echo,
-            },
-        }
-    }
-
-    fn is_echo(&mut self, end: &End) -> bool {
-        let is_same = |told: &End| match (told, end) {
-            (End::Said(Some(told)), End::Said(Some(text))) => {
-                clip_line(told, 160) == clip_line(text, 160)
+    /// The step and the text of a reply. The inner one is None if there is no reply, the outer one
+    /// if the file does not tell yet.
+    fn reply(&self, from: i64, skip: usize) -> Option<Option<(i64, &str)>> {
+        let mut rows = self.rows.range((from, Row::Reply)..).peekable();
+        let mut reply = None;
+        for turn in 0..=skip {
+            if turn > 0 {
+                while rows.next_if(|((_, row), _)| *row == Row::Start).is_some() {}
             }
-            (End::Interrupted, End::Interrupted) => true,
-            _ => false,
+            // Without a reply the next turn follows. The reply can still come if only a hook has
+            // told of that.
+            rows.peek().filter(|((at, _), _)| *at <= self.read)?;
+            reply = rows
+                .next_if(|((_, row), _)| *row == Row::Reply)
+                .map(|((step, _), text)| (*step, text.as_str()));
+        }
+        Some(reply)
+    }
+
+    /// None if they are not known yet.
+    fn words(&self, end: &End) -> Option<String> {
+        let words = match end {
+            End::Said(text) => text.as_deref(),
+            End::Step { from, skip } => self.reply(*from, *skip)?.map(|(_, text)| text),
+            End::Interrupted => Some("已中断"),
         };
-        // The file keeps the order, so what comes before it was never written.
-        if let Some(at) = self.echoes.iter().position(is_same) {
+        Some(words.filter(|w| !w.is_empty()).unwrap_or(DONE).to_owned())
+    }
+
+    fn is_same(&self, a: &End, b: &End) -> bool {
+        let line = |end| self.words(end).map(|w| clip_line(&w, 160));
+        a == b
+            || !matches!((a, b), (End::Interrupted, _) | (_, End::Interrupted))
+                && line(a).is_some_and(|a| line(b) == Some(a))
+    }
+
+    /// Whether the file only repeats what a hook has told.
+    fn repeats(&mut self, step: Option<i64>, end: &End) -> bool {
+        let echo = self.echoes.iter().position(|told| match (told, step) {
+            (End::Step { from, skip }, Some(step)) => {
+                matches!(self.reply(*from, *skip), Some(Some((at, _))) if at == step)
+            }
+            (End::Step { .. }, None) => false,
+            _ => self.is_same(told, end),
+        });
+        if let Some(at) = echo {
+            // The file keeps the order, so what comes before it was never written.
             self.echoes.drain(..=at);
+            self.is_awaited &= !self.echoes.is_empty();
             return true;
         }
-        let mut echoes = self.echoes.iter();
-        let unknown = echoes.position(|told| matches!(told, End::Said(None) | End::Step(_)));
-        match unknown {
-            Some(at) if matches!(end, End::Said(_)) => self.echoes.remove(at).is_some(),
-            _ => false,
+        if self.is_awaited && self.end == Some(End::Said(None)) {
+            self.end = Some(end.clone());
         }
+        self.is_awaited
+    }
+
+    /// No hook comes for this end, or it comes later.
+    fn told_without_hook(&mut self, end: End) {
+        if self.words(&end).is_none() {
+            self.echoes.push_back(end.clone());
+        }
+        self.unhooked = Some(end);
     }
 }
 
@@ -181,7 +217,9 @@ impl Turns {
             *turn = Turn::default();
             run.clone_from(&record.run_id);
         }
-        f(turn)
+        let result = f(turn);
+        self.changes.send_replace(());
+        result
     }
 
     pub(super) fn retain(&self, sessions: &[SessionRecord]) {
@@ -189,151 +227,196 @@ impl Turns {
         turns.retain(|id, _| sessions.iter().any(|r| r.session.id == *id));
     }
 
-    /// Whether the user has still to be told of the end that this hook reports. `is_done` is what
-    /// the status says, which a late entry of the turn before may have confused.
-    pub(super) fn hook(
-        &self,
-        record: &SessionRecord,
-        event: &NormalizedHookEvent,
-        is_done: bool,
-    ) -> bool {
+    /// Whether this hook reports an end that the user has still to be told of.
+    pub(super) fn hook(&self, record: &SessionRecord, event: &NormalizedHookEvent) -> bool {
         self.with(record, |turn| {
+            let is_error = event.event_type == Event::Error;
             let end = match event.event_type {
                 Event::UserPrompt => {
                     turn.begin();
-                    turn.prompts += 1;
                     match event.first_step {
                         Some(step) => turn.call(step),
                         // The place of an earlier call says nothing about this one.
-                        None => turn.calls.clear(),
+                        None => turn.call = None,
                     }
                     return false;
                 }
-                // Its row in the file has other words, or none.
-                Event::Error => End::Said(None),
+                Event::ToolUse | Event::Question | Event::Permission => {
+                    turn.goes_on();
+                    if event.event_type != Event::ToolUse {
+                        // It asks the user, so the text before was not the last one. A tool can
+                        // also be that of a subagent.
+                        turn.found.retain(|f| f.is_over);
+                    }
+                    return false;
+                }
+                // Its row in the file has other words.
+                Event::Error => End::Said(Some(record.session.preview.clone())),
                 Event::TurnDone if is_interruption(&event.summary) => End::Interrupted,
                 Event::TurnDone if !event.summary.is_empty() => {
                     End::Said(Some(head(&event.summary)))
                 }
-                Event::TurnDone => match turn.calls.back() {
-                    Some(step) if turn.is_open => End::Step(*step),
-                    _ => End::Said(None),
+                Event::TurnDone => match turn.call {
+                    Some((from, skip)) => End::Step { from, skip },
+                    None => End::Said(None),
                 },
-                _ => return is_done,
+                _ => return false,
             };
-            // agy calls the model before it has anything new to tell.
-            if turn.told == Some(Teller::Hook) && !turn.calls.is_empty() {
+            turn.is_known = true;
+            turn.end = Some(end.clone());
+            let (over, found) = turn.found.drain(..).partition(|f| f.is_over);
+            turn.found = over;
+            // Its background tasks go on, and the end is told later.
+            let is_immediate = is_error || end == End::Interrupted;
+            if record.deferred_done_at.is_some() || event.fully_idle == Some(false) && !is_immediate
+            {
                 return false;
             }
-            // The file was faster.
-            let is_known = turn.told == Some(Teller::File);
-            // Its background tasks go on, and the end is told later.
-            let is_deferred = record.deferred_done_at.is_some();
-            let is_news = !is_known && !is_deferred && (is_done || turn.is_open);
-            if !is_known || end != End::Said(None) {
-                turn.end = Some(end.clone());
+            if let Some((_, ends)) = &mut turn.call {
+                *ends += 1;
             }
-            if is_news || is_known {
-                turn.is_open = false;
-                turn.told = Some(Teller::Hook);
+            let unhooked = turn.unhooked.take();
+            if unhooked.is_some_and(|told| turn.is_same(&told, &end)) {
+                return false;
             }
-            if is_news {
+            let is_step = matches!(end, End::Step { .. });
+            let is_read = match &end {
+                End::Step { .. } => turn.words(&end).is_some(),
+                End::Said(None) => !found.is_empty(),
+                _ => found.iter().any(|f: &Found| turn.is_same(&f.end, &end)),
+            };
+            turn.is_awaited = !is_read && !is_step;
+            if !is_read && end != End::Said(None) {
                 turn.echoes.push_back(end);
-                if turn.echoes.len() > ANSWERS {
+                if turn.echoes.len() > ENDS {
                     turn.echoes.pop_front();
                 }
             }
-            is_news
+            true
         })
     }
 
-    /// Notes an entry of the session file. Returns the end that it tells, if that is new.
-    pub(super) fn entry(&self, record: &SessionRecord, entry: &ChatEntry) -> Option<End> {
+    /// Notes an entry of the session file. Returns the end that it tells, if no hook has told that,
+    /// and whether the daemon has seen anything of this session before.
+    pub(super) fn entry(&self, record: &SessionRecord, entry: &ChatEntry) -> Option<(u64, bool)> {
         self.with(record, |turn| {
-            let text = Some(entry.text.trim()).filter(|t| !t.is_empty());
-            if let Some(step) = step(entry)
-                && matches!(entry.role.as_str(), "assistant" | "tool" | "question")
-            {
-                turn.answered(step, text.filter(|_| entry.role == "assistant"));
-                self.changes.send_replace(());
-            }
+            let step = step(entry);
+            turn.read = turn.read.max(step.unwrap_or_default());
             let end = match entry.role.as_str() {
+                "background" => {
+                    turn.begin();
+                    return None;
+                }
                 "user" if starts_turn(entry) => {
-                    // The prompt of a turn can be read after its end.
-                    let is_known = turn.prompts > 0 || !turn.calls.is_empty();
-                    turn.prompts = turn.prompts.saturating_sub(1);
-                    if turn.told == Some(Teller::File) || turn.told.is_some() && !is_known {
-                        turn.begin();
-                        turn.is_open = false;
+                    turn.begin();
+                    if let Some(step) = step {
+                        turn.row(step, Row::Start, "");
                     }
                     return None;
                 }
-                "assistant" if entry.is_final == Some(true) => End::Said(text.map(head)),
+                "assistant" if entry.is_final == Some(true) => {
+                    let text = Some(head(&entry.text)).filter(|t| !t.is_empty());
+                    End::Said(text)
+                }
                 axon_providers::INTERRUPT => End::Interrupted,
+                "assistant" | "tool" | "thinking" | "question" => {
+                    // So the text before was not the last one.
+                    turn.found.retain(|f| f.is_over);
+                    turn.unhooked = None;
+                    return None;
+                }
                 _ => return None,
             };
-            // Its hook tells of an error in better words.
-            let is_error = |e: &ChatEntry| {
-                record.session.provider == ProviderId::Claude && e.text.starts_with("⚠️ ")
+            turn.found.retain(|f| f.is_over);
+            let is_new = match (&end, step) {
+                (End::Said(text), Some(step)) => {
+                    turn.row(step, Row::Reply, text.as_deref().unwrap_or_default())
+                }
+                _ => true,
             };
-            let is_told_soon = turn.is_open && is_error(entry);
-            (!turn.repeats(entry, &end) && !is_told_soon).then_some(end)
+            if !is_new || turn.repeats(step, &end) {
+                return None;
+            }
+            turn.end = Some(end.clone());
+            turn.unhooked = None;
+            turn.ids += 1;
+            turn.found.push_back(Found {
+                id: turn.ids,
+                end,
+                is_over: false,
+            });
+            if turn.found.len() > ENDS {
+                turn.found.pop_front();
+            }
+            Some((turn.ids, turn.is_known))
         })
-    }
-
-    /// The session file has told an end that `entry` has found to be new.
-    pub(super) fn told(&self, record: &SessionRecord, end: End) {
-        self.with(record, |turn| {
-            turn.is_open = false;
-            turn.told = Some(Teller::File);
-            turn.end = Some(end);
-        });
     }
 
     /// An end that was put off is told now.
     pub(super) fn told_late(&self, record: &SessionRecord) {
         self.with(record, |turn| {
-            turn.is_open = false;
-            turn.told = Some(Teller::Hook);
+            turn.found.retain(|f| f.is_over);
+            if let Some(end) = turn.end.clone() {
+                turn.told_without_hook(end);
+            }
         });
     }
 
-    /// How the last turn has ended, and the words for that.
-    pub(crate) fn last(&self, record: &SessionRecord) -> (Option<End>, String) {
-        self.with(record, |turn| match &turn.end {
-            Some(end) => (Some(end.clone()), turn.words(end)),
-            None => (None, "已完成".into()),
-        })
+    /// How the last turn has ended.
+    pub(crate) fn last(&self, record: &SessionRecord) -> End {
+        self.with(record, |turn| turn.end.clone())
+            .unwrap_or(End::Said(None))
     }
 
-    /// Whether the end of the turn is known, and all of its words.
+    /// The words for that. None if the daemon knows of no end.
     pub(super) fn preview(&self, record: &SessionRecord) -> Option<String> {
         self.with(record, |turn| {
-            let end = turn.told.and(turn.end.as_ref())?;
-            let is_known = match end {
-                End::Said(text) => text.is_some(),
-                End::Step(from) => turn.answer(*from).is_some(),
-                End::Interrupted => true,
-            };
-            is_known.then(|| turn.words(end))
+            let end = turn.end.as_ref()?;
+            Some(turn.words(end).unwrap_or(DONE.into()))
         })
     }
 
-    /// The words of the call that began at this step, once the session file has them.
-    pub(crate) async fn wait_for(&self, session: &str, run: &str, from: i64) -> String {
+    /// The words of a notice, once it can be told. None if it has become needless.
+    pub(crate) async fn wait_for(&self, session: &str, run: &str, wait: &Wait) -> Option<String> {
         let mut changes = self.changes.subscribe();
         loop {
-            {
-                let turns = self.turns.lock().unwrap();
-                let turn = turns.get(session).filter(|(known, _)| known == run);
-                match turn.map(|(_, turn)| turn.answer(from)) {
-                    Some(None) => {}
-                    Some(Some(text)) => return text.unwrap_or("已完成").to_owned(),
-                    None => return "已完成".into(),
-                }
+            if let Some(words) = self.look(session, run, wait, false) {
+                return words;
             }
-            if changes.changed().await.is_err() {
-                return "已完成".into();
+            changes.changed().await.ok()?;
+        }
+    }
+
+    /// The same, when it must not wait any longer.
+    pub(crate) fn give_up(&self, session: &str, run: &str, wait: &Wait) -> Option<String> {
+        self.look(session, run, wait, true).flatten()
+    }
+
+    fn look(&self, session: &str, run: &str, wait: &Wait, is_late: bool) -> Option<Option<String>> {
+        let mut turns = self.turns.lock().unwrap();
+        let turn = turns.get_mut(session).filter(|(known, _)| known == run);
+        let Some((_, turn)) = turn else {
+            return Some(None);
+        };
+        match wait {
+            Wait::Reply(end) => match turn.words(end) {
+                None if is_late => Some(Some(DONE.into())),
+                None => None,
+                words => Some(words),
+            },
+            Wait::Hook(id) => {
+                let Some(at) = turn.found.iter().position(|f| f.id == *id) else {
+                    return Some(None);
+                };
+                if !turn.found[at].is_over && !is_late {
+                    return None;
+                }
+                let found = turn.found.remove(at)?;
+                let words = turn.words(&found.end);
+                if !found.is_over {
+                    turn.told_without_hook(found.end);
+                }
+                Some(words)
             }
         }
     }

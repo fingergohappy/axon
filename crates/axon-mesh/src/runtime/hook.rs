@@ -430,10 +430,10 @@ impl Mesh {
             record.session.status = SessionStatus::Idle;
             record.session.preview.clone_from(&preview);
         }
-        let is_news = self.providers.turns.hook(&record, &event, done);
+        let is_news = self.providers.turns.hook(&record, &event);
         if kind == Event::TurnDone {
-            let (_, words) = self.providers.turns.last(&record);
-            record.session.preview = clip_line(&words, 160);
+            let words = self.providers.turns.preview(&record);
+            record.session.preview = clip_line(&words.unwrap_or_default(), 160);
         }
         if open && record.active {
             record.session.status = SessionStatus::Waiting;

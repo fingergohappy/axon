@@ -5,6 +5,7 @@ use crate::clip_line;
 
 /// Drops the marks and the addresses of links. Code stays as it is, and so do file patterns such as
 /// `**/*.rs`. Works for text that was cut anywhere, and only looks at the start of a long one.
+/// Text that consists of marks alone stays, so only empty text gives an empty line.
 pub fn plain_line(markdown: &str, limit: usize) -> String {
     let markdown = markdown.trim_start();
     // Addresses take room that is not shown.
@@ -14,7 +15,7 @@ pub fn plain_line(markdown: &str, limit: usize) -> String {
     let mut fenced = false;
     for line in start.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        if is_fence(trimmed) {
             fenced = !fenced;
         } else if fenced {
             out.push_str(line);
@@ -26,7 +27,24 @@ pub fn plain_line(markdown: &str, limit: usize) -> String {
     if cut.is_some() {
         out.push('…');
     }
-    clip_line(&out, limit)
+    let line = clip_line(&out, limit);
+    if !line.trim_matches(['…', ' ']).is_empty() {
+        return line;
+    }
+    // A block of code that was made one line, and cut before its end.
+    let code = clip_line(start.trim_start_matches(['`', '~']), limit);
+    if code.is_empty() {
+        return clip_line(start, limit);
+    }
+    code
+}
+
+/// Behind the marks only the name of a language can follow.
+fn is_fence(line: &str) -> bool {
+    line.starts_with("~~~")
+        || line
+            .strip_prefix("```")
+            .is_some_and(|name| !name.trim_start_matches('`').contains('`'))
 }
 
 /// A line under a heading or between paragraphs, or the one below the head of a table.
@@ -186,6 +204,11 @@ fn marks_and_addresses_are_gone_and_code_stays() {
             "quote __init__ snake_case #7",
         ),
         ("a](b) foo[(c) !] [[x]](y)", "a](b) foo[(c) !] [x]"),
+        ("```sh rm **/*.log ``` ok", "sh rm **/*.log ok"),
+        ("```sh rm **/*.log", "sh rm **/*.log"),
+        ("~~~ one two", "one two"),
+        ("```", "```"),
+        ("---", "---"),
         ("", ""),
     ] {
         assert_eq!(plain_line(markdown, 160), plain, "{markdown}");

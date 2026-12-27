@@ -1056,7 +1056,7 @@ async fn an_agent_of_another_agent_pushes_only_what_it_needs_from_the_user() -> 
             },
             live: Default::default(),
             words: None,
-            step: None,
+            wait: None,
         };
         Ok(mesh
             .reserve(&job, None, false, |_| Ok(Some(())))
