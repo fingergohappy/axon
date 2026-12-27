@@ -4,7 +4,7 @@
 
 **去中心化 Rust Agent Mesh 守护进程 · 原生 PTY 宿主 (`axon-shim`) · 跨机派单总线**
 
-[English](./README.md) | 简体中文
+[English](./README.md) | 简体中文 · [Nekox macOS 版](https://github.com/fingergohappy/nekox-macos) · [官网](https://fingergohappy.github.io/nekox-macos/)
 
 [![Release](https://img.shields.io/github/v/release/fingergohappy/axon?include_prereleases&style=flat-square)](https://github.com/fingergohappy/axon/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/fingergohappy/axon/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/fingergohappy/axon/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@
 
 `axon` 是一个**零单点、单二进制（`daemon` + `CLI`）**的 Rust 常驻服务，用于在多台机器之间统一管理 AI 编程 Agent（`claude`、`codex`、`agy`、`pi`、`opencode`）与交互式终端会话。
 
-每台机器运行完全对等的 `axon` 实例——没有中心 `hub`，也不依赖共识集群。谁运行会话，谁就是真相源；任意一台机器离线，其余节点之间依然可以直连派单、托管共享 Markdown 通道、跨机搜索终端与历史对话，并持续为 **Nekox (macOS)** 与 **SiliGo (iOS)** 客户端提供服务。
+每台机器运行完全对等的 `axon` 实例——没有中心 `hub`，也不依赖共识集群。谁运行会话，谁就是真相源；任意一台机器离线，其余节点之间依然可以直连派单、托管共享 Markdown 通道、跨机搜索终端与历史对话，并持续为 **[Nekox (macOS)](https://github.com/fingergohappy/nekox-macos)** 与 **SiliGo (iOS)** 客户端提供服务。
 
 ## 核心特性
 
@@ -73,6 +73,14 @@
 > **Windows 说明**：`axon` 当前底层依赖 POSIX PTY、Unix Domain Socket 与 POSIX 进程树检测。Windows 用户目前可在 **WSL2** 中直接安装 Linux `.tar.gz` 使用；原生 Windows（ConPTY + Named Pipe）支持已列入 [Roadmap](#roadmap)。
 
 ## 安装方式
+
+### 一键安装（macOS 与 Linux）
+
+```bash
+curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
+```
+
+[脚本](https://github.com/fingergohappy/nekox-macos/blob/main/site/axon.sh)会下载最新版本，用 `SHA256SUMS.txt` 校验，安装到 `~/.local/bin/axon` 并启动服务。再运行一次即可更新。通过 `.rpm` 或 `.deb` 安装的，请更新对应的包。
 
 ### 预编译安装包（GitHub Releases）
 
@@ -266,6 +274,14 @@ axon leave
 - **[skills/agent-crew/SKILL.md](./skills/agent-crew/SKILL.md)** — 起 codex / pi / agy 窗口并行执行、拆分、对照或评审
 - **[skills/lane-lead/SKILL.md](./skills/lane-lead/SKILL.md)** — 担任总控，一个任务一个 Claude Code 窗口
 - **[skills/ui-test-lead/SKILL.md](./skills/ui-test-lead/SKILL.md)** — 指挥浏览器测试员逐项做 UI 测试
+
+`axon setup` 只安装 hook，不安装这些 skill。复制到各个 Agent 的 skill 目录即可使用，以 Claude Code 为例：
+
+```bash
+git clone https://github.com/fingergohappy/axon.git
+mkdir -p ~/.claude/skills
+cp -R axon/skills/* ~/.claude/skills/
+```
 
 ## Roadmap
 

@@ -4,7 +4,7 @@
 
 **Decentralized Rust Agent Mesh Daemon · Native PTY Host (`axon-shim`) · Cross-Machine Dispatch Bus**
 
-English | [简体中文](./README.zh-CN.md)
+English | [简体中文](./README.zh-CN.md) · [Nekox for macOS](https://github.com/fingergohappy/nekox-macos) · [Website](https://fingergohappy.github.io/nekox-macos/en/)
 
 [![Release](https://img.shields.io/github/v/release/fingergohappy/axon?include_prereleases&style=flat-square)](https://github.com/fingergohappy/axon/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/fingergohappy/axon/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/fingergohappy/axon/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@ English | [简体中文](./README.zh-CN.md)
 
 `axon` is a **zero-SPOF, single-binary (`daemon` + `CLI`)** Rust service for managing AI coding agents (`claude`, `codex`, `agy`, `pi`, `opencode`) and interactive shells across multiple machines.
 
-Every machine runs an identical, symmetric `axon` peer — there is no central hub or consensus cluster. Whichever node runs a session is its source of truth. If any machine goes offline, the remaining nodes continue to dispatch tasks, host shared Markdown channels, search terminal/session history, and serve **Nekox (macOS)** and **SiliGo (iOS)** clients without interruption.
+Every machine runs an identical, symmetric `axon` peer — there is no central hub or consensus cluster. Whichever node runs a session is its source of truth. If any machine goes offline, the remaining nodes continue to dispatch tasks, host shared Markdown channels, search terminal/session history, and serve **[Nekox (macOS)](https://github.com/fingergohappy/nekox-macos)** and **SiliGo (iOS)** clients without interruption.
 
 ## Highlights
 
@@ -73,6 +73,14 @@ Every machine runs an identical, symmetric `axon` peer — there is no central h
 > **Note on Windows**: `axon` currently relies on POSIX PTYs, Unix domain sockets, and POSIX process-tree inspection. Windows users can run `axon` today inside **WSL2** using the Linux `.tar.gz` release. Native Windows (ConPTY + Named Pipes) support is tracked on the [Roadmap](#roadmap).
 
 ## Installation
+
+### Quick Install (macOS & Linux)
+
+```bash
+curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
+```
+
+[The script](https://github.com/fingergohappy/nekox-macos/blob/main/site/axon.sh) downloads the latest release, checks it against `SHA256SUMS.txt`, installs it to `~/.local/bin/axon` and starts the service. Run it again to update. If you installed `axon` from the `.rpm` or `.deb`, update that package instead.
 
 ### Prebuilt Binaries (GitHub Releases)
 
@@ -266,6 +274,14 @@ axon leave
 - **[skills/agent-crew/SKILL.md](./skills/agent-crew/SKILL.md)** — Agent skill for running codex / pi / agy side by side to do, split, duplicate or review work
 - **[skills/lane-lead/SKILL.md](./skills/lane-lead/SKILL.md)** — Agent skill for leading Claude Code workers, one window per job
 - **[skills/ui-test-lead/SKILL.md](./skills/ui-test-lead/SKILL.md)** — Agent skill for leading manual UI tests done by a tester agent in a real browser
+
+`axon setup` installs the hooks, not these skills. Copy them to the skill directory of your agents, for Claude Code:
+
+```bash
+git clone https://github.com/fingergohappy/axon.git
+mkdir -p ~/.claude/skills
+cp -R axon/skills/* ~/.claude/skills/
+```
 
 ## Roadmap
 
