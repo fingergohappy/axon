@@ -261,6 +261,10 @@ impl AgentProvider for PiProvider {
         )
     }
 
+    fn shows_menu(&self, command: &str) -> bool {
+        self.opens_menu(command)
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         hooks::normalize(raw)
     }

@@ -653,7 +653,7 @@ impl Mesh {
     /// turn is over: not all do.
     async fn stop_turn(&self, esc: &EscKey, instance: &InstanceId) -> Option<bool> {
         match self.press_esc(esc, Purpose::Interrupt, true).await {
-            Ok(Ok(Need::Nothing)) => return Some(true),
+            Ok(Ok((Need::Nothing, _))) => return Some(true),
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return None,
             Err(error) => {
@@ -661,6 +661,8 @@ impl Mesh {
                 return None;
             }
         }
+        #[cfg(test)]
+        self.pause("after Esc").await;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let id = instance.clone();

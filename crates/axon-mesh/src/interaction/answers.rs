@@ -587,10 +587,14 @@ struct Input {
     esc: EscKey,
     /// Later keys in the terminal may have closed what was looked at.
     last_key: Option<chrono::DateTime<chrono::Utc>>,
+    /// What the user answers.
+    request: String,
+    /// What else was asked at that time.
+    others: Vec<String>,
 }
 
 impl Input {
-    async fn waiting(m: &Mesh, r: &SessionRecord) -> Result<Self> {
+    async fn waiting(m: &Mesh, r: &SessionRecord, request: &str) -> Result<Self> {
         let key: PaneKey = r.pane_key.parse()?;
         let instance: InstanceId = r.instance_id.parse()?;
         // Nobody else presses Esc until the answer is given, and it is looked at
@@ -598,6 +602,7 @@ impl Input {
         let esc = m.esc_key(&key, &instance).await;
         m.rest_after_esc(&instance).await;
         let last_key = m.last_key(&instance);
+        let others = m.dialogs.lock().unwrap().requests(&instance);
         let initial = m.gate_settled(&key, &instance, Sender::User).await;
         if initial.state == GateState::Unknown {
             return Err(error(ERR_SCREEN_UNAVAILABLE, "unverified foreground agent"));
@@ -619,10 +624,24 @@ impl Input {
             initial,
             esc,
             last_key,
+            request: request.to_owned(),
+            others,
         })
     }
 
+    /// A key could answer what has come up since. Ask right before each one.
+    fn check_requests(&self, dismissed: bool) -> Result<()> {
+        let dialogs = self.mesh.dialogs.lock().unwrap();
+        let open = dialogs.requests(&self.initial.instance_id);
+        let is_known = |id: &String| *id == self.request || !dismissed && self.others.contains(id);
+        if open.iter().all(is_known) {
+            return Ok(());
+        }
+        Err(error(ERR_CONFLICT, "the agent asks something else"))
+    }
+
     async fn press_esc(&self) -> Result<()> {
+        self.check_requests(false)?;
         if self.mesh.write_esc(&self.esc, self.last_key).await? {
             return Ok(());
         }
@@ -630,6 +649,7 @@ impl Input {
     }
 
     async fn send(&self, bytes: &[u8]) -> Result<()> {
+        self.check_requests(false)?;
         input(&self.mesh, &self.key, &self.initial.instance_id, bytes).await
     }
 
@@ -683,7 +703,7 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
     } else if m.askers.has(&instance, &id) {
         Ok(None)
     } else {
-        match Input::waiting(m, &r).await {
+        match Input::waiting(m, &r, &id).await {
             Ok(writer) => {
                 let matches = |clean: &str| approval_matches_screen(clean, &approval);
                 let shown = verify_prompt_screen(m, &r, matches).await;
@@ -812,7 +832,7 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
     let writer = if m.askers.has(&instance, &req.ask_id) {
         None
     } else {
-        let writer = Input::waiting(m, &r).await?;
+        let writer = Input::waiting(m, &r, &req.ask_id).await?;
         verify_prompt_screen(m, &r, |clean| question_matches_screen(clean, &question)).await?;
         Some(writer)
     };
@@ -1106,9 +1126,12 @@ impl Plan {
             verify().await?;
         }
         dismiss(r, writer, count).await?;
+        #[cfg(test)]
+        writer.mesh.pause("after Esc").await;
         sleep(Duration::from_millis(250)).await;
         // Esc can close the TUI and leave the same agent idle or running.
         writer.verify(r, true).await?;
+        writer.check_requests(true)?;
         // This is an explicit reply to the claimed question. Keep the
         // general prompt gate closed to queued work until resolution.
         writer

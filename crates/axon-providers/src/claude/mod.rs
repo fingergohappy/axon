@@ -290,6 +290,10 @@ impl AgentProvider for ClaudeProvider {
         )
     }
 
+    fn shows_menu(&self, command: &str) -> bool {
+        self.opens_menu(command)
+    }
+
     fn accepts_input_while_running(&self) -> bool {
         true
     }

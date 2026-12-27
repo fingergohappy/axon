@@ -179,6 +179,20 @@ impl AgentProvider for AgyProvider {
         Menus::HideCursor
     }
 
+    fn shows_menu(&self, command: &str) -> bool {
+        crate::commands::is_one_of(
+            command,
+            &[
+                "/model",
+                "/permissions",
+                "/resume",
+                "/settings",
+                "/rewind",
+                "/mcp",
+            ],
+        )
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         let reason = string(&raw["terminationReason"]);
         let error = string(&raw["error"]);

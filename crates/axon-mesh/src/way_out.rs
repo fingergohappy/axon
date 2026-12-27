@@ -45,6 +45,33 @@ pub(crate) enum Need {
     Menu,
 }
 
+/// What was known when Esc was written.
+#[derive(PartialEq)]
+pub(crate) struct Seen {
+    last_key: Option<DateTime<Utc>>,
+    has_dialog: bool,
+    record: Option<Known>,
+}
+
+#[derive(PartialEq)]
+struct Known {
+    run: String,
+    status: SessionStatus,
+    is_certain: bool,
+    hook_at: Option<i64>,
+}
+
+impl Known {
+    fn of(record: &SessionRecord) -> Self {
+        Self {
+            run: record.run_id.clone(),
+            status: record.session.status,
+            is_certain: record.state_known,
+            hook_at: record.hook_at,
+        }
+    }
+}
+
 /// The right to press Esc in a pane. One message at a time has it, from the
 /// first look until it is written, so that two clicks do not press Esc twice.
 pub(crate) struct EscKey {
@@ -102,22 +129,29 @@ impl Mesh {
         purpose: Purpose,
     ) -> Result<std::result::Result<bool, Refusal>> {
         for pressed in 0..DEEPEST {
-            match self.press_esc(key, purpose, pressed == 0).await? {
-                Err(refusal) => return Ok(Err(refusal)),
-                Ok(Need::Nothing) => return Ok(Ok(pressed > 0)),
-                // The message follows at once, before the agent does more.
-                Ok(Need::Turn) => return Ok(Ok(true)),
-                Ok(Need::Menu) => {}
+            let pressed_now = self.press_esc(key, purpose, pressed == 0).await?;
+            #[cfg(test)]
+            if !matches!(pressed_now, Err(_) | Ok((Need::Nothing, _))) {
+                self.pause("after Esc").await;
             }
+            let seen = match pressed_now {
+                Err(refusal) => return Ok(Err(refusal)),
+                Ok((Need::Nothing, _)) => return Ok(Ok(pressed > 0)),
+                // The message follows at once, before the agent does more.
+                Ok((Need::Turn, _)) => return Ok(Ok(true)),
+                Ok((Need::Menu, seen)) => seen,
+            };
             // An agent that Esc ends, such as one that asks whether to trust the
             // folder, must be gone before anything is written to the shell.
             sleep(Duration::from_millis(self.esc_rest_ms.load(Relaxed))).await;
             let id = key.instance.clone();
-            self.db(move |m| m.note_esc(&id)).await?;
-            if purpose == Purpose::OwnMenu {
-                return Ok(Ok(true));
+            let is_settled = self.db(move |m| m.note_esc(&id, &seen)).await?;
+            // Another Esc could answer what has come up since.
+            if !is_settled || purpose == Purpose::OwnMenu {
+                break;
             }
         }
+        // Nothing that was known before holds any more.
         Ok(
             match self.needs_esc(&key.pane, &key.instance, purpose).await {
                 Ok(Need::Menu) => Err(Refusal::Menu),
@@ -137,7 +171,7 @@ impl Mesh {
         key: &EscKey,
         purpose: Purpose,
         may_end_turn: bool,
-    ) -> Result<std::result::Result<Need, Refusal>> {
+    ) -> Result<std::result::Result<(Need, Seen), Refusal>> {
         let (pane, instance) = (&key.pane, &key.instance);
         for _ in 0..3 {
             self.rest_after_esc(instance).await;
@@ -150,15 +184,17 @@ impl Mesh {
                 continue;
             }
             let need = match self.needs_esc(pane, instance, purpose).await {
-                Ok(Need::Turn) if !may_end_turn => return Ok(Ok(Need::Nothing)),
-                Ok(Need::Nothing) => return Ok(Ok(Need::Nothing)),
+                Ok(Need::Turn) if !may_end_turn => return Ok(Ok((Need::Nothing, seen))),
+                Ok(Need::Nothing) => return Ok(Ok((Need::Nothing, seen))),
                 Ok(need) => need,
                 Err(refusal) => return Ok(Err(refusal)),
             };
             #[cfg(test)]
             self.pause("after the checks").await;
-            if self.what_was_done(instance).await? == seen && self.write_esc(key, seen.0).await? {
-                return Ok(Ok(need));
+            if self.what_was_done(instance).await? == seen
+                && self.write_esc(key, seen.last_key).await?
+            {
+                return Ok(Ok((need, seen)));
             }
         }
         Ok(Err(Refusal::InUse))
@@ -226,46 +262,57 @@ impl Mesh {
     }
 
     /// Changes with every key in the terminal, and with every report.
-    #[allow(clippy::type_complexity)]
-    async fn what_was_done(
-        &self,
-        instance: &InstanceId,
-    ) -> Result<(
-        Option<DateTime<Utc>>,
-        bool,
-        Option<(String, SessionStatus, Option<i64>)>,
-    )> {
+    async fn what_was_done(&self, instance: &InstanceId) -> Result<Seen> {
         let id = instance.clone();
         let record = self
             .db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(id.as_str())?))
             .await?;
-        let record = record.map(|r| (r.run_id, r.session.status, r.hook_at));
-        let has_dialog = self.has_dialog(instance);
-        Ok((self.last_key(instance), has_dialog, record))
+        Ok(Seen {
+            last_key: self.last_key(instance),
+            has_dialog: self.has_dialog(instance),
+            record: record.as_ref().map(Known::of),
+        })
     }
 
     /// Esc has closed whatever was open, and has ended the turn if there was one
-    /// after all.
-    fn note_esc(&self, instance: &InstanceId) -> Result<()> {
-        self.dialogs.lock().unwrap().clear(instance);
+    /// after all. False, and nothing is noted, if something was pressed or
+    /// reported since, or if the user has to answer something.
+    ///
+    /// Call it with the database: reports wait for that too, so that none can
+    /// come between the look and the note.
+    fn note_esc(&self, instance: &InstanceId, seen: &Seen) -> Result<bool> {
         let sessions = SessionService::new(self.store.clone());
-        let record = sessions.by_instance(instance.as_str())?;
-        if let Some(mut record) = record.filter(|r| r.active)
-            && record.session.status != SessionStatus::Idle
+        let record = sessions
+            .by_instance(instance.as_str())?
+            .filter(|r| r.active);
+        let Some(mut record) = record else {
+            return Ok(false);
+        };
+        if seen.record.as_ref() != Some(&Known::of(&record))
+            || !seen.has_dialog && self.has_dialog(instance)
+            || sessions.has_pending(&record.session.id, &record.run_id)?
         {
+            return Ok(false);
+        }
+        let mut is_settled = false;
+        self.settle_input(instance, |d| {
+            // No key can come before the dialogs are gone either.
+            if d.last_key != seen.last_key {
+                return;
+            }
+            self.dialogs.lock().unwrap().clear(instance);
+            d.dialog = Default::default();
+            d.reported();
+            d.commanded = None;
+            d.freed = d.last_esc;
+            is_settled = true;
+        })?;
+        if is_settled && record.session.status != SessionStatus::Idle {
             self.courier.note_stop(instance, true);
             record.session.status = SessionStatus::Idle;
             self.publish_session(&mut record, false, &[])?;
         }
-        self.settle_input(instance, |d| {
-            // What was pressed after it can have opened something again.
-            if d.last_key < d.last_esc {
-                d.dialog = Default::default();
-                d.reported();
-                d.commanded = None;
-                d.freed = d.last_esc;
-            }
-        })
+        Ok(is_settled)
     }
 
     /// Whether the user has to answer something, and can do so elsewhere.
@@ -279,7 +326,7 @@ impl Mesh {
 
     /// Lets a test change something at this point.
     #[cfg(test)]
-    async fn pause(&self, point: &'static str) {
+    pub(crate) async fn pause(&self, point: &'static str) {
         let change = {
             let mut pauses = self.pauses.lock().unwrap();
             pauses.remove(point)

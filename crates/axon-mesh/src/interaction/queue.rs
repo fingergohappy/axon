@@ -121,6 +121,12 @@ fn reason(refusal: Refusal) -> (&'static str, &'static str) {
         Refusal::NotFound => (ERR_CONFLICT, "unverified foreground agent"),
         Refusal::NotInFront => (ERR_CONFLICT, "another program seems to have the terminal"),
         Refusal::InUse => (ERR_CONFLICT, "the terminal is in use"),
+        Refusal::Draft => (ERR_CONFLICT, "the input box holds unsent text"),
+        // It has just begun, itself or its conversation.
+        Refusal::Unreported => (
+            ERR_AGENT_STARTING,
+            "the agent has not reported its state yet",
+        ),
     }
 }
 
@@ -155,7 +161,10 @@ pub(crate) fn checked_paste(paste: &str) -> Result<String> {
 /// does not wait for others then.
 async fn esc_key(m: &Mesh, r: &SessionRecord, mode: PromptDeliveryMode) -> Result<Option<EscKey>> {
     let instance = r.instance_id.parse()?;
-    if purpose(mode) == Purpose::OwnMenu && !m.has_untouched_command(&instance) {
+    let seldom = purpose(mode) == Purpose::OwnMenu;
+    // The user has chosen that it waits.
+    let waits = mode == PromptDeliveryMode::Queue;
+    if waits || seldom && !m.has_untouched_command(&instance) {
         return Ok(None);
     }
     Ok(Some(m.esc_key(&r.pane_key.parse()?, &instance).await))
@@ -364,7 +373,7 @@ async fn submit(
         // There may be another way for it.
         m.notify.notify_one();
         let refusal = match purpose(mode) {
-            Purpose::OwnMenu => no_esc,
+            Purpose::OwnMenu => why(m, &r, mode, no_esc).await?,
             _ => {
                 m.refusal(&r.pane_key.parse()?, &r.instance_id.parse()?)
                     .await
@@ -373,7 +382,22 @@ async fn submit(
         return Ok(queued(session, &id, refusal));
     }
     m.notify.notify_one();
-    Ok(queued(record.session, &id, refusal.or(no_esc)))
+    let refusal = why(m, &record, mode, refusal.or(no_esc)).await?;
+    Ok(queued(record.session, &id, refusal))
+}
+
+/// Why a message waits, unless the user wants that or the agent works.
+async fn why(
+    m: &Mesh,
+    r: &SessionRecord,
+    mode: PromptDeliveryMode,
+    refusal: Option<Refusal>,
+) -> Result<Option<Refusal>> {
+    if refusal.is_some() || mode == PromptDeliveryMode::Queue || m.observer.is_some() {
+        return Ok(refusal);
+    }
+    let (key, instance) = (r.pane_key.parse()?, r.instance_id.parse()?);
+    Ok(Box::pin(m.message_waits_for(&key, &instance)).await)
 }
 
 fn sent(session: AgentSession, item: &TimelineItem, mode: PromptDeliveryMode) -> Value {

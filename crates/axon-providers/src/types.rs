@@ -166,6 +166,10 @@ pub trait AgentProvider: Send + Sync {
     fn opens_menu(&self, _command: &str) -> bool {
         true
     }
+    /// Whether this command is known to show a menu, and does nothing else.
+    fn shows_menu(&self, _command: &str) -> bool {
+        false
+    }
     /// Whether Esc can bring the prompt of a turn back into the input box.
     fn returns_an_interrupted_prompt(&self) -> bool {
         true

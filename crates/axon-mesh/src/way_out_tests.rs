@@ -742,7 +742,12 @@ async fn an_interrupt_waits_for_no_other_message() -> Result<()> {
 
 /// An approval that the user can answer in the phone.
 fn asks_for_approval(f: &AgentFixture) -> Result<()> {
-    let now = record(f)?;
+    asks_in(&f.mesh, &f.pane.instance_id)
+}
+
+fn asks_in(mesh: &crate::Mesh, id: &axon_proto::address::InstanceId) -> Result<()> {
+    let sessions = SessionService::new(mesh.store.clone());
+    let mut now = sessions.by_instance(id.as_str())?.context("a session")?;
     let approval = axon_proto::v1::PendingApproval {
         perm_id: "p-1".into(),
         session_id: now.session.id.clone(),
@@ -757,11 +762,12 @@ fn asks_for_approval(f: &AgentFixture) -> Result<()> {
         approval: Some(approval),
         ..Default::default()
     };
-    change(f, |r| r.session.status = SessionStatus::Waiting)?;
-    f.mesh.publish_session(&mut record(f)?, false, &[item])?;
-    let id = &f.pane.instance_id;
-    let asks = json!({"tool_name": "Bash"});
-    let mut dialogs = f.mesh.dialogs.lock().unwrap();
+    now.session.status = SessionStatus::Waiting;
+    now.state_known = true;
+    now.hook_at = Some(Utc::now().timestamp_millis());
+    mesh.publish_session(&mut now, false, &[item])?;
+    let asks = json!({"tool_name": "Bash", "permId": "p-1"});
+    let mut dialogs = mesh.dialogs.lock().unwrap();
     dialogs.report(id, Event::Permission, &asks);
     Ok(())
 }
@@ -1192,5 +1198,330 @@ async fn a_menu_after_a_turn_is_not_from_the_command_before_it() -> Result<()> {
     assert_eq!(sent["deliveryApplied"], "queued", "{sent}");
     assert_eq!(f.received().await?, before);
     f.close().await;
+    Ok(())
+}
+
+/// How the user has sent the message for which Esc was pressed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sent {
+    /// An ordinary one, after a menu that the phone has opened.
+    OwnMenu,
+    SendNow,
+    Interrupt,
+    InterruptATurn,
+}
+
+/// The daemon has pressed Esc and waits for it to work. What the agent asks just
+/// then was not there when Esc was pressed.
+async fn asked_after_esc(sent: Sent) -> Result<()> {
+    let f = match sent {
+        Sent::InterruptATurn => resting("claude").await?,
+        _ => with_a_menu("claude").await?,
+    };
+    match sent {
+        Sent::InterruptATurn => change(&f, |r| r.session.status = SessionStatus::Running)?,
+        Sent::OwnMenu => {}
+        // The button is needed only then.
+        _ => f.keys("\x1b[B").await?,
+    }
+    let before = f.received().await?.len();
+    let (mesh, pane) = (f.mesh.clone(), f.pane.clone());
+    at(&f, "after Esc", async move {
+        let asks = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+            "tool_input": {"command": "touch x"}});
+        let work = mesh.db(move |m| crate::runtime::hook_from_agent(m, &pane, asks));
+        assert!(work.await.unwrap(), "the hook was ignored");
+    });
+    let delivery = match sent {
+        Sent::OwnMenu => "auto",
+        Sent::SendNow => "cut_in",
+        _ => "interrupt",
+    };
+    let answer = send(&f, "next", delivery).await?;
+    ensure!(f.mesh.pauses.lock().unwrap().is_empty(), "no Esc: {answer}");
+    let is_kept = async |when: &str| -> Result<()> {
+        let now = record(&f)?;
+        let sessions = SessionService::new(f.mesh.store.clone());
+        ensure!(f.received().await?[before..] == *ESC, "written {when}");
+        ensure!(now.session.status == SessionStatus::Waiting, "state {when}");
+        ensure!(
+            sessions.has_pending(&now.session.id, &now.run_id)?,
+            "approval {when}"
+        );
+        ensure!(f.mesh.has_dialog(&f.pane.instance_id), "dialog {when}");
+        Ok(())
+    };
+    is_kept("at once").await?;
+    assert_eq!(waits_because(Ok(answer))?, "menu_open");
+    for _ in 0..3 {
+        ensure!(!deliver(&f).await?, "delivered later");
+    }
+    is_kept("later").await?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_approval_after_the_esc_of_an_ordinary_message_stays() -> Result<()> {
+    asked_after_esc(Sent::OwnMenu).await
+}
+
+#[tokio::test]
+async fn an_approval_after_the_esc_of_send_now_stays() -> Result<()> {
+    asked_after_esc(Sent::SendNow).await
+}
+
+#[tokio::test]
+async fn an_approval_after_the_esc_of_an_interrupt_stays() -> Result<()> {
+    asked_after_esc(Sent::Interrupt).await
+}
+
+#[tokio::test]
+async fn an_approval_after_the_esc_that_ends_a_turn_stays() -> Result<()> {
+    asked_after_esc(Sent::InterruptATurn).await
+}
+
+/// The same where the message goes past the input box.
+#[tokio::test]
+async fn an_approval_after_esc_keeps_a_message_out_of_the_mailbox() -> Result<()> {
+    for program in ["agy", "pi"] {
+        let f = resting(program).await?;
+        let mail = f.mesh.mailboxes.full_reader(&f.pane.instance_id);
+        change(&f, |r| r.session.status = SessionStatus::Running)?;
+        let (mesh, id) = (f.mesh.clone(), f.pane.instance_id.clone());
+        at(&f, "after Esc", async move {
+            asks_in(&mesh, &id).unwrap();
+        });
+        let sent = send(&f, "next", "interrupt").await?;
+        assert!(f.mesh.pauses.lock().unwrap().is_empty(), "{program}");
+        assert_eq!(waits_because(Ok(sent))?, "menu_open", "{program}");
+        assert!(!deliver(&f).await?);
+        assert!(mail.lock().unwrap().is_empty(), "{program}");
+        assert_eq!(f.received().await?, ESC, "{program}");
+        assert_eq!(f.status()?, SessionStatus::Waiting, "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// Something else than a request happens while Esc works.
+#[tokio::test]
+async fn what_is_pressed_or_begins_after_esc_is_not_forgotten() -> Result<()> {
+    for turn in [false, true] {
+        let f = with_a_menu("claude").await?;
+        let before = f.received().await?.len();
+        let (mesh, pane) = (f.mesh.clone(), f.pane.clone());
+        at(&f, "after Esc", async move {
+            if turn {
+                let begins = json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"});
+                let work = mesh.db(move |m| crate::runtime::hook_from_agent(m, &pane, begins));
+                assert!(work.await.unwrap());
+            } else {
+                let keys = b"/model\r";
+                mesh.note_input(&pane.instance_id, keys).await.unwrap();
+            }
+        });
+        let sent = send(&f, "next", "auto").await?;
+        if turn {
+            assert_eq!(f.status()?, SessionStatus::Running, "{sent}");
+        } else {
+            assert_eq!(waits_because(Ok(sent))?, "menu_unknown");
+            assert!(!deliver(&f).await?);
+            assert_eq!(f.received().await?[before..], *ESC);
+        }
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// The text of an answer comes after Esc too, and ends with Enter.
+#[tokio::test]
+async fn an_answer_is_not_typed_into_the_next_request() -> Result<()> {
+    use axon_proto::v1::{PendingQuestion, PromptQuestion, PromptQuestionOption};
+    let f = resting("pi").await?;
+    f.draw("Waiting for user input\nPick\n1. one\n2. two\nEnter to confirm\n")
+        .await?;
+    let mut now = record(&f)?;
+    let options = ["one", "two"].map(|label| PromptQuestionOption {
+        id: label.into(),
+        label: label.into(),
+        ..Default::default()
+    });
+    let question = PendingQuestion {
+        ask_id: "q-1".into(),
+        session_id: now.session.id.clone(),
+        questions: vec![PromptQuestion {
+            id: "pick".into(),
+            question: "Pick".into(),
+            options: options.into(),
+            ..Default::default()
+        }],
+        created_at: Utc::now(),
+        ..Default::default()
+    };
+    let item = axon_proto::v1::TimelineItem {
+        id: "t-q".into(),
+        item_type: axon_proto::v1::TimelineItemType::Question,
+        ts: Utc::now(),
+        question: Some(question),
+        ..Default::default()
+    };
+    now.session.status = SessionStatus::Waiting;
+    f.mesh.publish_session(&mut now, false, &[item])?;
+    let id = f.pane.instance_id.clone();
+    {
+        let asks = json!({"tool_name": "ask", "permId": "q-1"});
+        let mut dialogs = f.mesh.dialogs.lock().unwrap();
+        dialogs.report(&id, Event::Question, &asks);
+    }
+    let mesh = f.mesh.clone();
+    at(&f, "after Esc", async move {
+        asks_in(&mesh, &id).unwrap();
+    });
+    let answer = json!({"askId": "q-1", "answers": {"pick": {"customText": "mine"}}});
+    let answered = phone(&f, "answer", None, answer).await;
+    assert!(f.mesh.pauses.lock().unwrap().is_empty(), "{answered:?}");
+    let received = f.received().await?;
+    assert!(!received.contains("mine"), "{received:?}");
+    assert!(!received.contains('\r'), "{received:?}");
+    assert_eq!(refused(answered).await?, "conflict");
+    assert_eq!(f.status()?, SessionStatus::Waiting);
+    assert!(f.mesh.has_dialog(&f.pane.instance_id));
+    f.close().await;
+    Ok(())
+}
+
+/// The agent does not work, so the phone has to tell what an ordinary message
+/// waits for.
+#[tokio::test]
+async fn an_ordinary_message_tells_what_it_waits_for() -> Result<()> {
+    let reason = async |f: &AgentFixture, delivery: &str| -> Result<String> {
+        let before = f.received().await?.len();
+        let because = waits_because(send(f, "next", delivery).await)?;
+        ensure!(f.received().await?.len() == before, "something was written");
+        Ok(because)
+    };
+    for program in AGENTS {
+        // It works, or the user wants that the message waits.
+        if program != "claude" {
+            let f = resting(program).await?;
+            change(&f, |r| r.session.status = SessionStatus::Running)?;
+            assert_eq!(reason(&f, "auto").await?, "", "{program} works");
+            f.close().await;
+        }
+        let f = resting(program).await?;
+        assert_eq!(reason(&f, "queue").await?, "", "{program}");
+        f.close().await;
+
+        // A menu that was opened in the terminal.
+        let f = resting(program).await?;
+        f.keys("/model\r").await?;
+        let is_drawn = matches!(program, "codex" | "agy");
+        if is_drawn {
+            f.draw(MENU).await?;
+        }
+        let code = ["menu_unknown", "menu_open"][usize::from(is_drawn)];
+        assert_eq!(reason(&f, "auto").await?, code, "{program}");
+        f.close().await;
+
+        let f = resting(program).await?;
+        f.keys("half a word").await?;
+        assert_eq!(reason(&f, "auto").await?, "conflict", "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// Nothing is known yet, as after `/new`.
+#[tokio::test]
+async fn a_message_for_an_agent_of_unknown_state_tells_the_reason() -> Result<()> {
+    let f = resting("codex").await?;
+    change(&f, |r| {
+        r.state_known = false;
+        r.session.status = SessionStatus::Running;
+    })?;
+    f.mesh.unreported_quiet_ms.store(60_000, Relaxed);
+    let sent = send(&f, "next", "auto").await;
+    let code = waits_because(sent)?;
+    assert_eq!(code, "agent_starting");
+    f.close().await;
+    Ok(())
+}
+
+/// The user has chosen that it waits.
+#[tokio::test]
+async fn a_message_for_the_queue_presses_no_esc() -> Result<()> {
+    for program in AGENTS {
+        let f = with_a_menu(program).await?;
+        let before = f.received().await?;
+        waits_because(send(&f, "next", "queue").await)?;
+        assert_eq!(f.received().await?, before, "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// A command that nobody here knows can ask for a permission as well.
+#[tokio::test]
+async fn esc_closes_only_what_a_known_command_has_opened() -> Result<()> {
+    for command in ["/mine", "/model high"] {
+        for program in AGENTS {
+            let f = resting(program).await?;
+            send(&f, command, "auto").await?;
+            f.draw(MENU).await?;
+            let sent = send(&f, "next", "auto").await?;
+            let received = f.received().await?;
+            let esc = received.replace("\x1b[200~", "").replace("\x1b[201~", "");
+            assert!(!esc.contains(ESC), "{program} {command}: {received:?}");
+            if matches!(program, "codex" | "agy") {
+                assert_eq!(waits_because(Ok(sent))?, "menu_open", "{program}");
+            }
+            f.close().await;
+        }
+    }
+    Ok(())
+}
+
+/// To switch the model takes a while, and the user can open a menu meanwhile.
+#[tokio::test]
+async fn a_switch_of_the_model_does_not_deny_a_later_menu() -> Result<()> {
+    let f = resting("claude").await?;
+    let id = &f.pane.instance_id;
+    let commanded = || {
+        let drafts = f.mesh.drafts.lock().unwrap();
+        drafts.get(id).is_some_and(|d| d.commanded.is_some())
+    };
+    for (command, later) in [("/model", false), ("/config", true)] {
+        send(&f, command, "auto").await?;
+        assert!(commanded());
+        if later {
+            f.keys("\x1b[B").await?;
+        }
+        f.mesh.no_menu(id);
+        assert_eq!(commanded(), later);
+    }
+    f.close().await;
+    Ok(())
+}
+
+/// Whoever wants to write next must learn that the box is not free, whatever
+/// else is checked before the message is written.
+#[tokio::test]
+async fn esc_does_not_promise_a_free_box() -> Result<()> {
+    use crate::{way_out::Purpose, workers::gate::Refusal};
+    for asked in [false, true] {
+        let f = with_a_menu("claude").await?;
+        let (mesh, id) = (f.mesh.clone(), f.pane.instance_id.clone());
+        at(&f, "after Esc", async move {
+            if asked {
+                asks_in(&mesh, &id).unwrap();
+            }
+        });
+        let key = f.mesh.esc_key(&f.pane.pane_key, &f.pane.instance_id).await;
+        let freed = f.mesh.free_box(&key, Purpose::OwnMenu).await?;
+        let expected = if asked { Err(Refusal::Menu) } else { Ok(true) };
+        assert_eq!(freed, expected);
+        f.close().await;
+    }
     Ok(())
 }

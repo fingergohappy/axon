@@ -159,6 +159,10 @@ pub(crate) enum Refusal {
     NotFound,
     /// Keys are being pressed in the terminal.
     InUse,
+    /// The input box holds text that nobody has sent.
+    Draft,
+    /// The agent has not reported yet whether it works.
+    Unreported,
 }
 
 pub(crate) struct GateSample {
@@ -305,7 +309,12 @@ impl Mesh {
                 Ok(Need::Menu)
             }
             Purpose::Interrupt => Ok(turn),
-            Purpose::OwnMenu if !(meta.menu_open || meta.maybe_menu) => Ok(Need::Nothing),
+            Purpose::OwnMenu
+                if !(meta.menu_open || meta.maybe_menu || is_asking)
+                    && gate.state != GateState::Waiting =>
+            {
+                Ok(Need::Nothing)
+            }
             Purpose::OwnMenu if rests && meta.own_menu && !meta.has_draft => Ok(Need::Menu),
             Purpose::SendNow if !covered => Ok(Need::Nothing),
             // Without hooks, or if Claude itself waits, that can be a request
@@ -332,6 +341,37 @@ impl Mesh {
             let mut rows = rows.iter();
             rows.any(|r| r.pid.to_string() == pid && !r.stat.starts_with('Z'))
         })
+    }
+
+    /// Why an ordinary message waits. None if the agent works, or if nothing is
+    /// known to be in the way.
+    pub(crate) async fn message_waits_for(
+        &self,
+        key: &PaneKey,
+        instance: &InstanceId,
+    ) -> Option<Refusal> {
+        let (gate, busy, meta, _) = self
+            .sample_gate(
+                key,
+                instance,
+                DraftPolicy::DeferToRunning,
+                Sender::User,
+                false,
+            )
+            .await;
+        let is_asking = gate.state == GateState::Waiting || meta.dialog_open;
+        let works = meta.works || meta.state_known && !meta.idle;
+        match () {
+            _ if gate.run_id.is_none() => busy.map(|_| Refusal::NotInFront),
+            _ if is_asking => Some(Refusal::Menu),
+            _ if works => None,
+            _ if meta.starting => Some(Refusal::Starting),
+            _ if meta.menu_open || meta.dialog_closing => Some(Refusal::Menu),
+            _ if meta.menu_unknown || meta.maybe_menu => Some(Refusal::MaybeMenu),
+            _ if meta.has_draft => Some(Refusal::Draft),
+            _ if !meta.state_known => Some(Refusal::Unreported),
+            _ => None,
+        }
     }
 
     /// Why the user cannot have a message sent now. None if nothing is known to
@@ -792,7 +832,10 @@ impl Mesh {
     /// The command that was just sent has opened no menu.
     pub(crate) fn no_menu(&self, instance: &InstanceId) {
         if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
-            draft.commanded = None;
+            // Unless something was pressed after it.
+            if draft.last_key < draft.commanded {
+                draft.commanded = None;
+            }
         }
         self.store_draft(instance);
     }
@@ -811,12 +854,24 @@ impl Mesh {
 
     /// Whether this command can leave a menu open that would not be noticed.
     pub(crate) fn opens_unseen_menu(&self, instance: &InstanceId, command: &str) -> bool {
-        let record = SessionService::new(self.store.clone()).by_instance(instance.as_str());
-        let provider = record
-            .ok()
-            .flatten()
-            .and_then(|r| self.providers.registry.get(r.session.provider));
+        let provider = self.provider_of(instance);
         provider.is_none_or(|p| p.menus() != Menus::HideCursor && p.opens_menu(command))
+    }
+
+    /// Whether this command is known to show a menu that Esc closes. One that
+    /// the user has made can do anything, such as ask for a permission.
+    fn shows_menu(&self, instance: &InstanceId, command: &str) -> bool {
+        let provider = self.provider_of(instance);
+        provider.is_some_and(|p| p.shows_menu(command))
+    }
+
+    fn provider_of(
+        &self,
+        instance: &InstanceId,
+    ) -> Option<std::sync::Arc<dyn axon_providers::AgentProvider>> {
+        let record = SessionService::new(self.store.clone()).by_instance(instance.as_str());
+        let provider = record.ok().flatten()?.session.provider;
+        self.providers.registry.get(provider)
     }
 
     /// When the agent has begun the conversation that it shows, if it was seen.
@@ -1059,17 +1114,19 @@ impl Mesh {
             self.last_sent.lock().unwrap().insert(instance.clone(), at);
             if is_command {
                 let (id, command) = (instance.clone(), pointer.to_owned());
-                let opens = self
-                    .db(move |m| Ok(m.opens_unseen_menu(&id, &command)))
+                let (opens, shows_menu) = self
+                    .db(move |m| {
+                        let shows_menu = m.shows_menu(&id, &command);
+                        Ok((m.opens_unseen_menu(&id, &command), shows_menu))
+                    })
                     .await
-                    .unwrap_or(true);
+                    .unwrap_or((true, false));
                 if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
                     if opens {
                         draft.commanded = Some(begins);
                     }
-                    if sender != Sender::Agent {
-                        draft.phone_command = Some(begins);
-                    }
+                    let is_known = sender != Sender::Agent && shows_menu;
+                    draft.phone_command = is_known.then_some(begins);
                 }
                 self.store_draft(instance);
             } else if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
