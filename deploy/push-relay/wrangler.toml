@@ -1,0 +1,6 @@
+name = "siligo-push-relay"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+APNS_BUNDLE_ID = "com.siligo.ios.SiliGo"
