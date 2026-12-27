@@ -9,6 +9,7 @@ use axon_dispatch::{
     ReadStateService, SessionRecord, SessionService,
 };
 use axon_proto::{
+    address::PaneKey,
     config::NodeConfig,
     v1::{DeviceRecord, SessionStatus},
 };
@@ -398,6 +399,12 @@ impl Mesh {
                 }) else {
                     return Ok(None);
                 };
+                // What it needs from the user still gets through. All else is for its lead.
+                if matches!(kind, PushKind::Done | PushKind::Error | PushKind::Message)
+                    && works_for_an_agent(m, &record.pane_key)?
+                {
+                    return Ok(None);
+                }
                 if require_still_waiting
                     && !still_waiting_in_db(m, &id, &run, &kind, record.session.status)?
                 {
@@ -486,6 +493,31 @@ impl Mesh {
         }
         Ok(())
     }
+}
+
+/// Whether another agent opened this pane. A shell in between does not matter, and what the user
+/// opened from a shell of their own is theirs. So is an agent whose lead is gone.
+fn works_for_an_agent(m: &Mesh, pane_key: &str) -> Result<bool> {
+    let metas = ReadStateService::new(m.store.clone());
+    let sessions = SessionService::new(m.store.clone());
+    let mut key: PaneKey = pane_key.parse()?;
+    // Parents cannot form a loop on purpose, but nothing checks it.
+    for _ in 0..8 {
+        let Some(parent) = metas.get(&key)?.parent_pane_key else {
+            return Ok(false);
+        };
+        // Hosts do not know what runs in the panes of others. Shells rarely open any there.
+        if parent.is_worker()
+            || parent.node_id() != m.store.owner()
+            || sessions
+                .by_pane(&parent.to_string())?
+                .is_some_and(|r| r.active)
+        {
+            return Ok(true);
+        }
+        key = parent;
+    }
+    Ok(false)
 }
 
 fn still_waiting_in_db(

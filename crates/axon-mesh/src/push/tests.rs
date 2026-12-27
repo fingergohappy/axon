@@ -1075,3 +1075,94 @@ async fn a_muted_device_gets_nothing_from_any_host() -> Result<()> {
         _ = &mut served => anyhow::bail!("server stopped"),
     }
 }
+
+#[tokio::test]
+async fn an_agent_of_another_agent_pushes_only_what_it_needs_from_the_user() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (_stop, wait) = watch::channel(false);
+    let config = NodeConfig {
+        node_id: "node".into(),
+        ..Default::default()
+    };
+    let (mesh, _) = node(&tmp, config, "offline", "127.0.0.1:0", wait)?;
+    let tree = WorkspaceTreeService::new(mesh.store.clone());
+    let sessions = SessionService::new(mesh.store.clone());
+    let metas = ReadStateService::new(mesh.store.clone());
+    let agent = |name: &str| -> Result<SessionRecord> {
+        let pane = tree.create_initial_window(
+            &format!("s-{name}"),
+            Some(name),
+            &format!("w-{name}"),
+            name,
+            &format!("p-{name}"),
+            (80, 24),
+        )?;
+        let record = mesh
+            .providers
+            .new_session(&pane, axon_proto::v1::ProviderId::Claude)?;
+        sessions.upsert(&record)?;
+        Ok(record)
+    };
+    let opened_by = |record: &SessionRecord, parent: &str| -> Result<()> {
+        metas.set_initial_meta(&record.pane_key.parse()?, None, Some(parent.parse()?))?;
+        Ok(())
+    };
+    let pushes = async |record: &SessionRecord, kind: PushKind| -> Result<bool> {
+        let job = Job {
+            queued_at: tokio::time::Instant::now(),
+            key: uuid::Uuid::new_v4().to_string(),
+            run: record.run_id.clone(),
+            kind,
+            notification: Notification {
+                session_id: record.session.id.clone(),
+                ..Default::default()
+            },
+            live: Default::default(),
+        };
+        Ok(mesh
+            .reserve(&job, None, false, |_| Ok(Some(())))
+            .await?
+            .is_some())
+    };
+
+    let mut lead = agent("lead")?;
+    let lane = agent("lane")?;
+    opened_by(&lane, &lead.pane_key)?;
+    assert!(pushes(&lead, PushKind::Done).await?);
+    for kind in [PushKind::Done, PushKind::Error, PushKind::Message] {
+        assert!(!pushes(&lane, kind).await?);
+    }
+    assert!(pushes(&lane, PushKind::Approval("a".into())).await?);
+    assert!(pushes(&lane, PushKind::Question("q".into())).await?);
+
+    // From a shell that the lead opened, on another host, and for a headless one.
+    let shell = tree.create_initial_window("s-sh", Some("sh"), "w-sh", "sh", "p-sh", (80, 24))?;
+    metas.set_initial_meta(&shell.pane_key, None, Some(lead.pane_key.parse()?))?;
+    let nested = agent("nested")?;
+    opened_by(&nested, &shell.pane_key.to_string())?;
+    let remote = agent("remote")?;
+    opened_by(&remote, "offline:p-lead")?;
+    let helper = agent("helper")?;
+    opened_by(&helper, "node:w-0123456789abcdef")?;
+    for record in [&nested, &remote, &helper] {
+        assert!(
+            !pushes(record, PushKind::Done).await?,
+            "{}",
+            record.pane_key
+        );
+    }
+
+    // The user's own shell.
+    let shell = tree.create_initial_window("s-my", Some("my"), "w-my", "my", "p-my", (80, 24))?;
+    let own = agent("own")?;
+    opened_by(&own, &shell.pane_key.to_string())?;
+    assert!(pushes(&own, PushKind::Done).await?);
+
+    lead.active = false;
+    sessions.upsert(&lead)?;
+    assert!(
+        pushes(&lane, PushKind::Done).await?,
+        "nobody else hears of it"
+    );
+    Ok(())
+}
