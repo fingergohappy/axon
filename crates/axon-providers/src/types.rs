@@ -231,6 +231,7 @@ pub struct NormalizedHookEvent {
     pub cwd: String,
     #[serde(rename = "type")]
     pub event_type: NormalizedHookEventType,
+    /// One line, except for a finished turn: the whole reply, if the hook has it.
     pub summary: String,
     pub questions: Vec<PromptQuestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

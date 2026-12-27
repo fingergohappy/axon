@@ -178,6 +178,7 @@ impl Mesh {
                     .lock()
                     .unwrap()
                     .retain(|run, _| active.iter().any(|r| &r.run_id == run));
+                m.providers.turns.retain(&active);
                 m.providers
                     .echoed_prompts
                     .lock()
@@ -271,7 +272,10 @@ impl Mesh {
         let session_id = record.session.id.clone();
         let conv_tag = conversation_tag(&record, &update.source);
         let deferred_before = record.deferred_done_at.is_some();
+        let mut turn = self.providers.turns.get(&record);
+        let turn_before = turn.clone();
         let session = &mut record.session;
+        let (was, preview) = (session.status, session.preview.clone());
         let mut completed = false;
         for entry in update.entries {
             if entry.role == axon_providers::COMMAND_DONE {
@@ -289,6 +293,9 @@ impl Mesh {
                 continue;
             }
             record.state_known = true;
+            // Such a one can neither begin nor end the turn of now.
+            let is_old = turn.is_older(&entry);
+            turn.note(&entry);
             if entry.role == axon_providers::INTERRUPT {
                 // Only a turn that had begun to answer leaves this entry. Its
                 // prompt does not return to the input box.
@@ -335,9 +342,11 @@ impl Mesh {
                                 d.reported();
                             }
                         })?;
-                        saw_activity_or_bg_finish = true;
-                        completed = false;
-                        session.status = SessionStatus::Running;
+                        if !is_old {
+                            saw_activity_or_bg_finish = true;
+                            completed = false;
+                            session.status = SessionStatus::Running;
+                        }
                     }
                     "tool" | "thinking" | "tool_result" => {
                         saw_activity_or_bg_finish = true;
@@ -348,7 +357,7 @@ impl Mesh {
                     "question" if !self.has_reported(&pane.instance_id) => {
                         session.status = SessionStatus::Waiting;
                     }
-                    "assistant" if entry.is_final == Some(true) => {
+                    "assistant" if entry.is_final == Some(true) && !is_old => {
                         completed |= session.status == SessionStatus::Running
                             || (session.unread_count == 0
                                 && (!deferred_before || saw_activity_or_bg_finish));
@@ -372,6 +381,14 @@ impl Mesh {
             }
             timeline.push(item);
         }
+        // Nobody works any more, so a tool or a prompt says nothing here.
+        if record.session.status == SessionStatus::Idle {
+            record.session.preview = if was == SessionStatus::Idle && turn == turn_before {
+                preview
+            } else {
+                turn.preview()
+            };
+        }
         crate::agent_messages::mark_new(&self.store, &record.pane_key, &mut timeline)?;
         let completed = super::resolve_turn_completion(
             &mut record,
@@ -380,6 +397,7 @@ impl Mesh {
             Utc::now().timestamp(),
         );
         let (rev, seq) = self.publish_session_ephemeral(&mut record, completed, &timeline)?;
+        self.providers.turns.set(&record, turn);
         if completed {
             self.enqueue(&record, crate::push::Notice::Done(rev, seq));
         }
@@ -387,14 +405,14 @@ impl Mesh {
     }
 }
 
-fn written(entry: &ChatEntry) -> Option<chrono::DateTime<Utc>> {
+pub(super) fn written(entry: &ChatEntry) -> Option<chrono::DateTime<Utc>> {
     let at = chrono::DateTime::parse_from_rfc3339(&entry.ts).ok()?;
     Some(at.to_utc())
 }
 
 /// A shell command typed into the agent (`! ls`) is a user entry, but nothing
 /// reports the end of a turn after it.
-fn starts_turn(entry: &ChatEntry) -> bool {
+pub(super) fn starts_turn(entry: &ChatEntry) -> bool {
     entry.role == "user" && !entry.text.starts_with("! ")
 }
 

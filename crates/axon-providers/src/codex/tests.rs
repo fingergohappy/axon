@@ -315,6 +315,16 @@ fn questions_permissions_and_legacy_hooks() {
             .normalize_hook(&json!({"hook_event_name":"PreToolUse","tool_name":"other"}))
             .is_none()
     );
+    let reply = "**Done.**\n\n- one";
+    for stop in [
+        json!({"hook_event_name":"Stop","last_assistant_message":reply}),
+        json!({"type":"agent-turn-complete","last-assistant-message":reply}),
+    ] {
+        let stop = CodexProvider.normalize_hook(&stop).unwrap();
+        assert_eq!((stop.event_type, &*stop.summary), (Event::TurnDone, reply));
+    }
+    let stop = json!({"hook_event_name":"Stop","last_assistant_message":null});
+    assert_eq!(CodexProvider.normalize_hook(&stop).unwrap().summary, "");
     assert_eq!(
         CodexProvider
             .normalize_hook(&json!({"type":"agent-turn-failed"}))

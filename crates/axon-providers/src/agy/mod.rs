@@ -210,7 +210,7 @@ impl AgentProvider for AgyProvider {
             }
             "PostToolUse" => (Event::ToolUse, tool, None),
             "Stop" if !error.is_empty() => (Event::Error, error, None),
-            "Stop" if reason.eq_ignore_ascii_case("ERROR") => (Event::Error, reason, None),
+            "Stop" if reason.eq_ignore_ascii_case("ERROR") => (Event::Error, "任务执行失败", None),
             "Stop"
                 if reason.eq_ignore_ascii_case("USER_CANCELED")
                     || reason.eq_ignore_ascii_case("USER_CANCELLED") =>
@@ -271,6 +271,22 @@ impl AgentProvider for AgyProvider {
                 return Ok(Default::default());
             };
             history::fetch_page(&file, before.as_ref(), limit, &reference.cwd)
+        })
+        .await?
+    }
+
+    // Unlike the pages of the history, without a reply that is still being written.
+    async fn recent_entries(
+        &self,
+        reference: &TranscriptRef,
+        env: &EnvMap,
+    ) -> anyhow::Result<crate::HistoryPage> {
+        let (reference, env) = (reference.clone(), env.clone());
+        tokio::task::spawn_blocking(move || {
+            let Some(file) = transcript_path(&reference, &env) else {
+                return Ok(Default::default());
+            };
+            history::recent(&file, 50, &reference.cwd)
         })
         .await?
     }

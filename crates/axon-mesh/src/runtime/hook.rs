@@ -99,6 +99,11 @@ pub(crate) async fn hook(
         .and_then(Value::as_str);
     let is_question =
         request.fields.get("payload").unwrap_or(&Value::Null)["tool_name"] == "AskUserQuestion";
+    if let Some(pane) = target_pane.as_deref() {
+        let payload = request.fields.get("payload").cloned();
+        let payload = payload.unwrap_or_else(|| Value::Object(request.fields.clone()));
+        mesh.read_ahead(request.provider, &payload, pane).await;
+    }
     let popup_snapshot = if matches!(hook_event_name, Some("Notification" | "PermissionRequest"))
         && !is_question
         && let Some(pane_id) = target_pane.as_deref()
@@ -280,6 +285,7 @@ impl Mesh {
                     );
                     old.run_id = fresh_id();
                     old.transcript_path.clear();
+                    old.session.preview.clear();
                     old.session.background_tasks.clear();
                     old.deferred_done_at = None;
                 }
@@ -422,13 +428,20 @@ impl Mesh {
             let answered = kind == Event::ToolUse && !agent_ended;
             self.dialog_closed(&instance_id, answered)?;
         }
+        let (was, preview) = (record.session.status, record.session.preview.clone());
         let done = apply_hook(&mut record, &event);
         // Only a subagent goes on.
         if kind == Event::ToolUse && turn_over {
             record.session.status = SessionStatus::Idle;
+            record.session.preview.clone_from(&preview);
         }
+        self.note_turn(&mut record, &event, was);
         if open && record.active {
             record.session.status = SessionStatus::Waiting;
+            // The dialog of a subagent outlives the turn.
+            if kind == Event::TurnDone {
+                record.session.preview = preview;
+            }
         }
         let prompt = request_id
             .map(|id| Self::request_input(&record, event, &payload, id, popup_snapshot))
@@ -583,14 +596,14 @@ fn apply_hook(record: &mut SessionRecord, event: &NormalizedHookEvent) -> bool {
         }
         TurnDone | Error | SessionStart => SessionStatus::Idle,
     };
-    if !event.summary.is_empty() {
+    // See `note_turn` for the first. Why it ended says less than what the agent has said.
+    if !matches!(event.event_type, TurnDone | SessionEnd) && !event.summary.is_empty() {
         record.session.preview = clip_line(&event.summary, 160);
     }
     let candidate_done = matches!(event.event_type, TurnDone | Error)
         && (previous != SessionStatus::Idle || record.session.unread_count == 0);
     let immediate = event.event_type == Error
-        || event.summary.eq_ignore_ascii_case("USER_CANCELED")
-        || event.summary.eq_ignore_ascii_case("USER_CANCELLED");
+        || event.event_type == TurnDone && super::reply::is_interruption(&event.summary);
     super::resolve_turn_completion(
         record,
         candidate_done,

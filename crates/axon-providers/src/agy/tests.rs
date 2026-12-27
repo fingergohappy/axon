@@ -718,3 +718,24 @@ async fn restored_literal_quotes_and_missing_write_content() {
     assert_eq!(encoded.hunks[0].lines[0].text, "-foo");
     assert_eq!(encoded.hunks[0].lines[1].text, "+bar");
 }
+
+#[test]
+fn a_reply_that_is_still_written_is_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("transcript.jsonl");
+    let user = json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+        "status": "DONE", "created_at": "2026-12-27T17:46:15Z", "content": "Fix it"});
+    let reply = |status: &str, text: &str| {
+        json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": status,
+            "created_at": "2026-12-27T17:46:17Z", "content": text})
+    };
+    for (row, expected) in [
+        (reply("RUNNING", "All of"), "Fix it"),
+        (reply("DONE", ""), "Fix it"),
+        (reply("DONE", "All of it."), "All of it."),
+    ] {
+        fs::write(&file, format!("{user}\n{row}\n")).unwrap();
+        let entries = history::recent(&file, 50, "").unwrap().entries;
+        assert_eq!(entries.last().unwrap().text, expected);
+    }
+}

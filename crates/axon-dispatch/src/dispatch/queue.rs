@@ -1041,8 +1041,8 @@ pub(super) fn sync_prompts(
             // agent tells if this one did.
             if !is_command(&item.text) {
                 session.status = SessionStatus::Running;
+                session.preview = item.text;
             }
-            session.preview = item.text;
         }
     } else if queue == session.queue && paused == session.queue_paused {
         return Ok(());

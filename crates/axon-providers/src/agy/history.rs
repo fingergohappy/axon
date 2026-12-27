@@ -10,7 +10,9 @@ use serde_json::Value;
 use super::{background, string};
 use crate::{
     ChatEntry, StreamCursor, TranscriptPollResult, clip_line, parse_ask_questions,
-    transcript_io::{MAX_LINE, anchor_until_indexed, paged_history, read_batch_until_indexed},
+    transcript_io::{
+        MAX_LINE, RawLine, anchor_until_indexed, paged_history, read_batch_until_indexed,
+    },
 };
 
 static EXIT: LazyLock<Regex> =
@@ -118,12 +120,25 @@ pub(super) fn fetch_page(
     cwd: &str,
 ) -> anyhow::Result<crate::HistoryPage> {
     Ok(paged_history(file, before, limit, cwd, |lines| {
-        let records: Vec<(u64, Value)> = lines
-            .iter()
-            .filter_map(|line| Some((line.offset, serde_json::from_str(&line.text).ok()?)))
-            .collect();
-        parse_records(records, file)
+        parse_lines(lines, file)
     })?)
+}
+
+/// The newest entries, up to the first that is not complete.
+pub(super) fn recent(file: &Path, limit: usize, cwd: &str) -> anyhow::Result<crate::HistoryPage> {
+    Ok(paged_history(file, None, limit, cwd, |lines| {
+        let last = lines.len().saturating_sub(1);
+        let end = (0..lines.len()).find(|&i| pending(&lines[i].text, i < last));
+        parse_lines(&lines[..end.unwrap_or(lines.len())], file)
+    })?)
+}
+
+fn parse_lines(lines: &[RawLine], file: &Path) -> Vec<ChatEntry> {
+    let records = lines
+        .iter()
+        .filter_map(|line| Some((line.offset, serde_json::from_str(&line.text).ok()?)))
+        .collect();
+    parse_records(records, file)
 }
 
 fn array(value: &Value) -> &[Value] {
