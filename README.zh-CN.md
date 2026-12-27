@@ -288,6 +288,7 @@ axon mac script 'tell application "Notes" to activate'
 - **[skills/axon/SKILL.md](./skills/axon/SKILL.md)** — 供 AI Agent 使用的 Axon 工作区/搜索/持久化技能
 - **[skills/axon-name/SKILL.md](./skills/axon-name/SKILL.md)** — 让 AI Agent 按当前任务给自己的窗口起名
 - **[skills/axon-dispatch/SKILL.md](./skills/axon-dispatch/SKILL.md)** — 供 AI Agent 使用的派单与回信技能 (本机与跨机)
+- **[skills/axon-mac/SKILL.md](./skills/axon-mac/SKILL.md)** — 供 AI Agent 查看和操作 Mac 桌面的技能
 - **[skills/agent-crew/SKILL.md](./skills/agent-crew/SKILL.md)** — 起 codex / pi / agy 窗口并行执行、拆分、对照或评审
 - **[skills/lane-lead/SKILL.md](./skills/lane-lead/SKILL.md)** — 担任总控，一个任务一个 Claude Code 窗口
 - **[skills/ui-test-lead/SKILL.md](./skills/ui-test-lead/SKILL.md)** — 指挥浏览器测试员逐项做 UI 测试
