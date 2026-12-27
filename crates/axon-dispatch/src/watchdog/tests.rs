@@ -1001,6 +1001,56 @@ fn an_alert_reaches_a_busy_sender_only_if_it_takes_input() -> Result<()> {
     Ok(())
 }
 
+/// What was found some time ago can go on without a new look, but it never
+/// alerts anybody by itself.
+#[test]
+fn an_assumption_never_becomes_an_alert() -> Result<()> {
+    let assume = |svc: &WatchdogService, t: i64, state: TargetState| {
+        svc.assume_target(
+            "d1",
+            &TargetObservation {
+                instance_id: &"targetInstance".parse()?,
+                round: Some(2),
+                observed_at: START + t,
+                state,
+                activity: false,
+                tail_lines: &[],
+            },
+        )
+    };
+    let stall = request().stall_timeout_sec as i64;
+    for (state, limit, kind) in [
+        (Gate(Idle), 30, Kind::IdleWithoutReport),
+        (Gate(Waiting), 180, Kind::WaitingTimeout),
+        (Gate(Unknown), stall, Kind::Stalled),
+    ] {
+        let svc = target()?;
+        tick(&svc, 0, Gate(Running), true)?;
+        assert!(assume(&svc, 0, state)?);
+        assert!(assume(&svc, limit - 1, state)?);
+        assert!(!assume(&svc, limit, state)?);
+        assert!(svc.alerts("d1")?.is_empty());
+        // Another look may find something else, or the same.
+        assert!(tick(&svc, limit, state, false)?.contains(&kind));
+        assert!(assume(&svc, limit + 1, state)?);
+    }
+
+    // A shell that is not confirmed yet needs a look each time.
+    let svc = target()?;
+    tick(&svc, 0, Gate(Running), true)?;
+    tick(&svc, 1, Shell, false)?;
+    for t in [1, 2, 5, 6] {
+        assert!(!assume(&svc, t, Shell)?);
+    }
+    assert!(tick(&svc, 5, Gate(Running), false)?.is_empty());
+    assert!(tick(&svc, 6, Shell, false)?.is_empty());
+    assert!(!assume(&svc, 11, Shell)?);
+    assert_eq!(tick(&svc, 11, Shell, false)?, [Kind::BackToShell]);
+    assert!(assume(&svc, 12, Shell)?);
+    assert_eq!(svc.alerts("d1")?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn an_observation_without_news_writes_nothing_and_still_counts() -> Result<()> {
     let svc = target()?;

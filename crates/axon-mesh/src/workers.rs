@@ -1244,32 +1244,33 @@ impl Mesh {
             })
             .await?;
         looks.retain(|id, _| targets.contains_key(id));
-        let mut known = Vec::new();
-        let mut samples = JoinSet::new();
-        for (id, requests) in targets {
+        let mut samples = Vec::new();
+        for (id, tasks) in targets {
             let Some(&has_exited) = exited.get(&id) else {
                 continue;
             };
-            let offset = live.get(&id).copied();
+            let is_connected = live.contains_key(&id);
             let last = looks.get(&id);
             let before = last.and_then(|look| look.offset);
-            let activity = before.zip(offset).is_some_and(|(old, new)| old < new);
-            let now = SeenTarget {
+            // A look can know of more output than the shim has told since.
+            // Without a shim the last amount stays, to notice what comes after it.
+            let offset = live.get(&id).copied().max(before);
+            let activity = is_connected && before.is_some_and(|old| Some(old) < offset);
+            let seen = SeenTarget {
                 mark: marks.get(id.as_str()).cloned(),
-                connected: offset.is_some(),
+                connected: is_connected,
             };
-            let state = match last {
-                _ if has_exited => Some(TargetState::Exited),
-                _ if offset.is_none() => Some(TargetState::Gate(GateState::Unknown)),
-                Some(look) => look.still_holds(&now, offset),
-                None => None,
+            let certain = match (has_exited, is_connected) {
+                (true, _) => Some(TargetState::Exited),
+                (false, false) => Some(TargetState::Gate(GateState::Unknown)),
+                (false, true) => None,
             };
+            let state = certain.or_else(|| last?.still_holds(&seen, offset));
             let mut look = Look {
                 at: Instant::now(),
                 sampled_offset: offset,
-                // Without a shim the last amount stays, to notice what comes after it.
-                offset: offset.or(before),
-                seen: now,
+                offset,
+                seen,
                 state,
                 told: None,
             };
@@ -1281,80 +1282,131 @@ impl Mesh {
                 }
             }
             looks.insert(id.clone(), look);
-            match state {
-                Some(state) => known.push((id, state, activity, requests)),
-                None => {
-                    let mesh = self.clone();
-                    let key = requests[0].target.clone();
-                    samples.spawn(async move {
-                        let gate = mesh.gate(&key, &id, Sender::Agent).await;
-                        let state = match gate.source.eq_ignore_ascii_case("shell") {
-                            true => TargetState::Shell,
-                            false => TargetState::Gate(gate.state),
-                        };
-                        (id, state, activity, requests)
-                    });
-                }
-            }
+            samples.push(Sample {
+                id,
+                state,
+                is_assumed: certain.is_none(),
+                activity,
+                tasks,
+            });
         }
-        self.tell_watchdog(known, looks).await?;
-        while let Some(sample) = samples.join_next().await {
-            let sample = sample?;
-            if let Some(look) = looks.get_mut(&sample.0) {
-                look.state = Some(sample.1);
+        let (known, mut unknown): (Vec<_>, Vec<_>) =
+            samples.into_iter().partition(|s| s.state.is_some());
+        unknown.extend(self.tell_watchdog(known, looks).await?);
+        let mut fresh = JoinSet::new();
+        for sample in unknown {
+            let mesh = self.clone();
+            fresh.spawn(async move { mesh.look_at_target(sample).await });
+        }
+        while let Some(sample) = fresh.join_next().await {
+            let (mut sample, output) = sample?;
+            if let Some(look) = looks.get_mut(&sample.id) {
+                sample.activity |= look.offset.is_some() && look.offset < output;
+                look.at = Instant::now();
+                look.offset = look.offset.max(output);
+                look.sampled_offset = look.offset;
+                look.state = sample.state;
+                look.told = None;
             }
             self.tell_watchdog(vec![sample], looks).await?;
         }
         Ok(())
     }
 
+    /// Also returns the amount of output by now, which may be more than what
+    /// the shim said last.
+    async fn look_at_target(&self, mut sample: Sample) -> (Sample, Option<u64>) {
+        let gate = self
+            .gate(&sample.tasks[0].target, &sample.id, Sender::Agent)
+            .await;
+        let output = {
+            let activity = self.pane_output_activity.lock().unwrap();
+            activity.get(&sample.id).map(|output| output.last_offset)
+        };
+        sample.state = Some(match gate.source.eq_ignore_ascii_case("shell") {
+            true => TargetState::Shell,
+            false => TargetState::Gate(gate.state),
+        });
+        sample.is_assumed = false;
+        (sample, output)
+    }
+
+    /// Returns the targets that have to be looked at before anything is said.
     async fn tell_watchdog(
         &self,
-        mut samples: Vec<(InstanceId, TargetState, bool, Vec<DispatchRequest>)>,
+        mut samples: Vec<Sample>,
         looks: &mut HashMap<InstanceId, Look>,
-    ) -> Result<()> {
+    ) -> Result<Vec<Sample>> {
         // The watchdog counts in seconds. The same once more tells it nothing.
         let now = Utc::now().timestamp();
-        samples.retain(|(id, state, activity, requests)| {
-            let Some(look) = looks.get_mut(id) else {
+        samples.retain(|sample| {
+            let (Some(look), Some(state)) = (looks.get_mut(&sample.id), sample.state) else {
                 return true;
             };
-            let tasks = requests.iter().map(|r| r.dispatch_id.clone()).collect();
-            let told = Some((now, *state, tasks));
-            let is_new = *activity || look.told != told;
+            let tasks = sample.tasks.iter().map(|r| r.dispatch_id.clone()).collect();
+            let told = Some((now, state, tasks));
+            let is_new = sample.activity || look.told != told;
             look.told = told;
             is_new
         });
         if samples.is_empty() {
-            return Ok(());
+            return Ok(samples);
         }
         self.db(move |m| {
             let watchdog = WatchdogService::new(m.store.clone());
-            for (id, state, activity, requests) in samples {
-                for task in requests {
+            let mut unsure = Vec::new();
+            for sample in samples {
+                let Some(state) = sample.state else {
+                    continue;
+                };
+                let mut is_enough = true;
+                for task in &sample.tasks {
                     let observation = TargetObservation {
-                        instance_id: &id,
+                        instance_id: &sample.id,
                         round: task.round,
                         observed_at: Utc::now().timestamp(),
                         state,
-                        activity,
+                        activity: sample.activity,
                         // No permission to export terminal history in Phase 1.
                         tail_lines: &[],
                     };
-                    match watchdog.observe_target(&task.dispatch_id, &observation) {
-                        Ok(alerts) if !alerts.is_empty() => m.notify.notify_one(),
-                        Ok(_) => {}
-                        Err(error) => warn!(%error, "cannot persist watchdog observation"),
+                    let id = &task.dispatch_id;
+                    let result = match sample.is_assumed {
+                        true => watchdog.assume_target(id, &observation).map(|enough| {
+                            is_enough &= enough;
+                        }),
+                        false => watchdog.observe_target(id, &observation).map(|alerts| {
+                            if !alerts.is_empty() {
+                                m.notify.notify_one();
+                            }
+                        }),
+                    };
+                    if let Err(error) = result {
+                        warn!(%error, "cannot persist watchdog observation");
                     }
                 }
                 if state == TargetState::Exited {
                     let _ = m.prune_dispatches_in_db();
                 }
+                if !is_enough {
+                    unsure.push(sample);
+                }
             }
-            Ok(())
+            Ok(unsure)
         })
         .await
     }
+}
+
+/// What the watchdog hears about the target of some tasks.
+struct Sample {
+    id: InstanceId,
+    /// None until somebody has looked.
+    state: Option<TargetState>,
+    /// From an earlier look, so nobody may be alerted because of it.
+    is_assumed: bool,
+    activity: bool,
+    tasks: Vec<DispatchRequest>,
 }
 
 /// What tells without a look at the processes that a target may have changed.
@@ -3356,5 +3408,88 @@ async fn the_watchdog_looks_again_when_something_changed_or_after_a_while() -> R
     mesh.observe_targets(&live, &mut looks).await?;
     assert_eq!(looks[id].state, Some(TargetState::Gate(running)));
     f.close().await;
+    Ok(())
+}
+
+/// The last look can be some seconds old. What it found may be over by the time
+/// that a limit is reached, and nobody must be told about it then.
+#[tokio::test]
+async fn an_alert_needs_a_look_of_its_own() -> Result<()> {
+    use GateState::{Idle, Running, Waiting};
+    use TargetState::{Gate, Shell};
+    use axon_proto::v1::SessionStatus;
+    use axon_proto::v2::WatchdogAlertKind::IdleWithoutReport;
+    for (found, limit, truth, expected) in [
+        (Shell, 5, Running, None),
+        (Gate(Idle), 30, Running, None),
+        (Gate(Waiting), 180, Running, None),
+        (Gate(Running), 600, Running, None),
+        (Gate(Idle), 30, Idle, Some(IdleWithoutReport)),
+    ] {
+        let f = crate::agent_fixture::AgentFixture::new().await?;
+        let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+        f.report(match truth {
+            Idle => SessionStatus::Idle,
+            _ => SessionStatus::Running,
+        })?;
+        let service = DispatchService::new(mesh.store.clone());
+        let mut req = f.dispatch("d-1", DispatchDeliveryMode::CutIn)?;
+        (req.idle_grace_sec, req.stall_timeout_sec) = (30, 600);
+        let gate = mesh.gate(key, id, Sender::Agent).await;
+        service.submit(&req, Some(&gate))?;
+        let claim = service.claim(key, &gate)?.context("nothing to deliver")?;
+        let now = Utc::now().timestamp();
+        service.finish(&claim, WriteOutcome::Delivered, now - 1000)?;
+
+        // It was at work until this began, exactly as long ago as the limit.
+        let watchdog = WatchdogService::new(mesh.store.clone());
+        for (state, activity) in [(Gate(Running), true), (found, false)] {
+            let seen = TargetObservation {
+                instance_id: id,
+                round: req.round,
+                observed_at: now - limit,
+                state,
+                activity,
+                tail_lines: &[],
+            };
+            assert!(watchdog.observe_target("d-1", &seen)?.is_empty());
+        }
+        let live = mesh.reconcile_runtime().await?;
+        let offset = live.get(id).copied();
+        let at = Instant::now() - Duration::from_millis(4500);
+        let look = Look {
+            at,
+            sampled_offset: offset,
+            offset,
+            seen: SeenTarget {
+                mark: SessionService::new(mesh.store.clone())
+                    .marks()?
+                    .remove(id.as_str()),
+                connected: true,
+            },
+            state: Some(found),
+            told: None,
+        };
+        let mut looks = HashMap::from([(id.clone(), look)]);
+        // The amount of output is not the newest either.
+        if found == Gate(Running) {
+            f.draw("still here").await?;
+        }
+        mesh.observe_targets(&live, &mut looks).await?;
+        let kinds =
+            || -> Result<Vec<_>> { Ok(watchdog.alerts("d-1")?.iter().map(|a| a.kind).collect()) };
+        let expected: Vec<_> = expected.into_iter().collect();
+        assert_eq!(kinds()?, expected, "{found:?}");
+        assert_eq!(looks[id].state, Some(Gate(truth)));
+        assert!(looks[id].at > at, "{found:?}");
+
+        // Whoever has been told already is not a reason to look again.
+        let at = looks[id].at;
+        looks.get_mut(id).unwrap().told = None;
+        mesh.observe_targets(&live, &mut looks).await?;
+        assert_eq!(looks[id].at, at, "{found:?}");
+        assert_eq!(kinds()?, expected);
+        f.close().await;
+    }
     Ok(())
 }

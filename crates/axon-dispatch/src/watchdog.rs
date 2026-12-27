@@ -204,6 +204,17 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum News {
+    /// Only the time is another, which alone is not worth a write.
+    Nothing,
+    Change,
+    /// Nothing new either, but a shell that may be there for a moment only.
+    Unconfirmed,
+    /// Somebody would be told something for the first time.
+    Alert,
+}
+
 struct Task {
     request: DispatchRequest,
     instance: InstanceId,
@@ -393,10 +404,12 @@ impl WatchdogService {
     /// Watchdog workers only need delivered tasks without a confirmed exit
     /// or both reply confirmations. Pending alerts have a separate lifecycle.
     pub fn active_dispatches(&self) -> Result<Vec<(DispatchRequest, InstanceId)>> {
-        let tasks = self.store.read(|tx| dispatch::list_delivered(tx, true))?;
-        self.last_looks()?
-            .retain(|id, _| tasks.iter().any(|(task, _)| task.dispatch_id == *id));
-        Ok(tasks)
+        self.store.read(|tx| {
+            let tasks = dispatch::list_delivered(tx, true)?;
+            self.last_looks()?
+                .retain(|id, _| tasks.iter().any(|(task, _)| task.dispatch_id == *id));
+            Ok(tasks)
+        })
     }
 
     fn last_looks(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, i64>>> {
@@ -411,12 +424,44 @@ impl WatchdogService {
     ) -> Result<Vec<WatchdogAlert>> {
         // This comes several times a second for every open task, and most of the
         // time it says what the last one did.
-        if self
-            .store
-            .read(|tx| self.is_old_news(tx, id, observation))?
-        {
-            return Ok(Vec::new());
+        let is_news = self.store.read(|tx| {
+            let news = self.news(tx, id, observation)?;
+            if matches!(news, Some(News::Nothing | News::Unconfirmed)) {
+                self.looked(id, observation)?;
+            }
+            Ok(matches!(news, Some(News::Change | News::Alert)))
+        })?;
+        match is_news {
+            true => self.record(id, observation),
+            false => Ok(Vec::new()),
         }
+    }
+
+    /// Like `observe_target`, but for what an earlier look has found and what
+    /// is only assumed to hold still. That is never enough to alert somebody:
+    /// returns false, with nothing recorded, if it takes a new look first.
+    pub fn assume_target(&self, id: &str, observation: &TargetObservation<'_>) -> Result<bool> {
+        let news = self.store.read(|tx| {
+            let news = self.news(tx, id, observation)?;
+            if news == Some(News::Nothing) {
+                self.looked(id, observation)?;
+            }
+            Ok(news)
+        })?;
+        if news == Some(News::Change) {
+            self.record(id, observation)?;
+        }
+        Ok(!matches!(news, Some(News::Unconfirmed | News::Alert)))
+    }
+
+    /// Notes the time of an observation that is not worth a write.
+    fn looked(&self, id: &str, observation: &TargetObservation<'_>) -> Result<()> {
+        self.last_looks()?
+            .insert(id.to_owned(), observation.observed_at);
+        Ok(())
+    }
+
+    fn record(&self, id: &str, observation: &TargetObservation<'_>) -> Result<Vec<WatchdogAlert>> {
         self.store.write(|tx| {
             let Some(mut task) = self.observed_task(tx, id, observation)? else {
                 return Ok(Vec::new());
@@ -500,41 +545,35 @@ impl WatchdogService {
         Ok(Some(task))
     }
 
-    /// Whether nothing would change but the time of the last observation, which
-    /// alone is not worth a write.
-    fn is_old_news(
+    /// What there is to record. None if the observation does not count.
+    fn news(
         &self,
         tx: &Transaction<'_>,
         id: &str,
         observation: &TargetObservation<'_>,
-    ) -> Result<bool> {
+    ) -> Result<Option<News>> {
         let Some(mut task) = self.observed_task(tx, id, observation)? else {
-            return Ok(true);
+            return Ok(None);
         };
         let (mut before, activity) = (task.state.clone(), task.last_activity);
-        // The first one says that the task is being watched.
-        if before.last_observed.is_none() {
-            return Ok(false);
-        }
-        let causes = task.observe(observation);
-        before.last_observed = task.state.last_observed;
-        if before != task.state || activity != task.last_activity {
-            return Ok(false);
-        }
-        for kind in causes {
-            let is_known: bool = tx
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM watchdog_dedup
-                     WHERE dispatch_id=? AND alert_kind=?)",
-                )?
-                .query_row(params![id, kind_key(kind)?], |row| row.get(0))?;
-            if !is_known {
-                return Ok(false);
+        for kind in task.observe(observation) {
+            if !is_known(tx, id, kind)? {
+                return Ok(Some(News::Alert));
             }
         }
-        self.last_looks()?
-            .insert(id.to_owned(), observation.observed_at);
-        Ok(true)
+        // The first one says that the task is being watched.
+        let is_first = before.last_observed.is_none();
+        before.last_observed = task.state.last_observed;
+        if is_first || before != task.state || activity != task.last_activity {
+            return Ok(Some(News::Change));
+        }
+        if observation.state == TargetState::Shell
+            && !task.state.report_stored
+            && !is_known(tx, id, Kind::BackToShell)?
+        {
+            return Ok(Some(News::Unconfirmed));
+        }
+        Ok(Some(News::Nothing))
     }
 
     /// Both confirmations are sticky and scoped to this exact round.
@@ -679,6 +718,14 @@ impl WatchdogService {
             Ok(None)
         })
     }
+}
+
+fn is_known(tx: &Transaction<'_>, id: &str, kind: Kind) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM watchdog_dedup WHERE dispatch_id=? AND alert_kind=?)",
+        )?
+        .query_row(params![id, kind_key(kind)?], |row| row.get(0))?)
 }
 
 /// What an agent does before it has reported.
