@@ -320,6 +320,7 @@ impl Mesh {
                 self.courier.note_stop(&pane.instance_id, true);
                 self.settle_input(&pane.instance_id, |d| {
                     d.interrupted = false;
+                    d.stopping = false;
                     d.dialog = Default::default();
                     d.reported();
                     d.tracker.forget_esc();

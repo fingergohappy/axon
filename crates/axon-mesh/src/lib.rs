@@ -64,6 +64,9 @@ struct DraftState {
     /// The user stopped a running turn and has sent nothing since. The agent
     /// may have put the stopped prompt back into the box.
     interrupted: bool,
+    /// Esc was pressed during a turn and nothing was sent since, whatever the box
+    /// holds. Not every agent reports that it has stopped.
+    stopping: bool,
     /// What was typed into a dialog, which is not in the box. It counts if the
     /// dialog is gone: maybe it was gone already when the user typed.
     dialog: axon_mux::draft::DraftTracker,
@@ -101,6 +104,7 @@ impl DraftState {
         Self {
             tracker: axon_mux::draft::DraftTracker::restored(stored.has_text, stored.interrupted),
             interrupted: stored.interrupted,
+            stopping: stored.interrupted,
             dialog: Default::default(),
             last_key: None,
             passed: None,
@@ -148,6 +152,7 @@ impl DraftState {
 
     fn not_interrupted(&mut self) {
         self.interrupted = false;
+        self.stopping = false;
         self.tracker.forget_esc();
     }
 
@@ -1095,6 +1100,8 @@ impl Mesh {
         }
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| {
+                // A new turn has begun, whoever has asked for it.
+                d.stopping &= interrupted;
                 let ours = match prompt.trim().is_empty() {
                     true => d.passed == Some(d.tracker.submits()),
                     false => self.courier.has_sent(instance, prompt),
@@ -1267,6 +1274,7 @@ impl Mesh {
                 }
                 let (submits, menu) = (state.tracker.submits(), state.tracker.has_menu());
                 let exits = state.tracker.exits();
+                let covered = state.tracker.is_covered();
                 state.tracker.feed(bytes);
                 if state.tracker.exits() != exits {
                     state.menu_closed = state.last_key;
@@ -1285,6 +1293,11 @@ impl Mesh {
                 }
                 // Esc in an idle agent leaves the box as it is.
                 state.interrupted = state.tracker.escaped() && (state.interrupted || running);
+                if state.tracker.submits() != submits {
+                    state.stopping = false;
+                } else if running && !covered && axon_mux::draft::has_esc(bytes) {
+                    state.stopping = true;
+                }
             }
             state.stored() != before
         };

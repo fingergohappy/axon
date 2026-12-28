@@ -345,9 +345,17 @@ impl Mesh {
         }
         // Right after a stopped turn without a report from the agent, silence
         // means that it really stopped: a working agent keeps drawing.
-        let stopped = record.session.status == SessionStatus::Running
-            && output_quiet >= STOPPED_QUIET
-            && self.input_draft(&pane.instance_id).await?.interrupted;
+        // What the user has typed since then does not matter.
+        self.input_draft(&pane.instance_id).await?;
+        let running = record.session.status == SessionStatus::Running;
+        let stopped = {
+            let mut drafts = self.drafts.lock().unwrap();
+            let draft = drafts.entry(pane.instance_id.clone()).or_default();
+            let stopped = running && output_quiet >= STOPPED_QUIET && draft.stopping;
+            // It is over, one way or the other.
+            draft.stopping &= running && !stopped;
+            stopped
+        };
         if stopped {
             self.courier.note_stop(&pane.instance_id, true);
             record.session.status = SessionStatus::Idle;

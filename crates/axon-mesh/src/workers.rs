@@ -2875,6 +2875,42 @@ async fn silence_after_esc_ends_a_turn_that_nothing_reported() -> Result<()> {
     Ok(())
 }
 
+/// Who stops a turn often goes on typing at once.
+#[tokio::test]
+async fn text_in_the_box_does_not_hide_that_a_turn_was_stopped() -> Result<()> {
+    use axon_proto::v1::SessionStatus::{Idle, Running};
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    for (keys, stopped) in [
+        (&["\x1b", "next, "][..], Idle),
+        (&["half a thought", "\x1b"], Idle),
+        // The box was sent after Esc, so this silence is that of a new turn.
+        (&["\x1b", "go on", "\r"], Running),
+    ] {
+        f.report(Running)?;
+        f.draw("working\n").await?;
+        sample().await?;
+        for key in keys {
+            f.keys(key).await?;
+        }
+        sample().await?;
+        tokio::time::sleep(quiet).await;
+        sample().await?;
+        assert_eq!(f.status()?, stopped, "{keys:?}");
+        // The next turn is not stopped.
+        f.report(Idle)?;
+        sample().await?;
+        f.report(Running)?;
+        tokio::time::sleep(quiet).await;
+        sample().await?;
+        assert_eq!(f.status()?, Running, "{keys:?}");
+        f.keys("\x15").await?;
+    }
+    f.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_waiting_process_gets_messages_whatever_the_input_box_holds() -> Result<()> {
     use axon_proto::{
