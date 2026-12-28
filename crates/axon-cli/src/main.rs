@@ -30,7 +30,10 @@ use target::{
     filter_topology_host, format_panes_table, format_topology_tree, resolve_pane_target,
     resolve_session_target,
 };
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::oneshot,
+};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -470,16 +473,54 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if matches!(cli.command, Command::Daemon) {
+    let is_daemon = matches!(cli.command, Command::Daemon);
+    if is_daemon {
         axon_mesh::heap::limit_arenas();
         axon_mesh::heap::watch()?;
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .on_thread_start(axon_mesh::priority::thread_started)
         .enable_all()
-        .build()?
-        .block_on(run(cli))
+        .build()?;
+    let result = runtime.block_on(run(cli));
+    if is_daemon {
+        // To drop it would wait for a thread that hangs, for ever.
+        runtime.shutdown_timeout(axon_mesh::LAST_THREADS);
+    }
+    result
+}
+
+/// Resolves when the daemon is asked to stop. From then on it has a fixed time,
+/// even if its own runtime hangs: this has a thread of its own.
+fn asked_to_stop() -> Result<oneshot::Receiver<()>> {
+    let (tell, told) = oneshot::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let (mut term, mut int) = {
+        let _context = runtime.enter();
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
+    let wait = move || {
+        runtime.block_on(async {
+            tokio::select! {_=term.recv()=>{},_=int.recv()=>{}}
+        });
+        let _ = tell.send(());
+        std::thread::sleep(axon_mesh::END_LIMIT);
+        // SAFETY: neither has preconditions. The first ends the process, too, for
+        // the log may be what hangs.
+        unsafe { libc::alarm(1) };
+        tracing::error!("the daemon did not end in time and is stopped now");
+        unsafe { libc::_exit(1) }
+    };
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(wait)?;
+    Ok(told)
 }
 
 fn rows(value: &Value) -> impl Iterator<Item = &Value> {
@@ -521,11 +562,10 @@ async fn run(cli: Cli) -> Result<()> {
         let (cfg, peers) =
             tokio::task::spawn_blocking(move || axon_mesh::load_config(cli.config.as_deref()))
                 .await??;
-        let mut term = signal(SignalKind::terminate())?;
-        let mut int = signal(SignalKind::interrupt())?;
+        let stop = asked_to_stop()?;
         tokio::spawn(setup::keep_installed(cfg.db_path.clone().into()));
         return axon_mesh::serve(cfg, peers, None, async move {
-            tokio::select! {_=term.recv()=>{},_=int.recv()=>{}}
+            let _ = stop.await;
         })
         .await;
     }

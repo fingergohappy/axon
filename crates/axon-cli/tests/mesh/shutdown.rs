@@ -2,9 +2,8 @@
 //! as on a slow disk.
 use super::*;
 
-/// Makes each change of this table take so long, asks the daemon to stop while it
-/// writes, and waits for its end.
-fn stop_during(node: &mut Node, table: &str, pause: Duration, write: impl FnOnce()) {
+/// Makes each change of this table take so long.
+fn slow_down(node: &Node, table: &str, pause: Duration) -> Connection {
     let database = Connection::open(node.dir.join("axon.db")).unwrap();
     database.busy_timeout(WAIT).unwrap();
     let count = |to: u64| {
@@ -25,14 +24,26 @@ fn stop_during(node: &mut Node, table: &str, pause: Duration, write: impl FnOnce
         count(to)
     );
     database.execute_batch(&slow).unwrap();
-    write();
-    sleep(Duration::from_millis(300));
+    database
+}
+
+/// Asks the daemon to stop, and tells how it ends and after what time.
+fn end(node: &mut Node) -> (std::process::ExitStatus, Duration) {
     let mut child = node.daemon.take().unwrap();
     let start = Instant::now();
     // SAFETY: this unreaped child is the daemon started by this node.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    assert!(child.wait().unwrap().success());
-    assert!(start.elapsed() > pause / 4, "nothing was written");
+    (child.wait().unwrap(), start.elapsed())
+}
+
+/// The same while it writes to a slow table.
+fn stop_during(node: &mut Node, table: &str, pause: Duration, write: impl FnOnce()) {
+    let database = slow_down(node, table, pause);
+    write();
+    sleep(Duration::from_millis(300));
+    let (status, took) = end(node);
+    assert!(status.success());
+    assert!(took > pause / 4, "nothing was written");
     database
         .execute_batch("DROP TRIGGER slow_insert; DROP TRIGGER slow_update; DROP VIEW slow_count")
         .unwrap();
@@ -98,4 +109,58 @@ fn what_the_user_has_changed_is_stored_before_the_end() {
     assert_eq!(client.unwrap().join().unwrap(), StatusCode::OK);
     node.start();
     assert!(node.cli(None, &["tree"]).contains("a new name"));
+}
+
+/// Longer than any end may take.
+const FOR_EVER: Duration = Duration::from_secs(150);
+/// When launchd and systemd kill it. That would look like a crash, and an update
+/// would wait for it.
+const KILLED: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 5 } else { 45 });
+
+#[test]
+fn a_write_that_hangs_does_not_keep_the_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::configure(root.path(), "alpha", free_tcp(), "");
+    node.start();
+    let key = node.agent();
+    let file = node.dir.join("talk.jsonl");
+    fs::write(&file, "").unwrap();
+    for event in ["SessionStart", "UserPromptSubmit"] {
+        let payload = json!({
+            "hook_event_name": event, "session_id": "talk",
+            "transcript_path": file, "cwd": node.dir,
+        });
+        node.hook(&key, "claude", payload);
+    }
+    let _database = slow_down(&node, "sessions", FOR_EVER);
+    let line =
+        r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":"the answer"}}"#;
+    fs::write(&file, format!("{line}\n")).unwrap();
+    // The reader looks every two seconds.
+    sleep(Duration::from_secs(3));
+    let (status, took) = end(&mut node);
+    assert!(took < KILLED, "{took:?}");
+    assert!(took > Duration::from_secs(2), "nothing was written");
+    assert!(status.success());
+}
+
+/// Its own runtime does not come as far as to hear of the wish.
+#[test]
+fn a_start_that_hangs_can_be_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::configure(root.path(), "alpha", free_tcp(), "");
+    node.start();
+    node.agent();
+    node.stop(false);
+    let _database = slow_down(&node, "pane_instances", FOR_EVER);
+    let mut command = node.command();
+    let command = command.args(["daemon", "--config", "config.toml"]);
+    node.daemon = Some(command.spawn().unwrap());
+    sleep(Duration::from_secs(2));
+    let health = format!("http://{}/v1/health", node.addr);
+    let health = node.http.get(health).timeout(Duration::from_secs(1));
+    assert!(health.send().is_err(), "it has started");
+    let (status, took) = end(&mut node);
+    assert!(took < KILLED, "{took:?}");
+    assert_eq!(status.code(), Some(1));
 }

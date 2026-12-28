@@ -1679,6 +1679,29 @@ const END: End = if cfg!(target_os = "macos") {
     }
 };
 
+/// After `serve`, for threads that still read or write a file.
+pub const LAST_THREADS: Duration = if cfg!(target_os = "macos") {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(1)
+};
+
+/// From the wish to stop to the end of the process, whatever hangs. More than all
+/// of the steps, and less than what would kill it.
+pub const END_LIMIT: Duration = if cfg!(target_os = "macos") {
+    Duration::from_millis(4600)
+} else {
+    Duration::from_secs(40)
+};
+
+const _: () = {
+    let steps = END.servers.as_millis() + END.workers.as_millis() + END.transcripts.as_millis();
+    let steps = steps + END.sockets.as_millis() + END.database.as_millis();
+    // The first two are taken at the same time.
+    let steps = steps - END.servers.as_millis() + LAST_THREADS.as_millis();
+    assert!(steps < END_LIMIT.as_millis());
+};
+
 pub async fn serve(
     config: NodeConfig,
     inventory: PeersConfig,
@@ -1763,7 +1786,7 @@ pub async fn serve(
     #[cfg(feature = "quic")]
     let udp = quic::Server::bind(&mesh.config, acceptor.as_ref()).await?;
     let database = mesh.database.clone();
-    let (_guard, cancel) = tokio::sync::oneshot::channel();
+    let (reader, cancel) = tokio::sync::oneshot::channel();
     let mut transcripts = None;
     let result = async {
         mesh.startup().await?;
@@ -1831,6 +1854,8 @@ pub async fn serve(
     }
     .await;
     stop.send_replace(true);
+    // It may not have come so far that it heeds the other.
+    drop(reader);
     if let Some(transcripts) = transcripts.filter(|t| !t.is_finished()) {
         let ended = async { transcripts.await? };
         let ended = tokio::time::timeout(END.transcripts, ended).await;
