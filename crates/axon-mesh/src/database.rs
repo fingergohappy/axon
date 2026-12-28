@@ -52,6 +52,14 @@ impl Database {
         self.calls
             .send(Box::new(job))
             .map_err(|_| anyhow!("the database thread has ended"))?;
+        // A paused clock stands still for blocking work of the runtime alone. It
+        // would go on to the next timeout while this thread works.
+        #[cfg(test)]
+        let answered = async {
+            tokio::task::spawn_blocking(move || answered.blocking_recv())
+                .await
+                .unwrap()
+        };
         answered
             .await?
             .map_err(|_| anyhow!("a call to the database panicked"))?
@@ -103,6 +111,17 @@ mod tests {
         let panicked = database.call(|| -> Result<()> { panic!("a bug") }).await;
         assert!(panicked.unwrap_err().to_string().contains("panicked"));
         assert_eq!(database.call(|| Ok(1)).await.unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_clock_does_not_go_on_during_a_call() {
+        let database = Database::start().unwrap();
+        let slow = database.call(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(())
+        });
+        let done = tokio::time::timeout(Duration::from_secs(1), slow).await;
+        done.unwrap().unwrap();
     }
 
     /// As when a client closes its connection, and then the daemon ends.
