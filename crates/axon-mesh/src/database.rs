@@ -11,6 +11,8 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 
 type Call = Box<dyn FnOnce() + Send>;
+/// Or what a panic has left.
+type Answer<T> = std::thread::Result<Result<T>>;
 
 #[derive(Clone)]
 pub(crate) struct Database {
@@ -40,6 +42,16 @@ impl Database {
         &self,
         call: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let answered = self.begin(call).await?;
+        #[cfg(test)]
+        let answered = holding_the_clock(answered);
+        Self::end(answered.await)
+    }
+
+    async fn begin<T: Send + 'static>(
+        &self,
+        call: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<oneshot::Receiver<Answer<T>>> {
         let turn = self.turn.clone().acquire_owned().await?;
         let runtime = tokio::runtime::Handle::current();
         let (answer, answered) = oneshot::channel();
@@ -52,17 +64,12 @@ impl Database {
         self.calls
             .send(Box::new(job))
             .map_err(|_| anyhow!("the database thread has ended"))?;
-        // A paused clock stands still for blocking work of the runtime alone. It
-        // would go on to the next timeout while this thread works.
-        #[cfg(test)]
-        let answered = async {
-            tokio::task::spawn_blocking(move || answered.blocking_recv())
-                .await
-                .unwrap()
-        };
-        answered
-            .await?
-            .map_err(|_| anyhow!("a call to the database panicked"))?
+        Ok(answered)
+    }
+
+    fn end<T>(answered: Result<Answer<T>, impl Into<anyhow::Error>>) -> Result<T> {
+        let answer = answered.map_err(Into::into)?;
+        answer.map_err(|_| anyhow!("a call to the database panicked"))?
     }
 
     /// Keeps all others waiting.
@@ -76,6 +83,15 @@ impl Database {
         let _last = self.turn.acquire().await;
         self.turn.close();
     }
+}
+
+/// A paused clock stands still for blocking work of the runtime alone. It would
+/// go on to the next timeout while the thread of the database works.
+#[cfg(test)]
+async fn holding_the_clock<T: Send + 'static>(
+    answered: oneshot::Receiver<Answer<T>>,
+) -> Result<Answer<T>> {
+    Ok(tokio::task::spawn_blocking(move || answered.blocking_recv()).await??)
 }
 
 #[cfg(test)]
@@ -111,6 +127,21 @@ mod tests {
         let panicked = database.call(|| -> Result<()> { panic!("a bug") }).await;
         assert!(panicked.unwrap_err().to_string().contains("panicked"));
         assert_eq!(database.call(|| Ok(1)).await.unwrap(), 1);
+    }
+
+    /// Without what `call` does for the clock of a test.
+    #[tokio::test]
+    async fn the_answer_comes_as_it_does_in_the_daemon() {
+        let database = Database::start().unwrap();
+        let answered = database.begin(|| Ok(1)).await.unwrap();
+        assert_eq!(Database::end(answered.await).unwrap(), 1);
+        let answered = database.begin(|| Err::<(), _>(anyhow!("no such row")));
+        let failed = Database::end(answered.await.unwrap().await);
+        assert_eq!(failed.unwrap_err().to_string(), "no such row");
+        let answered = database.begin(|| -> Result<()> { panic!("a bug") });
+        let panicked = Database::end(answered.await.unwrap().await);
+        assert!(panicked.unwrap_err().to_string().contains("panicked"));
+        assert_eq!(database.call(|| Ok(2)).await.unwrap(), 2);
     }
 
     #[tokio::test(start_paused = true)]

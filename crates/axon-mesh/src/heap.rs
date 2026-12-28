@@ -163,9 +163,24 @@ mod tests {
         assert!(gauge.is_due(156 * MB, later));
     }
 
+    /// In a process of its own: other tests change the size of this one.
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn what_a_long_read_leaves_is_given_back() {
+        let name = "heap::tests::what_a_long_read_leaves_is_given_back_after_its_end";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--ignored"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
     /// A read that takes longer than the time between two looks: many small
     /// blocks, all in use when memory is given back in the middle of it.
     #[test]
+    #[ignore = "started by the test above"]
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     fn what_a_long_read_leaves_is_given_back_after_its_end() {
         // Threads get arenas of their own, and the last block of each stays.
