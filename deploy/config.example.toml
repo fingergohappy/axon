@@ -15,6 +15,8 @@ tls_key = ""
 public_url = ""
 question_answer_mode = "native"
 allowed_workspaces = []
+# Commands in panes give way to the terminals while the machine is busy.
+cpu_priority = true
 
 # Optional push credentials. Keep private key files outside the repository.
 apns_key_path = ""

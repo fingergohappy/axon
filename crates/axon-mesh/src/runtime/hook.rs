@@ -620,11 +620,19 @@ fn apply_hook(record: &mut SessionRecord, event: &NormalizedHookEvent) -> bool {
 }
 
 fn is_agent_process(proc: &ProcessInfo) -> bool {
-    if axon_providers::is_bare_shell(&proc.comm, &[], "") {
-        return false;
+    agent_of(&proc.comm, proc.args.split_whitespace()).is_some()
+}
+
+/// The agent that this program is, or that it runs if it is an interpreter.
+pub(crate) fn agent_of<'a>(
+    comm: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> Option<ProviderId> {
+    if axon_providers::is_bare_shell(comm, &[], "") {
+        return None;
     }
     let prefix = {
-        let mut args = proc.args.split_whitespace();
+        let mut args = args.into_iter();
         let mut out = args.next().unwrap_or_default().to_owned();
         for arg in args {
             out.push(' ');
@@ -643,9 +651,9 @@ fn is_agent_process(proc: &ProcessInfo) -> bool {
         ProviderId::Agy,
     ]
     .into_iter()
-    .any(|provider| {
-        let sig = axon_providers::signature(provider);
-        sig.comm.is_match(&proc.comm) || sig.args.is_match(&prefix)
+    .find(|provider| {
+        let sig = axon_providers::signature(*provider);
+        sig.comm.is_match(comm) || sig.args.is_match(&prefix)
     })
 }
 

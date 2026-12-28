@@ -67,6 +67,7 @@ impl Mesh {
                 // them be idle for long, so all that there are would stay.
                 // None of their work waits for other work on such a thread.
                 .max_blocking_threads(4)
+                .on_thread_start(crate::priority::thread_started)
                 .enable_all()
                 .build()?
                 .block_on(mesh.follow(cancel))

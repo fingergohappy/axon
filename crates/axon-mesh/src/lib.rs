@@ -30,6 +30,7 @@ mod panes;
 mod peers;
 mod persist;
 mod presence;
+pub mod priority;
 mod projection;
 mod push;
 #[cfg(feature = "quic")]
@@ -1790,6 +1791,7 @@ pub async fn serve(
             _ = mesh.sync_desktop_presence() => anyhow::bail!("desktop presence sync stopped"),
             _ = mesh.outbox() => anyhow::bail!("outbox stopped"),
             _ = mesh.maintenance() => anyhow::bail!("maintenance stopped"),
+            _ = priority::watch(mesh.config.cpu_priority) => anyhow::bail!("priority watch stopped"),
         }
         Ok(())
     }

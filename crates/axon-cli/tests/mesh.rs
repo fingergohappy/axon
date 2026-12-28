@@ -11,6 +11,9 @@ mod headless;
 mod interaction;
 #[path = "mesh/invoke.rs"]
 mod invoke;
+#[cfg(target_os = "linux")]
+#[path = "mesh/priority.rs"]
+mod priority;
 #[path = "mesh/retention.rs"]
 mod retention;
 #[path = "mesh/siligo.rs"]

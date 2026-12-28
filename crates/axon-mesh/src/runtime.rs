@@ -6,6 +6,8 @@ pub(crate) mod reply;
 pub(crate) mod screen;
 pub(crate) mod transcript;
 
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) use hook::agent_of;
 pub(crate) use hook::hook;
 
 use std::{

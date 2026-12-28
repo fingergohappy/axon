@@ -247,6 +247,7 @@ tls_key = ""
 public_url = ""                      # 可选：用于 siligo://pair 二维码
 question_answer_mode = "native"      # native | escape
 allowed_workspaces = []              # 可选：限制本地 POST /v1/channels 与文件上传的工作区根目录（默认空 = 不限目录）
+cpu_priority = true                  # 机器忙时先保证打字：面板里的命令让着终端（Linux 需由 systemd 启动；macOS 改完用 axon service restart 生效）
 ```
 
 无头 worker 的账号与并发也写在 `config.toml` 里，daemon 启动时读取，改完要重启：

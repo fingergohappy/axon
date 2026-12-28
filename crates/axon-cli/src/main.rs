@@ -476,6 +476,7 @@ fn main() -> Result<()> {
     }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .on_thread_start(axon_mesh::priority::thread_started)
         .enable_all()
         .build()?
         .block_on(run(cli))
