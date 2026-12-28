@@ -127,14 +127,6 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
         "linux" => Manager::Systemd,
         "macos" => {
             let is_first = is_first(action, &home, config.as_deref());
-            if matches!(action, Action::Install | Action::Restart) {
-                // Between unloading and loading there is no daemon. Neither Ctrl-C
-                // nor a lost connection may leave it like that.
-                for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
-                    // SAFETY: ignoring a signal has no preconditions.
-                    unsafe { libc::signal(signal, libc::SIG_IGN) };
-                }
-            }
             // SAFETY: getuid takes no arguments and has no preconditions.
             Manager::Launchd(unsafe { libc::getuid() }, is_first)
         }
@@ -160,6 +152,28 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
         std::thread::sleep,
         execute,
     )
+}
+
+/// Between unloading and loading there is no daemon. While this lives, neither
+/// Ctrl-C nor a lost connection leaves it like that, here and for launchctl.
+struct Uninterrupted([(libc::c_int, libc::sighandler_t); 3]);
+
+impl Uninterrupted {
+    fn begin() -> Self {
+        Self([libc::SIGHUP, libc::SIGINT, libc::SIGTERM].map(|signal| {
+            // SAFETY: ignoring a signal has no preconditions.
+            (signal, unsafe { libc::signal(signal, libc::SIG_IGN) })
+        }))
+    }
+}
+
+impl Drop for Uninterrupted {
+    fn drop(&mut self) {
+        for (signal, before) in self.0 {
+            // SAFETY: this is what was there before.
+            unsafe { libc::signal(signal, before) };
+        }
+    }
 }
 
 fn execute(program: &str, args: &[&str], deadline: Option<Instant>) -> Result<i32> {
@@ -366,8 +380,13 @@ impl Manager {
             true => Some(fs::read_to_string(&path)?),
             false => None,
         };
+        // From the new file until launchd has read it.
+        let mut _uninterrupted = None;
         if action == Install {
             let body = self.render(home, binary, config, current_path)?;
+            if old_file.is_some() && matches!(self, Self::Launchd(..)) {
+                _uninterrupted = Some(Uninterrupted::begin());
+            }
             if matches!(self, Self::Launchd(..)) {
                 fs::DirBuilder::new()
                     .recursive(true)
@@ -386,6 +405,7 @@ impl Manager {
             let old = fs::read_to_string(&path)?;
             match with_process_type(&old, is_first) {
                 Some(new) if new != old => {
+                    _uninterrupted = Some(Uninterrupted::begin());
                     atomic_write(&path, new.as_bytes(), 0o644, true)?;
                     old_file = Some(old);
                 }
@@ -456,9 +476,11 @@ impl Manager {
                         reload(&target, &domain, file, old, ctl, sleep)?;
                     }
                     Install | Start | Restart => {
+                        // Of a daemon that does not end, this takes some 10 s.
+                        let deadline = Some(Instant::now() + RELOAD_TIMEOUT);
                         let loaded = match action {
-                            Start => ctl(&["kickstart", &target], None)?,
-                            Restart => ctl(&["kickstart", "-k", &target], None)?,
+                            Start => ctl(&["kickstart", &target], deadline)?,
+                            Restart => ctl(&["kickstart", "-k", &target], deadline)?,
                             _ => false,
                         };
                         if !loaded {
@@ -494,11 +516,12 @@ fn reload(
     while waited.max(start.elapsed()) < RELOAD_TIMEOUT {
         // bootout returns before launchd has removed the job, which it does when
         // the daemon has ended.
-        if matches!(ctl(&["print", target]), Ok(true)) {
-            if unloaded.is_err() {
-                unloaded = ctl(&["bootout", target]);
-            }
-        } else {
+        let is_there = ctl(&["print", target]);
+        if unloaded.is_err() && !matches!(is_there, Ok(false)) {
+            unloaded = ctl(&["bootout", target]);
+        }
+        // Without an answer it may be there or not, so it is worth a try.
+        if !matches!(is_there, Ok(true)) {
             match ctl(&["bootstrap", domain, file]) {
                 Ok(true) if is_old_file => {
                     let why = why.unwrap_or_else(|| anyhow!("unknown error"));
@@ -510,8 +533,9 @@ fn reload(
                 Ok(false) => why = Some(anyhow!("there is no {domain}")),
                 Err(error) => why = Some(error),
             }
-            refusals += 1;
-            if refusals == REFUSALS {
+            // As long as the old job is there, that says nothing about the file.
+            refusals += u32::from(is_there.is_ok());
+            if refusals == REFUSALS && !is_old_file {
                 is_old_file = put_old_file_back().is_ok();
             }
         }
@@ -883,6 +907,19 @@ mod tests {
             assert!(launchd.leaves.is_none(), "still the old one");
             assert!(launchd.now <= Duration::from_secs(takes + 1));
         }
+        // Neither does it take the new file back while the old daemon ends, nor
+        // forget to ask that one again.
+        for bootout in [1, 3] {
+            let fails: Fails = match bootout {
+                1 => |name, _| (name == "print").then_some(Ok(5)),
+                _ => |name, n| (name == "print" || name == "bootout" && n < 3).then_some(Ok(5)),
+            };
+            let (launchd, file, result) = update(12, fails, "nothing")?;
+            result?;
+            assert!(launchd.is_loaded && launchd.leaves.is_none());
+            assert!(file.contains(PROCESS_TYPE), "the old file is back");
+            assert_eq!(launchd.calls["bootout"], bootout);
+        }
         let fails: [Fails; 5] = [
             |name, n| (name == "bootout" && n < 3).then_some(Ok(5)),
             |name, n| (name == "bootout" && n < 3).then(|| bail!("timed out")),
@@ -896,6 +933,66 @@ mod tests {
             assert!(launchd.is_loaded && launchd.leaves.is_none(), "{n}");
             assert!(file.contains(PROCESS_TYPE), "{n}");
         }
+        Ok(())
+    }
+
+    /// Alone in its process, for signals are for all of it.
+    #[test]
+    fn only_a_reload_cannot_be_interrupted() {
+        let name = "service::tests::signals_during_a_reload_and_a_restart";
+        let status = Command::new(env::current_exe().unwrap())
+            .args([name, "--exact", "--ignored"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    #[ignore = "run by the test before this one"]
+    fn signals_during_a_reload_and_a_restart() -> Result<()> {
+        let is_ignored = || {
+            [libc::SIGHUP, libc::SIGINT, libc::SIGTERM].map(|signal| {
+                // SAFETY: only reads what there is, into a structure of its own.
+                unsafe {
+                    let mut now: libc::sigaction = std::mem::zeroed();
+                    assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut now), 0);
+                    now.sa_sigaction == libc::SIG_IGN
+                }
+            })
+        };
+        let home = tempfile::tempdir()?;
+        let run = |action, is_first, fails: bool| {
+            let mut calls = vec![];
+            let result = Manager::Launchd(501, is_first).apply(
+                action,
+                home.path(),
+                Path::new("/bin/axon"),
+                None,
+                None,
+                |_| {},
+                |_, args, deadline| {
+                    let ignored = is_ignored();
+                    assert!(ignored.iter().all(|i| *i == ignored[0]));
+                    calls.push((args[0].to_owned(), ignored[0], deadline.is_some()));
+                    ensure!(!fails, "launchctl hangs");
+                    Ok(if args[0] == "print" { 113 } else { 0 })
+                },
+            );
+            assert_eq!(result.is_ok(), !fails);
+            assert_eq!(is_ignored(), [false; 3], "as before");
+            Ok::<_, anyhow::Error>(calls)
+        };
+        let call = |name: &str, ignored, has_limit| (name.to_owned(), ignored, has_limit);
+        let reload = ["bootout", "print", "bootstrap"].map(|name| call(name, true, true));
+        assert_eq!(
+            run(Install, false, false)?,
+            [call("bootstrap", false, false)]
+        );
+        assert_eq!(run(Install, false, false)?, reload);
+        assert_eq!(run(Restart, true, false)?, reload);
+        assert_eq!(run(Restart, true, false)?, [call("kickstart", false, true)]);
+        assert_eq!(run(Start, true, false)?, [call("kickstart", false, true)]);
+        assert_eq!(run(Restart, true, true)?, [call("kickstart", false, true)]);
         Ok(())
     }
 
