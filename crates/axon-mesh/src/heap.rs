@@ -1,5 +1,6 @@
 //! Keeps the memory of a daemon that runs for weeks close to what it needs.
 
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 use std::time::{Duration, Instant};
 
 /// How often the size is looked up, which costs some microseconds.
@@ -66,10 +67,10 @@ pub fn limit_arenas() {
     }
 }
 
-/// Two leave a little less behind, but four histories that are read at once then
-/// wait for each other and take half as much time again.
+/// Four leave some 7 MB less behind, but the threads of several searches then
+/// wait for each other, which takes twice the time and almost twice the CPU.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const ARENAS: libc::c_int = 4;
+const ARENAS: libc::c_int = 8;
 
 /// Memory of this process that no file backs.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
