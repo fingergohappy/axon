@@ -2,13 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-/// How long a thread for blocking work waits for more. Each thread keeps up to
-/// a thousand small blocks that it has freed, and each of those keeps a page.
-/// The scan wakes the idle threads in turn, several times a second, so with the
-/// usual ten seconds none of them ever ends: there remain as many as were once
-/// busy at the same time. A new one costs less than a tenth of a millisecond.
-pub const IDLE_THREAD: Duration = Duration::from_millis(100);
-
 /// How often the size is looked up, which costs some microseconds.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const LOOK: Duration = Duration::from_secs(1);

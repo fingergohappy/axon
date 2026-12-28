@@ -63,7 +63,10 @@ impl Mesh {
         let (guard, cancel) = oneshot::channel();
         let result = tokio::task::spawn_blocking(move || {
             tokio::runtime::Builder::new_current_thread()
-                .thread_keep_alive(crate::heap::IDLE_THREAD)
+                // As many as panes are scanned at once. The scan never lets
+                // them be idle for long, so all that there are would stay.
+                // None of their work waits for other work on such a thread.
+                .max_blocking_threads(4)
                 .enable_all()
                 .build()?
                 .block_on(mesh.follow(cancel))
@@ -934,7 +937,7 @@ mod tests {
             // Hold all DB permits while follow() starts so scan_screens queues on the FIFO
             // database semaphore, then release and trigger stop_tx (so `scan` exits before
             // `cancel`, exercising the `_ = &mut scan` arm without double-polling `scan`).
-            let permits = mesh.database.clone().acquire_owned().await.unwrap();
+            let permits = mesh.database.hold().await.unwrap();
             let (_cancel_tx, cancel_rx) = oneshot::channel::<()>();
             let follow_mesh = mesh.clone();
             let handle = tokio::spawn(async move { follow_mesh.follow(cancel_rx).await });

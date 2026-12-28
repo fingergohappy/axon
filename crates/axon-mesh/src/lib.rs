@@ -10,6 +10,7 @@ mod bus;
 mod compat;
 mod control;
 mod courier;
+mod database;
 mod dialogs;
 mod events;
 mod files;
@@ -302,7 +303,7 @@ struct Inner {
     peer_event_slots: HashMap<String, Arc<Semaphore>>,
     store: Store,
     stop: tokio::sync::watch::Receiver<bool>,
-    database: Arc<Semaphore>,
+    database: database::Database,
     channels: ChannelService,
     mux: Arc<NativePtyBackend>,
     http: reqwest::Client,
@@ -603,7 +604,7 @@ impl Mesh {
         let mesh = Mesh(Arc::new(Inner {
             config,
             stop,
-            database: Arc::new(Semaphore::new(1)),
+            database: database::Database::start()?,
             peer_wakes: peers
                 .keys()
                 .map(|id| (id.clone(), Arc::new(Notify::new())))
@@ -1306,13 +1307,8 @@ impl Mesh {
         &self,
         f: impl FnOnce(&Mesh) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = self.database.clone().acquire_owned().await?;
         let m = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            f(&m)
-        })
-        .await?
+        self.database.call(move || f(&m)).await
     }
 
     fn routes(&self, private: bool) -> Router {
@@ -1734,8 +1730,9 @@ pub async fn serve(
     let (mesh, worker) = Mesh::new(config, peers, store, channels, mux, wait.clone(), observer)?;
     #[cfg(feature = "quic")]
     let udp = quic::Server::bind(&mesh.config, acceptor.as_ref()).await?;
-    mesh.startup().await?;
-    {
+    let database = mesh.database.clone();
+    let result = async {
+        mesh.startup().await?;
         let wait_for_stop = move || {
             let mut rx = wait.clone();
             async move {
@@ -1794,12 +1791,16 @@ pub async fn serve(
             _ = mesh.outbox() => anyhow::bail!("outbox stopped"),
             _ = mesh.maintenance() => anyhow::bail!("maintenance stopped"),
         }
+        Ok(())
     }
+    .await;
     // Hyper may finish the HTTP handshake before the upgraded task exits.
     // Keep the runtime alive long enough for the final stream-state frames.
     drop(mesh);
     let _ = tokio::time::timeout(Duration::from_secs(1), stop.closed()).await;
-    Ok(())
+    // Writes that have been asked for, and the one that is under way.
+    let _ = tokio::time::timeout(Duration::from_secs(5), database.close()).await;
+    result
 }
 
 #[cfg(test)]

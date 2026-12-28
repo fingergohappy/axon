@@ -2224,7 +2224,7 @@ async fn an_answer_does_not_hide_the_next_dialog() -> Result<()> {
     f.hook(json!({"hook_event_name": "SessionStart"}))?;
     ask("one")?;
     // Hold the database, so that the next dialog comes before the answer is stored.
-    let permit = f.mesh.database.clone().acquire_owned().await?;
+    let permit = f.mesh.database.hold().await?;
     let keys = f.mesh.agent_status(id).await?;
     assert_eq!(keys, Some(Waiting));
     f.mesh.note_choice(id);
