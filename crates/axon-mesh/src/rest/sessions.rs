@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     panes::{self, Create, Destination},
-    runtime::{self, transcript},
+    runtime::{self, pages::Purpose, transcript},
     workers::gate,
 };
 use axon_dispatch::{AgentMessageService, TimelineService, read_state::PaneEdits};
@@ -324,11 +324,6 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
 
     if !r.transcript_path.is_empty() || !r.native_session_id.is_empty() {
         let target = transcript::target(&r);
-        let provider = m
-            .providers
-            .registry
-            .get(target.provider_id)
-            .context("unknown provider")?;
         let cursor = if let Some((_, c)) = jsonl_before.as_ref() {
             Some(c.clone())
         } else {
@@ -341,13 +336,9 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
         };
         let dedup_slack = phone_prompts.len().min(200);
         let jsonl_limit = (limit + 1 + dedup_slack).min(1500);
-        if let Ok(history) = provider
-            .fetch_history_page(
-                &target.transcript,
-                cursor.as_ref(),
-                jsonl_limit,
-                &m.providers.env,
-            )
+        if let Ok(history) = m
+            .providers
+            .page(Purpose::Open, target, cursor, jsonl_limit)
             .await
         {
             let actual_tag = transcript::conversation_tag(&r, &history.source);

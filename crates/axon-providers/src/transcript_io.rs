@@ -9,7 +9,6 @@ use std::{
     path::Path,
     time::{Duration, SystemTime},
 };
-use tokio::sync::Semaphore;
 
 const CHUNK: u64 = 8 << 20;
 pub(crate) const MAX_LINE: u64 = 32 << 20;
@@ -17,25 +16,6 @@ const HISTORY: u64 = 32 << 20;
 const PAGE_INIT_WINDOW: u64 = 2 << 20;
 const PAGE_MAX_STEP: u64 = 16 << 20;
 const MAX_TURN_LOOKBACK: u64 = 64 << 20;
-
-/// Histories that are read at the same time. One can take 64 MB while it is
-/// parsed, and every pattern keeps the working memory of as many threads as have
-/// ever used it at once. The search reads four at a time and has little time.
-const READERS: usize = 4;
-
-/// Read a page of a history on a thread of its own, when it is its turn.
-pub(crate) async fn read_in_turn<T: Send + 'static>(
-    read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> anyhow::Result<T> {
-    static TURNS: Semaphore = Semaphore::const_new(READERS);
-    let turn = TURNS.acquire().await?;
-    tokio::task::spawn_blocking(move || {
-        // Who asked may be gone, but the thread is still busy.
-        let _turn = turn;
-        read()
-    })
-    .await?
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawLine {
@@ -627,36 +607,6 @@ pub(crate) fn save_cursors(path: &Path, doc: &impl Serialize) -> io::Result<()> 
 mod tests {
     use super::*;
     use tempfile::TempDir;
-
-    #[tokio::test]
-    async fn histories_are_read_a_few_at_a_time() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NOW: AtomicUsize = AtomicUsize::new(0);
-        static MOST: AtomicUsize = AtomicUsize::new(0);
-        let ask = || {
-            let mut asked = tokio::task::JoinSet::new();
-            for _ in 0..16 {
-                asked.spawn(read_in_turn(|| {
-                    MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(50));
-                    NOW.fetch_sub(1, Ordering::SeqCst);
-                    Ok(())
-                }));
-            }
-            asked
-        };
-        // Clients that have gone do not make room for others.
-        let gone = ask();
-        while NOW.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        drop(gone);
-        let mut asked = ask();
-        while let Some(done) = asked.join_next().await {
-            done.unwrap().unwrap();
-        }
-        assert!((1..=READERS).contains(&MOST.load(Ordering::SeqCst)));
-    }
 
     #[test]
     fn complete_raw_offsets_and_partial_utf8_across_appends() -> io::Result<()> {

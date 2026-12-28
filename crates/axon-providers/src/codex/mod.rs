@@ -336,7 +336,7 @@ async fn page(
     parse: fn(&[transcript_io::RawLine]) -> Vec<ChatEntry>,
 ) -> anyhow::Result<crate::HistoryPage> {
     let (transcript, before, env) = (transcript.clone(), before.cloned(), env.clone());
-    transcript_io::read_in_turn(move || {
+    tokio::task::spawn_blocking(move || {
         let Some(path) = session::resolve(&transcript, &env, false) else {
             return Ok(Default::default());
         };
@@ -348,5 +348,5 @@ async fn page(
             parse,
         )?)
     })
-    .await
+    .await?
 }

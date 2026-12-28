@@ -1,5 +1,5 @@
 //! One-hop search. Each owner applies the same ordering and limit as the gateway.
-use crate::{Api, Mesh, auth::Sender};
+use crate::{Api, Mesh, auth::Sender, runtime::pages::Purpose};
 use anyhow::{Result, ensure};
 use axon_dispatch::{Error, SessionRecord, SessionService};
 use axon_mux::Mux;
@@ -521,14 +521,9 @@ impl Mesh {
                 let fetches = stream::iter(active_with_jsonl)
                     .map(|record| async move {
                         let target = crate::runtime::transcript::target(&record);
-                        let provider = self.providers.registry.get(target.provider_id)?;
-                        let page = provider
-                            .fetch_history_page(
-                                &target.transcript,
-                                None,
-                                JSONL_SEARCH_PER_SESSION,
-                                &self.providers.env,
-                            )
+                        let page = self
+                            .providers
+                            .page(Purpose::Search, target, None, JSONL_SEARCH_PER_SESSION)
                             .await
                             .ok()?;
                         let fallback_ts = if page.source.is_empty() {

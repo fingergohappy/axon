@@ -1,6 +1,7 @@
 //! Native provider state. Process samples, private hooks and transcript batches
 //! revalidate the launch inside Mesh::db before merging into its current run.
 mod hook;
+pub(crate) mod pages;
 pub(crate) mod reply;
 pub(crate) mod screen;
 pub(crate) mod transcript;
@@ -68,6 +69,7 @@ pub(crate) struct Providers {
     pub(crate) registry: Arc<Registry>,
     pub(crate) env: EnvMap,
     ready: tokio::sync::Notify,
+    readers: pages::Readers,
     bindings: tokio::sync::Mutex<Option<transcript::Bindings>>,
     trackers: Mutex<HashMap<String, BackgroundTaskTracker>>,
     echoed_prompts: Mutex<HashMap<String, HashSet<String>>>,
@@ -83,6 +85,7 @@ impl Default for Providers {
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect(),
             ready: Default::default(),
+            readers: Default::default(),
             bindings: Default::default(),
             trackers: Default::default(),
             echoed_prompts: Default::default(),
@@ -428,6 +431,7 @@ pub(crate) fn fixture() -> SessionRecord {
         turns: Default::default(),
         persisted_launch_pid: Default::default(),
         ready: Default::default(),
+        readers: Default::default(),
     };
     providers
         .new_session(
