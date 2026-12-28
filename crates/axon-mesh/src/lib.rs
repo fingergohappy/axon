@@ -1793,6 +1793,7 @@ pub async fn serve(
             _ = mesh.sync_desktop_presence() => anyhow::bail!("desktop presence sync stopped"),
             _ = mesh.outbox() => anyhow::bail!("outbox stopped"),
             _ = mesh.maintenance() => anyhow::bail!("maintenance stopped"),
+            _ = heap::watch() => anyhow::bail!("memory watch stopped"),
         }
     }
     // Hyper may finish the HTTP handshake before the upgraded task exits.
