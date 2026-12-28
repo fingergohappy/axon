@@ -21,7 +21,8 @@ fn fixture() -> Fixture {
         std::fs::create_dir(path).unwrap();
     }
     let scope = Scope {
-        roots: vec![root.to_str().unwrap().to_owned()],
+        roots: vec![root.clone()],
+        is_chosen: true,
         closed: Vec::new(),
         read_only: Vec::new(),
     };
@@ -556,6 +557,15 @@ fn a_folder_without_the_right_to_search_it_says_so() {
             assert_refused(refused, 403, "file_not_readable");
         }
     }
+    // Also if there is nothing in it that would have to be looked at.
+    std::fs::create_dir(f.root.join("empty")).unwrap();
+    f.write("programs/make", "x");
+    for name in ["empty", "programs"] {
+        mode(&f.root.join(name), 0o444);
+        let refused = list_of(&f.at(name));
+        mode(&f.root.join(name), 0o755);
+        assert_refused(refused, 403, "file_not_readable");
+    }
     mode(&f.root, 0o000);
     let refused = [f.read("a.md"), list_of("")];
     mode(&f.root, 0o755);
@@ -563,7 +573,7 @@ fn a_folder_without_the_right_to_search_it_says_so() {
         assert_refused(refused, 403, "file_not_readable");
     }
     let mut f = f;
-    f.scope.roots = vec![f.at("gone")];
+    f.scope.roots = vec![f.root.join("gone")];
     f.root = f.root.join("gone");
     assert_refused(f.read("a.md"), 404, "folder_not_found");
 }
@@ -574,7 +584,7 @@ fn hidden_is_meant_within_the_workspace() {
     let mut f = fixture();
     f.root = f.root.join(".notes/vault");
     std::fs::create_dir_all(&f.root).unwrap();
-    f.scope.roots = vec![f.root.to_str().unwrap().to_owned()];
+    f.scope.roots = vec![f.root.clone()];
     assert_eq!(f.change("a.md", "", "x").0, 200);
     assert_eq!(f.overwrite("a.md", b"y").0, 200);
     assert_refused(f.overwrite(".obsidian/a.md", b"y"), 403, "hidden_path");
@@ -629,10 +639,11 @@ fn the_daemon_closes_what_its_configuration_names() {
     let config = NodeConfig {
         db_path: "/state/axon.db".into(),
         tls_key: "/keys/tls.pem".into(),
-        apns_key_path: "/keys/a.p8".into(),
+        // As it is read, with the home directory and without the spaces.
+        apns_key_path: " ~/keys/a.p8 ".into(),
         ..Default::default()
     };
-    let scope = Scope::new(&config);
+    let scope = Scope::new(&config).unwrap();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let is_closed = |path: &Path| scope.closed.iter().any(|p| p == path);
     for name in [".ssh", ".gnupg", ".config/axon", ".local/state/axon"] {
@@ -641,13 +652,69 @@ fn the_daemon_closes_what_its_configuration_names() {
     for path in [
         "/state",
         "/state/axon.db-wal",
+        "/state/file-writes",
         "/keys/tls.pem",
-        "/keys/a.p8",
     ] {
         assert!(is_closed(Path::new(path)), "{path}");
     }
+    assert!(is_closed(&home.join("keys/a.p8")));
+    let config = NodeConfig {
+        tls_key: "~/keys/tls.pem".into(),
+        ..config
+    };
+    let scope = Scope::new(&config).unwrap();
+    assert!(scope.closed.contains(&home.join("keys/tls.pem")));
     let library = scope.read_only.contains(&home.join("Library"));
     assert_eq!(library, cfg!(target_os = "macos"));
+}
+
+/// What is closed cannot be made either, and nothing is open because of an error.
+#[test]
+fn what_is_closed_but_not_found_stays_closed() {
+    let mut f = fixture();
+    f.write("a.md", "x");
+    f.scope.closed = vec![f.root.join("peers.toml"), f.root.join("none/key.pem")];
+    assert_refused(f.overwrite("peers.toml", b"x"), 403, "protected_path");
+    assert_refused(f.change("PEERS.toml", "", "x"), 403, "protected_path");
+    assert_eq!(f.names(), ["a.md"]);
+    assert_eq!(f.overwrite("a.md", b"y").0, 200);
+    // SAFETY: it only returns a number.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let locked = f.root.join("locked");
+    f.write("locked/key.pem", "x");
+    f.scope.closed = vec![locked.join("key.pem")];
+    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o000)).unwrap();
+    let found = (f.read("a.md"), f.overwrite("a.md", b"z"));
+    std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o700)).unwrap();
+    assert_refused(found.0, 403, "protected_path");
+    assert_refused(found.1, 403, "protected_path");
+}
+
+/// A link that takes the place of a workspace opens no folder that is closed.
+#[test]
+fn a_closed_folder_is_a_workspace_only_by_its_own_name() {
+    let mut f = fixture();
+    std::fs::write(f.outside.join("id"), "x").unwrap();
+    let link = f.root.join("link");
+    symlink(&f.outside, &link).unwrap();
+    f.scope.closed = vec![f.outside.clone()];
+    f.scope.roots = vec![link.clone()];
+    for path in [&link, &f.outside] {
+        let path = path.join("id");
+        let refused = done(read(&f.scope, path.to_str().unwrap(), 0, None, None));
+        assert_refused(refused, 403, "protected_path");
+    }
+    // That is what the user has chosen.
+    f.scope.roots = vec![f.outside.clone()];
+    let path = f.outside.join("id");
+    let open = done(read(&f.scope, path.to_str().unwrap(), 0, None, None));
+    assert_eq!(open.0, 200);
+    // And not the home directory, which nobody has written down.
+    f.scope.is_chosen = false;
+    let refused = done(read(&f.scope, path.to_str().unwrap(), 0, None, None));
+    assert_refused(refused, 403, "protected_path");
 }
 
 /// The text is there already, but the request was never right.
@@ -665,6 +732,10 @@ fn a_wrong_request_is_not_taken_for_a_second_one() {
     ] {
         assert_refused(f.patch("a.md", "old", "new", wrong), 400, "invalid_edits");
     }
+    // The base is there too, so the edits can be tried.
+    let other = json!([{"offset": 0, "length": 3, "text": "abc"}]);
+    assert_refused(f.patch("a.md", "new", "new", other), 422, "hash_mismatch");
+    assert_eq!(f.patch("a.md", "new", "new", edits.clone()).0, 200);
     std::fs::hard_link(&path, f.root.join("b.md")).unwrap();
     let refused = f.patch("a.md", "old", "new", edits.clone());
     assert_refused(refused, 403, "file_not_writable");
@@ -723,7 +794,7 @@ fn a_workspace_can_be_spelled_in_another_way() {
     let root = f.root.join("Caf\u{e9} Notes");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("a.md"), "x").unwrap();
-    f.scope.roots = vec![root.to_str().unwrap().to_owned()];
+    f.scope.roots = vec![root.clone()];
     for name in ["cafe\u{301} notes", "CAF\u{c9} NOTES", "Caf\u{e9} Notes"] {
         assert_eq!(f.read(&format!("{name}/a.md")).0, 200, "{name}");
         assert_eq!(f.overwrite(&format!("{name}/b.md"), b"y").0, 200, "{name}");
@@ -737,7 +808,11 @@ fn a_link_to_the_workspace_is_outside_of_it() {
     let f = fixture();
     f.write("a.md", "x");
     symlink(&f.root, f.outside.join("link")).unwrap();
-    let path = f.outside.join("link/a.md");
-    let refused = done(read(&f.scope, path.to_str().unwrap(), 0, None, None));
-    assert_refused(refused, 403, "outside_workspace");
+    // Also above it: the link can lead elsewhere a moment later.
+    symlink(f.root.parent().unwrap(), f.outside.join("up")).unwrap();
+    for path in ["link/a.md", "up/work/a.md"] {
+        let path = f.outside.join(path);
+        let refused = done(read(&f.scope, path.to_str().unwrap(), 0, None, None));
+        assert_refused(refused, 403, "outside_workspace");
+    }
 }

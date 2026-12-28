@@ -94,6 +94,14 @@ struct Refresh {
     retry_at: Option<Instant>,
 }
 
+/// Where the key is read from, if there is one.
+pub(super) fn key_path(config: &NodeConfig) -> Result<Option<PathBuf>> {
+    let path = &config.tls_key;
+    (!path.trim().is_empty())
+        .then(|| expand(path).map(PathBuf::from))
+        .transpose()
+}
+
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
@@ -107,7 +115,7 @@ impl CertReloader {
     fn new(config: &NodeConfig) -> Result<Self> {
         let files = Identity {
             cert: expand(&config.tls_cert)?.into(),
-            key: expand(&config.tls_key)?.into(),
+            key: key_path(config)?.context("missing TLS key")?,
         };
         let stamps = files.stamps()?;
         let current = Mutex::new(files.read(&stamps)?);

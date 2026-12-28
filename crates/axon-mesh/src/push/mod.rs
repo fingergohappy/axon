@@ -1,6 +1,7 @@
 //! Only the owner enqueues a notice, after committing the observation. Peer
 //! projections, WS replay and cold transcript seeds never enter this queue.
 mod client;
+pub(crate) use client::apns_key_path;
 
 use crate::{
     Mesh,

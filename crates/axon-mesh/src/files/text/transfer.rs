@@ -80,34 +80,47 @@ pub(super) async fn receive(
     limit: usize,
     share: impl Fn(usize) -> usize,
 ) -> Result<(Vec<u8>, Permit)> {
+    let length = headers.get(header::CONTENT_LENGTH);
+    let length = length.and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+    let length = length.unwrap_or(limit);
+    let room = match length > limit {
+        true => Err(too_large()),
+        false => room(share(length)).await,
+    };
+    let is_refused = room.is_err();
     let mut body = body.into_data_stream();
-    let received = collect(headers, &mut body, limit, share).await;
-    if received.is_err() {
+    let received = match room {
+        Ok(permit) => collect(&mut body, length, limit)
+            .await
+            .map(|text| (text, permit)),
+        Err(e) => Err(e),
+    };
+    // Such a client sends the body only when somebody begins to read it.
+    let waits = headers.get(header::EXPECT);
+    let waits = waits.is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    if received.is_err() && !(is_refused && waits) {
         // Most clients only look at the answer after they have sent all.
         let _ = timeout(STALL, discard(body)).await;
     }
-    received
+    let (text, mut permit) = received?;
+    shrink(&mut permit, share(text.len()));
+    Ok((text, permit))
 }
 
-async fn collect(
-    headers: &HeaderMap,
-    body: &mut BodyDataStream,
-    limit: usize,
-    share: impl Fn(usize) -> usize,
-) -> Result<(Vec<u8>, Permit)> {
-    let length = headers.get(header::CONTENT_LENGTH);
-    let length = length.and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-    if length.is_some_and(|length| length > limit) {
-        return Err(too_large());
-    }
-    let permit = room(share(length.unwrap_or(limit))).await?;
-    // Only what is filled takes memory.
-    let mut text = Vec::with_capacity(length.unwrap_or(0));
+/// Without a length, it was for the largest one.
+fn shrink(permit: &mut Permit, bytes: usize) {
+    let share = bytes.div_ceil(MIB).max(1);
+    drop(permit.split(permit.num_permits().saturating_sub(share)));
+}
+
+async fn collect(body: &mut BodyDataStream, length: usize, limit: usize) -> Result<Vec<u8>> {
+    // Only what is filled takes memory, and it is not moved while it grows.
+    let mut text = Vec::with_capacity(length);
     loop {
         let part = timeout(STALL, body.next()).await;
         let broken = || bad("the body is not complete");
         let Some(part) = part.map_err(|_| broken())? else {
-            return Ok((text, permit));
+            return Ok(text);
         };
         let part = part.map_err(|_| broken())?;
         if text.len() + part.len() > limit {
@@ -136,9 +149,7 @@ pub(super) fn pieces(mut text: Bytes) -> impl Stream<Item = Bytes> {
 /// Sends it, and keeps the memory until then. A client that takes nothing for a
 /// while loses the connection, and does not keep others waiting.
 pub(super) fn send(text: Bytes, mut permit: Permit) -> Body {
-    // It was for the largest one.
-    let share = text.len().div_ceil(MIB).max(1);
-    drop(permit.split(permit.num_permits().saturating_sub(share)));
+    shrink(&mut permit, text.len());
     if text.len() <= PIECE {
         return Body::from(text);
     }
@@ -192,6 +203,35 @@ mod tests {
             refused.await.unwrap_err().to_string(),
             "file exceeds 20 MiB"
         );
+    }
+
+    /// Without a length it takes as much as for the largest one, until it is known.
+    #[tokio::test]
+    async fn a_body_without_a_length_gives_memory_back() {
+        let (text, permit) = receive(&HeaderMap::new(), body(1).0, 8 * MIB, |n| 2 * n + MIB)
+            .await
+            .unwrap();
+        assert_eq!((text.len(), permit.num_permits()), (MIB, 3));
+        // It is never moved while it grows.
+        assert!(text.capacity() >= 8 * MIB);
+    }
+
+    /// Such a client sends nothing until it is asked to go on.
+    #[tokio::test]
+    async fn a_client_that_waits_is_not_asked_for_a_body_that_is_too_large() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, (4 * MIB).into());
+        headers.insert(header::EXPECT, "100-continue".parse().unwrap());
+        let (body, taken) = body(4);
+        assert!(receive(&headers, body, 3 * MIB, |n| n).await.is_err());
+        assert_eq!(taken.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_fails_is_an_error_of_the_server() {
+        let lost: Result<()> = apart(|| panic!("on purpose")).await;
+        let answer = crate::rest::failure(lost.unwrap_err());
+        assert_eq!(answer.status(), 500);
     }
 
     /// The memory of all is taken: the next one is not even read.

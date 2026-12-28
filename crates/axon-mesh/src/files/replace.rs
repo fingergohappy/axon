@@ -19,7 +19,7 @@ use std::{
 };
 
 use rustix::{
-    fs::{self, Access, AtFlags, Mode, OFlags, RenameFlags, Stat},
+    fs::{self, Access, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat},
     io::Errno,
 };
 use sha2::{Digest, Sha256};
@@ -154,7 +154,8 @@ impl Old<'_> {
     }
 
     fn now(&self) -> String {
-        version_of(self.dir, Path::new(self.name), self.max)
+        // An error must not keep the caller from an answer.
+        version_of(self.dir, self.name, self.max).unwrap_or_default()
     }
 
     /// As far as that can be told before.
@@ -183,24 +184,41 @@ fn state(s: &Stat) -> (i128, i128, i128, i128, i128) {
     )
 }
 
-/// Empty if it is gone, no file any more, larger than `max` or cannot be read.
-/// An error would keep the caller from putting it back.
-pub(super) fn version_of(dir: &File, name: &Path, max: u64) -> String {
-    let version = || {
-        let mut file = regular(dir, name)?.take(max + 1);
-        let mut hash = Sha256::new();
-        let mut part = vec![0; 256 << 10];
-        loop {
-            match file.read(&mut part) {
-                Ok(0) => break,
-                Ok(n) => hash.update(&part[..n]),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok((file.limit() > 0).then(|| format!("{:x}", hash.finalize())))
+/// Empty if it is gone, no file any more, larger than `max` or closed to us. With
+/// an error, nobody knows what it is.
+fn version_of(dir: &File, name: &OsStr, max: u64) -> io::Result<String> {
+    let stat = match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(String::new()),
+        other => other?,
     };
-    version().ok().flatten().unwrap_or_default()
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Ok(String::new());
+    }
+    let mut file = match regular(dir, Path::new(name)) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(String::new());
+        }
+        other => other?.take(max + 1),
+    };
+    let mut hash = Sha256::new();
+    let mut part = vec![0; 256 << 10];
+    loop {
+        match file.read(&mut part) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&part[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) => return Err(e),
+        }
+    }
+    if file.limit() == 0 {
+        return Ok(String::new());
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn same(dir: &File, name: &Path, file: &File) -> bool {
@@ -209,10 +227,20 @@ fn same(dir: &File, name: &Path, file: &File) -> bool {
     matches!((entry, opened), (Ok(a), Ok(b)) if a.st_ino == b.st_ino && a.st_dev == b.st_dev)
 }
 
-/// The number of the file under this name.
-fn number(dir: &File, name: &OsStr) -> Option<u64> {
-    let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
-    Some(stat.st_ino)
+/// The number of the file under this name, if there is one.
+fn number(dir: &File, name: &OsStr) -> io::Result<Option<u64>> {
+    match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(stat.st_ino)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove(dir: &File, name: &OsStr) -> io::Result<()> {
+    match fs::unlinkat(dir, name, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn exchange(dir: &File, one: &OsStr, other: &OsStr) -> Result<(), Errno> {
@@ -222,6 +250,21 @@ fn exchange(dir: &File, one: &OsStr, other: &OsStr) -> Result<(), Errno> {
     #[cfg(test)]
     tests::step()?;
     done
+}
+
+/// What is not on the disk is gone after a power failure.
+fn to_disk(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::to_disk(file)?;
+    file.sync_all()
+}
+
+/// The names in it. Some file systems cannot do that.
+fn folder_to_disk(dir: &File) -> io::Result<()> {
+    to_disk(dir).or_else(|e| match Errno::from_io_error(&e) {
+        Some(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP | Errno::NOTTY) => Ok(()),
+        _ => Err(e),
+    })
 }
 
 /// Goes away again unless it has taken the place of the file.
@@ -274,7 +317,7 @@ impl<'a> Draft<'a> {
 
     /// Everything is written.
     fn complete(&self) -> Result<(), Refusal> {
-        self.file.sync_all()?;
+        to_disk(&self.file)?;
         if let Some(entry) = &self.entry {
             entry.complete()?;
         }
@@ -282,10 +325,11 @@ impl<'a> Draft<'a> {
         go_on()
     }
 
-    /// Some file systems cannot sync a directory.
-    fn sync(&self) {
-        if let Err(e) = self.dir.sync_all() {
-            tracing::debug!("cannot sync the directory of a written file: {e}");
+    /// Only what is on the disk is done. The next start looks at the rest.
+    fn finish(&mut self, is_clear: io::Result<()>) {
+        if let Err(e) = is_clear.and_then(|()| folder_to_disk(self.dir)) {
+            tracing::warn!("cannot clear up after a write, the next start will: {e}");
+            std::mem::forget(self.entry.take());
         }
     }
 }
@@ -293,7 +337,7 @@ impl<'a> Draft<'a> {
 impl Drop for Draft<'_> {
     fn drop(&mut self) {
         if self.is_ours {
-            let _ = fs::unlinkat(self.dir, &self.note.draft, AtFlags::empty());
+            self.finish(remove(self.dir, &self.note.draft));
         }
     }
 }
@@ -334,9 +378,9 @@ fn put_in_place(draft: &mut Draft) -> Result<(), Refusal> {
         Ok(()) => {
             // Now the draft is the old file, or what came between.
             draft.is_ours = false;
-            let settled = settle(draft.dir, &draft.note);
-            draft.sync();
-            settled
+            let (answer, is_clear) = settle(draft.dir, &draft.note);
+            draft.finish(is_clear);
+            answer
         }
         // Someone has removed it just now.
         Err(Errno::NOENT) => Err(Refusal::Changed(String::new())),
@@ -346,55 +390,72 @@ fn put_in_place(draft: &mut Draft) -> Result<(), Refusal> {
     }
 }
 
+/// What the client gets to know, and whether nothing is left to do.
+type Settled = (Result<(), Refusal>, io::Result<()>);
+
 /// After the exchange: deletes the old file, but nothing else.
-fn settle(dir: &File, note: &Note) -> Result<(), Refusal> {
-    let from = Path::new(&note.draft);
-    if number(dir, &note.draft).is_none() {
-        return Ok(());
-    }
-    let look = || fs::statat(dir, from, AtFlags::SYMLINK_NOFOLLOW).map(|s| state(&s));
-    let before = look();
-    let found = version_of(dir, from, note.max);
-    let is_old = number(dir, &note.draft) == note.old_id
-        && note.base.as_ref().is_none_or(|base| *base == found)
-        && before.is_ok()
-        && before == look();
-    if is_old {
-        // The new text is there, whatever comes of this.
-        let _ = fs::unlinkat(dir, from, AtFlags::empty());
-        return Ok(());
-    }
-    // This one is not ours. Back with it, if nobody uses the new one yet.
-    let is_back = note.is_whole(dir, &note.name)
-        && exchange(dir, &note.draft, &note.name).is_ok()
-        // Somebody can have written into it while it was there.
-        && note.is_whole(dir, &note.draft);
-    if is_back {
-        let _ = fs::unlinkat(dir, from, AtFlags::empty());
-        return Err(Refusal::Changed(found));
-    }
-    Err(Refusal::Kept {
-        version: version_of(dir, Path::new(&note.name), note.max),
-        name: keep(dir, note),
+fn settle(dir: &File, note: &Note) -> Settled {
+    try_to_settle(dir, note).unwrap_or_else(|e| {
+        // Both are still there.
+        let kept = Refusal::Kept {
+            version: version_of(dir, &note.name, note.max).unwrap_or_default(),
+            name: note.draft.to_string_lossy().into_owned(),
+        };
+        (Err(kept), Err(e))
     })
 }
 
+/// Changes nothing after an error.
+fn try_to_settle(dir: &File, note: &Note) -> io::Result<Settled> {
+    let Some(id) = number(dir, &note.draft)? else {
+        return Ok((Ok(()), Ok(())));
+    };
+    let look = || fs::statat(dir, &note.draft, AtFlags::SYMLINK_NOFOLLOW).map(|s| state(&s));
+    let before = look()?;
+    let found = version_of(dir, &note.draft, note.max)?;
+    let is_old = Some(id) == note.old_id
+        && note.base.as_ref().is_none_or(|base| *base == found)
+        && before == look()?;
+    if is_old {
+        // The new text is there, whatever comes of this.
+        return Ok((Ok(()), remove(dir, &note.draft)));
+    }
+    // This one is not ours. Back with it, if nobody uses the new one yet.
+    let is_back = note.is_whole(dir, &note.name)?
+        && match exchange(dir, &note.draft, &note.name) {
+            // Someone has removed the new one just now.
+            Err(Errno::NOENT) => false,
+            other => other.map(|()| true)?,
+        };
+    // Somebody can have written into it while it was there.
+    if is_back && note.is_whole(dir, &note.draft)? {
+        return Ok((Err(Refusal::Changed(found)), remove(dir, &note.draft)));
+    }
+    let name = keep(dir, note)?;
+    let version = version_of(dir, &note.name, note.max).unwrap_or_default();
+    Ok((Err(Refusal::Kept { version, name }), Ok(())))
+}
+
 /// Lets the user see the file that has the name of the draft now.
-fn keep(dir: &File, note: &Note) -> String {
+fn keep(dir: &File, note: &Note) -> io::Result<String> {
     let name = Path::new(&note.name);
     let id = Uuid::new_v4().simple().to_string();
+    let id = format!("axon {}", &id[..8]);
     let mut kept = name.file_stem().unwrap_or_default().to_owned();
-    kept.push(format!(" (axon {})", &id[..8]));
+    kept.push(format!(" ({id})"));
+    let mut short = OsString::from(id);
     if let Some(extension) = name.extension() {
-        kept.push(".");
-        kept.push(extension);
+        for name in [&mut kept, &mut short] {
+            name.push(".");
+            name.push(extension);
+        }
     }
-    let renamed = fs::renameat_with(dir, &note.draft, dir, &kept, RenameFlags::NOREPLACE);
-    let name: OsString = match renamed {
-        Ok(()) => kept,
-        Err(_) => note.draft.clone(),
+    let rename = |to: &OsStr| fs::renameat_with(dir, &note.draft, dir, to, RenameFlags::NOREPLACE);
+    let kept = match rename(&kept) {
+        Err(Errno::NAMETOOLONG) => rename(&short).map(|()| short),
+        other => other.map(|()| kept),
     };
-    name.to_string_lossy().into_owned()
+    Ok(kept?.to_string_lossy().into_owned())
 }
 
 /// Makes a file where there is none, with the permissions of any new file.
@@ -433,10 +494,13 @@ pub(super) fn create(
     };
     match made {
         Ok(()) => {
-            draft.sync();
+            draft.finish(Ok(()));
             Ok(file)
         }
-        Err(Errno::EXIST) => Err(Refusal::Changed(version_of(dir, Path::new(name), max))),
+        Err(Errno::EXIST) => {
+            let found = version_of(dir, name, max).unwrap_or_default();
+            Err(Refusal::Changed(found))
+        }
         Err(e) => Err(e.into()),
     }
 }

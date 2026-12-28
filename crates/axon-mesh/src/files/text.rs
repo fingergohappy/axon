@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::{
-    KEPT, bad, check_path, children, conflict, conflict_with, find, open_root, preview, regular,
+    KEPT, bad, check_path, children, conflict, conflict_with, open_root, preview, regular,
     replace::{self, Old, Refusal},
     time, walk,
 };
@@ -160,7 +160,7 @@ pub(super) async fn handle(m: &Mesh, action: &str, req: Request) -> Result<Respo
     if path.is_empty() && !is_list && parts.method != Method::PATCH {
         return Err(bad("the path is missing"));
     }
-    let scope = Scope::new(&m.config);
+    let scope = Scope::new(&m.config)?;
     if let Some(limit) = limit_of(&parts.method) {
         if replace::is_stopping() {
             return Err(stopping());
@@ -247,46 +247,64 @@ fn check_hash(hash: &str) -> Result<()> {
 
 /// Where a file is, or would be.
 struct Place {
+    /// As the client has it, only for the answer.
     path: PathBuf,
     dir: File,
+    /// The path of `dir`, for the next start.
+    folder: PathBuf,
     name: OsString,
     guard: Guard,
 }
 
-/// The root and the path in it.
-fn locate(scope: &Scope, raw: &str) -> Result<(PathBuf, PathBuf)> {
-    if !raw.starts_with('/') && raw != "~" && !raw.starts_with("~/") {
-        return Err(bad("the path must be absolute"));
-    }
-    // Without workspaces, the root is the home directory anyway.
-    let roots = &scope.roots;
-    let path = match raw.starts_with('~') && !roots.is_empty() {
-        true => crate::expand(raw)?,
-        false => raw.to_owned(),
-    };
-    if let Some(found) = find(roots, &path)? {
-        return Ok(found);
-    }
-    let path = PathBuf::from(path);
-    match spelled(roots, &path)? {
-        Some(root) => Ok((root, path)),
-        None => Err(error(ERR_OUTSIDE_WORKSPACE, "outside of the workspaces")),
+/// What a client means by a path.
+struct Target {
+    /// As the configuration has it.
+    root: PathBuf,
+    /// Below the root.
+    inner: PathBuf,
+    /// As the client has it, only for the answer.
+    path: PathBuf,
+}
+
+impl Target {
+    fn of(scope: &Scope, raw: &str) -> Result<Self> {
+        if !raw.starts_with('/') && raw != "~" && !raw.starts_with("~/") {
+            return Err(bad("the path must be absolute"));
+        }
+        let path: PathBuf = Path::new(&crate::expand(raw)?).components().collect();
+        check_path(&path)?;
+        // Processes can report the real path of a workspace that is a link.
+        let below = |root: &PathBuf| {
+            let real = || below(&root.canonicalize().ok()?, &path);
+            Some((root.clone(), below(root, &path).or_else(real)?))
+        };
+        // The innermost root.
+        let found = scope.roots.iter().filter_map(below);
+        let found = found.min_by_key(|(_, inner)| inner.components().count());
+        let (root, inner) =
+            found.ok_or_else(|| error(ERR_OUTSIDE_WORKSPACE, "outside of the workspaces"))?;
+        Ok(Self { root, inner, path })
     }
 }
 
-/// The part of the path that is a root in other letters: macOS takes `/users`
-/// for `/Users`, and `é` for `e` with an accent. A link is no spelling.
-fn spelled(roots: &[String], path: &Path) -> Result<Option<PathBuf>> {
-    let home = find(roots, "")?.map(|(root, _)| root);
-    let roots = roots.iter().map(PathBuf::from).chain(home);
-    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
-    let roots: Vec<_> = roots.filter_map(|r| r.metadata().ok().map(id)).collect();
-    // The innermost root first.
-    let is_root = |part: &&Path| {
-        let meta = part.symlink_metadata();
-        meta.is_ok_and(|meta| roots.contains(&id(meta)))
+/// The rest of the path, if it begins with the root. That can be in other
+/// letters: macOS takes `/users` for `/Users`, and `é` for `e` with an accent.
+/// Each name must be the same one, so a link that leads there is none.
+fn below(root: &Path, path: &Path) -> Option<PathBuf> {
+    let id = |path: &Path| {
+        let meta = path.symlink_metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
     };
-    Ok(path.ancestors().find(is_root).map(PathBuf::from))
+    let (mut ours, mut theirs) = (PathBuf::new(), PathBuf::new());
+    let mut names = path.components();
+    for name in root.components() {
+        ours.push(name);
+        theirs.push(names.next()?);
+        if ours != theirs && id(&ours)? != id(&theirs)? {
+            return None;
+        }
+    }
+    Some(names.as_path().to_owned())
 }
 
 fn not_readable(what: &str) -> anyhow::Error {
@@ -301,14 +319,16 @@ fn no_folder() -> anyhow::Error {
 }
 
 /// Goes down one by one, to tell what is in the way.
-fn descend(scope: &Scope, root: &Path, path: &Path, is_write: bool) -> Result<(File, Guard)> {
+fn descend(scope: &Scope, root: &Path, inner: &Path, is_write: bool) -> Result<(File, Guard)> {
     let mut dir = open_root(root).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => no_folder(),
         io::ErrorKind::PermissionDenied => not_readable("workspace"),
         _ => e.into(),
     })?;
-    let guard = scope.guard(&dir, is_write)?;
-    for name in path.strip_prefix(root)?.components() {
+    let guard = scope.guard(root, is_write)?;
+    guard.check(&dir)?;
+    for name in inner.components() {
+        guard.check_name(&dir, name.as_os_str())?;
         let name = Path::new(&name);
         dir = match walk(dir.try_clone()?, name, false) {
             Ok(next) => next,
@@ -339,11 +359,7 @@ fn symbolic_link() -> anyhow::Error {
 
 impl Place {
     fn new(scope: &Scope, raw: &str, is_write: bool) -> Result<Self> {
-        let (root, path) = locate(scope, raw)?;
-        let not_a_file = || error(ERR_NOT_A_FILE, "this is not a file");
-        if path == root {
-            return Err(not_a_file());
-        }
+        let Target { root, inner, path } = Target::of(scope, raw)?;
         let is_hidden = |part: Component| {
             // HFS+ ignores these characters in names.
             let ignored = |c: char| {
@@ -354,23 +370,21 @@ impl Place {
             part.trim_start_matches(ignored).starts_with('.')
         };
         // The workspace itself is what the user has chosen, hidden or not.
-        if is_write && path.strip_prefix(&root)?.components().any(is_hidden) {
+        if is_write && inner.components().any(is_hidden) {
             return Err(error(ERR_HIDDEN_PATH, "hidden files are not written"));
         }
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(not_a_file());
+        let (Some(parent), Some(name)) = (inner.parent(), inner.file_name()) else {
+            return Err(error(ERR_NOT_A_FILE, "this is not a file"));
         };
         let (dir, guard) = descend(scope, &root, parent, is_write)?;
+        guard.check_name(&dir, name)?;
         Ok(Self {
             dir,
+            folder: root.join(parent),
             guard,
             name: name.to_owned(),
             path,
         })
-    }
-
-    fn folder(&self) -> &Path {
-        self.path.parent().unwrap_or(&self.path)
     }
 
     /// None if there is nothing.
@@ -396,7 +410,7 @@ impl Place {
     fn old<'a>(&'a self, file: &'a File, version: Option<&'a str>) -> io::Result<Old<'a>> {
         Ok(Old {
             dir: &self.dir,
-            folder: self.folder(),
+            folder: &self.folder,
             name: &self.name,
             seen: fs::fstat(file)?,
             file,
@@ -406,7 +420,7 @@ impl Place {
     }
 
     fn create(&self, hash: &str, text: &[u8]) -> std::result::Result<File, Refusal> {
-        let target = (&self.dir, self.folder(), self.name.as_os_str());
+        let target = (&self.dir, self.folder.as_path(), self.name.as_os_str());
         replace::create(target, hash, MAX_SIZE, |f| f.write_all(text))
     }
 }
@@ -541,7 +555,13 @@ fn edit_at(place: &Place, patch: &Patch, base: &str) -> Result<std::result::Resu
     // The client may not have got the answer to its first attempt. A request
     // that was wrong then is still wrong.
     if is_done {
-        check_order(&patch.edits, size_before(&patch.edits, bytes.len())?)?;
+        match found == base {
+            // These edits change nothing, if they are right.
+            true => drop(apply(&bytes, patch)?),
+            false => {
+                check_order(&patch.edits, size_before(&patch.edits, bytes.len())?)?;
+            }
+        }
         return Ok(old.can_be_replaced().and_then(|()| Ok(file.try_clone()?)));
     }
     let text = apply(&bytes, patch)?;
@@ -681,11 +701,16 @@ fn list(
     hidden: bool,
     limits: Limits,
 ) -> Result<Listing> {
-    let (root, path) = match raw.is_empty() {
-        true => find(&scope.roots, "")?.ok_or_else(no_folder)?,
-        false => locate(scope, raw)?,
+    let first = scope.roots.first().filter(|_| raw.is_empty());
+    let Target { root, inner, path } = match first {
+        Some(root) => Target {
+            root: root.clone(),
+            inner: PathBuf::new(),
+            path: root.clone(),
+        },
+        None => Target::of(scope, raw)?,
     };
-    let (dir, _) = descend(scope, &root, &path, false)?;
+    let (dir, _) = descend(scope, &root, &inner, false)?;
     let mut found = std::collections::BinaryHeap::new();
     let mut truncated = false;
     let names = children(&dir, hidden).map_err(|e| match e.kind() {

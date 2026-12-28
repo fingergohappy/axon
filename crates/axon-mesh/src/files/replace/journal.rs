@@ -10,18 +10,17 @@ use std::{
     time::Duration,
 };
 
-use rustix::fs::{self, AtFlags};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Refusal, keep, lock, number, settle, version_of};
+use super::{Refusal, folder_to_disk, keep, lock, number, remove, settle, to_disk, version_of};
 use crate::files::open_root;
 
 /// Not set in tests, which have no daemon.
 static FOLDER: OnceLock<PathBuf> = OnceLock::new();
 /// The disk with the file may be back by then.
 const PATIENCE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const READY: &str = "ready";
+const READY: &[u8] = b"ready";
 
 /// Never has any of the text. The files are told by their numbers, as the
 /// numbers of devices can be others after a start of the system.
@@ -42,9 +41,9 @@ pub(super) struct Note {
 
 impl Note {
     /// Whether the new text is under this name, as it was written.
-    pub fn is_whole(&self, dir: &File, name: &OsStr) -> bool {
-        number(dir, name) == Some(self.draft_id)
-            && version_of(dir, Path::new(name), self.max) == self.new
+    pub fn is_whole(&self, dir: &File, name: &OsStr) -> io::Result<bool> {
+        Ok(number(dir, name)? == Some(self.draft_id)
+            && version_of(dir, name, self.max)? == self.new)
     }
 }
 
@@ -53,6 +52,10 @@ pub(super) struct Entry(PathBuf);
 
 impl Entry {
     pub fn write(note: &Note) -> io::Result<Option<Self>> {
+        #[cfg(test)]
+        if let Some(folder) = super::tests::journal() {
+            return Self::write_to(&folder, note).map(Some);
+        }
         FOLDER
             .get()
             .map(|folder| Self::write_to(folder, note))
@@ -65,16 +68,17 @@ impl Entry {
         let entry = Self(folder.join(format!("{}.json", Uuid::new_v4())));
         let mut file = options.open(&entry.0)?;
         file.write_all(format!("{}\n", serde_json::to_string(note)?).as_bytes())?;
-        file.sync_all()?;
-        // Not worth to fail for, it is there if only Axon ends.
-        let _ = File::open(folder).and_then(|folder| folder.sync_all());
+        to_disk(&file)?;
+        folder_to_disk(&File::open(folder)?)?;
         Ok(entry)
     }
 
-    /// The draft is complete.
+    /// The draft is complete, and is going to take the place of the file. From
+    /// then on, others can write into it, so the disk has to know that first.
     pub fn complete(&self) -> io::Result<()> {
         let mut file = File::options().append(true).open(&self.0)?;
-        file.write_all(READY.as_bytes())
+        file.write_all(READY)?;
+        to_disk(&file)
     }
 }
 
@@ -92,6 +96,8 @@ pub(crate) fn start(state: &Path) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(&folder)?;
+    // It is only new once, and no reason not to start.
+    let _ = File::open(state).and_then(|state| folder_to_disk(&state));
     let turn = std::sync::mpsc::channel();
     let clear = folder.clone();
     std::thread::Builder::new()
@@ -109,55 +115,61 @@ pub(crate) fn start(state: &Path) -> io::Result<()> {
 pub(super) fn clear_up(folder: &Path) {
     for entry in std_fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
-        let text = std_fs::read_to_string(&path).unwrap_or_default();
-        let mut lines = text.lines();
-        // Cut off, it is from before anything was written.
-        let note = lines
-            .next()
-            .and_then(|line| serde_json::from_str::<Note>(line).ok());
-        if let Some(note) = note {
-            let file = Path::new(&note.folder).join(&note.name);
-            match finish(&note, lines.next() == Some(READY)) {
-                Ok(None) => (),
-                Ok(Some(kept)) => tracing::warn!(
-                    ?file,
-                    kept,
-                    "Axon ended while it wrote this file, and what somebody else wrote is kept next to it"
-                ),
-                Err(error) => {
-                    tracing::warn!(?file, %error, "cannot clear up after a write that did not end");
-                    let age = entry.metadata().and_then(|m| m.modified());
-                    let age = age.ok().and_then(|time| time.elapsed().ok());
-                    if age.is_none_or(|age| age < PATIENCE) {
-                        continue;
-                    }
-                }
+        if let Err(error) = finish(&path) {
+            tracing::warn!(?path, %error, "cannot clear up after a write that did not end, the next start tries again");
+            let age = entry.metadata().and_then(|m| m.modified());
+            let age = age.ok().and_then(|time| time.elapsed().ok());
+            if age.is_none_or(|age| age < PATIENCE) {
+                continue;
             }
         }
         let _ = std_fs::remove_file(path);
     }
 }
 
-/// The name of a text of somebody else that is left.
-fn finish(note: &Note, is_ready: bool) -> io::Result<Option<String>> {
+/// After an error, everything is still there for the next time.
+fn finish(entry: &Path) -> io::Result<()> {
+    let text = std_fs::read(entry)?;
+    let mut parts = text.splitn(2, |byte| *byte == b'\n');
+    let note = parts.next().and_then(|n| serde_json::from_slice(n).ok());
+    // Cut off, it is from before anything was written.
+    let Some(note): Option<Note> = note else {
+        return Ok(());
+    };
+    // Whatever is behind it, and be it a part of `READY`: others may have written.
+    let is_ready = parts.next().is_some_and(|rest| !rest.is_empty());
+
     let dir = open_root(Path::new(&note.folder))?;
-    // Another one is there by now.
     if dir.metadata()?.ino() != note.folder_id {
-        return Ok(None);
+        // Such as the one that a disk is mounted on.
+        return Err(io::Error::other("another folder is there"));
     }
-    match number(&dir, &note.draft) {
-        None => Ok(None),
-        // It has not been in the place of the file, or not any more.
-        Some(id) if id == note.draft_id => {
-            if is_ready && !note.is_whole(&dir, &note.draft) {
-                return Ok(Some(keep(&dir, note)));
-            }
-            fs::unlinkat(&dir, &note.draft, AtFlags::empty())?;
-            Ok(None)
+    let id = number(&dir, &note.draft)?;
+    let kept = if id == Some(note.draft_id) {
+        // It has not been in the place of the file, or not any more. A new file
+        // can have both names.
+        let is_ours =
+            !is_ready || number(&dir, &note.name)? == id || note.is_whole(&dir, &note.draft)?;
+        match is_ours {
+            true => remove(&dir, &note.draft).map(|()| None)?,
+            false => Some(keep(&dir, &note)?),
         }
-        Some(_) => match settle(&dir, note) {
-            Err(Refusal::Kept { name, .. }) => Ok(Some(name)),
-            _ => Ok(None),
-        },
+    } else {
+        let (answer, is_clear) = settle(&dir, &note);
+        is_clear?;
+        match answer {
+            Err(Refusal::Kept { name, .. }) => Some(name),
+            _ => None,
+        }
+    };
+    if let Some(kept) = kept {
+        let file = Path::new(&note.folder).join(&note.name);
+        tracing::warn!(
+            ?file,
+            kept,
+            "Axon ended while it wrote this file, and what somebody else wrote is kept next to it"
+        );
     }
+    // Before the entry goes away.
+    folder_to_disk(&dir)
 }

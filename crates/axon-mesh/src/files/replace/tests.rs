@@ -2,7 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     io::Write,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
 };
 
@@ -13,8 +13,27 @@ use super::*;
 thread_local! {
     static STEP: Cell<usize> = const { Cell::new(0) };
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static JOURNAL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// What a power failure leaves: the length of each file, by its number.
+    static ON_DISK: RefCell<BTreeMap<u64, u64>> = const { RefCell::new(BTreeMap::new()) };
+    static IS_DISK_BROKEN: Cell<bool> = const { Cell::new(false) };
 }
 type Hook = Box<dyn FnMut(usize) -> Result<(), Errno>>;
+
+/// The one of the daemon, only for this thread.
+pub(super) fn journal() -> Option<PathBuf> {
+    JOURNAL.with_borrow(Clone::clone)
+}
+
+/// A folder that cannot be written to the disk is what the caller must notice.
+pub(super) fn to_disk(file: &File) -> std::io::Result<()> {
+    let meta = file.metadata()?;
+    if IS_DISK_BROKEN.get() && meta.is_dir() {
+        return Err(Errno::IO.into());
+    }
+    ON_DISK.with_borrow_mut(|all| all.insert(meta.ino(), meta.len()));
+    Ok(())
+}
 
 /// Before and after each exchange of this thread.
 pub(super) fn step() -> Result<(), Errno> {
@@ -213,28 +232,100 @@ fn a_new_file_never_replaces_one() {
     assert_eq!(place.all().len(), 1);
 }
 
+/// The same as above, but the power fails at some moment. Of the journal, only
+/// what was written to the disk is there afterwards.
+#[test]
+fn a_power_failure_takes_no_text_of_others() {
+    let one = sha256_hex("one");
+    for (second, failure) in [(1, 1), (2, 2), (2, 3), (3, 3)] {
+        let place = place("one");
+        let folder = tempfile::tempdir().unwrap();
+        JOURNAL.set(Some(folder.path().into()));
+        let (path, journal) = (place.path.clone(), folder.path().to_owned());
+        let mut taken = None;
+        let left = std::rc::Rc::new(Cell::new(0));
+        let count = left.clone();
+        during(move |step| {
+            if step == 0 {
+                put(&path, "first");
+            }
+            if step == 1 {
+                taken = Some(File::options().write(true).open(&path).unwrap());
+            }
+            if step == second {
+                let mut file = taken.take().unwrap();
+                file.set_len(0).unwrap();
+                file.write_all(b"second").unwrap();
+            }
+            if step == failure {
+                for entry in std::fs::read_dir(&journal).unwrap() {
+                    let file = File::options().write(true).open(entry.unwrap().path());
+                    let file = file.unwrap();
+                    let ino = file.metadata().unwrap().ino();
+                    let length = ON_DISK.with_borrow(|all| all.get(&ino).copied());
+                    file.set_len(length.unwrap_or(0)).unwrap();
+                    count.set(count.get() + 1);
+                }
+                journal::clear_up(&journal);
+                let texts = std::fs::read_dir(path.parent().unwrap()).unwrap();
+                let texts = texts.map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap());
+                let mut texts: Vec<_> = texts.collect();
+                texts.sort();
+                assert_eq!(texts, ["first", "second"], "{second} {failure}");
+            }
+            Ok(())
+        });
+        let _ = place.replace(Some(&one));
+        JOURNAL.set(None);
+        HOOK.set(None);
+        assert_eq!(left.get(), 1, "{second} {failure}");
+    }
+}
+
+/// What the start finds in its way, and has to try again later.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trouble {
+    None,
+    ReadOnly,
+    Disk,
+    Exchange,
+}
+
 /// Axon is killed at some moment, and starts again.
 #[test]
 fn the_next_start_clears_up() {
     let old = "one";
     // What is under both names at that moment, by text and whether it is the
-    // new file, and what has to be there afterwards.
+    // new file, the last note, and what has to be there afterwards.
     let cases = [
         // Half of the text is written.
-        ("one", ("mi", true), false, vec!["one"]),
-        ("one", ("mine", true), true, vec!["one"]),
+        ("one", ("mi", true), "", vec!["one"]),
+        ("one", ("mine", true), "ready", vec!["one"]),
         // It has taken the place, and the old one is left.
-        ("mine", ("one", false), true, vec!["mine"]),
-        // Without the last note, as after a power failure.
-        ("mine", ("one", false), false, vec!["mine"]),
+        ("mine", ("one", false), "ready", vec!["mine"]),
+        ("mine", ("one", false), "", vec!["mine"]),
         // Somebody wrote before the exchange.
-        ("mine", ("theirs", false), true, vec!["theirs"]),
+        ("mine", ("theirs", false), "ready", vec!["theirs"]),
         // And another one after it.
-        ("other", ("theirs", false), true, vec!["other", "theirs"]),
+        ("other", ("theirs", false), "ready", vec!["other", "theirs"]),
         // It was put back, but somebody had written into the new one.
-        ("theirs", ("other", true), true, vec!["other", "theirs"]),
+        ("theirs", ("other", true), "ready", vec!["other", "theirs"]),
+        // Nobody knows how far it was.
+        ("theirs", ("other", true), "rea", vec!["other", "theirs"]),
+        ("theirs", ("other", true), "\0\0", vec!["other", "theirs"]),
     ];
-    for (at_name, (at_draft, is_new), is_ready, expected) in cases {
+    let troubles = [
+        Trouble::None,
+        Trouble::ReadOnly,
+        Trouble::Disk,
+        Trouble::Exchange,
+    ];
+    for (trouble, case) in troubles
+        .iter()
+        .flat_map(|t| cases.iter().map(move |c| (*t, c)))
+    {
+        let (at_name, (at_draft, is_new), last, expected) = case;
+        let case = format!("{trouble:?} {case:?}");
         let place = place("");
         let draft = place.folder.path().join(".axon-x.tmp");
         let journal = tempfile::tempdir().unwrap();
@@ -256,26 +347,108 @@ fn the_next_start_clears_up() {
             new: sha256_hex("mine"),
             max: 100,
         };
-        let entry = Entry::write_to(journal.path(), &note).unwrap();
-        if is_ready {
-            entry.complete().unwrap();
-        }
-        std::mem::forget(entry);
+        std::mem::forget(Entry::write_to(journal.path(), &note).unwrap());
         let file = std::fs::read_dir(journal.path()).unwrap().next();
-        let file = std::fs::read_to_string(file.unwrap().unwrap().path()).unwrap();
-        assert!(!file.contains("mine") && !file.contains("theirs"), "{file}");
+        let file = file.unwrap().unwrap().path();
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("mine") && !text.contains("theirs"), "{text}");
+        text.push_str(last);
+        std::fs::write(&file, text).unwrap();
+
+        let left = || std::fs::read_dir(journal.path()).unwrap().count();
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(place.folder.path(), mode).unwrap();
+        };
+        match trouble {
+            Trouble::None => (),
+            Trouble::ReadOnly => allow(0o500),
+            Trouble::Disk => IS_DISK_BROKEN.set(true),
+            Trouble::Exchange => during(|_| Err(Errno::IO)),
+        }
+        if trouble != Trouble::None {
+            journal::clear_up(journal.path());
+            let texts: Vec<_> = place.all().into_values().collect();
+            assert!(
+                expected.iter().all(|t| texts.iter().any(|a| a == t)),
+                "{case}: {texts:?}"
+            );
+            if trouble != Trouble::Exchange {
+                assert_eq!(left(), 1, "{case}");
+            }
+        }
+        allow(0o700);
+        IS_DISK_BROKEN.set(false);
+        HOOK.set(None);
 
         journal::clear_up(journal.path());
         let all = place.all();
         let mut texts: Vec<_> = all.values().map(String::as_str).collect();
         texts.sort();
-        assert_eq!(texts, expected, "{all:?}");
-        if at_name == "other" {
+        assert_eq!(&texts, expected, "{case}: {all:?}");
+        if *at_name == "other" {
             assert_eq!(all["a.md"], "other");
         }
-        assert!(all.keys().all(|name| !name.starts_with('.')), "{all:?}");
-        assert_eq!(std::fs::read_dir(journal.path()).unwrap().count(), 0);
+        assert!(
+            all.keys().all(|name| !name.starts_with('.')),
+            "{case}: {all:?}"
+        );
+        assert_eq!(left(), 0, "{case}");
     }
+}
+
+/// The file is there, but nobody knows whether that would survive.
+#[test]
+fn what_is_not_on_the_disk_is_looked_at_again() {
+    let place = place("one");
+    let folder = tempfile::tempdir().unwrap();
+    let left = || std::fs::read_dir(folder.path()).unwrap().count();
+    JOURNAL.set(Some(folder.path().into()));
+    during(|step| {
+        IS_DISK_BROKEN.set(step == 1);
+        Ok(())
+    });
+    let done = place.replace(None);
+    IS_DISK_BROKEN.set(false);
+    JOURNAL.set(None);
+    HOOK.set(None);
+    done.unwrap();
+    assert_eq!(place.all()["a.md"], "mine");
+    assert_eq!(left(), 1);
+    journal::clear_up(folder.path());
+    assert_eq!((left(), place.all().len()), (0, 1));
+}
+
+/// There is no room for more in the name.
+#[test]
+fn a_long_name_is_kept_too() {
+    let name = format!("{}.md", "x".repeat(250));
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join(".axon-x.tmp"), "theirs").unwrap();
+    let note = Note {
+        folder: folder.path().into(),
+        folder_id: 0,
+        name: name.into(),
+        draft: ".axon-x.tmp".into(),
+        draft_id: 0,
+        old_id: None,
+        base: None,
+        new: String::new(),
+        max: 100,
+    };
+    let kept = keep(&File::open(folder.path()).unwrap(), &note).unwrap();
+    assert!(kept.starts_with("axon ") && kept.ends_with(".md"), "{kept}");
+    assert_eq!(std::fs::read(folder.path().join(kept)).unwrap(), b"theirs");
+}
+
+#[test]
+fn a_journal_that_cannot_be_read_stays() {
+    let journal = tempfile::tempdir().unwrap();
+    let file = journal.path().join("x.json");
+    std::fs::write(&file, "{}").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    journal::clear_up(journal.path());
+    assert!(file.exists());
 }
 
 #[test]
@@ -302,6 +475,10 @@ fn a_disk_that_is_away_is_waited_for() {
     // Cut off by a power failure.
     std::fs::write(journal.path().join("x.json"), "{\"fold").unwrap();
     let left = || std::fs::read_dir(journal.path()).unwrap().count();
+    journal::clear_up(journal.path());
+    assert_eq!(left(), 1);
+    // The empty folder that it is usually mounted on.
+    std::fs::create_dir(&away).unwrap();
     journal::clear_up(journal.path());
     assert_eq!(left(), 1);
     std::fs::rename(back, &away).unwrap();

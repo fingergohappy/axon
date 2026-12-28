@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 mod apns;
+pub(crate) use apns::key_path as apns_key_path;
 #[cfg(test)]
 mod tests;
 
