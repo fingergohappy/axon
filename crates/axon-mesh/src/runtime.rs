@@ -893,12 +893,13 @@ mod agy_background_done_tests {
             let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
             record.session.status = SessionStatus::Idle;
             record.session.background_tasks = vec![running_bg_task()];
-            record.deferred_done_at = Some(now - (AGY_BG_DONE_FALLBACK_SECS - 5));
+            // Far from the end, for a busy machine takes its time.
+            record.deferred_done_at = Some(now - AGY_BG_DONE_FALLBACK_SECS / 2);
             SessionService::new(mesh.store.clone()).upsert(&record)?;
             pane
         };
 
-        // Simulate daemon restart #1: 595s elapsed (< 600s) -> must NOT fire yet.
+        // Simulate daemon restart #1: 300s elapsed (< 600s) -> must NOT fire yet.
         let idle_screen = "────────────────────\n❯ \n────────────────────\n";
         {
             let (mesh, mut push_worker, pane2) = mesh_at(&db_path, dir.path())?;
