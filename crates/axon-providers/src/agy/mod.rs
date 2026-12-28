@@ -166,6 +166,11 @@ impl AgentProvider for AgyProvider {
         false
     }
 
+    // Ten times a second, also while a tool runs. It has no hook for a stop.
+    fn always_draws_at_work(&self) -> bool {
+        true
+    }
+
     // The question whether to trust the folder hides the cursor.
     fn is_ready_at_start(&self, cursor_shown: bool) -> bool {
         cursor_shown

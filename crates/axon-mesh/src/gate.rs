@@ -1223,6 +1223,7 @@ impl Mesh {
             }
         };
         if outcome != WriteOutcome::ZeroWritten {
+            self.sent_after_esc(instance, begins);
             let is_command = axon_dispatch::dispatch::is_command(pointer);
             let at = if is_command { begins } else { Utc::now() };
             self.last_sent.lock().unwrap().insert(instance.clone(), at);
@@ -1386,9 +1387,9 @@ struct GateMeta {
     /// Nothing tells whether a menu has the keyboard. Only used for messages
     /// that are forced.
     menu_unknown: bool,
-    /// The stored status says so, but nobody has reported it since the daemon
     /// A command or a key has opened something over the box, as far as is known.
     covered: bool,
+    /// The stored status says so, but nobody has reported it since the daemon
     /// started.
     maybe_running: bool,
     /// A command from here may have opened one. The others wait for that too.

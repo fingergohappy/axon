@@ -64,9 +64,14 @@ struct DraftState {
     /// The user stopped a running turn and has sent nothing since. The agent
     /// may have put the stopped prompt back into the box.
     interrupted: bool,
-    /// Esc was pressed during a turn and nothing was sent since, whatever the box
+    /// When Esc was pressed during the turn that is under way, whatever the box
     /// holds. Not every agent reports that it has stopped.
-    stopping: bool,
+    stopping: Option<chrono::DateTime<chrono::Utc>>,
+    /// Since when the agent has gone on drawing after that.
+    draws_since: Option<std::time::Instant>,
+    /// When the silence after Esc was taken for the end of the turn. If the agent
+    /// then reports an end, that was wrong.
+    supposed_end: Option<chrono::DateTime<chrono::Utc>>,
     /// What was typed into a dialog, which is not in the box. It counts if the
     /// dialog is gone: maybe it was gone already when the user typed.
     dialog: axon_mux::draft::DraftTracker,
@@ -104,7 +109,9 @@ impl DraftState {
         Self {
             tracker: axon_mux::draft::DraftTracker::restored(stored.has_text, stored.interrupted),
             interrupted: stored.interrupted,
-            stopping: stored.interrupted,
+            stopping: stored.interrupted.then(chrono::Utc::now),
+            draws_since: None,
+            supposed_end: None,
             dialog: Default::default(),
             last_key: None,
             passed: None,
@@ -152,8 +159,33 @@ impl DraftState {
 
     fn not_interrupted(&mut self) {
         self.interrupted = false;
-        self.stopping = false;
         self.tracker.forget_esc();
+    }
+
+    /// Another turn has begun then, so an earlier Esc was not for this one.
+    fn turn_began(&mut self, at: chrono::DateTime<chrono::Utc>) {
+        self.stopping = self.stopping.filter(|esc| *esc > at);
+    }
+
+    /// The agent works, or not, as it has drawn something now or was silent for
+    /// this time. One that goes on for a while was not stopped by Esc.
+    fn seen_drawing(&mut self, silence: Duration) {
+        let now = chrono::Utc::now();
+        let long_ago = |at: Option<chrono::DateTime<chrono::Utc>>, seconds| {
+            at.is_none_or(|at| now - at >= chrono::Duration::seconds(seconds))
+        };
+        // Keys are drawn too. And it takes a moment to stop.
+        if silence >= Duration::from_secs(1)
+            || !long_ago(self.last_key, 1)
+            || !long_ago(self.stopping, 2)
+        {
+            self.draws_since = None;
+            return;
+        }
+        let since = *self.draws_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() >= Duration::from_secs(2) {
+            self.stopping = None;
+        }
     }
 
     fn summary(&self) -> InputDraft {
@@ -946,7 +978,20 @@ impl Mesh {
             d.dialog = Default::default();
             d.prompted();
             d.not_interrupted();
+            (d.stopping, d.supposed_end) = (None, None);
         })
+    }
+
+    /// Something was sent then from here, which begins a turn or belongs to the
+    /// one that is under way. An Esc before it tells nothing any more.
+    fn sent_after_esc(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
+            draft.turn_began(at);
+        }
     }
 
     /// What may have reached the last agent is not in the box of the next one,
@@ -1100,8 +1145,11 @@ impl Mesh {
         }
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| {
-                // A new turn has begun, whoever has asked for it.
-                d.stopping &= interrupted;
+                // A new turn has begun, whoever has asked for it. The report of
+                // one that was stopped at once can be late.
+                if !interrupted {
+                    d.turn_began(chrono::Utc::now() - chrono::Duration::seconds(2));
+                }
                 let ours = match prompt.trim().is_empty() {
                     true => d.passed == Some(d.tracker.submits()),
                     false => self.courier.has_sent(instance, prompt),
@@ -1182,6 +1230,7 @@ impl Mesh {
             // What is open after a turn is not from the command before it.
             if let Some(draft) = self.drafts.lock().unwrap().get_mut(&instance) {
                 draft.phone_command = None;
+                draft.supposed_end = None;
             }
         }
         self.statuses
@@ -1274,7 +1323,7 @@ impl Mesh {
                 }
                 let (submits, menu) = (state.tracker.submits(), state.tracker.has_menu());
                 let exits = state.tracker.exits();
-                let covered = state.tracker.is_covered();
+                let escs = state.tracker.free_escs();
                 state.tracker.feed(bytes);
                 if state.tracker.exits() != exits {
                     state.menu_closed = state.last_key;
@@ -1294,9 +1343,10 @@ impl Mesh {
                 // Esc in an idle agent leaves the box as it is.
                 state.interrupted = state.tracker.escaped() && (state.interrupted || running);
                 if state.tracker.submits() != submits {
-                    state.stopping = false;
-                } else if running && !covered && axon_mux::draft::has_esc(bytes) {
-                    state.stopping = true;
+                    state.stopping = None;
+                } else if running && state.tracker.free_escs() != escs {
+                    state.stopping = state.last_key;
+                    state.draws_since = None;
                 }
             }
             state.stored() != before

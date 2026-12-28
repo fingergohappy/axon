@@ -30,6 +30,7 @@ pub struct DraftTracker {
     /// How often the box was sent.
     submits: u32,
     exits: u32,
+    free_escs: u32,
     /// An escape sequence that continues in the next chunk.
     pending: Vec<u8>,
 }
@@ -48,6 +49,7 @@ impl Default for DraftTracker {
             in_paste: false,
             submits: 0,
             exits: 0,
+            free_escs: 0,
             pending: Vec::new(),
         }
     }
@@ -145,6 +147,11 @@ impl DraftTracker {
         self.exits
     }
 
+    /// How often Esc was pressed with nothing open that it would close.
+    pub fn free_escs(&self) -> u32 {
+        self.free_escs
+    }
+
     pub fn during_turn(&mut self, turn: bool) {
         self.turn = turn;
     }
@@ -229,10 +236,15 @@ impl DraftTracker {
         self.exits = self.exits.wrapping_add(1);
         if self.transcript {
             self.transcript = false;
-        } else if self.menu {
+            return;
+        }
+        if self.menu {
             // Text typed since then may be in the box or in the menu.
             self.menu = false;
-        } else if self.escaped && !self.turn {
+            return;
+        }
+        self.free_escs = self.free_escs.wrapping_add(1);
+        if self.escaped && !self.turn {
             // A second Esc opens the list of earlier prompts.
             self.escaped = false;
             self.menu = true;

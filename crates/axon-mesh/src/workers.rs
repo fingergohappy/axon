@@ -757,6 +757,7 @@ impl Mesh {
             self.starting.lock().unwrap().insert(instance.clone(), now);
         }
         self.courier.note(instance, text);
+        let begins = Utc::now();
         let outcome = match route {
             Route::Mailbox if self.mailboxes.put(instance, text, kind).await => {
                 WriteOutcome::Delivered
@@ -780,6 +781,7 @@ impl Mesh {
                 starting.remove(instance);
             }
         } else {
+            self.sent_after_esc(instance, begins);
             let mut last = self.last_sent.lock().unwrap();
             last.insert(instance.clone(), Utc::now());
         }
@@ -3704,5 +3706,171 @@ async fn an_alert_needs_a_look_of_its_own() -> Result<()> {
         assert_eq!(kinds()?, expected);
         f.close().await;
     }
+    Ok(())
+}
+
+/// Agy draws ten times a second while it works, whatever it does.
+#[tokio::test]
+async fn an_esc_that_stops_nothing_does_not_end_the_turn() -> Result<()> {
+    use axon_proto::v1::SessionStatus::{Idle, Running};
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    let draws_for = async |times: usize| -> Result<()> {
+        for n in 0..times {
+            f.draw(&format!("working {n}\n")).await?;
+            sample().await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Ok(())
+    };
+    f.draw("working\n").await?;
+    sample().await?;
+    f.report(Running)?;
+    // It closes a list and the agent goes on. Much later it is silent for once.
+    f.keys("/mo").await?;
+    f.keys("\x1b").await?;
+    draws_for(20).await?;
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Running, "it had gone on");
+
+    // It was silent before the key, so that this silence says nothing yet.
+    f.keys("\x1b").await?;
+    sample().await?;
+    assert_eq!(f.status()?, Running, "at once");
+    // Not the key, but a character in what was pasted.
+    f.report(Idle)?;
+    sample().await?;
+    f.report(Running)?;
+    f.keys("\x15").await?;
+    f.keys("\x1b[200~a\x1b\x1b[201~").await?;
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Running, "pasted");
+    f.close().await;
+
+    // Another agent can be silent at work, and would tell that it has stopped.
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    f.draw("working\n").await?;
+    sample().await?;
+    f.report(Running)?;
+    f.keys("half a thought").await?;
+    f.keys("\x1b").await?;
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Running, "only agy");
+    f.close().await;
+    Ok(())
+}
+
+/// The phone begins another turn right after Esc.
+#[tokio::test]
+async fn an_esc_is_not_for_the_turn_after_it() -> Result<()> {
+    use axon_proto::v1::SessionStatus::{Idle, Running};
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let id = &f.pane.instance_id;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    f.draw("working\n").await?;
+    sample().await?;
+    f.report(Running)?;
+    f.keys("\x1b").await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let gate = f.mesh.gate(&f.pane.pane_key, id, Sender::UserNow).await;
+    let mode = DispatchDeliveryMode::CutIn;
+    let sent = (f.mesh).inject_prompt(&f.pane.pane_key, &gate, "go on", mode, Sender::UserNow);
+    assert_eq!(sent.await, WriteOutcome::Delivered);
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Running);
+
+    let ends = || {
+        let end = serde_json::json!({"hookEventName": "Stop", "fullyIdle": true});
+        crate::runtime::hook_from(&f.mesh, &f.pane, "agy", end)
+    };
+    // The silence was wrong, and then the agent tells the real end.
+    f.keys("\x1b").await?;
+    tokio::time::sleep(quiet).await;
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    let unread = || {
+        Ok::<_, anyhow::Error>(
+            sessions
+                .by_instance(id.as_str())?
+                .unwrap()
+                .session
+                .unread_count,
+        )
+    };
+    let mut record = sessions.by_instance(id.as_str())?.unwrap();
+    record.session.unread_count = 1;
+    sessions.upsert(&record)?;
+    sample().await?;
+    assert_eq!((f.status()?, unread()?), (Idle, 1));
+    assert!(ends()?);
+    assert_eq!(unread()?, 2, "the end is told");
+    assert!(ends()?);
+    assert_eq!(unread()?, 2, "and only once");
+    f.close().await;
+    Ok(())
+}
+
+/// What the daemon does while it looks at the screen may not lose the key.
+#[tokio::test]
+async fn a_stop_is_seen_whatever_happens_meanwhile() -> Result<()> {
+    use axon_proto::v1::{
+        SessionStatus::{Idle, Running},
+        WaitsFor,
+    };
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let id = &f.pane.instance_id;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    let service = DispatchService::new(f.mesh.store.clone());
+    let now = || Ok::<_, anyhow::Error>(sessions.by_instance(id.as_str())?.unwrap());
+    f.draw("working\n").await?;
+    sample().await?;
+    f.report(Running)?;
+    sample().await?;
+    let message = crate::interaction::Message {
+        text: "from the phone".into(),
+        origin: "iphone".into(),
+        ..Default::default()
+    };
+    crate::interaction::deliver(&f.mesh, now()?, message, "queue".into()).await?;
+
+    // The reason of a waiting message changes.
+    f.keys("\x1b").await?;
+    f.keys("next").await?;
+    tokio::time::sleep(quiet).await;
+    let before = now()?;
+    service.note_wait(&f.pane.pane_key, WaitsFor::Typing)?;
+    assert!(before != now()?);
+    f.mesh.sample_with(f.pane.clone(), before).await?;
+    assert_eq!(f.status()?, Idle, "the reason is no part of it");
+
+    // The session itself has changed: the next look has to find the same.
+    f.report(Running)?;
+    f.keys("\x15").await?;
+    f.keys("\x1b").await?;
+    tokio::time::sleep(quiet).await;
+    let mut before = now()?;
+    before.session.preview = "as it was".into();
+    f.mesh.sample_with(f.pane.clone(), before).await?;
+    assert_eq!(f.status()?, Running, "that was old");
+    sample().await?;
+    assert_eq!(f.status()?, Idle);
+
+    // An old look still sees the time before this turn.
+    let before = now()?;
+    f.report(Running)?;
+    f.keys("\x1b").await?;
+    f.mesh.sample_with(f.pane.clone(), before).await?;
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Idle);
+    f.close().await;
     Ok(())
 }

@@ -174,6 +174,11 @@ pub trait AgentProvider: Send + Sync {
     fn returns_an_interrupted_prompt(&self) -> bool {
         true
     }
+    /// Whether it draws all the time while it works, so that a silence tells
+    /// that it does not.
+    fn always_draws_at_work(&self) -> bool {
+        false
+    }
     fn dismiss_question_esc_count(&self, question_count: usize) -> usize;
     async fn inspect_model_state(
         &self,

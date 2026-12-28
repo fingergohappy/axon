@@ -320,7 +320,8 @@ impl Mesh {
                 self.courier.note_stop(&pane.instance_id, true);
                 self.settle_input(&pane.instance_id, |d| {
                     d.interrupted = false;
-                    d.stopping = false;
+                    d.stopping = None;
+                    d.supposed_end = None;
                     d.dialog = Default::default();
                     d.reported();
                     d.tracker.forget_esc();
@@ -347,8 +348,12 @@ impl Mesh {
             {
                 match entry.role.as_str() {
                     "user" if starts_turn(&entry) => {
-                        let at = written(&entry).map(|t| t.timestamp());
+                        let began = written(&entry);
+                        let at = began.map(|t| t.timestamp());
                         self.settle_input(&pane.instance_id, |d| {
+                            if let Some(began) = began {
+                                d.turn_began(began);
+                            }
                             if self.courier.has_sent(&pane.instance_id, &entry.text) {
                                 return;
                             }
@@ -382,6 +387,13 @@ impl Mesh {
                         session.status = SessionStatus::Waiting;
                     }
                     "assistant" if entry.is_final == Some(true) => {
+                        // It had gone on after all.
+                        if session.status == SessionStatus::Idle
+                            && let Some(at) = written(&entry)
+                            && self.take_supposed_end(&pane.instance_id, at)
+                        {
+                            session.status = SessionStatus::Running;
+                        }
                         if session.status == SessionStatus::Running
                             || (session.unread_count == 0
                                 && (!deferred_before || saw_activity_or_bg_finish))

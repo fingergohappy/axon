@@ -202,6 +202,16 @@ impl Mesh {
         self.sample_pane(pane, before, None, is_persisted).await
     }
 
+    /// A look at the screen that began when the session was still like this.
+    #[cfg(test)]
+    pub(crate) async fn sample_with(
+        &self,
+        pane: PaneInstance,
+        before: SessionRecord,
+    ) -> Result<()> {
+        self.sample_pane(pane, Some(before), None, false).await
+    }
+
     async fn sample_pane(
         &self,
         pane: PaneInstance,
@@ -345,19 +355,22 @@ impl Mesh {
         }
         // Right after a stopped turn without a report from the agent, silence
         // means that it really stopped: a working agent keeps drawing.
-        // What the user has typed since then does not matter.
         self.input_draft(&pane.instance_id).await?;
-        let running = record.session.status == SessionStatus::Running;
         let stopped = {
             let mut drafts = self.drafts.lock().unwrap();
             let draft = drafts.entry(pane.instance_id.clone()).or_default();
-            let stopped = running && output_quiet >= STOPPED_QUIET && draft.stopping;
-            // It is over, one way or the other.
-            draft.stopping &= running && !stopped;
-            stopped
+            draft.seen_drawing(output_quiet);
+            // Some agents are also silent while they wait for a tool. Of those,
+            // only one with an empty box is taken for a stopped one.
+            let is_sure = adapter.always_draws_at_work() || draft.interrupted;
+            draft.stopping.filter(|esc| {
+                let since = (Utc::now() - *esc).to_std().unwrap_or_default();
+                is_sure
+                    && record.session.status == SessionStatus::Running
+                    && output_quiet.min(since) >= STOPPED_QUIET
+            })
         };
-        if stopped {
-            self.courier.note_stop(&pane.instance_id, true);
+        if stopped.is_some() {
             record.session.status = SessionStatus::Idle;
         }
         // Agents say nothing of a new conversation before its first prompt.
@@ -373,7 +386,7 @@ impl Mesh {
             let late = chrono::Duration::milliseconds(10);
             began = new.map(|(id, at)| (id, chrono::DateTime::<Utc>::from(at) + late));
         }
-        self.save_observed(pane, before, record, Some(screen), began)
+        self.save_observed(pane, before, record, Some(screen), began, stopped)
             .await
     }
 
@@ -432,7 +445,8 @@ impl Mesh {
         record: SessionRecord,
         screen: Option<String>,
     ) -> Result<()> {
-        self.save_observed(pane, before, record, screen, None).await
+        self.save_observed(pane, before, record, screen, None, None)
+            .await
     }
 
     async fn save_observed(
@@ -442,18 +456,21 @@ impl Mesh {
         mut record: SessionRecord,
         screen: Option<String>,
         began: Option<(String, chrono::DateTime<Utc>)>,
+        // The Esc that has ended the turn.
+        stopped: Option<chrono::DateTime<Utc>>,
     ) -> Result<()> {
         self.db(move |m| {
             let sessions = SessionService::new(m.store.clone());
+            let now = sessions
+                .by_instance(&record.instance_id)?
+                .filter(|r| r.active);
             // Discard a slow capture if a hook, exit or transcript batch won the race.
             if WorkspaceTreeService::new(m.store.clone())
                 .instance(&pane.instance_id)?
                 .lifecycle_state
                 != PaneLifecycleState::Live
-                || sessions
-                    .by_instance(&record.instance_id)?
-                    .filter(|r| r.active)
-                    != before
+                || !same(now.as_ref(), before.as_ref())
+                || !m.end_by_silence(&pane.instance_id, before.as_ref(), stopped)
             {
                 return Ok(());
             }
@@ -501,6 +518,58 @@ impl Mesh {
             Ok(())
         })
         .await
+    }
+}
+
+/// Why a message waits changes with every key, and is no part of what was seen.
+fn same(a: Option<&SessionRecord>, b: Option<&SessionRecord>) -> bool {
+    let known = |r: &SessionRecord| {
+        let mut r = r.clone();
+        r.session.queue.iter_mut().for_each(|q| q.waits_for = None);
+        r
+    };
+    a == b || a.map(known) == b.map(known)
+}
+
+impl Mesh {
+    /// Notes that the silence after this Esc has ended the turn. False if by now
+    /// that is not what the silence was about. Call it with the database, which
+    /// every report of a turn waits for.
+    fn end_by_silence(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        before: Option<&SessionRecord>,
+        esc: Option<chrono::DateTime<Utc>>,
+    ) -> bool {
+        let mut drafts = self.drafts.lock().unwrap();
+        let Some(draft) = drafts.get_mut(instance) else {
+            return esc.is_none();
+        };
+        if esc.is_some() && draft.stopping != esc {
+            return false;
+        }
+        if esc.is_some() {
+            draft.stopping = None;
+            draft.supposed_end = Some(Utc::now());
+            self.courier.note_stop(instance, true);
+        } else if before.is_none_or(|b| b.session.status == SessionStatus::Idle) {
+            // Its turn is over anyway.
+            draft.stopping = None;
+        }
+        true
+    }
+
+    /// Whether only silence had told that the turn was over, before this. The
+    /// real end has come then.
+    pub(super) fn take_supposed_end(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        at: chrono::DateTime<Utc>,
+    ) -> bool {
+        let mut drafts = self.drafts.lock().unwrap();
+        let end = drafts.get_mut(instance).map(|d| &mut d.supposed_end);
+        end.and_then(|end| end.take_if(|end| at.timestamp() >= end.timestamp()))
+            .is_some()
     }
 }
 
@@ -841,7 +910,7 @@ mod tests {
             let (pane, record) = (f.pane.clone(), before.clone());
             let began = Some(("2".to_owned(), Utc::now()));
             f.mesh
-                .save_observed(pane, Some(before.clone()), record, None, began)
+                .save_observed(pane, Some(before.clone()), record, None, began, None)
                 .await
         };
 

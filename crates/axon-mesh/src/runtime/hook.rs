@@ -424,6 +424,13 @@ impl Mesh {
             self.dialog_closed(&instance_id, answered)?;
         }
         let preview = record.session.preview.clone();
+        // It had gone on after all, so this is the end of its turn.
+        if matches!(kind, Event::TurnDone | Event::Error)
+            && record.session.status == SessionStatus::Idle
+            && self.take_supposed_end(&instance_id, Utc::now())
+        {
+            record.session.status = SessionStatus::Running;
+        }
         let done = apply_hook(&mut record, &event);
         // Only a subagent goes on.
         if kind == Event::ToolUse && turn_over {
