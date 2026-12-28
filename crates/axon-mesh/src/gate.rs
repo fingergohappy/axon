@@ -9,7 +9,7 @@ use axon_dispatch::{
 use axon_mux::{DispatchWriteOutcome, Mux, ProcessInfo, proc::TermModes};
 use axon_proto::{
     address::{InstanceId, PaneBackend, PaneKey},
-    v1::SessionStatus,
+    v1::{SessionStatus, WaitsFor},
     v2::{DispatchDeliveryMode, GateObservation, GateState, PaneLifecycleState},
 };
 use axon_providers::{
@@ -165,6 +165,18 @@ pub(crate) enum Refusal {
     Unreported,
 }
 
+impl Refusal {
+    pub(crate) fn waits_for(self) -> WaitsFor {
+        match self {
+            Self::Menu | Self::MaybeMenu => WaitsFor::Menu,
+            Self::Starting | Self::Unreported => WaitsFor::Starting,
+            Self::InUse => WaitsFor::Typing,
+            Self::Draft => WaitsFor::Draft,
+            Self::NotInFront | Self::NotFound => WaitsFor::Other,
+        }
+    }
+}
+
 pub(crate) struct GateSample {
     pub(crate) gate: GateObservation,
     pub(crate) block_kind: Option<DeferBlockKind>,
@@ -174,6 +186,22 @@ pub(crate) struct GateSample {
     /// A turn was under way for all that is known, but the agent draws nothing.
     /// That is good enough for the user alone.
     pub(crate) only_for_user: bool,
+    /// Why nothing may be written now. None if that is up to the message.
+    pub(crate) refusal: Option<Refusal>,
+}
+
+/// What `agent_state` has decided by, in the same order.
+fn refusal_of(gate: &GateObservation, busy: bool, meta: &GateMeta) -> Option<Refusal> {
+    match gate.state {
+        GateState::Idle | GateState::Done | GateState::Running => None,
+        GateState::Waiting => Some(Refusal::Menu),
+        _ if gate.run_id.is_none() && busy => Some(Refusal::NotInFront),
+        _ if gate.run_id.is_none() => Some(Refusal::NotFound),
+        _ if meta.has_draft => Some(Refusal::Draft),
+        _ if meta.maybe_menu => Some(Refusal::MaybeMenu),
+        _ if meta.starting => Some(Refusal::Starting),
+        _ => Some(Refusal::Unreported),
+    }
 }
 
 impl Mesh {
@@ -216,7 +244,9 @@ impl Mesh {
         } else {
             None
         };
+        let refusal = refusal_of(&gate, busy.is_some(), &meta);
         GateSample {
+            refusal,
             gate,
             block_kind,
             takes_input: meta.takes_input,

@@ -41,6 +41,8 @@ mod search;
 mod templates;
 mod term;
 mod tls;
+#[cfg(test)]
+mod waits_tests;
 mod way_out;
 #[cfg(test)]
 mod way_out_tests;
@@ -312,6 +314,8 @@ struct Inner {
     nonces: Mutex<HashMap<(String, String), i64>>,
     dispatch_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     in_flight_dispatches: Mutex<HashSet<String>>,
+    /// By their number in the queue.
+    waiting: Mutex<HashMap<i64, workers::Waiting>>,
     defer_blocked_since: Mutex<
         HashMap<
             String,
@@ -630,6 +634,7 @@ impl Mesh {
             dispatch_locks: Mutex::default(),
             in_flight_dispatches: Mutex::default(),
             defer_blocked_since: Mutex::default(),
+            waiting: Mutex::default(),
             defer_notified: Mutex::default(),
             draft_defer_notify_secs: std::sync::atomic::AtomicU64::new(
                 std::env::var("AXON_DRAFT_DEFER_NOTIFY_SECS")

@@ -443,7 +443,7 @@ async fn apply(
         PromptDeliveryMode::CutIn | PromptDeliveryMode::Interrupt => DispatchDeliveryMode::CutIn,
         _ => DispatchDeliveryMode::Auto,
     };
-    let key = &claim.item().target;
+    let (key, number) = (&claim.item().target, claim.item().id);
     // The user has chosen that it shall not wait.
     let sender = match dispatch {
         DispatchDeliveryMode::CutIn => Sender::UserNow,
@@ -503,6 +503,9 @@ async fn apply(
         .await?;
     if outcome == WriteOutcome::UnknownPartialWrite {
         return Err(outcome_unknown());
+    }
+    if outcome == WriteOutcome::Delivered {
+        m.note_sent(number);
     }
     Ok((session, item, outcome == WriteOutcome::Delivered))
 }

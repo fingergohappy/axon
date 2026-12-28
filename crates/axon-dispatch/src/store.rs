@@ -212,6 +212,7 @@ impl Store {
         // the copy, or with the file in use, the next start tries again.
         let _ = shrink(&conn);
         conn.execute_batch(EVENTS)?;
+        crate::dispatch::waits::prepare(&conn)?;
         // The same few dozen statements run several times a second.
         conn.set_prepared_statement_cache_capacity(128);
         let initial_proven_since = if has_history {

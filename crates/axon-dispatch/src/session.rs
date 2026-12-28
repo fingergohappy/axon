@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::{
-    Error, Result, Store, prompts,
+    Error, Result, Store,
+    dispatch::waits,
+    prompts,
     store::{cursor, emit_session},
 };
 
@@ -125,7 +127,8 @@ impl SearchRows {
                 self.truncated = true;
                 break;
             }
-            let record = session_record(row)?;
+            let mut record = session_record(row)?;
+            waits::fill(tx, &mut record.session)?;
             self.sessions.insert(record.session.id.clone(), record);
         }
         Ok(())
@@ -170,7 +173,14 @@ fn records(
     limit: i64,
 ) -> Result<Vec<SessionRecord>> {
     let mut stmt = tx.prepare_cached(&format!("SELECT * FROM sessions WHERE {filter} ORDER BY active DESC,updated_at DESC,rowid DESC LIMIT {limit}"))?;
-    stmt.query(args)?.and_then(session_record).collect()
+    let mut found: Vec<_> = stmt
+        .query(args)?
+        .and_then(session_record)
+        .collect::<Result<_>>()?;
+    for record in &mut found {
+        waits::fill(tx, &mut record.session)?;
+    }
+    Ok(found)
 }
 
 fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
@@ -189,7 +199,18 @@ fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
     })
 }
 
-fn emit_upsert(tx: &Transaction<'_>, session: &AgentSession) -> Result<()> {
+/// Tells of the session as it is.
+pub(crate) fn tell_active(tx: &Transaction<'_>, pane: &str) -> Result<()> {
+    match records(tx, "pane_key=? AND active=1", [pane], 1)?.pop() {
+        Some(record) => emit_upsert(tx, &record.session),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn emit_upsert(tx: &Transaction<'_>, session: &AgentSession) -> Result<()> {
+    // Whoever changed it may have read it a while ago.
+    let mut session = session.clone();
+    waits::fill(tx, &mut session)?;
     emit_session(
         tx,
         "session.upsert",
@@ -270,7 +291,7 @@ pub(crate) fn sync_pane(
         session.updated_at = chrono::Utc::now();
         tx.execute(
             "UPDATE sessions SET session_json=? WHERE id=?",
-            params![serde_json::to_string(&session)?, session.id],
+            params![waits::to_store(&session)?, session.id],
         )?;
         emit_upsert(tx, &session)?;
     }
@@ -643,7 +664,7 @@ impl SessionService {
                     record.native_session_id,
                     record.transcript_path,
                     record.active,
-                    serde_json::to_string(s)?,
+                    waits::to_store(s)?,
                     record.deferred_done_at,
                     record.state_known,
                     record.process,

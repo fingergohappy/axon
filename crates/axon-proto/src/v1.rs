@@ -128,6 +128,28 @@ pub struct QueuedPrompt {
     pub message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Only for the first in the queue. None if it is not known, as from a node
+    /// with an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<WaitsFor>,
+}
+
+/// What keeps a message in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitsFor {
+    /// The input box in the terminal holds text that nobody has sent.
+    Draft,
+    /// A menu or a request is open there, or may be.
+    Menu,
+    /// Somebody is pressing keys there.
+    Typing,
+    /// The agent works, and the message is for after its turn.
+    Turn,
+    Starting,
+    /// Also what a newer version may say.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -725,6 +747,7 @@ mod tests {
             created_at: DateTime::<Utc>::from_timestamp(0, 123_456_789).unwrap(),
             message_id: None,
             attachments: vec![],
+            waits_for: None,
         };
         assert_eq!(
             to_value(prompt).unwrap()["createdAt"],
@@ -836,9 +859,18 @@ mod tests {
                 created_at: DateTime::UNIX_EPOCH,
                 message_id: None,
                 attachments: vec![],
+                waits_for: None,
             },
             json!({"id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z"}),
         );
+        let mut waiting = json!({
+            "id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z", "waitsFor": "draft"
+        });
+        round_trip::<QueuedPrompt>(waiting.clone());
+        // From a newer node.
+        waiting["waitsFor"] = json!("moonrise");
+        let waiting: QueuedPrompt = from_value(waiting).unwrap();
+        assert_eq!(waiting.waits_for, Some(WaitsFor::Other));
         round_trip::<QueuedPrompt>(json!({
             "id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z", "messageId": "m-1",
             "attachments": [{"id": "a", "kind": "image", "name": "a.png", "mimeType": "image/png",

@@ -19,13 +19,13 @@ use axon_dispatch::{
 use axon_mux::Mux;
 use axon_proto::{
     address::{InstanceId, PaneBackend, PaneKey},
-    v1::PromptDeliveryMode,
+    v1::{PromptDeliveryMode, WaitsFor},
     v2::{DispatchDeliveryMode, DispatchRequest, GateState, PaneLifecycleState},
 };
 use chrono::Utc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::{
     Mesh,
@@ -40,6 +40,29 @@ enum Destination {
     // Push sequence numbers are ordered within a dispatch at the receiver.
     Push(String),
 }
+
+/// Why a pass over the queue of a pane has sent nothing.
+#[derive(Default)]
+struct Held {
+    /// None if that is for the next pass to tell, which follows at once.
+    reason: Option<WaitsFor>,
+    /// Why nothing went past the input box, for the log.
+    direct: &'static str,
+}
+
+/// A message of the user that is still in the queue.
+pub(crate) struct Waiting {
+    pane: PaneKey,
+    pub(crate) written: chrono::DateTime<Utc>,
+    /// The last reason in the log.
+    pub(crate) logged: Option<WaitsFor>,
+}
+
+/// Below that it is nothing to wonder about.
+const LONG_WAIT: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Without a key for so long, nobody types any more.
+const PAUSE: Duration = Duration::from_secs(5);
 
 /// The exit of a pane is recorded a moment after the pane has gone.
 const CLEAN_AFTER: Duration = Duration::from_secs(5);
@@ -236,6 +259,8 @@ impl Mesh {
             .lock()
             .unwrap()
             .retain(|_, pane| active_panes.contains(pane));
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.retain(|_, entry| active_panes.contains(&entry.pane));
     }
 
     async fn track_quiet_running_deferrals(
@@ -402,10 +427,12 @@ impl Mesh {
         key: &PaneKey,
         physical: &axon_proto::v2::GateObservation,
         alerts: &[AlertDelivery],
+        why_not: &mut &'static str,
     ) -> Result<bool> {
         use axon_proto::v1::{ProviderId, SessionStatus};
         let instance = physical.instance_id.clone();
         if self.has_dialog(&instance) {
+            *why_not = "a request is open";
             return Ok(false);
         }
         let mailbox = self.mailboxes.takes_prompts(&instance).await;
@@ -430,29 +457,58 @@ impl Mesh {
                     .by_instance(launch.as_str())?
                     .filter(|r| r.active && r.state_known)
                 else {
-                    return Ok(None);
+                    return Ok(Err("the agent has not reported its state"));
                 };
                 let idle = record.session.status == SessionStatus::Idle;
                 let way = way(record.session.provider, idle);
                 // To find a way is more work than this.
                 let waits = has_alert
                     || DispatchService::new(m.store.clone()).has_direct(&pane, &launch, way)?;
-                Ok(waits.then_some(record))
+                let provider = record.session.provider;
+                let later = Direct {
+                    idle: true,
+                    tasks: false,
+                    ..way
+                };
+                let service = DispatchService::new(m.store.clone());
+                Ok(match () {
+                    _ if waits => Ok(record),
+                    _ if !idle && way.prompts && service.has_direct(&pane, &launch, later)? => {
+                        Err(crate::courier::AFTER_TURN)
+                    }
+                    _ if !way.prompts => Err(match provider {
+                        ProviderId::Claude | ProviderId::Pi => "its plugin is not connected",
+                        _ => "there is no such way to this agent",
+                    }),
+                    _ => Err("a command, or the queue is held"),
+                })
             })
             .await?;
-        let Some(record) = found else {
-            return Ok(false);
+        let record = match found {
+            Ok(record) => record,
+            Err(why) => {
+                *why_not = why;
+                return Ok(false);
+            }
         };
         let provider = record.session.provider;
         let idle = match record.session.status {
             SessionStatus::Idle => true,
             SessionStatus::Running if !hook_only(provider) => false,
-            _ => return Ok(false),
+            _ => {
+                *why_not = "the agent is not idle";
+                return Ok(false);
+            }
         };
-        let route = self.route(&record, key.pane_id(), &instance, idle, mailbox);
-        let Some(route) = route.await else {
-            return Ok(false);
+        let route = self.route_or_why(&record, key.pane_id(), &instance, idle, mailbox);
+        let route = match route.await {
+            Ok(route) => route,
+            Err(why) => {
+                *why_not = why;
+                return Ok(false);
+            }
         };
+        *why_not = "there was a way, but it did not take the message";
         let gate = axon_proto::v2::GateObservation {
             state: GateState::Running,
             source: "inbox".into(),
@@ -499,6 +555,7 @@ impl Mesh {
         else {
             return Ok(false);
         };
+        let item = claim.item().id;
         let (req, text) = match &claim.item().delivery {
             Delivery::Dispatch(req) => (Some(req.clone()), dispatch_pointer(req)),
             Delivery::Prompt(prompt) => (None, Ok(prompt.text.clone())),
@@ -540,6 +597,9 @@ impl Mesh {
             }
             _ => outcome,
         };
+        if outcome == WriteOutcome::Delivered {
+            self.note_sent(item);
+        }
         if outcome == WriteOutcome::Delivered
             && let Some(req) = req
         {
@@ -755,17 +815,78 @@ impl Mesh {
         key: &PaneKey,
         alerts: &[AlertDelivery],
     ) -> Result<bool> {
+        let mut held = Held::default();
+        let sent = self.try_deliver(key, alerts, &mut held).await?;
+        if !sent && let Some(reason) = held.reason {
+            self.note_wait(key, reason, held.direct).await?;
+        }
+        Ok(sent)
+    }
+
+    /// Tells clients why the first message of the user waits, if that is new.
+    async fn note_wait(&self, key: &PaneKey, reason: WaitsFor, direct: &'static str) -> Result<()> {
+        let pane = key.clone();
+        let item = self
+            .db(move |m| Ok(DispatchService::new(m.store.clone()).note_wait(&pane, reason)?))
+            .await?;
+        let mut waiting = self.waiting.lock().unwrap();
+        // The user may have taken one back.
+        waiting.retain(|id, w| w.pane != *key || item.is_some_and(|(item, _)| item == *id));
+        let Some((item, written)) = item else {
+            return Ok(());
+        };
+        let entry = waiting.entry(item).or_insert_with(|| Waiting {
+            pane: key.clone(),
+            written: chrono::DateTime::from_timestamp(written, 0).unwrap_or_else(Utc::now),
+            logged: None,
+        });
+        let waited = Utc::now() - entry.written;
+        if waited >= LONG_WAIT && entry.logged != Some(reason) {
+            entry.logged = Some(reason);
+            let waited = waited.num_seconds();
+            info!(pane = %key, item, ?reason, no_direct_way = direct, waited, "a message of the user waits");
+        }
+        Ok(())
+    }
+
+    /// Whether the text in the box is still being written.
+    fn is_typing(&self, instance: &InstanceId) -> bool {
+        let last = self.last_key(instance);
+        last.is_some_and(|at| Utc::now() - at < chrono::Duration::from_std(PAUSE).unwrap())
+    }
+
+    /// `item` has left the queue.
+    pub(crate) fn note_sent(&self, item: i64) {
+        if let Some(entry) = self.waiting.lock().unwrap().remove(&item)
+            && entry.logged.is_some()
+        {
+            let waited = (Utc::now() - entry.written).num_seconds();
+            info!(pane = %entry.pane, item, waited, "a message of the user was sent after a wait");
+        }
+    }
+
+    async fn try_deliver(
+        &self,
+        key: &PaneKey,
+        alerts: &[AlertDelivery],
+        held: &mut Held,
+    ) -> Result<bool> {
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
             return Ok(false);
         }
         let Ok(physical) = self.mux.observe_gate(key.pane_id()).await else {
             self.clear_defer_tracking_for_pane(key);
+            held.reason = Some(WaitsFor::Other);
             return Ok(false);
         };
         if self.is_starting(&physical.instance_id) {
+            // It has just been given another one.
+            held.reason = Some(WaitsFor::Turn);
+            held.direct = "it begins with the message before";
             return Ok(false);
         }
-        if self.deliver_direct(key, &physical, alerts).await? {
+        let direct = self.deliver_direct(key, &physical, alerts, &mut held.direct);
+        if direct.await? {
             return Ok(true);
         }
         let pane = key.clone();
@@ -797,6 +918,7 @@ impl Mesh {
             self.notify_unknown_sender(&request).await;
         }
         if quarantined {
+            held.reason = Some(WaitsFor::Other);
             return Ok(false);
         }
         let sender = if has_prompt {
@@ -810,9 +932,15 @@ impl Mesh {
             takes_input,
             last_output_changed,
             only_for_user,
+            refusal,
         } = self
             .gate_with_meta(key, &physical.instance_id, sender)
             .await;
+        held.reason = refusal.map(|refusal| match refusal {
+            gate::Refusal::Draft if held.direct == crate::courier::AFTER_TURN => WaitsFor::Turn,
+            gate::Refusal::Draft if self.is_typing(&physical.instance_id) => WaitsFor::Typing,
+            refusal => refusal.waits_for(),
+        });
         if let Some(kind @ (gate::DeferBlockKind::Draft | gate::DeferBlockKind::StateUnknown)) =
             block_kind
         {
@@ -936,6 +1064,7 @@ impl Mesh {
             })
             .await?
         {
+            let item = claim.item().id;
             let mut pointer = pointer(&claim.item().delivery);
             if let Ok((_, mode @ (DispatchDeliveryMode::Safe | DispatchDeliveryMode::Auto))) =
                 &mut pointer
@@ -1000,8 +1129,16 @@ impl Mesh {
                 }
             }
             pointer?;
+            if outcome == WriteOutcome::Delivered {
+                self.note_sent(item);
+            }
             return Ok(outcome == WriteOutcome::Delivered);
         }
+        // Nothing is in the way, but the first message does not want to go yet.
+        held.reason = Some(match gate.state {
+            GateState::Running => WaitsFor::Turn,
+            _ => WaitsFor::Other,
+        });
         if block_kind == Some(gate::DeferBlockKind::RunningQuiet)
             && let Some(last_changed) = last_output_changed
         {

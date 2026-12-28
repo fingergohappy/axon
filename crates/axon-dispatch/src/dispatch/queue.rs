@@ -1028,6 +1028,7 @@ pub(super) fn sync_prompts(
                     Some(raw) => serde_json::from_str(&raw)?,
                     None => vec![],
                 },
+                waits_for: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1054,10 +1055,5 @@ pub(super) fn sync_prompts(
         "UPDATE sessions SET session_json=? WHERE id=?",
         params![serde_json::to_string(&session)?, session.id],
     )?;
-    crate::store::emit_session(
-        tx,
-        "session.upsert",
-        Some(&session.id),
-        json!({"session":session}),
-    )
+    crate::session::emit_upsert(tx, &session)
 }

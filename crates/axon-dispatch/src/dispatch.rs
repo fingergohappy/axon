@@ -32,6 +32,7 @@ pub fn is_notice_dispatch_id(id: &str) -> bool {
 }
 
 mod queue;
+pub(crate) mod waits;
 pub use queue::{
     Accepted, Claim, Delivery, Direct, PromptContext, QueueItem, WriteOutcome, is_command,
 };
