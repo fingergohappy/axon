@@ -55,13 +55,23 @@ pub(crate) fn target(record: &SessionRecord) -> WatchTarget {
 }
 
 impl Mesh {
+    #[cfg(test)]
     pub(crate) async fn collect_providers(&self) -> Result<()> {
+        let (_guard, cancel) = oneshot::channel();
+        self.follow_transcripts(cancel).await?
+    }
+
+    /// Ends when the daemon stops or `cancel` does. It then still writes what it
+    /// has read, so wait for its end before the database is closed.
+    pub(crate) fn follow_transcripts(
+        &self,
+        cancel: oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
         // The frozen watcher does synchronous notify registration and metadata
         // probes even between async polls. Keep its task and timer driver off
         // the daemon's two workers, including construction and teardown.
         let mesh = self.clone();
-        let (guard, cancel) = oneshot::channel();
-        let result = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             tokio::runtime::Builder::new_current_thread()
                 // As many as panes are scanned at once. The scan never lets
                 // them be idle for long, so all that there are would stay.
@@ -72,9 +82,6 @@ impl Mesh {
                 .build()?
                 .block_on(mesh.follow(cancel))
         })
-        .await?;
-        drop(guard);
-        result
     }
 
     async fn follow(&self, cancel: oneshot::Receiver<()>) -> Result<()> {

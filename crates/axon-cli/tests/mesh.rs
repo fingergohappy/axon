@@ -16,6 +16,8 @@ mod invoke;
 mod priority;
 #[path = "mesh/retention.rs"]
 mod retention;
+#[path = "mesh/shutdown.rs"]
+mod shutdown;
 #[path = "mesh/siligo.rs"]
 mod siligo;
 #[path = "mesh/templates.rs"]

@@ -1648,6 +1648,37 @@ fn gone(before: Vec<String>, now: &[String]) -> Vec<String> {
     before.into_iter().filter(|id| !now.contains(id)).collect()
 }
 
+/// How long the steps at the end may take, one after the other. Whoever started
+/// the daemon kills it at some time after it has asked it to stop: launchd after
+/// 5 s, systemd after 45 s on Fedora and 90 s elsewhere.
+struct End {
+    servers: Duration,
+    workers: Duration,
+    /// The reader of the transcripts writes what it has read.
+    transcripts: Duration,
+    sockets: Duration,
+    /// Writes that have been asked for, and the one that is under way.
+    database: Duration,
+}
+
+const END: End = if cfg!(target_os = "macos") {
+    End {
+        servers: Duration::from_millis(1000),
+        workers: Duration::from_millis(1000),
+        transcripts: Duration::from_millis(1500),
+        sockets: Duration::from_millis(500),
+        database: Duration::from_millis(1000),
+    }
+} else {
+    End {
+        servers: Duration::from_secs(5),
+        workers: Duration::from_secs(6),
+        transcripts: Duration::from_secs(15),
+        sockets: Duration::from_secs(1),
+        database: Duration::from_secs(15),
+    }
+};
+
 pub async fn serve(
     config: NodeConfig,
     inventory: PeersConfig,
@@ -1732,8 +1763,11 @@ pub async fn serve(
     #[cfg(feature = "quic")]
     let udp = quic::Server::bind(&mesh.config, acceptor.as_ref()).await?;
     let database = mesh.database.clone();
+    let (_guard, cancel) = tokio::sync::oneshot::channel();
+    let mut transcripts = None;
     let result = async {
         mesh.startup().await?;
+        let transcripts = transcripts.insert(mesh.follow_transcripts(cancel));
         let wait_for_stop = move || {
             let mut rx = wait.clone();
             async move {
@@ -1775,14 +1809,14 @@ pub async fn serve(
             _ = shutdown => {
                 stop.send_replace(true);
                 let (srv_res, _) = tokio::join!(
-                    tokio::time::timeout(Duration::from_secs(5), &mut servers),
-                    tokio::time::timeout(Duration::from_secs(6), &mut workers),
+                    tokio::time::timeout(END.servers, &mut servers),
+                    tokio::time::timeout(END.workers, &mut workers),
                 );
                 if let Ok(result) = srv_res {
                     result?;
                 }
             }
-            result = mesh.collect_providers() => { result?; anyhow::bail!("provider worker stopped") },
+            result = transcripts => { result??; anyhow::bail!("provider worker stopped") },
             _ = mesh.project() => anyhow::bail!("event projection stopped"),
             _ = &mut workers => anyhow::bail!("delivery workers stopped"),
             _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
@@ -1796,12 +1830,24 @@ pub async fn serve(
         Ok(())
     }
     .await;
+    stop.send_replace(true);
+    if let Some(transcripts) = transcripts.filter(|t| !t.is_finished()) {
+        let ended = async { transcripts.await? };
+        let ended = tokio::time::timeout(END.transcripts, ended).await;
+        if let Err(error) = ended.map_err(anyhow::Error::from).flatten() {
+            tracing::warn!(%error, "the transcripts did not end well");
+        }
+    }
     // Hyper may finish the HTTP handshake before the upgraded task exits.
     // Keep the runtime alive long enough for the final stream-state frames.
     drop(mesh);
-    let _ = tokio::time::timeout(Duration::from_secs(1), stop.closed()).await;
-    // Writes that have been asked for, and the one that is under way.
-    let _ = tokio::time::timeout(Duration::from_secs(5), database.close()).await;
+    let _ = tokio::time::timeout(END.sockets, stop.closed()).await;
+    if tokio::time::timeout(END.database, database.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("the database is still busy at the end");
+    }
     result
 }
 
