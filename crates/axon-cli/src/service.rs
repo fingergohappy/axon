@@ -28,19 +28,42 @@ pub(super) enum Action {
 #[derive(Clone, Copy)]
 enum Manager {
     Systemd,
-    Launchd(u32),
+    /// The user, and whether the daemon goes before the programs in its panes.
+    Launchd(u32, bool),
+}
+
+/// Without this launchd holds the daemon and its shims below the programs that the
+/// user starts elsewhere, and a key waits for all of those that are busy.
+const PROCESS_TYPE: &str = "  <key>ProcessType</key><string>Interactive</string>\n";
+
+/// Files of older versions have no process type. One that somebody has chosen
+/// stays.
+fn with_process_type(plist: &str, is_first: bool) -> String {
+    const NEXT: &str = "  <key>AbandonProcessGroup</key>";
+    if !is_first {
+        plist.replace(PROCESS_TYPE, "")
+    } else if plist.contains("<key>ProcessType</key>") {
+        plist.into()
+    } else {
+        plist.replacen(NEXT, &format!("{PROCESS_TYPE}{NEXT}"), 1)
+    }
 }
 
 pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
-    let manager = match env::consts::OS {
-        "linux" => Manager::Systemd,
-        // SAFETY: getuid takes no arguments and has no preconditions.
-        "macos" => Manager::Launchd(unsafe { libc::getuid() }),
-        _ => bail!("unsupported service manager"),
-    };
     let home = PathBuf::from(env::var("HOME")?);
     ensure!(home.is_absolute(), "service requires an absolute HOME");
     let config = config.or_else(axon_mesh::config_from_env);
+    let manager = match env::consts::OS {
+        "linux" => Manager::Systemd,
+        "macos" => {
+            // The daemon reports a file that it cannot read.
+            let is_first = axon_mesh::load_config(config.as_deref())
+                .map_or(true, |(config, _)| config.cpu_priority);
+            // SAFETY: getuid takes no arguments and has no preconditions.
+            Manager::Launchd(unsafe { libc::getuid() }, is_first)
+        }
+        _ => bail!("unsupported service manager"),
+    };
     let current_path = env::var("PATH").ok();
     if action == Action::Install {
         // The hooks are extra: the service must start without them, too.
@@ -103,7 +126,7 @@ impl Manager {
                 ".config/systemd/user/axon.service",
                 "# axon managed service",
             ),
-            Self::Launchd(_) => (
+            Self::Launchd(..) => (
                 "Library/LaunchAgents/com.axon.daemon.plist",
                 "<!-- axon managed service -->",
             ),
@@ -143,7 +166,7 @@ impl Manager {
         }
 
         let fallbacks: &[&str] = match self {
-            Self::Launchd(_) => &[
+            Self::Launchd(..) => &[
                 "/opt/homebrew/bin",
                 "/usr/local/bin",
                 "/usr/bin",
@@ -207,7 +230,7 @@ impl Manager {
                     )
                     .replace("\"/usr/local/bin/axon\"", &quoted)
             }
-            Self::Launchd(_) => {
+            Self::Launchd(_, is_first) => {
                 let xml = |arg: &str| {
                     let escaped = arg
                         .replace('&', "&amp;")
@@ -223,7 +246,7 @@ impl Manager {
                     .map(|arg| xml(arg))
                     .collect::<Vec<_>>()
                     .join("\n    ");
-                include_str!("../../../deploy/com.axon.daemon.plist")
+                with_process_type(include_str!("../../../deploy/com.axon.daemon.plist"), is_first)
                     .replace(
                         "<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
                         &xml(&svc_path),
@@ -263,9 +286,11 @@ impl Manager {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
+        // launchd reads the file only when it loads the job.
+        let mut has_new_file = action == Install && installed;
         if action == Install {
             let body = self.render(home, binary, config, current_path)?;
-            if matches!(self, Self::Launchd(_)) {
+            if matches!(self, Self::Launchd(..)) {
                 fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
@@ -277,6 +302,15 @@ impl Manager {
                 return Ok(());
             }
             bail!("service not installed at {}", path.display());
+        } else if action == Restart
+            && let Self::Launchd(_, is_first) = self
+        {
+            let old = fs::read_to_string(&path)?;
+            let new = with_process_type(&old, is_first);
+            has_new_file = old != new;
+            if has_new_file {
+                atomic_write(&path, new.as_bytes(), 0o644, true)?;
+            }
         }
 
         match self {
@@ -308,7 +342,7 @@ impl Manager {
                     Status => ctl(&["status", "--no-pager", unit]),
                 }
             }
-            Self::Launchd(uid) => {
+            Self::Launchd(uid, _) => {
                 let domain = format!("gui/{uid}");
                 let target = format!("{domain}/com.axon.daemon");
                 let file = path.to_str().context("invalid LaunchAgent path")?;
@@ -333,7 +367,7 @@ impl Manager {
                     }
                     Status => ensure!(ctl(&["print", &target], None)?, "service not loaded"),
                     Install | Start | Restart => {
-                        if action == Install && installed && ctl(&["bootout", &target], None)? {
+                        if has_new_file && ctl(&["bootout", &target], None)? {
                             // bootout returns before launchd has removed the old job.
                             let deadline = Instant::now() + BOOTOUT_TIMEOUT;
                             let mut remaining = BOOTOUT_TIMEOUT;
@@ -351,7 +385,7 @@ impl Manager {
                         }
                         let loaded = match action {
                             Start => ctl(&["kickstart", &target], None)?,
-                            Restart => ctl(&["kickstart", "-k", &target], None)?,
+                            Restart if !has_new_file => ctl(&["kickstart", "-k", &target], None)?,
                             _ => false,
                         };
                         if !loaded {
@@ -411,7 +445,7 @@ mod tests {
 
     #[test]
     fn launchd_arguments_and_shim_lifetime() {
-        let plist = Manager::Launchd(501)
+        let plist = Manager::Launchd(501, true)
             .render(
                 Path::new("/Users/A&B"),
                 Path::new("/opt/it's <here>/axon"),
@@ -428,6 +462,7 @@ mod tests {
             "<key>PATH</key>\n    <string>/Users/A&amp;B/.asdf/shims:/Users/A&amp;B/.local/bin:/usr/bin:/opt/it&apos;s &lt;here&gt;:/opt/homebrew/bin:/usr/local/bin:/bin:/usr/sbin:/sbin</string>",
             "<key>RunAtLoad</key><true/>",
             "<key>KeepAlive</key><true/>",
+            "<key>ProcessType</key><string>Interactive</string>",
             "<key>AbandonProcessGroup</key><true/>",
             "<key>StandardOutPath</key>\n  <string>/Users/A&amp;B/.local/state/axon/daemon.log</string>",
             "<key>StandardErrorPath</key>\n  <string>/Users/A&amp;B/.local/state/axon/daemon.log</string>",
@@ -438,7 +473,7 @@ mod tests {
 
     #[test]
     fn service_path_filters_invalid_dedups_and_falls_back() {
-        let path = Manager::Launchd(501)
+        let path = Manager::Launchd(501, true)
             .service_path(
                 Path::new("/Users/example/.local/bin/axon"),
                 Some(
@@ -459,7 +494,7 @@ mod tests {
             "/home/example/.local/bin:/usr/local/bin:/usr/bin:/bin"
         );
 
-        let launchd_fallback = Manager::Launchd(501)
+        let launchd_fallback = Manager::Launchd(501, true)
             .service_path(Path::new("/usr/local/bin/axon"), None)
             .unwrap();
         assert_eq!(
@@ -473,7 +508,7 @@ mod tests {
         for (manager, file) in [
             (Manager::Systemd, ".config/systemd/user/axon.service"),
             (
-                Manager::Launchd(501),
+                Manager::Launchd(501, true),
                 "Library/LaunchAgents/com.axon.daemon.plist",
             ),
         ] {
@@ -520,7 +555,7 @@ mod tests {
                         "systemctl --user daemon-reload",
                     ]
                 ),
-                Manager::Launchd(_) => {
+                Manager::Launchd(..) => {
                     let bootstrap = format!("launchctl bootstrap gui/501 {}", path.display());
                     assert_eq!(
                         calls,
@@ -550,7 +585,7 @@ mod tests {
     #[test]
     fn launchd_reinstall_waits_for_unload() -> Result<()> {
         let home = tempfile::tempdir()?;
-        let manager = Manager::Launchd(501);
+        let manager = Manager::Launchd(501, true);
         let path = home.path().join(manager.file().0);
         let binary = Path::new("/bin/axon");
         manager.apply(
@@ -593,10 +628,51 @@ mod tests {
         Ok(())
     }
 
+    /// An update replaces the binary and restarts, and does not install again.
+    #[test]
+    fn launchd_restart_brings_an_old_file_up_to_date() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join(Manager::Launchd(501, true).file().0);
+        let run = |action, is_first| -> Result<Vec<String>> {
+            let mut commands = vec![];
+            Manager::Launchd(501, is_first).apply(
+                action,
+                home.path(),
+                Path::new("/bin/axon"),
+                None,
+                Some("/my/own/path"),
+                |_| panic!("unexpected wait"),
+                |_, args, _| {
+                    commands.push(args[0].to_owned());
+                    Ok(if args[0] == "print" { 113 } else { 0 })
+                },
+            )?;
+            Ok(commands)
+        };
+        run(Install, false)?;
+        let old = fs::read_to_string(&path)?;
+        assert!(!old.contains("ProcessType") && old.contains("/my/own/path"));
+        let reload = ["bootout", "print", "bootstrap"];
+        assert_eq!(run(Restart, true)?, reload);
+        let new = fs::read_to_string(&path)?;
+        assert_eq!(new.replacen(PROCESS_TYPE, "", 1), old);
+        assert_eq!(run(Restart, true)?, ["kickstart"]);
+        // Switched off, and a type that somebody has chosen.
+        assert_eq!(run(Restart, false)?, reload);
+        assert_eq!(fs::read_to_string(&path)?, old);
+        let own = new.replace("Interactive", "Adaptive");
+        fs::write(&path, &own)?;
+        for is_first in [true, false] {
+            assert_eq!(run(Restart, is_first)?, ["kickstart"]);
+            assert_eq!(fs::read_to_string(&path)?, own);
+        }
+        Ok(())
+    }
+
     #[test]
     fn launchd_reinstall_does_not_bootstrap_on_timeout_or_print_failure() -> Result<()> {
         let home = tempfile::tempdir()?;
-        let manager = Manager::Launchd(501);
+        let manager = Manager::Launchd(501, true);
         let binary = Path::new("/bin/axon");
         manager.apply(
             Install,
@@ -635,7 +711,7 @@ mod tests {
 
     #[test]
     fn preserves_unmanaged_files_symlinks_and_failed_uninstalls() -> Result<()> {
-        for manager in [Manager::Systemd, Manager::Launchd(501)] {
+        for manager in [Manager::Systemd, Manager::Launchd(501, true)] {
             let home = tempfile::tempdir()?;
             let path = home.path().join(manager.file().0);
             let binary = Path::new("/bin/axon");
