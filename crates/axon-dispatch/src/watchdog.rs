@@ -87,6 +87,9 @@ CREATE INDEX active_dispatches ON dispatches(delivered_at,dispatch_id)
 
 const WAITING_TIMEOUT_SEC: u64 = 180;
 const SHELL_CONFIRM_SEC: u64 = 5;
+/// A build that waits for its turn can take most of this. A server that an agent
+/// has left running takes longer.
+const BACKGROUND_TIMEOUT_SEC: u64 = 3600;
 
 #[derive(Clone)]
 pub struct WatchdogService {
@@ -137,7 +140,7 @@ struct State {
     shell_since: Option<i64>,
     ran: bool,
     #[serde(default)]
-    in_background: bool,
+    background_since: Option<i64>,
     exited: bool,
     report_stored: bool,
     notification_delivered: bool,
@@ -275,9 +278,8 @@ impl Task {
         let elapsed = |since: i64, timeout| now >= since && now.abs_diff(since) >= timeout;
         let mut alerts = Vec::new();
         let gate = observation.state;
-        if state.in_background && gate != TargetState::Background {
+        if gate != TargetState::Background && state.background_since.take().is_some() {
             // It was silent for a reason until now.
-            state.in_background = false;
             self.last_activity = now;
         }
         if gate != TargetState::Shell {
@@ -302,7 +304,12 @@ impl Task {
                 return Vec::new();
             }
             TargetState::Background => {
-                (state.ran, state.in_background) = (true, true);
+                state.ran = true;
+                let since = *state.background_since.get_or_insert(now);
+                // Each kind is told once. That it is idle can still come later.
+                if elapsed(since, BACKGROUND_TIMEOUT_SEC) {
+                    alerts.push(Kind::Stalled);
+                }
             }
             TargetState::Shell => {
                 if elapsed(*state.shell_since.get_or_insert(now), SHELL_CONFIRM_SEC) {
@@ -763,7 +770,8 @@ fn causes(
     Ok(causes)
 }
 
-/// Whether the sender has given the agent nothing else since that is still open.
+/// Whether the sender has given the agent nothing else since that still lacks its
+/// report.
 fn is_latest(tx: &Transaction<'_>, id: &str) -> Result<bool> {
     Ok(tx
         .prepare_cached(
@@ -772,7 +780,9 @@ fn is_latest(tx: &Transaction<'_>, id: &str) -> Result<bool> {
                     ON later.target_instance_id = task.target_instance_id
                    AND later.sender_node_id = task.sender_node_id
                    AND later.sender_pane_key IS task.sender_pane_key
+                LEFT JOIN watchdog_state AS state ON state.dispatch_id = later.dispatch_id
                 WHERE task.dispatch_id = ? AND later.status = 'delivered' AND later.watch_closed = 0
+                  AND NOT coalesce(json_extract(state.state_json, '$.report_stored'), 0)
                   AND (later.delivered_at, later.rowid) > (task.delivered_at, task.rowid))",
         )?
         .query_row([id], |row| row.get(0))?)

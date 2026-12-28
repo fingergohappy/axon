@@ -1148,6 +1148,53 @@ fn an_agent_that_waits_for_its_own_command_is_not_reported() -> Result<()> {
     Ok(())
 }
 
+/// It can be a server that nobody ends, or a command whose end was missed.
+#[test]
+fn a_command_that_never_ends_hides_an_agent_only_for_some_time() -> Result<()> {
+    let store = Store::open(":memory:", "edge")?;
+    let mut req = request();
+    req.max_timeout_sec = None;
+    deliver(&store, &req)?;
+    let svc = WatchdogService::new(store);
+    tick(&svc, 1, Gate(Running), true)?;
+    assert!(tick(&svc, 10, Background, false)?.is_empty());
+    assert!(tick(&svc, 3600, Background, false)?.is_empty());
+    assert_eq!(tick(&svc, 3610, Background, false)?, [Kind::Stalled]);
+    assert!(tick(&svc, 9000, Background, false)?.is_empty(), "told once");
+    // It still has to report when that has ended.
+    assert!(tick(&svc, 9001, Gate(Idle), false)?.is_empty());
+    assert_eq!(
+        tick(&svc, 9031, Gate(Idle), false)?,
+        [Kind::IdleWithoutReport]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reported_task_does_not_hide_the_earlier_ones() -> Result<()> {
+    let svc = three_tasks(Store::open(":memory:", "edge")?, deliver)?;
+    for id in ["d1", "d2", "d3"] {
+        assert!(observe(&svc, id, 1, Gate(Running))?.is_empty());
+    }
+    // The sender has not been told yet, and cannot be reached.
+    svc.confirm_reply("d3", &"targetInstance".parse()?, Some(2), ReportStored)?;
+    for (t, state, expected) in [
+        (310, Gate(Running), Kind::Stalled),
+        (500, Gate(Waiting), Kind::WaitingTimeout),
+        (700, Gate(Idle), Kind::IdleWithoutReport),
+        (900, Shell, Kind::BackToShell),
+    ] {
+        let mut told = Vec::new();
+        for id in ["d1", "d2", "d3"] {
+            for t in [t, t + 185] {
+                told.extend(observe(&svc, id, t, state)?.into_iter().map(|k| (id, k)));
+            }
+        }
+        assert_eq!(told, [("d2", expected)]);
+    }
+    Ok(())
+}
+
 #[test]
 fn several_open_tasks_of_an_agent_are_one_alert() -> Result<()> {
     let svc = three_tasks(Store::open(":memory:", "edge")?, deliver)?;
