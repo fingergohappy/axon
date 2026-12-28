@@ -125,6 +125,11 @@ async fn a_message_with_another_way_waits_only_for_the_turn() -> Result<()> {
     pause(&f);
     send(&f, "after the turn", "queue").await?;
     assert_eq!(held(&f).await?, [Some(WaitsFor::Turn)]);
+    // Nor has anybody to close what covers it.
+    f.keys("\x0f").await?;
+    assert_eq!(held(&f).await?, [Some(WaitsFor::Turn)]);
+    f.keys("\x0f").await?;
+    pause(&f);
     f.report(SessionStatus::Idle)?;
     assert!(f.mesh.deliver_pane(&f.pane.pane_key, &[]).await?);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;

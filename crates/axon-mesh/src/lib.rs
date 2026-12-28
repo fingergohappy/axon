@@ -162,9 +162,11 @@ impl DraftState {
         self.tracker.forget_esc();
     }
 
-    /// Another turn has begun then, so an earlier Esc was not for this one.
+    /// Another turn has begun then, so an earlier Esc was not for this one, and
+    /// neither was an end that silence had told.
     fn turn_began(&mut self, at: chrono::DateTime<chrono::Utc>) {
         self.stopping = self.stopping.filter(|esc| *esc > at);
+        self.supposed_end = self.supposed_end.filter(|end| *end > at);
     }
 
     /// The agent works, or not, as it has drawn something now or was silent for
@@ -1344,7 +1346,7 @@ impl Mesh {
                 // Esc in an idle agent leaves the box as it is.
                 state.interrupted = state.tracker.escaped() && (state.interrupted || running);
                 if state.tracker.submits() != submits {
-                    state.stopping = None;
+                    (state.stopping, state.supposed_end) = (None, None);
                 } else if running && state.tracker.free_escs() != escs {
                     state.stopping = state.last_key;
                     state.draws_since = None;
