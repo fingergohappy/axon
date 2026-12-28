@@ -146,6 +146,10 @@ fn nobody_loses_what_he_writes_meanwhile() {
         };
         assert_eq!(version, sha256_hex(&all["a.md"]), "{case}");
         assert_ne!(name, "a.md");
+        // Whoever uses the file by now goes on with what he sees.
+        if second == 1 {
+            assert_eq!(all["a.md"], "second", "{case}");
+        }
         assert!(
             name.starts_with("a (axon ") && name.ends_with(").md"),
             "{case}"
@@ -266,6 +270,9 @@ fn the_next_start_clears_up() {
         let mut texts: Vec<_> = all.values().map(String::as_str).collect();
         texts.sort();
         assert_eq!(texts, expected, "{all:?}");
+        if at_name == "other" {
+            assert_eq!(all["a.md"], "other");
+        }
         assert!(all.keys().all(|name| !name.starts_with('.')), "{all:?}");
         assert_eq!(std::fs::read_dir(journal.path()).unwrap().count(), 0);
     }
