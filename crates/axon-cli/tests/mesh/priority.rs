@@ -143,10 +143,31 @@ fn commands_give_way_to_the_terminals_and_outlive_every_change() {
             && slices(unit.daemon()).iter().all(|s| *s == SHORT)
     });
     assert!(slices(command).iter().all(|s| *s != SHORT));
-    // Threads that the daemon starts later have it as well.
+    // Threads that the daemon starts later have it as well, once they run.
     for _ in 0..5 {
         node.cli(None, &["tree"]);
-        assert!(slices(unit.daemon()).iter().all(|s| *s == SHORT));
+        let is_short = || slices(unit.daemon()).iter().all(|s| *s == SHORT);
+        assert!(
+            is_short() || {
+                sleep(POLL);
+                is_short()
+            }
+        );
+    }
+
+    // While programs are started all the time, everything is still looked at:
+    // here a thread that no event tells of.
+    // Children of a thread with another slice start with the usual one, for good.
+    let usual = [48u64, 1, 0, 0, 0, 0];
+    // SAFETY: the kernel only reads the 48 bytes that there are.
+    let done = unsafe { libc::syscall(libc::SYS_sched_setattr, agent, usual.as_ptr(), 0u32) };
+    assert_eq!(done, 0);
+    assert_ne!(slices(agent)[0], SHORT);
+    let start = Instant::now();
+    while slices(agent)[0] != SHORT {
+        assert!(start.elapsed() < 2 * WAIT, "not looked at during a build");
+        assert!(Command::new("/bin/true").status().unwrap().success());
+        sleep(POLL);
     }
 
     // Panes from before the update, whose commands are still with the daemon.

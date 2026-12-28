@@ -22,6 +22,8 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// For what no event tells: new threads, and a fork without an exec.
 const SWEEP: Duration = Duration::from_secs(10);
 const SWEEP_ALONE: Duration = Duration::from_secs(3);
+/// Some threads of the daemon begin a little after this one.
+const FIRST_SWEEP: Duration = Duration::from_secs(1);
 
 static IS_ON: AtomicBool = AtomicBool::new(false);
 
@@ -417,6 +419,9 @@ async fn follow(is_on: bool) -> Result<()> {
     // The panes of the daemon before this one, too.
     let mut result = groups.sort(None);
     let mut failures = 0;
+    // Goes on while there is news, which does not end during a build.
+    let next_sweep = tokio::time::sleep(FIRST_SWEEP);
+    tokio::pin!(next_sweep);
     loop {
         // One command that cannot be moved must not end it for all others.
         match result {
@@ -430,11 +435,6 @@ async fn follow(is_on: bool) -> Result<()> {
                 failures += 1;
             }
         }
-        let next_sweep = tokio::time::sleep(match execs {
-            Some(_) => SWEEP,
-            None => SWEEP_ALONE,
-        });
-        tokio::pin!(next_sweep);
         let mut only = HashSet::new();
         let settle = tokio::time::sleep(SETTLE);
         tokio::pin!(settle);
@@ -446,7 +446,12 @@ async fn follow(is_on: bool) -> Result<()> {
                 }
             };
             tokio::select! {
-                () = &mut next_sweep => break groups.sort(None),
+                () = &mut next_sweep => {
+                    let result = groups.sort(None);
+                    let pause = if execs.is_some() { SWEEP } else { SWEEP_ALONE };
+                    next_sweep.as_mut().reset(tokio::time::Instant::now() + pause);
+                    break result;
+                }
                 () = &mut settle, if !only.is_empty() => break groups.sort(Some(&only)),
                 pid = news => match pid {
                     Ok(Some(pid)) => {
