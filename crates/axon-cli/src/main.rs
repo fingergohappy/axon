@@ -472,6 +472,7 @@ fn main() -> Result<()> {
     }
     if matches!(cli.command, Command::Daemon) {
         axon_mesh::heap::limit_arenas();
+        axon_mesh::heap::watch()?;
     }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

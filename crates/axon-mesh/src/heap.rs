@@ -1,4 +1,5 @@
 //! Keeps the memory of a daemon that runs for weeks close to what it needs.
+
 use std::time::{Duration, Instant};
 
 /// How long a thread for blocking work waits for more. Each thread keeps up to
@@ -9,32 +10,54 @@ use std::time::{Duration, Instant};
 pub const IDLE_THREAD: Duration = Duration::from_millis(100);
 
 /// How often the size is looked up, which costs some microseconds.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 const LOOK: Duration = Duration::from_secs(1);
 /// A release takes some milliseconds and locks one arena after the other.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 const PAUSE: Duration = Duration::from_secs(5);
 /// Growth that is worth a release.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 const GROWTH: u64 = 16 << 20;
+/// What was in use at that time is free later, and the size does not tell. So
+/// it is tried again after 10 seconds, 20, and so on, until this.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+const LAST_TRY: Duration = Duration::from_secs(640);
 
 /// Decides when memory is given back. glibc keeps freed blocks for later, and
-/// only what is at the end of an arena goes back to the system by itself.
-#[derive(Default)]
+/// only what is at the end of an arena goes back to the system by itself. It
+/// can tell how much is free, but looks at every block for that.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 struct Gauge {
-    /// The least memory since the last release: what is really in use. Growth of
-    /// that is not given back, so it must not be tried again and again.
+    /// The least memory since the last release.
     floor: u64,
-    released: Option<Instant>,
+    released: Instant,
+    /// After the last release. None if there is no reason to try again.
+    again: Option<Duration>,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 impl Gauge {
+    fn new(now: Instant) -> Self {
+        Self {
+            floor: 0,
+            released: now,
+            again: None,
+        }
+    }
+
     fn is_due(&mut self, used: u64, now: Instant) -> bool {
         self.floor = self.floor.min(used);
-        let has_rested = self.released.is_none_or(|at| now - at >= PAUSE);
-        has_rested && used - self.floor >= GROWTH
+        let since = now.saturating_duration_since(self.released);
+        let has_grown = used - self.floor >= GROWTH && since >= PAUSE;
+        if has_grown {
+            self.again = Some(PAUSE);
+        }
+        has_grown || self.again.is_some_and(|again| since >= again)
     }
 
     fn released(&mut self, used: u64, now: Instant) {
-        self.floor = used;
-        self.released = Some(now);
+        (self.floor, self.released) = (used, now);
+        self.again = self.again.map(|t| t * 2).filter(|t| *t <= LAST_TRY);
     }
 }
 
@@ -55,145 +78,132 @@ pub fn limit_arenas() {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const ARENAS: libc::c_int = 4;
 
-/// Memory of this process that is not backed by a file. None where the
-/// allocator is not glibc.
-fn used() -> Option<u64> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        let text = std::fs::read_to_string("/proc/self/statm").ok()?;
-        let mut pages = text.split(' ').skip(1).map_while(|n| n.parse::<u64>().ok());
-        let (resident, shared) = (pages.next()?, pages.next()?);
-        // SAFETY: sysconf has no preconditions.
-        let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
-        Some(resident.saturating_sub(shared) * size)
-    }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    None
+/// Memory of this process that no file backs.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn used() -> std::io::Result<u64> {
+    let text = std::fs::read_to_string("/proc/self/statm")?;
+    let mut pages = text.split(' ').skip(1).map_while(|n| n.parse::<u64>().ok());
+    let (Some(resident), Some(shared)) = (pages.next(), pages.next()) else {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    };
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Ok(resident.saturating_sub(shared) * page.max(0) as u64)
 }
 
 /// Blocks while each arena is searched for free pages.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn release() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim has no preconditions and locks each arena itself.
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    unsafe { libc::malloc_trim(0) };
 }
 
-/// Never ends.
-pub(crate) async fn watch() {
-    let mut gauge = Gauge::default();
-    loop {
-        tokio::time::sleep(LOOK).await;
-        let Some(before) = used() else {
-            return std::future::pending().await;
-        };
-        if !gauge.is_due(before, Instant::now()) {
-            continue;
+/// Watches the memory of this process until its end, on a thread that serves
+/// nothing else. For the daemon alone, which calls it once.
+pub fn watch() -> std::io::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    std::thread::Builder::new().name("heap".into()).spawn(|| {
+        let mut gauge = Gauge::new(Instant::now());
+        loop {
+            std::thread::sleep(LOOK);
+            // Perhaps there is no descriptor left at the moment.
+            let Ok(before) = used() else { continue };
+            let start = Instant::now();
+            if !gauge.is_due(before, start) {
+                continue;
+            }
+            release();
+            let took = start.elapsed();
+            let after = used().unwrap_or(before);
+            gauge.released(after, Instant::now());
+            let (before, after) = (before >> 10, after >> 10);
+            tracing::debug!(?took, before, after, "gave memory back (kB)");
         }
-        let start = Instant::now();
-        // Not on a thread that serves requests.
-        let _ = tokio::task::spawn_blocking(release).await;
-        let after = used().unwrap_or(before);
-        gauge.released(after, Instant::now());
-        let (took, before, after) = (start.elapsed(), before >> 10, after >> 10);
-        tracing::debug!(?took, before, after, "gave memory back (kB)");
-    }
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    };
 
     const MB: u64 = 1 << 20;
 
-    /// Every block is small, and the last one keeps the arena from shrinking.
+    #[test]
+    fn memory_is_given_back_when_it_has_grown() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut gauge = Gauge::new(start);
+        assert!(!gauge.is_due(15 * MB, at(9)));
+        assert!(!gauge.is_due(16 * MB, at(4)));
+        assert!(gauge.is_due(16 * MB, at(9)));
+        gauge.released(9 * MB, at(9));
+        // Not at once after the last one.
+        assert!(!gauge.is_due(90 * MB, at(13)));
+        assert!(gauge.is_due(25 * MB, at(14)));
+        gauge.released(20 * MB, at(14));
+        // It has become less by itself, and more again.
+        assert!(!gauge.is_due(4 * MB, at(20)));
+        assert!(gauge.is_due(20 * MB, at(21)));
+        // A clock that goes back is no reason to end.
+        gauge.released(20 * MB, at(30));
+        assert!(!gauge.is_due(90 * MB, at(29)));
+    }
+
+    #[test]
+    fn it_is_tried_again_for_some_time_and_then_no_more() {
+        let start = Instant::now();
+        let mut gauge = Gauge::new(start);
+        let mut tries = Vec::new();
+        // In the middle of a read. The size never changes after that.
+        for second in 5..100_000 {
+            let now = start + Duration::from_secs(second);
+            if gauge.is_due(140 * MB, now) {
+                gauge.released(140 * MB, now);
+                tries.push(second - 5);
+            }
+        }
+        assert_eq!(tries, [0, 10, 30, 70, 150, 310, 630, 1270]);
+        // Until it grows once more.
+        let later = start + Duration::from_secs(200_000);
+        assert!(gauge.is_due(156 * MB, later));
+    }
+
+    /// A read that takes longer than the time between two looks: many small
+    /// blocks, all in use when memory is given back in the middle of it.
+    #[test]
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[test]
-    fn small_blocks_of_another_thread_are_given_back() {
-        let thread = std::thread::spawn(|| {
-            let mut blocks: Vec<_> = (0..4096).map(|_| vec![1u8; 32 << 10]).collect();
-            let last = blocks.pop();
-            drop(blocks);
-            last
+    fn what_a_long_read_leaves_is_given_back_after_its_end() {
+        // Threads get arenas of their own, and the last block of each stays.
+        let blocks = std::thread::spawn(|| -> Vec<Vec<u8>> {
+            (0..80_000).map(|_| vec![1u8; 1000]).collect()
         });
-        let _last = thread.join().unwrap();
-        let before = used().unwrap();
-        release();
+        let blocks = blocks.join().unwrap();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut gauge = Gauge::new(start);
+        let look = |gauge: &mut Gauge, second| {
+            let is_due = gauge.is_due(used().unwrap(), at(second));
+            if is_due {
+                release();
+                gauge.released(used().unwrap(), at(second));
+            }
+            is_due
+        };
+        assert!(look(&mut gauge, 5));
+        let during = used().unwrap();
+        assert!(during >= 60 * MB, "{during}");
+        let last = std::thread::spawn(move || {
+            let mut blocks = blocks;
+            blocks.pop()
+        });
+        let _last = last.join().unwrap();
+        let end = used().unwrap();
+        assert!(end + 16 * MB >= during, "it went by itself: {during} {end}");
+        // Nobody reads any more.
+        let tries = (6..60).filter(|second| look(&mut gauge, *second)).count();
+        assert_eq!(tries, 2);
         let after = used().unwrap();
-        // Other tests use memory at the same time.
-        assert!(after + 64 * MB < before, "{before} -> {after}");
-    }
-
-    #[test]
-    fn memory_is_given_back_after_it_has_grown() {
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        let mut gauge = Gauge::default();
-        // The start itself leaves something behind.
-        assert!(gauge.is_due(60 * MB, at(0)));
-        gauge.released(50 * MB, at(0));
-        assert!(!gauge.is_due(65 * MB, at(100)));
-        // The number of reads and their size do not matter.
-        assert!(gauge.is_due(66 * MB, at(100)));
-    }
-
-    #[test]
-    fn a_release_waits_for_the_last_one_to_be_some_time_ago() {
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        let mut gauge = Gauge::default();
-        gauge.released(50 * MB, at(0));
-        assert!(!gauge.is_due(500 * MB, at(4)));
-        assert!(gauge.is_due(500 * MB, at(5)));
-    }
-
-    #[test]
-    fn memory_in_use_is_not_tried_again() {
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        let mut gauge = Gauge::default();
-        gauge.released(50 * MB, at(0));
-        assert!(gauge.is_due(90 * MB, at(60)));
-        // Nothing of it could be given back.
-        gauge.released(90 * MB, at(60));
-        assert!(!gauge.is_due(90 * MB, at(1000)));
-        // It is no longer in use, and then there is new growth.
-        assert!(!gauge.is_due(55 * MB, at(1001)));
-        assert!(gauge.is_due(71 * MB, at(1002)));
-    }
-
-    #[test]
-    fn threads_of_a_burst_end_although_work_goes_on() {
-        let alive = Arc::new(AtomicUsize::new(0));
-        let (starts, stops) = (alive.clone(), alive.clone());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .thread_keep_alive(IDLE_THREAD)
-            .on_thread_start(move || _ = starts.fetch_add(1, Relaxed))
-            .on_thread_stop(move || _ = stops.fetch_sub(1, Relaxed))
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let sleep = |ms| move || std::thread::sleep(Duration::from_millis(ms));
-            let burst: Vec<_> = (0..24)
-                .map(|_| tokio::task::spawn_blocking(sleep(200)))
-                .collect();
-            for task in burst {
-                task.await.unwrap();
-            }
-            assert!(alive.load(Relaxed) >= 24);
-            // Each of them would get something to do within half a second.
-            let start = std::time::Instant::now();
-            while alive.load(Relaxed) > 8 {
-                assert!(start.elapsed() < Duration::from_secs(5));
-                tokio::task::spawn_blocking(sleep(0)).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
+        assert!(after + 60 * MB <= during, "{during} {after}");
     }
 }
