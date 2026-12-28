@@ -21,7 +21,13 @@ fn keys(terminal: &mut Terminal) -> Vec<f64> {
     took
 }
 
-/// The most memory since the start, and now, in MB.
+/// Begins to look for the most memory again.
+fn forget_peak(node: &Node) {
+    let pid = node.daemon.as_ref().unwrap().id();
+    let _ = fs::write(format!("/proc/{pid}/clear_refs"), "5");
+}
+
+/// The most memory, and that of now, in MB. Only on Linux.
 fn memory(node: &Node) -> String {
     let pid = node.daemon.as_ref().unwrap().id();
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
@@ -54,9 +60,10 @@ fn typing_goes_on_while_files_are_moved() {
         terminal
     });
     let text = "x".repeat(20 << 20);
-    let mut idle = Vec::new();
     // Both nodes at once from as many clients.
     for clients in [0, 1, 4] {
+        forget_peak(&near);
+        forget_peak(&far);
         let has_ended = AtomicBool::new(false);
         let [moved, refused] = [0, 0].map(AtomicUsize::new);
         std::thread::scope(|scope| {
@@ -89,9 +96,6 @@ fn typing_goes_on_while_files_are_moved() {
                 let took = keys(terminal);
                 let at = |share: f64| took[((KEYS - 1) as f64 * share) as usize];
                 let p95 = at(0.95);
-                if clients == 0 {
-                    idle.push(p95);
-                }
                 println!(
                     "{place}: {} clients: p50 {:.2} p95 {p95:.2} p99 {:.2} max {:.2} ms",
                     clients * 2,
@@ -109,5 +113,68 @@ fn typing_goes_on_while_files_are_moved() {
             memory(&near),
             memory(&far)
         );
+    }
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn large_files_take_little_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let ports = [free_tcp(), free_tcp()];
+    let peers: String = ["alpha", "beta"]
+        .iter()
+        .zip(&ports)
+        .map(|(id, p)| format!("[[peers]]\nid = \"{id}\"\nurl = \"http://{p}\"\n"))
+        .collect();
+    let mut near = Node::configure(root.path(), "alpha", ports[0], &peers);
+    let mut far = Node::configure(root.path(), "beta", ports[1], &peers);
+    near.start();
+    far.start();
+    let hash = axon_proto::auth::sha256_hex;
+    // Each byte of it takes two in a patch.
+    let [old, new] = ["\n", "\t"].map(|c| c.repeat(20 << 20));
+    let url = format!("http://{}/v1/machines/beta/files", near.addr);
+    let path = |n: usize| format!("{}/large{n}.md", far.dir.display());
+    for clients in [1, 8] {
+        for kind in ["PUT", "GET", "PATCH"] {
+            // What is left of the one before goes back meanwhile.
+            sleep(Duration::from_secs(12));
+            forget_peak(&near);
+            forget_peak(&far);
+            let before = [&near, &far].map(memory);
+            let start = Instant::now();
+            let answers: Vec<_> = std::thread::scope(|scope| {
+                let clients = (0..clients).map(|n| {
+                    let request = match kind {
+                        "PATCH" => near.http.patch(&url).json(&json!({
+                            "path": path(n), "baseSha256": hash(&old), "sha256": hash(&new),
+                            "edits": [{"offset": 0, "length": old.len(), "text": new}],
+                        })),
+                        "PUT" => near
+                            .http
+                            .put(format!("{url}?path={}", path(n)))
+                            .body(old.clone()),
+                        _ => near.http.get(format!("{url}?path={}", path(n))),
+                    };
+                    let request = request.bearer_auth(TOKEN).timeout(Duration::from_secs(60));
+                    scope.spawn(move || {
+                        let answer = request.send().unwrap();
+                        let status = answer.status().as_u16();
+                        answer.bytes().unwrap();
+                        status
+                    })
+                });
+                let clients: Vec<_> = clients.collect();
+                clients.into_iter().map(|c| c.join().unwrap()).collect()
+            });
+            println!(
+                "{clients} x {kind}: {answers:?} in {:?}, (most, now) gateway {} -> {}, owner {} -> {} MB",
+                start.elapsed(),
+                before[0],
+                memory(&near),
+                before[1],
+                memory(&far),
+            );
+        }
     }
 }

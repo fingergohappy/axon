@@ -302,3 +302,19 @@ fn a_disk_that_is_away_is_waited_for() {
     assert_eq!(left(), 0);
     assert_eq!(std::fs::read_dir(away).unwrap().count(), 0);
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn what_the_finder_hides_stays_hidden() {
+    use std::os::macos::fs::MetadataExt;
+    let place = place("one");
+    let hide = std::process::Command::new("/usr/bin/chflags")
+        .arg("hidden")
+        .arg(&place.path)
+        .status();
+    assert!(hide.unwrap().success());
+    place.replace(None).unwrap();
+    assert_eq!(place.all()["a.md"], "mine");
+    let flags = place.path.metadata().unwrap().st_flags();
+    assert_ne!(flags & libc::UF_HIDDEN, 0);
+}

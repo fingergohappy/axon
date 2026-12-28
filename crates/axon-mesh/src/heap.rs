@@ -57,13 +57,18 @@ impl Gauge {
 
 /// Threads share a few arenas instead of having one each. A release gives back only
 /// what lies between the blocks in use, not the end of an arena, so many arenas
-/// leave much behind. Has an effect only on arenas that do not exist yet: call it
+/// leave much behind. Whole files go back to the system at once. Has an effect only on arenas that do not exist yet: call it
 /// before any thread is started.
 pub fn limit_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: mallopt only sets a number.
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, ARENAS);
+        // Otherwise glibc raises the first one to the largest block that was freed,
+        // and then each arena keeps blocks of that size. The second one is what it
+        // would come to by itself.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 << 20);
     }
 }
 
@@ -71,6 +76,10 @@ pub fn limit_arenas() {
 /// wait for each other, which takes twice the time and almost twice the CPU.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const ARENAS: libc::c_int = 8;
+
+/// Smaller blocks come and go too often for a mapping of their own.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const LARGE: libc::c_int = 4 << 20;
 
 /// Memory of this process that no file backs.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
