@@ -634,11 +634,15 @@ pub(crate) fn agent_of<'a>(
     let prefix = {
         let mut args = args.into_iter();
         let mut out = args.next().unwrap_or_default().to_owned();
-        for arg in args {
-            out.push(' ');
-            out.push_str(arg);
-            if !arg.starts_with('-') {
-                break;
+        // `rg claude` only looks for the word.
+        let program = out.rsplit('/').next().unwrap_or_default();
+        if [comm, program].into_iter().any(axon_providers::is_wrapper) {
+            for arg in args {
+                out.push(' ');
+                out.push_str(arg);
+                if !arg.starts_with('-') {
+                    break;
+                }
             }
         }
         out

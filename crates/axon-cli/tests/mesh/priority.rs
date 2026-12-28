@@ -17,8 +17,14 @@ impl Drop for Unit {
 }
 
 impl Unit {
-    fn start(node: &Node) -> Self {
-        let name = format!("axon-test-{}", std::process::id());
+    /// `kind` tells the units of the tests apart. Programs in `bin` go first.
+    fn start(node: &Node, kind: &str, bin: Option<&Path>) -> Self {
+        let name = format!("axon-test-{kind}-{}", std::process::id());
+        let path = env::var("PATH").unwrap();
+        let path = match bin {
+            Some(bin) => format!("{}:{path}", bin.display()),
+            None => path,
+        };
         let mut command = Command::new("systemd-run");
         command
             .args(["--user", "--quiet", "--collect", "--unit", &name])
@@ -26,7 +32,9 @@ impl Unit {
             .arg(format!("--working-directory={}", node.dir.display()))
             .arg(format!("--setenv=HOME={}", node.dir.display()))
             .arg("--setenv=SHELL=/bin/sh")
-            .args([AXON, "daemon", "--config", "config.toml"]);
+            .arg(format!("--setenv=PATH={path}"))
+            // In the order that `axon service install` writes.
+            .args([AXON, "--config", "config.toml", "daemon"]);
         assert!(command.status().unwrap().success());
         let unit = Self(name);
         unit.wait(node);
@@ -118,17 +126,65 @@ fn slices(pid: u32) -> Vec<u64> {
 
 const SHORT: u64 = 100_000;
 
-#[test]
-fn commands_give_way_to_the_terminals_and_outlive_every_change() {
+/// The control group of a process.
+fn path_of(pid: u32) -> PathBuf {
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    Path::new("/sys/fs/cgroup").join(cgroup.trim().trim_start_matches("0::/"))
+}
+
+fn weight(group: &Path) -> String {
+    let weight = fs::read_to_string(group.join("cpu.weight")).unwrap();
+    weight.trim().to_owned()
+}
+
+fn has_systemd() -> bool {
     let has_systemd = Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
         && systemctl(&["show", "-P", "Version"]);
     if !has_systemd {
         eprintln!("no systemd for this user, skipping");
+    }
+    has_systemd
+}
+
+/// systemd refuses to make a group for the commands.
+#[test]
+fn what_cannot_be_done_for_the_commands_is_undone_for_the_terminals() {
+    if !has_systemd() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = "#!/bin/sh\ncase \"$*\" in *StartTransientUnit*) exit 1;; esac\nPATH=/usr/bin:/bin exec busctl \"$@\"\n";
+    fs::write(bin.join("busctl"), script).unwrap();
+    fs::set_permissions(bin.join("busctl"), fs::Permissions::from_mode(0o755)).unwrap();
+    let node = Node::configure(root.path(), "alpha", free_tcp(), "");
+    let unit = Unit::start(&node, "undo", Some(&bin));
+    let (daemon, group) = (unit.daemon(), path_of(unit.daemon()));
+    let is_short = || slices(daemon).contains(&SHORT);
+    eventually("the priority", || weight(&group) == "2000" && is_short());
+    let command = "while :; do sleep 1; done & exec ./codex";
+    let key: PaneKey = node.cli(None, &["new", "--cmd", command]).parse().unwrap();
+    let agent = node.pane(&key).1;
+    // Not at once, for one that fails may be an accident.
+    let start = Instant::now();
+    while weight(&group) != "100" {
+        assert!(start.elapsed() < 4 * WAIT, "it goes on with half of it");
+        sleep(POLL);
+    }
+    eventually("the usual slice", || {
+        !is_short() && slices(agent).iter().all(|s| *s != SHORT)
+    });
+}
+
+#[test]
+fn commands_give_way_to_the_terminals_and_outlive_every_change() {
+    if !has_systemd() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
     let node = Node::configure(root.path(), "alpha", free_tcp(), "");
-    let unit = Unit::start(&node);
+    let unit = Unit::start(&node, "scope", None);
     let (service, scope) = (unit.service(), unit.scope());
     let (first, agent, command) = unit.pane(&node, 1001);
     let (second, _, other) = unit.pane(&node, 1002);
@@ -171,8 +227,7 @@ fn commands_give_way_to_the_terminals_and_outlive_every_change() {
     }
 
     // Panes from before the update, whose commands are still with the daemon.
-    let cgroup = fs::read_to_string(format!("/proc/{agent}/cgroup")).unwrap();
-    let high = Path::new("/sys/fs/cgroup").join(cgroup.trim().trim_start_matches("0::/"));
+    let high = path_of(agent);
     fs::write(high.join("cgroup.procs"), command.to_string()).unwrap();
     assert_eq!(group(command), service);
     unit.restart(&node);
@@ -210,6 +265,5 @@ fn commands_give_way_to_the_terminals_and_outlive_every_change() {
     for pid in [agent, command, unit.daemon()] {
         assert!(slices(pid).iter().all(|s| *s != SHORT), "{}", name(pid));
     }
-    let weight = fs::read_to_string(high.join("cpu.weight")).unwrap();
-    assert_eq!(weight.trim(), "100");
+    assert_eq!(weight(&high), "100");
 }

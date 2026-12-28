@@ -220,8 +220,9 @@ impl Groups {
         }
     }
 
-    /// Sorts these processes, or all of both groups.
-    fn sort(&self, only: Option<&HashSet<u32>>) -> Result<()> {
+    /// Sorts these processes, or all of both groups. Whether a command has been
+    /// moved.
+    fn sort(&self, only: Option<&HashSet<u32>>) -> Result<bool> {
         let low = self.high.replace(&self.unit, &self.scope);
         let mut found = Vec::new();
         match only {
@@ -236,9 +237,10 @@ impl Groups {
                 found.extend(commands.into_iter().map(|pid| (pid, true)));
             }
         }
+        let daemon = std::process::id();
         let mut processes = HashMap::new();
-        for (pid, _) in &found {
-            let mut next = *pid;
+        for pid in found.iter().map(|(pid, _)| *pid).chain([daemon]) {
+            let mut next = pid;
             while next > 1 && !processes.contains_key(&next) {
                 let Some(process) = read_process(next) else {
                     break;
@@ -248,11 +250,12 @@ impl Groups {
                 next = parent;
             }
         }
+        let mut commands = Vec::new();
         for (pid, is_low) in found {
             if !processes.contains_key(&pid) {
                 continue;
             }
-            if is_waited_for(pid, &processes) {
+            if is_waited_for(pid, &processes, daemon) {
                 set_slices(pid, SHORT);
                 if is_low {
                     // An editor that a slow command has opened in the end.
@@ -260,10 +263,10 @@ impl Groups {
                 }
             } else if !is_low {
                 set_slices(pid, 0);
-                self.lower(pid)?;
+                commands.push(pid);
             }
         }
-        Ok(())
+        lower_all(&commands, |pid| self.lower(pid), is_alive)
     }
 
     /// Back to how it is without this, for when it has been switched off.
@@ -272,7 +275,7 @@ impl Groups {
         if weight.trim() != HIGH.to_string() {
             return Ok(());
         }
-        for pid in members(&self.high())? {
+        for pid in members(&self.high()).unwrap_or_default() {
             set_slices(pid, 0);
         }
         for pid in members(&self.low()).unwrap_or_default() {
@@ -280,6 +283,37 @@ impl Groups {
         }
         self.set_weight(LOW)
     }
+}
+
+/// Not even a process that has ended and waits for its parent.
+fn is_alive(pid: u32) -> bool {
+    let stat = fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let state = stat.iter().rposition(|b| *b == b')').map(|end| end + 2);
+    state
+        .and_then(|at| stat.get(at))
+        .is_some_and(|state| !matches!(state, b'Z' | b'X'))
+}
+
+/// Whether one has been moved. Many commands end before it is their turn, which
+/// is no failure and must not keep the others where they are.
+pub(super) fn lower_all(
+    pids: &[u32],
+    mut lower: impl FnMut(u32) -> Result<()>,
+    is_alive: impl Fn(u32) -> bool,
+) -> Result<bool> {
+    let (mut has_moved, mut failures) = (false, Vec::new());
+    for pid in pids {
+        match lower(*pid) {
+            Ok(()) => has_moved = true,
+            Err(error) if is_alive(*pid) => failures.push(error),
+            Err(_) => {}
+        }
+        // Each may have cost some seconds, and the next will not do better.
+        if failures.len() == 3 {
+            break;
+        }
+    }
+    failures.pop().map_or(Ok(has_moved), Err)
 }
 
 fn members(group: &Path) -> Result<Vec<u32>> {
@@ -425,9 +459,15 @@ async fn follow(is_on: bool) -> Result<()> {
     loop {
         // One command that cannot be moved must not end it for all others.
         match result {
-            Ok(()) => failures = 0,
+            Ok(true) => failures = 0,
+            // That there was nothing to do says nothing.
+            Ok(false) => {}
             Err(error) if failures >= 5 => {
+                // Half of it is worse than nothing.
                 IS_ON.store(false, Ordering::Relaxed);
+                if let Err(error) = groups.undo() {
+                    tracing::warn!("cannot give back the CPU priority: {error:#}");
+                }
                 return Err(error);
             }
             Err(error) => {

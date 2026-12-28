@@ -26,7 +26,7 @@ mod templates;
 mod terminal;
 
 use std::{
-    fs,
+    env, fs,
     net::{SocketAddr, TcpStream},
     os::unix::{
         fs::{DirBuilderExt, PermissionsExt},

@@ -45,6 +45,19 @@ fn only_what_the_user_waits_for_keeps_its_priority() {
         (50, 40, "MainThread", "node /opt/bin/codex"),
         (51, 50, "codex", "/opt/vendor/codex"),
         (52, 51, "codex", "/opt/vendor/codex exec"),
+        // What the user writes in, opened by an agent, and by its command.
+        (53, 42, "vim.basic", "vim /tmp/prompt.md"),
+        (54, 42, "sh", "sh -c nvim /tmp/prompt.md"),
+        (55, 54, ".nvim-wrapped", "nvim /tmp/prompt.md"),
+        (56, 42, "less", "less README.md"),
+        (57, 60, "nvim", "nvim -es"),
+        // Only words.
+        (80, 21, "rg", "rg -n claude"),
+        (81, 21, "rm", "rm -rf agy"),
+        (82, 21, "emacs-gtk", "emacs notes"),
+        (83, 29, "bash", "bash --rcfile /etc/profile"),
+        (84, 29, "bash", "bash --rcfile /etc/profile build.sh"),
+        (85, 21, "axon", "/bin/axon --config shim attach x"),
         // Without a terminal, before and after a restart of the daemon.
         (60, 10, "claude", "claude -p"),
         (61, 60, "node", "node server.js"),
@@ -56,19 +69,48 @@ fn only_what_the_user_waits_for_keeps_its_priority() {
         (73, 72, "zsh", "zsh"),
     ]);
     let mut kept: Vec<_> = processes.keys().copied().collect();
-    kept.retain(|pid| is_waited_for(*pid, &processes));
+    kept.retain(|pid| is_waited_for(*pid, &processes, 10));
     kept.sort();
     assert_eq!(
         kept,
-        [10, 20, 21, 28, 29, 30, 31, 40, 41, 42, 50, 51, 62],
+        [
+            10, 20, 21, 28, 29, 30, 31, 40, 41, 42, 50, 51, 53, 55, 62, 82, 83, 85
+        ],
         "what else is a command"
     );
-    assert!(!is_waited_for(999, &processes));
+    assert!(!is_waited_for(999, &processes, 10));
+}
+
+/// As `axon service install` writes it, and with a program of another name.
+#[test]
+fn the_daemon_knows_itself_and_its_shims_however_they_are_called() {
+    for (name, daemon, shim) in [
+        ("axon", "/bin/axon --config /c daemon", "/bin/axon shim"),
+        ("axon-0.3", "/bin/axon-0.3 daemon", "/bin/axon-0.3 shim"),
+        ("mesh", "/bin/mesh", "/bin/mesh shim"),
+        ("axon", "/bin/axon", "/bin/axon --config=/c --url x shim"),
+    ] {
+        let processes = table(&[
+            (1, 0, "systemd", "systemd --user"),
+            (10, 1, name, daemon),
+            (11, 10, "git", "git diff"),
+            (20, 10, name, shim),
+            (21, 20, "zsh", "-zsh"),
+            (22, 21, "cargo", "cargo build"),
+            // The shim of the daemon before the update.
+            (30, 1, "axon", "/bin/axon shim"),
+            (31, 30, "claude", "claude"),
+        ]);
+        let mut kept: Vec<_> = processes.keys().copied().collect();
+        kept.retain(|pid| is_waited_for(*pid, &processes, 10));
+        kept.sort();
+        assert_eq!(kept, [10, 11, 20, 21, 30, 31], "{daemon}");
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::super::linux::{Execs, Groups, exec_in};
+    use super::super::linux::{Execs, Groups, exec_in, lower_all};
     use std::{path::Path, time::Duration};
 
     #[test]
@@ -79,6 +121,27 @@ mod linux {
             assert!(Groups::of(Path::new("/sys/fs/cgroup"), group).is_err());
         }
         assert!(Groups::of(Path::new("/sys/fs/cgroup"), "/app.slice/axon.service").is_ok());
+    }
+
+    #[test]
+    fn a_command_that_has_ended_does_not_keep_the_others_up() {
+        let run = |dead: &[u32], stuck: &[u32]| {
+            let mut asked = Vec::new();
+            let lower = |pid| {
+                asked.push(pid);
+                let fails = dead.contains(&pid) || stuck.contains(&pid);
+                anyhow::ensure!(!fails, "cannot move {pid}");
+                Ok(())
+            };
+            let result = lower_all(&[1, 2, 3, 4, 5], lower, |pid| !dead.contains(&pid));
+            (asked.len(), result.ok())
+        };
+        assert_eq!(run(&[], &[]), (5, Some(true)));
+        assert_eq!(run(&[1, 3], &[]), (5, Some(true)));
+        assert_eq!(run(&[1, 2, 3, 4, 5], &[]), (5, Some(false)));
+        // One that cannot be moved is told, but only after the others.
+        assert_eq!(run(&[2], &[1]), (5, None));
+        assert_eq!(run(&[], &[1, 2, 3, 4, 5]), (3, None));
     }
 
     #[test]
