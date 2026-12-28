@@ -950,6 +950,11 @@ mod tests {
     #[test]
     #[ignore = "run by the test before this one"]
     fn signals_during_a_reload_and_a_restart() -> Result<()> {
+        // Another test may have ignored them just when it started this process.
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: the default has no preconditions.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
         let is_ignored = || {
             [libc::SIGHUP, libc::SIGINT, libc::SIGTERM].map(|signal| {
                 // SAFETY: only reads what there is, into a structure of its own.
