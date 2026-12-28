@@ -8,7 +8,7 @@ use std::{
 use anyhow::Result;
 use axon_proto::{
     auth::sha256_hex,
-    v1::{ERR_DISK_FULL, ERR_DOCUMENT_NOT_WRITABLE},
+    v1::{ERR_BUSY, ERR_DISK_FULL, ERR_DOCUMENT_NOT_WRITABLE},
 };
 use axum::{
     Json,
@@ -18,7 +18,7 @@ use rustix::fs;
 
 use super::{Document, MAX_SIZE, Opened, bad, content, error, open, time};
 use crate::files::{
-    conflict,
+    KEPT, conflict, conflict_with,
     replace::{self, Old, Refusal},
 };
 
@@ -35,7 +35,8 @@ pub(super) fn save(
     if std::str::from_utf8(text).is_err() {
         return Err(bad("the text is not UTF-8"));
     }
-    let _turn = replace::turn();
+    let stopping = || error(ERR_BUSY, "Axon is stopping, try again");
+    let _turn = replace::turn().map_err(|_| stopping())?;
     let opened = open(roots, raw)?;
     match replace(&opened, version, text, |file| file.write_all(text))? {
         Ok(file) => Ok(Json(Document {
@@ -51,6 +52,15 @@ pub(super) fn save(
         Err(Refusal::Changed(version)) => {
             Ok(conflict("the document has changed", "version", &version))
         }
+        Err(Refusal::Kept { version, name }) => {
+            let kept = opened.folder.join(name);
+            let kept = kept.to_string_lossy();
+            Ok(conflict_with(
+                KEPT,
+                &[("version", &version), ("kept", &kept)],
+            ))
+        }
+        Err(Refusal::Stopping) => Err(stopping()),
         Err(Refusal::NotWritable(why)) => Err(error(
             ERR_DOCUMENT_NOT_WRITABLE,
             format!("the document {why}"),
@@ -68,7 +78,11 @@ fn replace(
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<std::result::Result<File, Refusal>> {
     let Opened {
-        dir, name, file, ..
+        dir,
+        folder,
+        name,
+        file,
+        ..
     } = old;
     let seen = fs::fstat(file).map_err(io::Error::from)?;
     let bytes = content(file)?;
@@ -85,13 +99,14 @@ fn replace(
     }
     let old = Old {
         dir,
+        folder,
         name,
         file,
         seen,
         version: Some(version),
         max: MAX_SIZE,
     };
-    Ok(replace::replace(&old, write))
+    Ok(replace::replace(&old, &sha256_hex(text), write))
 }
 
 #[cfg(test)]

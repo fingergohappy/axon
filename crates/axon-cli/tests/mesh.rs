@@ -26,6 +26,8 @@ mod templates;
 mod terminal;
 #[path = "mesh/text_files.rs"]
 mod text_files;
+#[path = "mesh/typing.rs"]
+mod typing;
 
 use std::{
     env, fs,

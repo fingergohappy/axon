@@ -1,32 +1,50 @@
 //! Puts a new text in the place of a file. It goes into a file of its own next
 //! to the old one and takes its place only when it is complete and on the disk,
 //! so that there is a whole file at any moment.
+//!
+//! What somebody else writes at the same time is never deleted: it goes back
+//! to its place or, if there is something else by then, stays next to it.
+mod journal;
+
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{File, Metadata},
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use axon_proto::auth::sha256_hex;
 use rustix::{
     fs::{self, Access, AtFlags, Mode, OFlags, RenameFlags, Stat},
     io::Errno,
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::regular;
+pub(crate) use journal::start;
+use journal::{Entry, Note};
 
 #[derive(Debug)]
 pub(super) enum Refusal {
     /// What is on the disk is not what the client knows, but this version, or
     /// none if there is no file any more.
     Changed(String),
+    /// The same, and a text that somebody wrote at that moment could not go
+    /// back to its place. It is next to it, under this name.
+    Kept {
+        version: String,
+        name: String,
+    },
     /// Or its owner, permissions or links could not be kept.
     NotWritable(&'static str),
     DiskFull,
+    /// Axon ends. Nothing has changed.
+    Stopping,
     Failed(io::Error),
 }
 
@@ -48,11 +66,42 @@ impl From<Errno> for Refusal {
     }
 }
 
+const UNSAFE: Refusal = Refusal::NotWritable("is on a file system that cannot replace it safely");
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+static IS_STOPPING: AtomicBool = AtomicBool::new(false);
+
 /// Two clients cannot both replace the same version. To be held from before the
 /// file is read until it is replaced.
-pub(super) fn turn() -> MutexGuard<'static, ()> {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+pub(super) fn turn() -> Result<MutexGuard<'static, ()>, Refusal> {
+    let turn = lock();
+    go_on()?;
+    Ok(turn)
+}
+
+fn lock() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn go_on() -> Result<(), Refusal> {
+    match is_stopping() {
+        true => Err(Refusal::Stopping),
+        false => Ok(()),
+    }
+}
+
+pub(super) fn is_stopping() -> bool {
+    IS_STOPPING.load(Ordering::SeqCst)
+}
+
+/// From now on no file is replaced any more.
+pub(crate) fn stop() {
+    IS_STOPPING.store(true, Ordering::SeqCst);
+}
+
+/// Blocks until the one that was under way is replaced, or left as it was.
+pub(crate) fn wait() {
+    drop(lock());
 }
 
 /// None if there is more than `max`.
@@ -70,6 +119,8 @@ pub(super) fn content(file: &File, max: u64) -> io::Result<Option<Vec<u8>>> {
 /// The file to replace, opened.
 pub(super) struct Old<'a> {
     pub dir: &'a File,
+    /// The path of `dir`.
+    pub folder: &'a Path,
     pub name: &'a OsStr,
     pub file: &'a File,
     /// From before its content was read.
@@ -82,45 +133,74 @@ pub(super) struct Old<'a> {
 
 impl Old<'_> {
     /// Whether the entry is still this file, with this content.
-    fn is_at(&self, name: &Path) -> Result<(), Refusal> {
-        let is_same = same(self.dir, name, self.file);
-        let Some(version) = self.version else {
-            return match is_same {
-                true => Ok(()),
-                false => Err(Refusal::Changed(version_of(self.dir, name, self.max))),
-            };
-        };
-        let found = version_of(self.dir, name, self.max);
-        if is_same && found == version {
-            Ok(())
-        } else {
-            Err(Refusal::Changed(found))
+    fn is_there(&self) -> Result<(), Refusal> {
+        let is_same = same(self.dir, Path::new(self.name), self.file);
+        if is_same && self.version.is_none() {
+            return Ok(());
+        }
+        let found = self.now();
+        match is_same && self.version == Some(&found) {
+            true => Ok(()),
+            false => Err(Refusal::Changed(found)),
         }
     }
 
     /// Also when the same text was written again, or the permissions changed.
     fn is_untouched(&self) -> Result<(), Refusal> {
-        let times = |s: &Stat| (s.st_mtime, s.st_mtime_nsec, s.st_ctime, s.st_ctime_nsec);
         match fs::statat(self.dir, self.name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(now)
-                if self.version.is_none()
-                    || (times(&now), now.st_size) == (times(&self.seen), self.seen.st_size) =>
-            {
-                Ok(())
-            }
-            _ => {
-                let found = version_of(self.dir, Path::new(self.name), self.max);
-                Err(Refusal::Changed(found))
-            }
+            Ok(now) if self.version.is_none() || state(&now) == state(&self.seen) => Ok(()),
+            _ => Err(Refusal::Changed(self.now())),
+        }
+    }
+
+    fn now(&self) -> String {
+        version_of(self.dir, Path::new(self.name), self.max)
+    }
+
+    /// As far as that can be told before.
+    pub fn can_be_replaced(&self) -> Result<(), Refusal> {
+        if self.file.metadata()?.nlink() > 1 {
+            return Err(Refusal::NotWritable("has other hard links"));
+        }
+        // A new file could take the place of a read-only one.
+        match fs::accessat(self.dir, self.name, Access::WRITE_OK, AtFlags::EACCESS) {
+            Ok(()) => Ok(()),
+            // Someone has removed it just now.
+            Err(Errno::NOENT) => Err(Refusal::Changed(String::new())),
+            Err(e) => Err(e.into()),
         }
     }
 }
 
-/// Empty if it is gone, no file any more, or cannot be read. An error would keep
-/// the caller from putting it back.
+/// Changes with each write.
+fn state(s: &Stat) -> (i128, i128, i128, i128, i128) {
+    (
+        s.st_size as i128,
+        s.st_mtime as i128,
+        s.st_mtime_nsec as i128,
+        s.st_ctime as i128,
+        s.st_ctime_nsec as i128,
+    )
+}
+
+/// Empty if it is gone, no file any more, larger than `max` or cannot be read.
+/// An error would keep the caller from putting it back.
 pub(super) fn version_of(dir: &File, name: &Path, max: u64) -> String {
-    let bytes = regular(dir, name).and_then(|file| content(&file, max));
-    bytes.ok().flatten().map_or_else(String::new, sha256_hex)
+    let version = || {
+        let mut file = regular(dir, name)?.take(max + 1);
+        let mut hash = Sha256::new();
+        let mut part = vec![0; 256 << 10];
+        loop {
+            match file.read(&mut part) {
+                Ok(0) => break,
+                Ok(n) => hash.update(&part[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((file.limit() > 0).then(|| format!("{:x}", hash.finalize())))
+    };
+    version().ok().flatten().unwrap_or_default()
 }
 
 fn same(dir: &File, name: &Path, file: &File) -> bool {
@@ -129,116 +209,213 @@ fn same(dir: &File, name: &Path, file: &File) -> bool {
     matches!((entry, opened), (Ok(a), Ok(b)) if a.st_ino == b.st_ino && a.st_dev == b.st_dev)
 }
 
+/// The number of the file under this name.
+fn number(dir: &File, name: &OsStr) -> Option<u64> {
+    let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    Some(stat.st_ino)
+}
+
+fn exchange(dir: &File, one: &OsStr, other: &OsStr) -> Result<(), Errno> {
+    #[cfg(test)]
+    tests::step()?;
+    let done = fs::renameat_with(dir, one, dir, other, RenameFlags::EXCHANGE);
+    #[cfg(test)]
+    tests::step()?;
+    done
+}
+
 /// Goes away again unless it has taken the place of the file.
 struct Draft<'a> {
     dir: &'a File,
-    name: String,
     file: File,
+    note: Note,
     is_ours: bool,
+    /// Goes away last.
+    entry: Option<Entry>,
+}
+
+/// Where the text goes, and what is there now.
+struct Target<'a> {
+    dir: &'a File,
+    folder: &'a Path,
+    name: &'a OsStr,
+    old: Option<&'a Old<'a>>,
+    max: u64,
 }
 
 impl<'a> Draft<'a> {
-    fn new(dir: &'a File, mode: Mode) -> Result<Self, Refusal> {
+    fn new(target: &Target<'a>, new: &str, mode: Mode) -> Result<Self, Refusal> {
+        let dir = target.dir;
         let name = format!(".axon-{}.tmp", Uuid::new_v4());
         let flags =
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let file = fs::openat(dir, name.as_str(), flags, mode)?.into();
-        Ok(Self {
+        let file = File::from(fs::openat(dir, name.as_str(), flags, mode)?);
+        let mut draft = Self {
             dir,
-            name,
+            note: Note {
+                folder: target.folder.into(),
+                folder_id: dir.metadata()?.ino(),
+                name: target.name.into(),
+                draft: name.into(),
+                draft_id: file.metadata()?.ino(),
+                old_id: target.old.map(|o| o.seen.st_ino),
+                base: target.old.and_then(|o| o.version).map(str::to_owned),
+                new: new.to_owned(),
+                max: target.max,
+            },
             file,
             is_ours: true,
-        })
+            entry: None,
+        };
+        // Before there is anything to lose.
+        draft.entry = Entry::write(&draft.note)?;
+        Ok(draft)
     }
 
-    /// It is there. Some file systems cannot sync a directory.
-    fn finish(self) -> Result<File, Refusal> {
-        let (dir, file) = (self.dir, self.file.try_clone()?);
-        drop(self);
-        if let Err(e) = dir.sync_all() {
+    /// Everything is written.
+    fn complete(&self) -> Result<(), Refusal> {
+        self.file.sync_all()?;
+        if let Some(entry) = &self.entry {
+            entry.complete()?;
+        }
+        // The last chance to leave everything as it was.
+        go_on()
+    }
+
+    /// Some file systems cannot sync a directory.
+    fn sync(&self) {
+        if let Err(e) = self.dir.sync_all() {
             tracing::debug!("cannot sync the directory of a written file: {e}");
         }
-        Ok(file)
     }
 }
 
 impl Drop for Draft<'_> {
     fn drop(&mut self) {
         if self.is_ours {
-            let _ = fs::unlinkat(self.dir, self.name.as_str(), AtFlags::empty());
+            let _ = fs::unlinkat(self.dir, &self.note.draft, AtFlags::empty());
         }
     }
 }
 
-/// `write` puts the text into the new file. It is apart for the tests.
+/// `write` puts the text into the new file. It is apart for the tests. `new` is
+/// the version of this text.
 pub(super) fn replace(
     old: &Old,
+    new: &str,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<File, Refusal> {
-    let Old {
-        dir, name, file, ..
-    } = *old;
-    let meta = file.metadata()?;
-    if meta.nlink() != 1 {
-        return Err(Refusal::NotWritable("has other hard links"));
-    }
-    // A new file could take the place of a read-only one.
-    fs::accessat(dir, name, Access::WRITE_OK, AtFlags::EACCESS)?;
-
-    let mut draft = Draft::new(dir, Mode::RUSR | Mode::WUSR)?;
+    old.can_be_replaced()?;
+    let target = Target {
+        dir: old.dir,
+        folder: old.folder,
+        name: old.name,
+        old: Some(old),
+        max: old.max,
+    };
+    let mut draft = Draft::new(&target, new, Mode::RUSR | Mode::WUSR)?;
     write(&mut draft.file)?;
-    take_over(file, &meta, &draft.file)?;
-    draft.file.sync_all()?;
+    take_over(old.file, &old.file.metadata()?, &draft.file)?;
+    draft.complete()?;
+    // After it, nothing may fail any more.
+    let file = draft.file.try_clone()?;
 
     // Once more, as late as possible.
-    old.is_at(Path::new(name))?;
+    old.is_there()?;
     old.is_untouched()?;
-    put_in_place(&mut draft, old)?;
-    draft.finish()
+    put_in_place(&mut draft)?;
+    Ok(file)
 }
 
 /// Exchanges the draft with the file, and back again if that was not the
-/// expected one after all.
-fn put_in_place(draft: &mut Draft, old: &Old) -> Result<(), Refusal> {
-    let (dir, name) = (draft.dir, old.name);
-    let from = draft.name.as_str();
-    match fs::renameat_with(dir, from, dir, name, RenameFlags::EXCHANGE) {
+/// expected one after all. There is no safe way without this exchange.
+fn put_in_place(draft: &mut Draft) -> Result<(), Refusal> {
+    match exchange(draft.dir, &draft.note.draft, &draft.note.name) {
         Ok(()) => {
             // Now the draft is the old file, or what came between.
             draft.is_ours = false;
-            if let Err(changed) = old.is_at(Path::new(from)) {
-                if same(dir, Path::new(name), &draft.file)
-                    && fs::renameat_with(dir, from, dir, name, RenameFlags::EXCHANGE).is_ok()
-                {
-                    draft.is_ours = same(dir, Path::new(from), &draft.file);
-                }
-                return Err(changed);
-            }
-            draft.is_ours = true;
+            let settled = settle(draft.dir, &draft.note);
+            draft.sync();
+            settled
         }
         // Someone has removed it just now.
-        Err(Errno::NOENT) => return Err(Refusal::Changed(String::new())),
+        Err(Errno::NOENT) => Err(Refusal::Changed(String::new())),
         // Not every file system can do that.
-        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
-            fs::renameat(dir, from, dir, name)?;
-            draft.is_ours = false;
-        }
-        Err(e) => return Err(e.into()),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => Err(UNSAFE),
+        Err(e) => Err(e.into()),
     }
-    Ok(())
+}
+
+/// After the exchange: deletes the old file, but nothing else.
+fn settle(dir: &File, note: &Note) -> Result<(), Refusal> {
+    let from = Path::new(&note.draft);
+    if number(dir, &note.draft).is_none() {
+        return Ok(());
+    }
+    let look = || fs::statat(dir, from, AtFlags::SYMLINK_NOFOLLOW).map(|s| state(&s));
+    let before = look();
+    let found = version_of(dir, from, note.max);
+    let is_old = number(dir, &note.draft) == note.old_id
+        && note.base.as_ref().is_none_or(|base| *base == found)
+        && before.is_ok()
+        && before == look();
+    if is_old {
+        // The new text is there, whatever comes of this.
+        let _ = fs::unlinkat(dir, from, AtFlags::empty());
+        return Ok(());
+    }
+    // This one is not ours. Back with it, if nobody uses the new one yet.
+    let is_back = note.is_whole(dir, &note.name)
+        && exchange(dir, &note.draft, &note.name).is_ok()
+        // Somebody can have written into it while it was there.
+        && note.is_whole(dir, &note.draft);
+    if is_back {
+        let _ = fs::unlinkat(dir, from, AtFlags::empty());
+        return Err(Refusal::Changed(found));
+    }
+    Err(Refusal::Kept {
+        version: version_of(dir, Path::new(&note.name), note.max),
+        name: keep(dir, note),
+    })
+}
+
+/// Lets the user see the file that has the name of the draft now.
+fn keep(dir: &File, note: &Note) -> String {
+    let name = Path::new(&note.name);
+    let id = Uuid::new_v4().simple().to_string();
+    let mut kept = name.file_stem().unwrap_or_default().to_owned();
+    kept.push(format!(" (axon {})", &id[..8]));
+    if let Some(extension) = name.extension() {
+        kept.push(".");
+        kept.push(extension);
+    }
+    let renamed = fs::renameat_with(dir, &note.draft, dir, &kept, RenameFlags::NOREPLACE);
+    let name: OsString = match renamed {
+        Ok(()) => kept,
+        Err(_) => note.draft.clone(),
+    };
+    name.to_string_lossy().into_owned()
 }
 
 /// Makes a file where there is none, with the permissions of any new file.
 pub(super) fn create(
-    dir: &File,
-    name: &OsStr,
+    (dir, folder, name): (&File, &Path, &OsStr),
+    new: &str,
     max: u64,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<File, Refusal> {
-    let mut draft = Draft::new(dir, Mode::from_raw_mode(0o666))?;
+    let target = Target {
+        dir,
+        folder,
+        name,
+        old: None,
+        max,
+    };
+    let mut draft = Draft::new(&target, new, Mode::from_raw_mode(0o666))?;
     write(&mut draft.file)?;
-    draft.file.sync_all()?;
-    let from = draft.name.as_str();
+    draft.complete()?;
+    let file = draft.file.try_clone()?;
+    let from = &draft.note.draft;
     let made = match fs::renameat_with(dir, from, dir, name, RenameFlags::NOREPLACE) {
         Ok(()) => {
             draft.is_ours = false;
@@ -247,12 +424,18 @@ pub(super) fn create(
         // Not every file system can do that. A link does not replace either,
         // and the draft goes away as always.
         Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
-            fs::linkat(dir, from, dir, name, AtFlags::empty())
+            match fs::linkat(dir, from, dir, name, AtFlags::empty()) {
+                Err(Errno::PERM | Errno::NOSYS | Errno::NOTSUP) => return Err(UNSAFE),
+                other => other,
+            }
         }
         Err(e) => Err(e),
     };
     match made {
-        Ok(()) => draft.finish(),
+        Ok(()) => {
+            draft.sync();
+            Ok(file)
+        }
         Err(Errno::EXIST) => Err(Refusal::Changed(version_of(dir, Path::new(name), max))),
         Err(e) => Err(e.into()),
     }
@@ -265,11 +448,25 @@ fn take_over(old: &File, meta: &Metadata, new: &File) -> io::Result<()> {
         std::os::unix::fs::fchown(new, Some(meta.uid()), Some(meta.gid()))?;
     }
     attributes(old, new)?;
+    #[cfg(target_os = "macos")]
+    hide(meta, new)?;
     // Last: a change of the owner or the access list can change the mode.
     new.set_permissions(meta.permissions())?;
     let fresh = new.metadata()?;
     if (fresh.uid(), fresh.gid(), fresh.mode()) != (meta.uid(), meta.gid(), meta.mode()) {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// What the Finder does not show stays like that.
+#[cfg(target_os = "macos")]
+fn hide(meta: &Metadata, new: &File) -> io::Result<()> {
+    use std::os::{fd::AsRawFd, macos::fs::MetadataExt};
+    let flags = meta.st_flags() & libc::UF_HIDDEN;
+    // SAFETY: the descriptor is open.
+    if flags != 0 && unsafe { libc::fchflags(new.as_raw_fd(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -319,63 +516,4 @@ fn attributes(old: &File, new: &File) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    /// The last look at the file was fine, and then it changed.
-    #[test]
-    fn a_change_at_the_last_moment_is_put_back() {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("a.md");
-        let dir = File::open(folder.path()).unwrap();
-        let one = sha256_hex("one");
-        for (theirs, by_rename, version) in [
-            ("theirs", false, Some(one.as_str())),
-            (&"x".repeat(101), false, Some(&one)),
-            // Another file, though with the same text.
-            ("one", true, Some(&one)),
-            ("theirs", true, None),
-        ] {
-            std::fs::write(&path, "one").unwrap();
-            let file = File::open(&path).unwrap();
-            let old = Old {
-                dir: &dir,
-                name: OsStr::new("a.md"),
-                seen: fs::fstat(&file).unwrap(),
-                file: &file,
-                version,
-                max: 100,
-            };
-            if by_rename {
-                std::fs::write(folder.path().join("new"), theirs).unwrap();
-                std::fs::rename(folder.path().join("new"), &path).unwrap();
-            } else {
-                std::fs::write(&path, theirs).unwrap();
-            }
-            let mut draft = Draft::new(&dir, Mode::RUSR | Mode::WUSR).unwrap();
-            draft.file.write_all(b"mine").unwrap();
-            assert!(put_in_place(&mut draft, &old).is_err());
-            drop(draft);
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
-            assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
-        }
-    }
-
-    #[test]
-    fn a_new_file_never_replaces_one() {
-        let folder = tempfile::tempdir().unwrap();
-        let dir = File::open(folder.path()).unwrap();
-        let path = folder.path().join("a.md");
-        let made = create(&dir, OsStr::new("a.md"), 100, |file| {
-            file.write_all(b"mine")?;
-            std::fs::write(&path, "theirs")
-        });
-        assert!(matches!(made, Err(Refusal::Changed(v)) if v == sha256_hex("theirs")));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
-        std::fs::remove_file(&path).unwrap();
-        create(&dir, OsStr::new("a.md"), 100, |f| f.write_all(b"mine")).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
-        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
-    }
-}
+mod tests;

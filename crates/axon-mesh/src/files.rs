@@ -40,10 +40,12 @@ pub(crate) use document::is_document;
 pub(crate) use media::{
     FormParts, MAX_UPLOAD, clean, injected_text, label, multipart, pane_upload, save,
 };
-
-pub(crate) use text::{HEADERS as TEXT_HEADERS, is_route as is_text_route};
+pub(crate) use replace::{start as start_writing, stop as stop_writing, wait as wait_for_write};
+pub(crate) use text::{CONFIG, forward, is_route as is_text_route};
 
 type Params = HashMap<String, String>;
+
+const KEPT: &str = "the file has changed, and what was written meanwhile is kept next to it";
 
 /// What tools put there is not what the user looks for.
 const SKIPPED_DIRS: [&str; 14] = [
@@ -70,12 +72,14 @@ pub(crate) async fn handle(
     media_id: Option<String>,
     req: Request,
 ) -> Result<Response> {
+    if matches!(action, "files" | "list") {
+        return text::handle(m, action, req).await;
+    }
     let params: Params =
         url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
             .into_owned()
             .collect();
     match action {
-        "files" | "list" => return text::handle(m, action, req, params).await,
         "dirs" => return dirs(m, req, params).await,
         "doc" | "docs" | "picture" | "nvim" => {
             return document::handle(m, action, req, params).await;
@@ -112,10 +116,15 @@ fn bad(msg: &str) -> anyhow::Error {
 
 /// With the version that is there now, for the client to decide.
 fn conflict(message: &str, key: &str, version: &str) -> Response {
+    conflict_with(message, &[(key, version)])
+}
+
+fn conflict_with(message: &str, details: &[(&str, &str)]) -> Response {
+    let details = details.iter().map(|(k, v)| ((*k).into(), (*v).into()));
     let error = ErrorBody {
         code: ERR_CONFLICT.into(),
         message: message.into(),
-        details: [(key.to_owned(), version.into())].into_iter().collect(),
+        details: details.collect(),
     };
     (StatusCode::CONFLICT, Json(ErrorResponse { error })).into_response()
 }

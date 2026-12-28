@@ -66,11 +66,15 @@ pub const ERR_SYMBOLIC_LINK: &str = "symbolic_link";
 pub const ERR_OUTSIDE_WORKSPACE: &str = "outside_workspace";
 /// Hidden files, and those in hidden folders, are not written.
 pub const ERR_HIDDEN_PATH: &str = "hidden_path";
+/// Keys, and what Axon itself has. On macOS, `~/Library` is not written.
+pub const ERR_PROTECTED_PATH: &str = "protected_path";
 pub const ERR_FILE_NOT_READABLE: &str = "file_not_readable";
 pub const ERR_FILE_NOT_WRITABLE: &str = "file_not_writable";
 pub const ERR_INVALID_EDITS: &str = "invalid_edits";
 /// The result would not be what the client expects.
 pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
+/// The connection to the node with the file broke. Read the file to find out.
+pub const ERR_WRITE_UNCERTAIN: &str = "write_uncertain";
 /// The node with the file runs an Axon that does not know the request.
 pub const ERR_PEER_TOO_OLD: &str = "peer_too_old";
 pub const ERR_BUSY: &str = "busy";

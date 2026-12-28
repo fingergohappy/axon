@@ -32,16 +32,19 @@
 - **周边与运维**：
   - Git diff（`internal/gitdiff`）、切片文件预览与目录浏览（`internal/filepreview`）、媒体收发（`internal/hub/media.go`）、TLS 证书热加载（`internal/api/tls.go`）、APNs HTTP/2 + Push Relay + Bark + `DeviceTokenNotForTopic` 清理（`internal/push/`）、`systemd`/`launchd` 托管（`internal/service/`）、`siligo://pair` QR URI。
   - Markdown 文档（`files/document.rs`，供 Nekox 阅读和编辑）：`GET /v1/machines/{hostId}/doc?path=<绝对路径或 ~/…>&known=<version>` 返回 `{hostId,path,size,modifiedAt,version,content,lossy}`，`version` 是内容的 SHA-256，与 `known` 相同时不带 `content`；`GET /v1/machines/{hostId}/docs?dir=` 按修改时间列出目录下的文档（最多 500 个，跳过隐藏目录和 `node_modules` 等）。两者都经节点间签名通道转发到文件所在节点。只读 `.md` / `.markdown` 普通文件，上限 4 MiB；请求的名字和符号链接的真实目标都要是 Markdown，配置了 `allowed_workspaces` 时真实路径必须在其中，打开时逐级 `O_NOFOLLOW`，防止检查之后被替换。`axon send` 发送文档时附件带 `source: {hostId, path}`，客户端据此读原文件而不是发送时的副本。
-    - 写回：`PUT /v1/machines/{hostId}/doc?path=&version=<读到的版本>`，正文是 UTF-8 原文。路径检查与读取相同，不新建文件。磁盘上的版本不符时返回 409 `conflict`，`details.version` 是当前版本（文件已不在时为空），覆盖就是带着它再写一次；内容已经相同则直接成功，所以响应丢失后可以重发。新内容先写到同目录的 `.axon-*.tmp` 并 `fsync`，带上原文件的属主、权限位、ACL 和扩展属性，再用 `RENAME_EXCHANGE` 换上去，换下来的不是预期版本就换回去，因此任何时刻都有一份完整的文件。只读文件、有其他硬链接的文件、属主保不住时返回 403 `document_not_writable`，磁盘满返回 507 `disk_full`，不是 UTF-8 的文档不能写。
+    - 写回：`PUT /v1/machines/{hostId}/doc?path=&version=<读到的版本>`，正文是 UTF-8 原文。路径检查与读取相同，不新建文件。磁盘上的版本不符时返回 409 `conflict`，`details.version` 是当前版本（文件已不在时为空），覆盖就是带着它再写一次；内容已经相同则直接成功，所以响应丢失后可以重发。新内容先写到同目录的 `.axon-*.tmp` 并 `fsync`，带上原文件的属主、权限位、ACL 和扩展属性，再用 `RENAME_EXCHANGE` 换上去，换下来的不是预期版本就换回去（换不回去时的做法见下面「文本文件」），因此任何时刻都有一份完整的文件。只读文件、有其他硬链接的文件、属主保不住、文件系统不支持这种交换时返回 403 `document_not_writable`，磁盘满返回 507 `disk_full`，不是 UTF-8 的文档不能写。
     - 图片：`GET /v1/machines/{hostId}/doc/picture?path=<文档>&src=<文档里写的相对路径>`。这是唯一能读到非 Markdown 文件的口子，所以由服务端重新读一遍文档，只有正文（Markdown 图片语法或 `<img>`，代码块和只是提到的不算）确实显示这张图才返回；路径必须是相对的，名字、符号链接的真实目标和文件内容都要是 PNG、JPEG、GIF、WebP 或 SVG，真实路径受 `allowed_workspaces` 限制，上限 10 MiB。能写文档的客户端可以自己加一条引用，所以它防的是文档误引出别的文件，不是防持有 token 的人。
     - Neovim：`POST /v1/machines/{hostId}/doc/nvim?path=`，正文可带 `sessionId`，在新窗口里用用户自己的 shell 运行 `nvim -- <文档>`，nvim 退出窗口就关。没有 nvim 返回 404 `editor_not_found`。路径经环境变量传入，不出现在 shell 的命令行里，不会被认成 agent。
-  - 文本文件（`files/text.rs`，供 MarkPad 编辑远程文件）：不依赖会话，经节点间签名通道转发到文件所在节点。范围是 `allowed_workspaces`（没有配置时是 HOME），路径里任何一级是符号链接都拒绝，不跟过去。读写只看内容是不是 UTF-8，不看扩展名；单个文件上限 20 MiB。hash 都是对原始字节的 SHA-256。
-    - 读：`GET /v1/machines/{hostId}/files?path=&offset=&limit=&sha256=`，正文是原始字节，响应头 `X-Axon-Sha256`、`X-Axon-Size` 说的是整个文件，`X-Axon-Offset` 是本段起点。分段读时带上第一段的 hash，文件变了返回 409。隐藏文件可以读，与会话的 `file` 相同。
-    - 补丁：`PATCH /v1/machines/{hostId}/files`，正文 `{path,baseSha256,edits:[{offset,length,text}],sha256}`，`offset`、`length` 是原文件的字节，要递增、不重叠、不越界，`sha256` 是写完后的 hash。`baseSha256` 为空表示文件必须不存在。磁盘上的版本不符时返回 409，`details.sha256` 是当前 hash；已经是目标内容则直接成功，响应丢失后可以重发。
+  - 文本文件（`files/text.rs`，供 MarkPad 编辑远程文件）：不依赖会话，经节点间签名通道转发到文件所在节点。范围是 `allowed_workspaces`（没有配置时是 HOME），工作区以下任何一级是符号链接都拒绝，不跟过去。读写只看内容是不是 UTF-8，不看扩展名；单个文件上限 20 MiB。hash 都是对原始字节的 SHA-256。查询串里的 `+` 就是加号，空格写 `%20`；值为空的参数等于没有。
+    - 读：`GET /v1/machines/{hostId}/files?path=&offset=&limit=&sha256=`，正文是原始字节，响应头 `X-Axon-Sha256`、`X-Axon-Size` 说的是整个文件，`X-Axon-Offset` 是本段起点。分段读时带上第一段的 hash，文件变了返回 409。隐藏文件可以读，与会话的 `file` 相同。每一段都要把整个文件读一遍、算一遍 hash，所以 20 MiB 以内一次读完更快。
+    - 补丁：`PATCH /v1/machines/{hostId}/files`，正文 `{path,baseSha256,edits:[{offset,length,text}],sha256}`，最大 41 MiB，`offset`、`length` 是原文件的字节，要递增、不重叠、不越界，`sha256` 是写完后的 hash。`baseSha256` 为空表示文件必须不存在。磁盘上的版本不符时返回 409，`details.sha256` 是当前 hash；已经是目标内容而且请求本身没有错则直接成功，响应丢失后可以重发。
     - 覆盖：`PUT /v1/machines/{hostId}/files?path=&sha256=`，正文是整个文件，不比较旧内容，没有就新建。
-    - 写入与文档写回共用 `files/replace.rs`。替换前再确认路径上还是同一个 inode 且没有变过，换下来的不对就换回去；不支持 `RENAME_EXCHANGE` 的文件系统上，最后一次确认和 rename 之间仍有空隙。新建用 `RENAME_NOREPLACE`，不会盖掉别人刚建的文件，也不自动建父目录。隐藏文件和任何一级隐藏目录里的文件不写。
-    - 列目录：`GET /v1/machines/{hostId}/files/list?path=&showHidden=1`，文件夹在前，文件只列常见文本扩展名和没有扩展名但像文本的，最多 1000 项，更多时 `truncated` 为 true。符号链接不列。
-    - 读最多同时 2 个，写一个一个来，都在阻塞线程上，排队超过 10 秒返回 503 `busy`。文件所在节点没有这些接口时返回 501 `peer_too_old`。
+    - 不开放的：`~/.ssh`、`~/.gnupg`、Axon 的配置和数据库所在目录、配置里写的密钥文件，读、写、列都返回 403 `protected_path`；macOS 的 `~/Library` 只能读。按 inode 比较，换大小写、换写法都绕不过。工作区以下的隐藏文件和任何一级隐藏目录里的文件不写，工作区自己在隐藏目录里则不算。
+    - 写入与文档写回共用 `files/replace.rs`。替换前再确认路径上还是同一个 inode 且没有变过，然后用 `RENAME_EXCHANGE` 换上去。换下来的不是预期的那个，说明有人刚写过：正式位置上还是我们的内容就换回去，否则原地留着，换下来的那份改名为 `<名字> (axon <8 位>).<扩展名>`，在 409 的 `details.kept` 里给出路径。不支持 `RENAME_EXCHANGE` 的文件系统上不替换，返回 403。新建用 `RENAME_NOREPLACE`，不会盖掉别人刚建的文件，也不自动建父目录。
+    - 中途停止：收到停止信号后不再开始新的替换，进行中的换完或放弃，退出前等它，最多到总期限前。每次写入先在数据库旁的 `file-writes/` 记下涉及的文件名和 inode（没有内容），被强杀或断电后，下次启动据此删掉半成品、换回别人的内容，或者把它留成上面那种名字并记一条 warn。
+    - 不拖慢打字：主线程只收发小块。读写、hash、校验在单独的低优先级线程上，读最多同时 2 个，写一个一个来。所有请求的正文合计最多占 128 MiB，先占名额再收正文；对端请求的头里有正文的 hash（`X-Axon-Body-Sha256`），先验签名再收正文。排队超过 10 秒返回 503 `busy`，60 秒没有进展的连接断开。
+    - 列目录：`GET /v1/machines/{hostId}/files/list?path=&showHidden=1`，文件夹在前，文件只列常见文本扩展名和没有扩展名但像文本的，最多 1000 项，更多或 5 秒没看完时 `truncated` 为 true。符号链接不列。
+    - 文件所在节点没有这些接口时返回 501 `peer_too_old`。转发的写入发出后没有等到结果，返回 504 `write_uncertain`：可能已经写入，先读一次再决定。
 
 ### 1.2 现有架构的三大痛点（`axon` 要根治的问题）
 

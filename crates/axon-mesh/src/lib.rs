@@ -265,6 +265,7 @@ pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
         Some(p) => PathBuf::from(expand(p.to_str().context("invalid config path")?)?),
         None => expand("~/.config/axon/config.toml")?.into(),
     };
+    let _ = files::CONFIG.set(path.clone());
     let read = |path: &Path, required: bool| -> io::Result<String> {
         match fs::read_to_string(path) {
             Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
@@ -1762,6 +1763,11 @@ pub const END_LIMIT: Duration = if cfg!(target_os = "macos") {
     Duration::from_secs(40)
 };
 
+/// Since the wish to stop, for a text file that is being replaced.
+const LAST_WRITE: Duration = END_LIMIT
+    .saturating_sub(LAST_THREADS)
+    .saturating_sub(Duration::from_millis(100));
+
 const _: () = {
     let steps = END.servers.as_millis() + END.workers.as_millis() + END.transcripts.as_millis();
     let steps = steps + END.sockets.as_millis() + END.database.as_millis();
@@ -1828,6 +1834,11 @@ pub async fn serve(
                 env::current_exe()?,
             )?;
             let store = Store::open(&config.db_path, &config.node_id)?;
+            files::start_writing(
+                Path::new(&config.db_path)
+                    .parent()
+                    .unwrap_or(Path::new(".")),
+            )?;
             let channels = if config.allowed_workspaces.is_empty() {
                 ChannelService::new_unrestricted(store.clone())?
             } else {
@@ -1856,6 +1867,7 @@ pub async fn serve(
     let database = mesh.database.clone();
     let (reader, cancel) = tokio::sync::oneshot::channel();
     let mut transcripts = None;
+    let mut stopped = None;
     let result = async {
         mesh.startup().await?;
         let transcripts = transcripts.insert(mesh.follow_transcripts(cancel));
@@ -1899,6 +1911,8 @@ pub async fn serve(
             result = &mut servers => { result?; }
             _ = shutdown => {
                 stop.send_replace(true);
+                files::stop_writing();
+                stopped = Some(tokio::time::Instant::now());
                 let (srv_res, _) = tokio::join!(
                     tokio::time::timeout(END.servers, &mut servers),
                     tokio::time::timeout(END.workers, &mut workers),
@@ -1940,6 +1954,17 @@ pub async fn serve(
         .is_err()
     {
         tracing::warn!("the database is still busy at the end");
+    }
+    // It has had all the time since the wish to stop. If it is not ready even now,
+    // the next start clears up.
+    files::stop_writing();
+    let stopped = stopped.unwrap_or_else(tokio::time::Instant::now);
+    let written = tokio::task::spawn_blocking(files::wait_for_write);
+    if tokio::time::timeout_at(stopped + LAST_WRITE, written)
+        .await
+        .is_err()
+    {
+        tracing::warn!("a file is still being written at the end");
     }
     result
 }

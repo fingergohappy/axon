@@ -160,6 +160,8 @@ fn below_root(real: &Path) -> Result<(File, &Path)> {
 }
 
 struct Opened {
+    /// The path of `dir`.
+    folder: PathBuf,
     /// As asked for.
     path: PathBuf,
     file: File,
@@ -184,6 +186,7 @@ fn open(roots: &[PathBuf], raw: &str) -> Result<Opened> {
     let (dir, name) = parent(&real).map_err(failed)?;
     let file = regular(&dir, Path::new(&name)).map_err(failed)?;
     Ok(Opened {
+        folder: real.parent().map(PathBuf::from).unwrap_or_default(),
         path,
         file,
         dir,
