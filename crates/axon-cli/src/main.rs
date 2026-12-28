@@ -472,6 +472,7 @@ fn main() -> Result<()> {
     }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .thread_keep_alive(axon_mesh::heap::IDLE_THREAD)
         .enable_all()
         .build()?
         .block_on(run(cli))

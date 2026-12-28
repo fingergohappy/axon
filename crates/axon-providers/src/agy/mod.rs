@@ -267,13 +267,13 @@ impl AgentProvider for AgyProvider {
         env: &EnvMap,
     ) -> anyhow::Result<crate::HistoryPage> {
         let (reference, before, env) = (reference.clone(), before.cloned(), env.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::transcript_io::read_in_turn(move || {
             let Some(file) = transcript_path(&reference, &env) else {
                 return Ok(Default::default());
             };
             history::fetch_page(&file, before.as_ref(), limit, &reference.cwd)
         })
-        .await?
+        .await
     }
 
     async fn resolve_native_session(

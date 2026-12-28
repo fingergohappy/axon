@@ -15,6 +15,7 @@ mod events;
 mod files;
 mod focus;
 mod headless;
+pub mod heap;
 mod history;
 mod interaction;
 mod invoke;

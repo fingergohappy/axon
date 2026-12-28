@@ -63,6 +63,7 @@ impl Mesh {
         let (guard, cancel) = oneshot::channel();
         let result = tokio::task::spawn_blocking(move || {
             tokio::runtime::Builder::new_current_thread()
+                .thread_keep_alive(crate::heap::IDLE_THREAD)
                 .enable_all()
                 .build()?
                 .block_on(mesh.follow(cancel))

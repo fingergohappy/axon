@@ -300,10 +300,10 @@ impl AgentProvider for PiProvider {
         env: &EnvMap,
     ) -> anyhow::Result<crate::HistoryPage> {
         let (transcript, before, env) = (transcript.clone(), before.cloned(), env.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::transcript_io::read_in_turn(move || {
             history::fetch_page(&transcript, before.as_ref(), limit, &env)
         })
-        .await?
+        .await
     }
 
     async fn resolve_native_session(
