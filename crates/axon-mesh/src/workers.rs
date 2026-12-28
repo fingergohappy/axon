@@ -1302,10 +1302,25 @@ impl Mesh {
         };
         sample.state = Some(match gate.source.eq_ignore_ascii_case("shell") {
             true => TargetState::Shell,
+            false
+                if matches!(gate.state, GateState::Idle | GateState::Done)
+                    && self.has_background_work(&sample.id).await =>
+            {
+                TargetState::Background
+            }
             false => TargetState::Gate(gate.state),
         });
         sample.is_assumed = false;
         (sample, output)
+    }
+
+    async fn has_background_work(&self, id: &InstanceId) -> bool {
+        let id = id.to_string();
+        let session = self.db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(&id)?));
+        session.await.ok().flatten().is_some_and(|record| {
+            let mut tasks = record.session.background_tasks.iter();
+            tasks.any(|task| task.status == axon_proto::v1::BackgroundTaskStatus::Running)
+        })
     }
 
     /// Returns the targets that have to be looked at before anything is said.
@@ -3384,6 +3399,49 @@ async fn the_watchdog_looks_again_when_something_changed_or_after_a_while() -> R
     live.insert(id.clone(), offset);
     mesh.observe_targets(&live, &mut looks).await?;
     assert_eq!(looks[id].state, Some(TargetState::Gate(running)));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_command_of_an_idle_agent_is_seen() -> Result<()> {
+    use axon_proto::v1::SessionStatus;
+    use axon_proto::v1::{BackgroundTaskItem, BackgroundTaskKind, BackgroundTaskStatus as Status};
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+    let service = DispatchService::new(mesh.store.clone());
+    let sessions = SessionService::new(mesh.store.clone());
+    f.report(SessionStatus::Idle)?;
+    let gate = mesh.gate(key, id, Sender::Agent).await;
+    service.submit(&f.dispatch("d-1", DispatchDeliveryMode::Auto)?, Some(&gate))?;
+    let claim = service.claim(key, &gate)?.context("nothing to deliver")?;
+    service.finish(&claim, WriteOutcome::Delivered, Utc::now().timestamp())?;
+    let live = mesh.reconcile_runtime().await?;
+    let (idle, running) = (Gate(GateState::Idle), Gate(GateState::Running));
+    use TargetState::{Background, Gate};
+    for (session, task, seen) in [
+        (SessionStatus::Idle, Status::Running, Background),
+        (SessionStatus::Idle, Status::Done, idle),
+        (SessionStatus::Running, Status::Running, running),
+    ] {
+        f.report(session)?;
+        let mut record = sessions.by_instance(id.as_str())?.context("no session")?;
+        record.session.background_tasks = vec![BackgroundTaskItem {
+            id: "b1".into(),
+            kind: BackgroundTaskKind::Shell,
+            title: "cargo test".into(),
+            subtitle: None,
+            status: task,
+            started_at: None,
+            finished_at: None,
+            log_path: None,
+            detail: None,
+        }];
+        sessions.upsert(&record)?;
+        let mut looks = HashMap::new();
+        mesh.observe_targets(&live, &mut looks).await?;
+        assert_eq!(looks[id].state, Some(seen), "{session:?} {task:?}");
+    }
     f.close().await;
     Ok(())
 }
