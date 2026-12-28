@@ -197,8 +197,9 @@ fn refusal_of(gate: &GateObservation, busy: bool, meta: &GateMeta) -> Option<Ref
         GateState::Waiting => Some(Refusal::Menu),
         _ if gate.run_id.is_none() && busy => Some(Refusal::NotInFront),
         _ if gate.run_id.is_none() => Some(Refusal::NotFound),
+        // What covers the box has to be closed first, whatever is in it.
+        _ if meta.covered || meta.maybe_menu => Some(Refusal::MaybeMenu),
         _ if meta.has_draft => Some(Refusal::Draft),
-        _ if meta.maybe_menu => Some(Refusal::MaybeMenu),
         _ if meta.starting => Some(Refusal::Starting),
         _ => Some(Refusal::Unreported),
     }
@@ -790,6 +791,7 @@ impl Mesh {
                     && !freed
                     && record.session.status == SessionStatus::Running;
                 meta.maybe_menu = sent && !seen && !cursor_tells;
+                meta.covered = typed || sent && meta.menu_unknown;
                 meta.own_menu = opened.is_some_and(|at| match own {
                     // It must be this menu that Claude waits for, and a request
                     // would have been reported.
@@ -1385,6 +1387,8 @@ struct GateMeta {
     /// that are forced.
     menu_unknown: bool,
     /// The stored status says so, but nobody has reported it since the daemon
+    /// A command or a key has opened something over the box, as far as is known.
+    covered: bool,
     /// started.
     maybe_running: bool,
     /// A command from here may have opened one. The others wait for that too.

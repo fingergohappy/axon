@@ -30,6 +30,8 @@ pub(crate) fn fill(tx: &Transaction<'_>, session: &mut AgentSession) -> Result<(
     let mut items = session.queue.iter_mut();
     if let Some(first) = items.next() {
         first.waits_for = match first.id.parse() {
+            // Whatever else there is, the user holds it back.
+            Ok(_) if session.queue_paused => Some(WaitsFor::Other),
             Ok(id) => reason(tx, id)?,
             Err(_) => None,
         };
@@ -52,8 +54,13 @@ pub(crate) fn to_store(session: &AgentSession) -> Result<String> {
 
 impl DispatchService {
     /// Notes why the first message of the user in this pane waits, and tells it
-    /// if that is new. Returns its number, and when it was written.
-    pub fn note_wait(&self, target: &PaneKey, reason: WaitsFor) -> Result<Option<(i64, i64)>> {
+    /// if that is new. Returns its number, when it was written, and
+    /// the reason that clients see.
+    pub fn note_wait(
+        &self,
+        target: &PaneKey,
+        reason: WaitsFor,
+    ) -> Result<Option<(i64, i64, WaitsFor)>> {
         let pane = target.to_string();
         let look = |tx: &Transaction<'_>| -> Result<_> {
             let first = tx
@@ -71,9 +78,9 @@ impl DispatchService {
             let Some((item, is_paused)) = first else {
                 return Ok(None);
             };
-            // Whatever else there is, the user holds it back.
-            let now = if is_paused { WaitsFor::Other } else { reason };
-            Ok(Some((item, now, self::reason(tx, item.0)? == Some(now))))
+            let shown = if is_paused { WaitsFor::Other } else { reason };
+            let is_known = self::reason(tx, item.0)? == Some(reason);
+            Ok(Some(((item.0, item.1, shown), is_paused, is_known)))
         };
         match self.0.read(look)? {
             None => return Ok(None),
@@ -81,7 +88,7 @@ impl DispatchService {
             Some(_) => {}
         }
         self.0.write(|tx| {
-            let Some((item, now, is_known)) = look(tx)? else {
+            let Some((item, is_paused, is_known)) = look(tx)? else {
                 return Ok(None);
             };
             if is_known {
@@ -92,12 +99,14 @@ impl DispatchService {
                  (SELECT id FROM delivery_queue WHERE status='queued' AND pane_key<>?)",
                 [&pane],
             )?;
-            let text = json!(now);
+            let text = json!(reason);
             tx.execute(
                 "INSERT INTO temp.waits VALUES(?,?)",
                 params![item.0, text.as_str()],
             )?;
-            crate::session::tell_active(tx, &pane)?;
+            if !is_paused {
+                crate::session::tell_active(tx, &pane)?;
+            }
             Ok(Some(item))
         })
     }

@@ -831,8 +831,8 @@ impl Mesh {
             .await?;
         let mut waiting = self.waiting.lock().unwrap();
         // The user may have taken one back.
-        waiting.retain(|id, w| w.pane != *key || item.is_some_and(|(item, _)| item == *id));
-        let Some((item, written)) = item else {
+        waiting.retain(|id, w| w.pane != *key || item.is_some_and(|(item, ..)| item == *id));
+        let Some((item, written, reason)) = item else {
             return Ok(());
         };
         let entry = waiting.entry(item).or_insert_with(|| Waiting {
@@ -841,8 +841,13 @@ impl Mesh {
             logged: None,
         });
         let waited = Utc::now() - entry.written;
-        if waited >= LONG_WAIT && entry.logged != Some(reason) {
-            entry.logged = Some(reason);
+        // Every key would change one into the other.
+        let kind = match reason {
+            WaitsFor::Typing => WaitsFor::Draft,
+            reason => reason,
+        };
+        if waited >= LONG_WAIT && entry.logged != Some(kind) {
+            entry.logged = Some(kind);
             let waited = waited.num_seconds();
             info!(pane = %key, item, ?reason, no_direct_way = direct, waited, "a message of the user waits");
         }

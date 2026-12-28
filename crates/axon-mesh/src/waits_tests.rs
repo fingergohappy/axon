@@ -197,3 +197,50 @@ async fn a_reason_ends_with_the_daemon() -> Result<()> {
     f.close().await;
     Ok(())
 }
+
+/// To empty the box would not help.
+#[tokio::test]
+async fn what_covers_the_box_is_named_first() -> Result<()> {
+    for keys in [&["/model\r"][..], &["\x0f"], &["half", "\x0f"]] {
+        let f = AgentFixture::new().await?;
+        f.report(SessionStatus::Idle)?;
+        for key in keys {
+            f.keys(key).await?;
+        }
+        pause(&f);
+        send(&f, "hello", "queue").await?;
+        assert_eq!(held(&f).await?, [Some(WaitsFor::Menu)], "{keys:?}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pause_and_its_end_are_told_at_once() -> Result<()> {
+    let f = AgentFixture::new().await?;
+    f.report(SessionStatus::Idle)?;
+    f.keys("half a thought").await?;
+    pause(&f);
+    send(&f, "hello", "queue").await?;
+    assert_eq!(held(&f).await?, [Some(WaitsFor::Draft)]);
+    let service = DispatchService::new(f.mesh.store.clone());
+    let key = &f.pane.pane_key;
+    let since = seq(&f)?;
+    service.pause(key)?;
+    assert_eq!(
+        record(&f)?.session.queue[0].waits_for,
+        Some(WaitsFor::Other)
+    );
+    assert_eq!(told(&f, since)?, ["other"]);
+    // The log names what clients see, and a key is no news.
+    let since = seq(&f)?;
+    for reason in [WaitsFor::Typing, WaitsFor::Draft] {
+        let noted = service.note_wait(key, reason)?.expect("a message");
+        assert_eq!(noted.2, WaitsFor::Other);
+    }
+    assert_eq!(seq(&f)?, since);
+    service.resume(key)?;
+    assert_eq!(told(&f, since)?, ["draft"]);
+    f.close().await;
+    Ok(())
+}
