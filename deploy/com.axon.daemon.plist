@@ -21,7 +21,7 @@
   <string>/Users/example/.local/state/axon/daemon.log</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>ProcessType</key><string>Interactive</string>
   <key>AbandonProcessGroup</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
 </dict>
 </plist>
