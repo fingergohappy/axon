@@ -348,9 +348,11 @@ fn documents(gateway: &Node, owner: &Node, repo: &Path, session: &str) -> String
 pub(super) fn exercise(root: &Path) {
     let ids = ["fg", "fo"];
     let ports = ids.map(|_| free_tcp());
+    let old = text_files::old_node();
     let peers: String = ids
         .iter()
         .zip(&ports)
+        .chain([(&text_files::OLD, &old)])
         .map(|(id, p)| format!("[[peers]]\nid = \"{id}\"\nurl = \"http://{p}\"\n"))
         .collect();
     let [mut gateway, mut owner] =
@@ -382,6 +384,7 @@ pub(super) fn exercise(root: &Path) {
     gateway.start();
     let base = format!("http://{}/v1", gateway.addr);
     let repo = alias.join("work");
+    text_files::exercise(&gateway, &owner, &alias.join("texts"));
     let dirs = format!("{base}/machines/{}/dirs", owner.id);
     let http = &gateway.http;
     let mkdir = |path: &Path| {

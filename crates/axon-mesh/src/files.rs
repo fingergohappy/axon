@@ -4,6 +4,8 @@ mod diff;
 mod document;
 mod media;
 mod preview;
+mod replace;
+mod text;
 
 use std::{
     collections::HashMap,
@@ -14,14 +16,18 @@ use std::{
 
 use anyhow::{Context, Result};
 use axon_dispatch::SessionRecord;
-use axon_proto::v1::{ERR_BAD_REQUEST, ERR_PAYLOAD_TOO_LARGE, ERR_SESSION_NOT_FOUND};
+use axon_proto::v1::{
+    ERR_BAD_REQUEST, ERR_CONFLICT, ERR_PAYLOAD_TOO_LARGE, ERR_SESSION_NOT_FOUND, ErrorBody,
+    ErrorResponse,
+};
 use axum::{
     Json,
     body::to_bytes,
     extract::Request,
-    http::Method,
+    http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use chrono::{DateTime, SecondsFormat, Utc};
 use rustix::{
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
     io::Errno,
@@ -34,6 +40,8 @@ pub(crate) use document::is_document;
 pub(crate) use media::{
     FormParts, MAX_UPLOAD, clean, injected_text, label, multipart, pane_upload, save,
 };
+
+pub(crate) use text::{HEADERS as TEXT_HEADERS, is_route as is_text_route};
 
 type Params = HashMap<String, String>;
 
@@ -67,6 +75,7 @@ pub(crate) async fn handle(
             .into_owned()
             .collect();
     match action {
+        "files" | "list" => return text::handle(m, action, req, params).await,
         "dirs" => return dirs(m, req, params).await,
         "doc" | "docs" | "picture" | "nvim" => {
             return document::handle(m, action, req, params).await;
@@ -101,6 +110,20 @@ fn bad(msg: &str) -> anyhow::Error {
     error(ERR_BAD_REQUEST, msg)
 }
 
+/// With the version that is there now, for the client to decide.
+fn conflict(message: &str, key: &str, version: &str) -> Response {
+    let error = ErrorBody {
+        code: ERR_CONFLICT.into(),
+        message: message.into(),
+        details: [(key.to_owned(), version.into())].into_iter().collect(),
+    };
+    (StatusCode::CONFLICT, Json(ErrorResponse { error })).into_response()
+}
+
+fn time(time: impl Into<DateTime<Utc>>) -> String {
+    time.into().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
 fn check_path(path: &Path) -> Result<()> {
     if path.components().any(|c| c == Component::ParentDir)
         || path
@@ -115,12 +138,12 @@ fn check_path(path: &Path) -> Result<()> {
 // With configured roots, the first one is the initial directory for the
 // browser. Never list the parent of an authorized root.
 fn resolve(m: &Mesh, raw: &str) -> Result<(PathBuf, PathBuf)> {
-    let mut roots: Vec<_> = m
-        .config
-        .allowed_workspaces
-        .iter()
-        .map(PathBuf::from)
-        .collect();
+    find(&m.config.allowed_workspaces, raw.trim())?.ok_or_else(|| bad("outside workspace"))
+}
+
+/// The root and the path, or none if it is outside of every root.
+fn find(workspaces: &[String], raw: &str) -> Result<Option<(PathBuf, PathBuf)>> {
+    let mut roots: Vec<_> = workspaces.iter().map(PathBuf::from).collect();
     if roots.is_empty() {
         roots.push(
             std::env::var_os("HOME")
@@ -129,7 +152,6 @@ fn resolve(m: &Mesh, raw: &str) -> Result<(PathBuf, PathBuf)> {
                 .context("missing HOME")?,
         );
     }
-    let raw = raw.trim();
     let path: PathBuf = roots[0]
         .join(if raw == "~" {
             ""
@@ -152,9 +174,8 @@ fn resolve(m: &Mesh, raw: &str) -> Result<(PathBuf, PathBuf)> {
                 .filter_map(|r| r.canonicalize().ok())
                 .filter(|r| path.starts_with(r))
                 .max_by_key(|r| r.components().count())
-        })
-        .ok_or_else(|| bad("outside workspace"))?;
-    Ok((root, path))
+        });
+    Ok(root.map(|root| (root, path)))
 }
 
 pub(crate) fn workspace(m: &Mesh, cwd: &str) -> Result<String> {

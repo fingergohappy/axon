@@ -54,6 +54,26 @@ pub const ERR_MEDIA_NOT_FOUND: &str = "media_not_found";
 pub const ERR_DOCUMENT_NOT_FOUND: &str = "document_not_found";
 /// The file is read-only, or replacing it would lose its owner or a hard link.
 pub const ERR_DOCUMENT_NOT_WRITABLE: &str = "document_not_writable";
+// Text files, see `files/text.rs` in axon-mesh.
+pub const ERR_FILE_NOT_FOUND: &str = "file_not_found";
+pub const ERR_FOLDER_NOT_FOUND: &str = "folder_not_found";
+/// A folder, device, pipe or socket.
+pub const ERR_NOT_A_FILE: &str = "not_a_file";
+pub const ERR_NOT_A_FOLDER: &str = "not_a_folder";
+/// It is not UTF-8.
+pub const ERR_NOT_TEXT: &str = "not_text";
+pub const ERR_SYMBOLIC_LINK: &str = "symbolic_link";
+pub const ERR_OUTSIDE_WORKSPACE: &str = "outside_workspace";
+/// Hidden files, and those in hidden folders, are not written.
+pub const ERR_HIDDEN_PATH: &str = "hidden_path";
+pub const ERR_FILE_NOT_READABLE: &str = "file_not_readable";
+pub const ERR_FILE_NOT_WRITABLE: &str = "file_not_writable";
+pub const ERR_INVALID_EDITS: &str = "invalid_edits";
+/// The result would not be what the client expects.
+pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
+/// The node with the file runs an Axon that does not know the request.
+pub const ERR_PEER_TOO_OLD: &str = "peer_too_old";
+pub const ERR_BUSY: &str = "busy";
 pub const ERR_DISK_FULL: &str = "disk_full";
 pub const ERR_EDITOR_NOT_FOUND: &str = "editor_not_found";
 pub const ERR_PAYLOAD_TOO_LARGE: &str = "payload_too_large";

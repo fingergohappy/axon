@@ -35,6 +35,13 @@
     - 写回：`PUT /v1/machines/{hostId}/doc?path=&version=<读到的版本>`，正文是 UTF-8 原文。路径检查与读取相同，不新建文件。磁盘上的版本不符时返回 409 `conflict`，`details.version` 是当前版本（文件已不在时为空），覆盖就是带着它再写一次；内容已经相同则直接成功，所以响应丢失后可以重发。新内容先写到同目录的 `.axon-*.tmp` 并 `fsync`，带上原文件的属主、权限位、ACL 和扩展属性，再用 `RENAME_EXCHANGE` 换上去，换下来的不是预期版本就换回去，因此任何时刻都有一份完整的文件。只读文件、有其他硬链接的文件、属主保不住时返回 403 `document_not_writable`，磁盘满返回 507 `disk_full`，不是 UTF-8 的文档不能写。
     - 图片：`GET /v1/machines/{hostId}/doc/picture?path=<文档>&src=<文档里写的相对路径>`。这是唯一能读到非 Markdown 文件的口子，所以由服务端重新读一遍文档，只有正文（Markdown 图片语法或 `<img>`，代码块和只是提到的不算）确实显示这张图才返回；路径必须是相对的，名字、符号链接的真实目标和文件内容都要是 PNG、JPEG、GIF、WebP 或 SVG，真实路径受 `allowed_workspaces` 限制，上限 10 MiB。能写文档的客户端可以自己加一条引用，所以它防的是文档误引出别的文件，不是防持有 token 的人。
     - Neovim：`POST /v1/machines/{hostId}/doc/nvim?path=`，正文可带 `sessionId`，在新窗口里用用户自己的 shell 运行 `nvim -- <文档>`，nvim 退出窗口就关。没有 nvim 返回 404 `editor_not_found`。路径经环境变量传入，不出现在 shell 的命令行里，不会被认成 agent。
+  - 文本文件（`files/text.rs`，供 MarkPad 编辑远程文件）：不依赖会话，经节点间签名通道转发到文件所在节点。范围是 `allowed_workspaces`（没有配置时是 HOME），路径里任何一级是符号链接都拒绝，不跟过去。读写只看内容是不是 UTF-8，不看扩展名；单个文件上限 20 MiB。hash 都是对原始字节的 SHA-256。
+    - 读：`GET /v1/machines/{hostId}/files?path=&offset=&limit=&sha256=`，正文是原始字节，响应头 `X-Axon-Sha256`、`X-Axon-Size` 说的是整个文件，`X-Axon-Offset` 是本段起点。分段读时带上第一段的 hash，文件变了返回 409。隐藏文件可以读，与会话的 `file` 相同。
+    - 补丁：`PATCH /v1/machines/{hostId}/files`，正文 `{path,baseSha256,edits:[{offset,length,text}],sha256}`，`offset`、`length` 是原文件的字节，要递增、不重叠、不越界，`sha256` 是写完后的 hash。`baseSha256` 为空表示文件必须不存在。磁盘上的版本不符时返回 409，`details.sha256` 是当前 hash；已经是目标内容则直接成功，响应丢失后可以重发。
+    - 覆盖：`PUT /v1/machines/{hostId}/files?path=&sha256=`，正文是整个文件，不比较旧内容，没有就新建。
+    - 写入与文档写回共用 `files/replace.rs`。替换前再确认路径上还是同一个 inode 且没有变过，换下来的不对就换回去；不支持 `RENAME_EXCHANGE` 的文件系统上，最后一次确认和 rename 之间仍有空隙。新建用 `RENAME_NOREPLACE`，不会盖掉别人刚建的文件，也不自动建父目录。隐藏文件和任何一级隐藏目录里的文件不写。
+    - 列目录：`GET /v1/machines/{hostId}/files/list?path=&showHidden=1`，文件夹在前，文件只列常见文本扩展名和没有扩展名但像文本的，最多 1000 项，更多时 `truncated` 为 true。符号链接不列。
+    - 读最多同时 2 个，写一个一个来，都在阻塞线程上，排队超过 10 秒返回 503 `busy`。文件所在节点没有这些接口时返回 501 `peer_too_old`。
 
 ### 1.2 现有架构的三大痛点（`axon` 要根治的问题）
 

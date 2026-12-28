@@ -33,6 +33,11 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/machines/{host}/doc/picture", get(handle))
         .route("/machines/{host}/doc/nvim", post(handle))
         .route("/machines/{host}/docs", get(handle))
+        .route(
+            "/machines/{host}/files",
+            get(handle).patch(handle).put(handle),
+        )
+        .route("/machines/{host}/files/list", get(handle))
         .route("/machines/{host}/tmux/{resource}", get(handle).post(handle))
         .route(
             "/machines/{host}/tmux/{resource}/{target}",
@@ -121,6 +126,8 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
         | ERR_MEDIA_NOT_FOUND
         | ERR_DOCUMENT_NOT_FOUND
         | ERR_EDITOR_NOT_FOUND
+        | ERR_FILE_NOT_FOUND
+        | ERR_FOLDER_NOT_FOUND
         | ERR_QUEUE_ITEM_NOT_FOUND => StatusCode::NOT_FOUND,
         ERR_CONFLICT
         | ERR_SCREEN_UNAVAILABLE
@@ -129,8 +136,16 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
         | ERR_MENU_OPEN
         | ERR_MENU_UNKNOWN
         | ERR_AGENT_STARTING => StatusCode::CONFLICT,
-        ERR_MACHINE_OFFLINE => StatusCode::SERVICE_UNAVAILABLE,
-        ERR_DOCUMENT_NOT_WRITABLE => StatusCode::FORBIDDEN,
+        ERR_MACHINE_OFFLINE | ERR_BUSY => StatusCode::SERVICE_UNAVAILABLE,
+        ERR_DOCUMENT_NOT_WRITABLE
+        | ERR_FILE_NOT_READABLE
+        | ERR_FILE_NOT_WRITABLE
+        | ERR_HIDDEN_PATH
+        | ERR_OUTSIDE_WORKSPACE
+        | ERR_SYMBOLIC_LINK => StatusCode::FORBIDDEN,
+        ERR_NOT_A_FILE | ERR_NOT_A_FOLDER | ERR_NOT_TEXT => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ERR_HASH_MISMATCH => StatusCode::UNPROCESSABLE_ENTITY,
+        ERR_PEER_TOO_OLD => StatusCode::NOT_IMPLEMENTED,
         ERR_DISK_FULL => StatusCode::INSUFFICIENT_STORAGE,
         ERR_PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
         ERR_PROVIDER_ERROR => StatusCode::BAD_GATEWAY,
@@ -245,7 +260,9 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
             return compat::handle(m, resource, target, op, req).await;
         }
         let action = match req.uri().path().rsplit('/').next() {
-            Some(action @ ("doc" | "docs" | "picture" | "nvim")) => action.to_owned(),
+            Some(action @ ("doc" | "docs" | "picture" | "nvim" | "files" | "list")) => {
+                action.to_owned()
+            }
             _ => "dirs".to_owned(),
         };
         return files::handle(m, None, &action, None, req).await;
@@ -339,7 +356,8 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
             path.push_str(&query);
         }
     }
-    let upload = suffix == "/agent/send" || suffix.ends_with("/attachments");
+    let is_text = files::is_text_route(suffix);
+    let upload = suffix == "/agent/send" || suffix.ends_with("/attachments") || is_text;
     let bytes = read(
         body,
         if upload {
@@ -349,6 +367,7 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
         },
     )
     .await?;
+    let has_body = !bytes.is_empty();
     let (url, mut headers) = m.signed_request(node, parts.method.clone(), &path, &bytes)?;
     for key in ["range", "content-type"] {
         if let Some(value) = parts.headers.get(key) {
@@ -368,12 +387,26 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
             },
         ))
         .send()
-        .await
-        .map_err(|_| offline())?;
+        .await;
+    let resp = match resp {
+        Ok(resp) => resp,
+        // Without a route, a node hangs up on a large body, and what it said
+        // before can get lost.
+        Err(_) if is_text && has_body && lacks_text_files(m, node).await => return Err(too_old()),
+        Err(_) => return Err(offline()),
+    };
     if resp.status().is_redirection() || resp.status() == StatusCode::UNAUTHORIZED {
         return Err(offline());
     }
+    if is_text && has_no_route(&resp) {
+        return Err(too_old());
+    }
     let mut out = Response::builder().status(resp.status());
+    for key in files::TEXT_HEADERS {
+        if let Some(value) = resp.headers().get(&key) {
+            out = out.header(key, value);
+        }
+    }
     for key in [
         header::CONTENT_TYPE,
         header::CONTENT_LENGTH,
@@ -389,6 +422,30 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
         }
     }
     Ok(out.body(Body::from_stream(resp.bytes_stream()))?)
+}
+
+/// Handlers always explain themselves in JSON.
+fn has_no_route(resp: &reqwest::Response) -> bool {
+    let kind = resp.headers().get(header::CONTENT_TYPE);
+    let is_json = kind.is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+    resp.status() == StatusCode::NOT_FOUND && !is_json
+}
+
+fn too_old() -> anyhow::Error {
+    error(
+        ERR_PEER_TOO_OLD,
+        "Axon on the machine with this file is too old for this",
+    )
+}
+
+/// Asks for no file in particular, which a node with the route refuses.
+async fn lacks_text_files(m: &Mesh, node: &str) -> bool {
+    let path = format!("/peer/v1/machines/{node}/files");
+    let Ok((url, headers)) = m.signed_request(node, Method::GET, &path, &[]) else {
+        return false;
+    };
+    let request = m.http.get(url).headers(headers).timeout(auth::RPC_TIMEOUT);
+    request.send().await.is_ok_and(|resp| has_no_route(&resp))
 }
 
 pub(crate) async fn voice_config(State(m): State<Mesh>) -> impl IntoResponse {

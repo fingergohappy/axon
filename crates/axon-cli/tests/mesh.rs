@@ -24,6 +24,8 @@ mod siligo;
 mod templates;
 #[path = "mesh/terminal.rs"]
 mod terminal;
+#[path = "mesh/text_files.rs"]
+mod text_files;
 
 use std::{
     env, fs,

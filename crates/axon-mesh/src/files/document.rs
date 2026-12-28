@@ -10,7 +10,7 @@ use std::{
     collections::VecDeque,
     ffi::OsString,
     fs::File,
-    io::{self, Read},
+    io,
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -27,11 +27,11 @@ use axum::{
     http::Method,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::DateTime;
 use rustix::fs::{self, AtFlags, FileType};
 use serde::Serialize;
 
-use super::{Params, SKIPPED_DIRS, bad, children, error, open_root, regular, walk};
+use super::{Params, SKIPPED_DIRS, bad, children, error, open_root, regular, replace, time, walk};
 use crate::Mesh;
 
 const MAX_SIZE: u64 = 4 << 20;
@@ -205,20 +205,7 @@ fn too_large() -> anyhow::Error {
 }
 
 fn content(file: &File) -> Result<Vec<u8>> {
-    if file.metadata()?.len() > MAX_SIZE {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    // It can have grown since.
-    file.take(MAX_SIZE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SIZE {
-        return Err(too_large());
-    }
-    Ok(bytes)
-}
-
-fn time(time: impl Into<DateTime<Utc>>) -> String {
-    time.into().to_rfc3339_opts(SecondsFormat::Millis, true)
+    replace::content(file, MAX_SIZE)?.ok_or_else(too_large)
 }
 
 fn read(host_id: String, roots: &[PathBuf], raw: &str, known: &str) -> Result<Document> {
