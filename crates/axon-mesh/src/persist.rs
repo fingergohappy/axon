@@ -240,11 +240,15 @@ impl Mesh {
             let (mesh, mut stop) = (self.clone(), self.stop.clone());
             tokio::spawn(async move {
                 let own_codex = tokio::select! {
-                    own = is_possible(LIMIT_AT_START) => own,
+                    biased;
                     _ = stop.changed() => return,
+                    own = is_possible(LIMIT_AT_START) => own,
                 };
                 let result = mesh.restore(false, Some(own_codex), &HashSet::new()).await;
                 log_restored(&result);
+                if *stop.borrow() {
+                    return;
+                }
                 let keys: Vec<_> = rows.into_iter().map(|row| row.pane_key).collect();
                 let order = move |m: &Mesh| {
                     Ok(WorkspaceTreeService::new(m.store.clone()).keep_order(&keys)?)
@@ -350,6 +354,10 @@ impl Mesh {
         }
 
         for ((session_name, _win_idx, old_window_id), items) in groups {
+            // The rest comes back with the next start.
+            if *self.stop.borrow() {
+                break;
+            }
             {
                 let _guard = self.lifecycle.lock().await;
                 let win_id = old_window_id.clone();
@@ -889,7 +897,7 @@ mod tests {
             &cfg.unix_socket,
             "/bin/true",
         )?;
-        let (_stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let (mesh, _worker) = Mesh::new(
             cfg,
             HashMap::new(),
@@ -990,6 +998,13 @@ mod tests {
         tree.reconcile_startup_for_boot(&current_boot, &[], &[])?;
         let rep = persist.reconcile_startup(&current_boot, &[], &[], &[])?;
         assert_eq!(rep.pending_restore, 1);
+
+        // A daemon that ends starts nothing any more, and the next one does.
+        stop.send_replace(true);
+        let res = mesh.restore_persisted_agents(false).await?;
+        assert_eq!((res.restored.len(), res.failed), (0, 0));
+        assert_eq!(persist.pending_restore()?.len(), 1);
+        stop.send_replace(false);
 
         // Auto-restore fails at spawn -> marks restore_failed=1, pending_restore=0,
         // records explicit restore_error, retires queued dispatch to PaneNotFound,
