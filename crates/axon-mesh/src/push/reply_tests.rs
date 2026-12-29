@@ -12,7 +12,9 @@ use axon_proto::{
 };
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
-use std::{cell::Cell, collections::HashMap, io::Write, path::Path, rc::Rc};
+use std::{
+    cell::Cell, collections::HashMap, io::Write, path::Path, rc::Rc, sync::atomic::AtomicU32,
+};
 use tempfile::TempDir;
 use tokio::{
     net::TcpListener,
@@ -927,15 +929,21 @@ where
     A: Future<Output = Result<()>>,
 {
     let tmp = TempDir::new()?;
-    // Bound, so that nobody else gets the port, but without a listener.
-    let socket = tokio::net::TcpSocket::new_v4()?;
-    socket.bind("127.0.0.1:0".parse()?)?;
-    let address = socket.local_addr()?;
+    // The system gives these ports to nobody by itself. One that is bound without a listener
+    // refuses nothing on macOS: the first try would wait until there is one.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let address = loop {
+        let n = std::process::id() * 100 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 20_000 + (n % 12_000) as u16));
+        if std::net::TcpListener::bind(address).is_ok() {
+            break address;
+        }
+    };
     let open = Rc::new(Notify::new());
     let opened = open.clone();
     let endpoint = async move {
         opened.notified().await;
-        Ok(socket.listen(64)?)
+        Ok(TcpListener::bind(address).await?)
     };
     with_relay(
         tmp.path(),

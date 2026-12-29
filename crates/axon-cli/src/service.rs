@@ -197,7 +197,7 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
     }
     // Before the file that names it is gone.
     let settings = manager.settings(&home, config.as_deref());
-    let ends_later = matches!(action, Action::Uninstall { .. }) && manager.is_loaded();
+    let ends_later = matches!(action, Action::Uninstall { .. }) && manager.is_loaded(&home);
     let current_path = env::var("PATH").ok();
     if action == Action::Install {
         write_default_config(config.as_deref());
@@ -430,12 +430,15 @@ impl Manager {
         Ok(axon_mesh::load_config(Some(&named.unwrap_or(usual)))?.0)
     }
 
-    /// Whether launchd has the job, and so ends the daemon after the answer.
-    /// systemctl answers when it has ended.
-    fn is_loaded(self) -> bool {
+    /// Whether launchd has the job of this file, and so ends the daemon after the
+    /// answer. systemctl answers when it has ended.
+    fn is_loaded(self, home: &Path) -> bool {
         let Self::Launchd(uid, _) = self else {
             return false;
         };
+        if !home.join(LAUNCH_AGENT).exists() {
+            return false;
+        }
         let target = format!("gui/{uid}/com.axon.daemon");
         let deadline = Some(Instant::now() + LAUNCHCTL_TIMEOUT);
         execute("launchctl", &["print", &target], deadline).is_ok_and(|code| code == 0)

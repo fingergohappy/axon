@@ -11,6 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The usual place of macOS has a name that is too long for the sockets below it.
+fn home() -> tempfile::TempDir {
+    let home = tempfile::Builder::new().prefix("axf").tempdir_in("/tmp");
+    home.unwrap()
+}
+
 fn axon(home: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_axon"));
     command
@@ -75,7 +81,7 @@ fn configure(home: &Path, text: &str) {
 
 #[test]
 fn the_first_start_leaves_a_file_with_the_defaults() {
-    let home = tempfile::tempdir().unwrap();
+    let home = home();
     let path = home.path().join(".config/axon/config.toml");
     // The usual port may be taken by the Axon of whoever runs this test.
     let daemon = Daemon::start(home.path());
@@ -107,7 +113,7 @@ fn the_first_start_leaves_a_file_with_the_defaults() {
 
 #[test]
 fn a_new_file_keeps_the_name_of_the_database() {
-    let home = tempfile::tempdir().unwrap();
+    let home = home();
     configure(home.path(), "node_id = 'older'\nlisten = '127.0.0.1:0'\n");
     drop(Daemon::start(home.path()));
     let path = home.path().join(".config/axon/config.toml");
@@ -119,7 +125,7 @@ fn a_new_file_keeps_the_name_of_the_database() {
 
 #[test]
 fn without_a_daemon_every_command_says_how_to_start_it() {
-    let home = tempfile::tempdir().unwrap();
+    let home = home();
     for args in [&["tree"][..], &["peers"], &["new"], &["grep", "x"]] {
         let out = run(home.path(), args);
         let error = text(&out.stderr);
@@ -134,7 +140,7 @@ fn without_a_daemon_every_command_says_how_to_start_it() {
 
 #[test]
 fn a_wrong_file_is_named_with_line_and_key() {
-    let home = tempfile::tempdir().unwrap();
+    let home = home();
     configure(home.path(), "liste = 'hunter2'");
     for args in [&["daemon"][..], &["peers"], &["pair"]] {
         let error = text(&run(home.path(), args).stderr);
@@ -147,7 +153,7 @@ fn a_wrong_file_is_named_with_line_and_key() {
 
 #[test]
 fn a_taken_port_does_not_keep_the_daemon_from_running() {
-    let home = tempfile::tempdir().unwrap();
+    let home = home();
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = other.local_addr().unwrap();
     configure(home.path(), &format!("listen = '{address}'"));
@@ -174,7 +180,7 @@ fn a_taken_port_does_not_keep_the_daemon_from_running() {
 
 #[test]
 fn a_second_daemon_is_told_about_the_first() {
-    let home = tempfile::tempdir().unwrap();
+    let home = home();
     configure(home.path(), "listen = '127.0.0.1:0'");
     let _daemon = Daemon::start(home.path());
     let error = text(&run(home.path(), &["daemon"]).stderr);
@@ -183,7 +189,7 @@ fn a_second_daemon_is_told_about_the_first() {
 
 #[test]
 fn an_uninstalled_service_tells_of_the_windows_and_can_end_them() {
-    let home = tempfile::tempdir().unwrap();
+    let home = home();
     configure(home.path(), "listen = '127.0.0.1:0'");
     let daemon = Daemon::start(home.path());
     for _ in 0..2 {
