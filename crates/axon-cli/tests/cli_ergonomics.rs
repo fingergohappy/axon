@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
-    net::SocketAddr,
+    net::{SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, PermissionsExt},
@@ -728,10 +728,16 @@ fn daemon_pair(root: &Path) -> (Daemon, Daemon) {
 [[peers]]\nid = \"b\"\nurl = \"https://{addr_b}\"\n{quic_entry}"
     );
 
-    // Start B before A's first heartbeat. The next heartbeat is 15s later,
-    // exactly the deadline for the online assertion below.
+    // B has to answer A's first heartbeat, for the next one is 15s later.
     let b = Daemon::start_node(root, "b", addr_b, quic_b, &peers, (&cert_path, &key_path));
+    eventually("b listens", || TcpStream::connect(addr_b).is_ok());
     let a = Daemon::start_node(root, "a", addr_a, None, &peers, (&cert_path, &key_path));
+    // Until then A asks B for nothing.
+    eventually("a sees b online", || {
+        let peers: Value = serde_json::from_str(&a.cli(&["peers", "--json"])).unwrap();
+        let mut peers = peers.as_array().unwrap().iter();
+        peers.any(|p| p["id"] == "b" && p["online"] == true)
+    });
     (a, b)
 }
 
@@ -741,15 +747,6 @@ fn cli_six_ergonomics_end_to_end() {
     let root = tmp.path();
     let (mut a, mut b) = daemon_pair(root);
     let cert_path = a.ca_file.clone();
-
-    // Wait for peer heartbeat so `a` sees `b` online.
-    eventually("peer b online", || {
-        let out = a.cli(&["peers", "--json"]);
-        let peers: Value = serde_json::from_str(&out).unwrap();
-        peers
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|p| p["id"] == "b" && p["online"] == true))
-    });
 
     // 1. Remote creation via `axon new --host b` + session reuse for second window.
     let key1_str = a

@@ -1170,8 +1170,8 @@ fn three_node_mesh() {
     assert!(!invalid.status.success());
     assert!(!fs::read_to_string(&doc).unwrap().contains("## Report"));
     let cached = c.agent();
+    eventually("a sees c online", || a.host("c")["online"] == true);
     let visible = a.host("c");
-    assert_eq!(visible["online"], true);
     assert_eq!(
         visible["snapshot"]["workspace"]["paneInstances"][0]["paneKey"],
         cached.to_string()
