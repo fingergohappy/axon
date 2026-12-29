@@ -282,11 +282,11 @@ impl Mesh {
             if self.esc_is_recent(&key.instance).is_some() {
                 continue;
             }
-            if let Err(error) = self.note_input(&key.instance, b"\x1b").await {
-                tracing::warn!(%error, "cannot track the input box");
-            }
-            let last_key = self.last_key(&key.instance);
-            if self.write_esc(key, last_key).await? {
+            let write = async {
+                let last_key = self.last_key(&key.instance);
+                self.write_esc(key, last_key).await
+            };
+            if self.write_keys(&key.instance, b"\x1b", write).await? {
                 return Ok(());
             }
         }

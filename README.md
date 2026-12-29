@@ -166,6 +166,8 @@ Your settings and the record of your tasks stay. To delete them, too: `rm -r ~/.
 # Install and start as a user service (systemd on Linux, launchd on macOS)
 axon service install
 axon service status
+# On Linux, systemd stops it and all windows when you log out, unless lingering is on:
+# sudo loginctl enable-linger $USER
 
 # Or, without a service manager, run it in a terminal that stays open, such as tmux
 axon daemon

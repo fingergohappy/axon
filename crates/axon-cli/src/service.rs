@@ -210,7 +210,7 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
             Err(error) => eprintln!("warning: no agent hooks: {error:#}"),
         }
     }
-    manager.apply(
+    let result = manager.apply(
         action,
         &home,
         &env::current_exe()?,
@@ -218,7 +218,15 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
         current_path.as_deref(),
         std::thread::sleep,
         execute,
-    )?;
+    );
+    if matches!(manager, Manager::Systemd)
+        && let Some(user) = ends_at_logout(action, loginctl)
+    {
+        eprintln!(
+            "When you log out of this machine, systemd stops Axon and every window. To keep them running: sudo loginctl enable-linger {user}"
+        );
+    }
+    result?;
     match action {
         Action::Status => {
             match settings {
@@ -342,6 +350,53 @@ pub(super) fn how_to_restart() -> &'static str {
         true => "run: axon service restart",
         false => "stop `axon daemon` if it runs, and start it again: axon daemon",
     }
+}
+
+/// The user, if systemd ends the daemon and all panes as soon as they log out. An
+/// installation first tries to change that, which a desktop often allows.
+fn ends_at_logout(
+    action: Action,
+    mut loginctl: impl FnMut(&[&str]) -> Option<String>,
+) -> Option<String> {
+    if !matches!(action, Action::Install | Action::Status) {
+        return None;
+    }
+    // SAFETY: getuid takes no arguments and has no preconditions.
+    let uid = unsafe { libc::getuid() }.to_string();
+    let user_without = |loginctl: &mut dyn FnMut(&[&str]) -> Option<String>| {
+        let shown = loginctl(&["show-user", &uid, "--property=Name", "--property=Linger"])?;
+        let value = |key| shown.lines().find_map(|line| line.strip_prefix(key));
+        // Nothing is known of a user who is not logged in.
+        (value("Linger=")? == "no").then(|| value("Name=").unwrap_or("$USER").to_owned())
+    };
+    let user = user_without(&mut loginctl)?;
+    if action == Action::Install {
+        loginctl(&["--no-ask-password", "enable-linger", &uid]);
+        return user_without(&mut loginctl);
+    }
+    Some(user)
+}
+
+/// What it prints, if it succeeds in time.
+fn loginctl(args: &[&str]) -> Option<String> {
+    let mut child = Command::new("loginctl")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = child.wait_with_output().ok()?;
+    (out.status.success()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Between unloading and loading there is no daemon. While this lives, neither
@@ -867,6 +922,38 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn who_logs_out_hears_of_it_before() {
+        // Whether lingering is on, and whether the user may turn it on.
+        let run = |action, on: bool, may: bool| {
+            let (on, mut asked) = (RefCell::new(on), false);
+            let user = ends_at_logout(action, |args| match args {
+                ["show-user", _, ..] => Some(format!(
+                    "Name=neo\nLinger={}\n",
+                    if *on.borrow() { "yes" } else { "no" }
+                )),
+                ["--no-ask-password", "enable-linger", _] => {
+                    asked = true;
+                    on.replace(may);
+                    may.then(String::new)
+                }
+                _ => panic!("{args:?}"),
+            });
+            (user, asked)
+        };
+        let neo = || Some("neo".to_owned());
+        assert_eq!(run(Install, true, true), (None, false));
+        assert_eq!(run(Install, false, true), (None, true));
+        assert_eq!(run(Install, false, false), (neo(), true));
+        // Only an installation changes something.
+        assert_eq!(run(Status, false, true), (neo(), false));
+        assert_eq!(run(Status, true, true), (None, false));
+        assert_eq!(run(Restart, false, true), (None, false));
+        assert_eq!(run(Uninstall, false, true), (None, false));
+        // Without systemd-logind there is nothing to say.
+        assert_eq!(ends_at_logout(Install, |_| None), None);
     }
 
     #[test]

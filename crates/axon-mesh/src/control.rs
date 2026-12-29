@@ -77,6 +77,7 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/panes/{key}/focus", post(focus))
         .route("/panes/{key}/interrupt", post(interrupt))
         .route("/panes/{key}/processes", get(processes))
+        .route("/panes/{key}/early-end", get(early_end))
         .route("/panes/{key}/peek", get(peek))
         .route("/panes/{key}/queue/unknown", get(queue_unknown))
         .route("/panes/{key}/queue/resolve", post(queue_resolve))
@@ -423,6 +424,7 @@ async fn patch_pane(
                 .map(|name| (window.summary.window_id.as_str(), window.revision, name));
             let (updated, window_name) = metadata.patch_and_describe(&key, patch, rename)?;
             let persist = PersistService::new(m.store.clone());
+            let has_conversation = (persist_target.as_ref()).map(|(_, id, _, _)| !id.is_empty());
             if let Some((provider, native_session_id, cwd, live_spec)) = persist_target {
                 let latest_window = m.window(&key)?;
                 let existing = persist.get(&key)?;
@@ -459,13 +461,17 @@ async fn patch_pane(
             } else if req.persisted == Some(false) {
                 persist.clear_for_pane(&key)?;
             }
-            Ok(json!({
+            let mut answer = json!({
                 "paneKey":key,
                 "windowName":window_name,
                 "displayName":updated.custom_name.unwrap_or_default(),
                 "pinned":updated.pinned,
                 "persisted":updated.persisted
-            }))
+            });
+            if let Some(has_conversation) = has_conversation {
+                answer["hasConversation"] = has_conversation.into();
+            }
+            Ok(answer)
         })
         .await?;
     Ok(Json(result))
@@ -613,13 +619,43 @@ async fn interrupt(
     let _guard = m.lifecycle.lock().await;
     m.checked_pid(&key).await?;
     let instance = m.live_pane(&key).await?.instance_id;
-    if let Err(error) = m.note_input(&instance, b"\x03").await {
-        tracing::warn!(%error, "cannot track the input box");
-    }
-    m.mux
-        .send_interrupt(key.pane_id(), axon_mux::InterruptKind::CtrlC)
-        .await?;
+    let write = m
+        .mux
+        .send_interrupt(key.pane_id(), axon_mux::InterruptKind::CtrlC);
+    m.write_keys(&instance, b"\x03", write).await?;
     Ok(Json(json!({"ok":true})))
+}
+
+/// Waits a moment for the program of a new pane to end. Null if it goes on.
+async fn early_end(
+    State(m): State<Mesh>,
+    peer: Peer,
+    Path(key): Path<PaneKey>,
+) -> Api<Option<axon_mux::Ending>> {
+    if m.remote(peer, &key)? {
+        return Ok(Json(
+            m.get(key.node_id(), &format!("/peer/v1/panes/{key}/early-end"))
+                .await?,
+        ));
+    }
+    let of_key = key.clone();
+    let instance = m
+        .db(move |m| {
+            let snapshot = WorkspaceTreeService::new(m.store.clone()).snapshot()?;
+            // It may have ended already.
+            let mut panes = snapshot.pane_instances.into_iter().rev();
+            let pane = panes.find(|pane| pane.pane_key == of_key);
+            Ok(pane.ok_or(Error::NotFound)?.instance_id)
+        })
+        .await?;
+    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let ending = m.mux.ending(key.pane_id(), &instance);
+        if ending.is_some() || tokio::time::Instant::now() > until {
+            return Ok(Json(ending));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn processes(

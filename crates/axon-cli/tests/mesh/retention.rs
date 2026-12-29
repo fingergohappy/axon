@@ -1323,3 +1323,225 @@ fn topology_names_the_command_typed_to_start_an_agent() {
     node.cli(None, &["kill", &key.to_string()]);
     node.stop(false);
 }
+
+/// systemd ends the daemon and all programs of a user who logs out. The machine
+/// has not started again, and nothing has recorded the end of the panes.
+#[test]
+fn panes_that_ended_with_the_daemon_are_over_and_persisted_agents_come_back() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    let (bin, log) = (node.dir.join("bin"), node.dir.join("resumed"));
+    fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 60\n",
+        log.display()
+    );
+    fs::write(bin.join("codex"), script).unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    node.start_with(&[("PATH", &path)]);
+
+    let new = |command: &str| -> PaneKey {
+        let args = ["new", "--session", "dev", "--cmd", command];
+        node.cli(None, &args).parse().unwrap()
+    };
+    let agent = new("stty raw -echo; exec ./codex");
+    node.started(&agent, "codex");
+    let shell = new("exec sleep 61");
+    // Its program outlives the terminal, so nobody can say that it is over.
+    let survivor = new("trap '' HUP; touch survivor; while :; do sleep 1; done");
+    let alive = new("exec sleep 62");
+    eventually("survivor", || node.dir.join("survivor").exists());
+    node.cli(None, &["persist", &agent.to_string()]);
+    db_rw(&node)
+        .execute("UPDATE persisted_agents SET native_session_id='t-1'", [])
+        .unwrap();
+
+    let snapshot = axon_mux::ProcessSnapshot::capture().unwrap();
+    let pids = |key: &PaneKey| {
+        let (_, pid, _, _) = node.pane(key);
+        (pid, snapshot.get(pid).unwrap().ppid)
+    };
+    let kill = |pid: u32| unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    let ended = [pids(&agent), pids(&shell)];
+    let (program, shim) = pids(&survivor);
+    node.stop(true);
+    for (program, shim) in ended {
+        // The shim first, or it would record the end of its program.
+        kill(shim);
+        kill(program);
+    }
+    kill(shim);
+    eventually("they are gone", || {
+        ended.iter().all(|(pid, start)| unsafe {
+            libc::kill(*pid as i32, 0) != 0 && libc::kill(*start as i32, 0) != 0
+        })
+    });
+
+    node.start_with(&[("PATH", &path)]);
+    eventually("the agent is back", || log.is_file());
+    assert_eq!(fs::read_to_string(&log).unwrap().trim(), "resume t-1");
+    let state = |key: &PaneKey| {
+        let sql = "SELECT lifecycle_state FROM pane_instances WHERE pane_key=? ORDER BY rowid DESC";
+        let row = node.db().query_row(sql, [key.to_string()], |r| r.get(0));
+        row.unwrap_or_else(|error| error.to_string())
+    };
+    assert_eq!(state(&shell), "exited");
+    assert_eq!(state(&survivor), "live");
+    assert_eq!(state(&alive), "live");
+    eventually("the agent is live", || state(&agent) == "live");
+    let tree = node.cli(None, &["tree"]);
+    assert!(!tree.contains(shell.pane_id()), "{tree}");
+    // All in the one session that was there before.
+    let sessions = "SELECT count(*) FROM workspace_sessions WHERE name='dev'";
+    let count: u32 = node.db().query_row(sessions, [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    let list = node.cli(None, &["restore", "--list"]);
+    assert!(list.contains("live") && list.contains("t-1"), "{list}");
+
+    kill(program);
+    for key in [&agent, &alive, &survivor] {
+        node.cli(None, &["kill", &key.to_string()]);
+    }
+    node.stop(false);
+}
+
+/// After a restart of the machine the session of an agent has no window.
+#[test]
+fn a_restored_agent_gets_its_own_empty_session() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    let bin = node.dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("codex"), "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    node.start_with(&[("PATH", &path)]);
+    let args = [
+        "new",
+        "--session",
+        "dev",
+        "--cmd",
+        "stty raw -echo; exec ./codex",
+    ];
+    let key: PaneKey = node.cli(None, &args).parse().unwrap();
+    node.started(&key, "codex");
+    node.cli(None, &["persist", &key.to_string()]);
+    let (_, pid, _, _) = node.pane(&key);
+    let shim = axon_mux::ProcessSnapshot::capture().unwrap();
+    let shim = shim.get(pid).unwrap().ppid;
+    node.stop(true);
+    for pid in [shim, pid] {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    let db = db_rw(&node);
+    for sql in [
+        "UPDATE persisted_agents SET native_session_id='t-1', boot_id='before'",
+        "UPDATE pane_instances SET boot_id='before'",
+    ] {
+        db.execute(sql, []).unwrap();
+    }
+    drop(db);
+    node.start_with(&[("PATH", &path)]);
+    let sessions = || -> Vec<(String, u32)> {
+        let db = node.db();
+        let sql = "SELECT s.session_id, count(DISTINCT w.window_id) FROM workspace_sessions s
+             LEFT JOIN windows w ON w.session_id=s.session_id AND EXISTS(
+                 SELECT 1 FROM pane_instances p
+                 WHERE p.window_id=w.window_id AND p.lifecycle_state='live')
+             WHERE s.name='dev' GROUP BY s.session_id";
+        let mut found = db.prepare(sql).unwrap();
+        let rows = found.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    };
+    eventually("the agent is back", || {
+        sessions() == [("dev".to_owned(), 1)]
+    });
+    let next = ["new", "--session", "dev", "--cmd", "exec sleep 60"];
+    let next = node.cli(None, &next);
+    assert_eq!(sessions(), [("dev".to_owned(), 2)]);
+    for pane in [&next, &key.to_string()] {
+        node.cli(None, &["kill", pane]);
+    }
+    node.stop(false);
+}
+
+#[test]
+fn who_starts_a_program_hears_why_it_is_not_there() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    node.start();
+    let (old, new) = (node.dir.join("old"), node.dir.join("new"));
+    fs::create_dir(&new).unwrap();
+    fs::write(new.join("fresh-agent"), "#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(new.join("fresh-agent"), fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = |path: &Path, args: &[&str]| {
+        let path = format!("{}:{}", path.display(), std::env::var("PATH").unwrap());
+        let output = node
+            .command()
+            .args(args)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // The program is installed later than Axon.
+    let command = ["new", "--session", "dev", "--cmd", "fresh-agent --flag"];
+    let text = refused(&new, &command);
+    assert!(text.contains("fresh-agent: command not found"), "{text}");
+    assert!(
+        text.contains("older PATH") && text.contains("axon service install"),
+        "{text}"
+    );
+    let text = refused(&old, &command);
+    assert!(text.contains("fresh-agent: command not found"), "{text}");
+    assert!(!text.contains("older PATH"), "{text}");
+    // Without a shell between them.
+    let text = refused(&new, &["run", "--", "fresh-agent"]);
+    assert!(text.contains("fresh-agent: command not found"), "{text}");
+    assert!(
+        !text.contains("uncertain") && text.contains("older PATH"),
+        "{text}"
+    );
+    // It is found, and does not run for long.
+    let text = refused(&old, &["new", "--cmd", "echo no licence; exit 3"]);
+    assert!(
+        text.contains("exit code 3") && text.contains("no licence"),
+        "{text}"
+    );
+    let done = node.cli(None, &["new", "--cmd", "true"]);
+    assert!(done.parse::<PaneKey>().is_ok(), "{done}");
+    let stays = node.cli(None, &["new", "--cmd", "exec sleep 60"]);
+    let tree = node.cli(None, &["tree"]);
+    assert_eq!(tree.matches("shell  idle").count(), 1, "{tree}");
+    node.cli(None, &["kill", &stays]);
+    node.stop(false);
+}
+
+/// Nothing says so at first, and it cannot come back.
+#[test]
+fn an_agent_without_a_conversation_is_not_forgotten_without_a_word() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    node.start();
+    let key = node.agent();
+    let persist = |key: &PaneKey| {
+        let mut command = node.command();
+        let output = command.args(["persist", &key.to_string()]).output();
+        String::from_utf8(output.unwrap().stderr).unwrap()
+    };
+    assert!(persist(&key).contains("no conversation yet"));
+    let (_, pid, _, _) = node.pane(&key);
+    let snapshot = axon_mux::ProcessSnapshot::capture().unwrap();
+    let shim = snapshot.get(pid).unwrap().ppid;
+    node.stop(true);
+    for pid in [shim, pid] {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    node.start();
+    let list = node.cli(None, &["restore", "--list"]);
+    assert!(list.contains("before its first turn"), "{list}");
+    node.stop(false);
+}

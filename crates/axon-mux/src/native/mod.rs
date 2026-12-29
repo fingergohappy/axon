@@ -3,8 +3,8 @@ mod stream;
 pub use stream::{StreamFrame, StreamWriter, Subscription};
 
 use crate::{
-    DispatchWriteOutcome, GateObserver, InterruptKind, Mux, MuxError, ProcessInfo, ReapReport,
-    Reconciliation, Result, ShimConfig, SpawnRequest, proc::TermModes, wire::*,
+    DispatchWriteOutcome, Ending, GateObserver, InterruptKind, Mux, MuxError, ProcessInfo,
+    ReapReport, Reconciliation, Result, ShimConfig, SpawnRequest, proc::TermModes, wire::*,
 };
 use async_trait::async_trait;
 use axon_proto::{
@@ -16,7 +16,7 @@ use axon_proto::{
 };
 use serde::de::DeserializeOwned;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
@@ -52,6 +52,8 @@ pub struct NativePtyBackend {
     program: PathBuf,
     pub ring_bytes: usize,
     controls: Mutex<HashMap<String, (Endpoint, Connection)>>,
+    /// The last panes that have ended, as their records are removed.
+    endings: Mutex<VecDeque<(String, Ending)>>,
 }
 
 #[derive(Clone)]
@@ -138,6 +140,7 @@ impl NativePtyBackend {
             program: program.into(),
             ring_bytes: 2 * 1024 * 1024,
             controls: Mutex::default(),
+            endings: Mutex::default(),
         })
     }
     fn endpoint(&self, pane: &str) -> Result<Endpoint> {
@@ -218,6 +221,17 @@ impl NativePtyBackend {
         }
         controls.insert(pane.to_owned(), (ep, Connection(s)));
         Ok(h)
+    }
+
+    /// How this pane has ended, if it did so a moment ago.
+    pub fn ending(&self, pane: &str, instance: &InstanceId) -> Option<Ending> {
+        // It is remembered before its record is removed.
+        let path = exit_path(&self.dir, pane, instance).ok()?;
+        read_ending(&path).ok().or_else(|| {
+            let endings = self.endings.lock().unwrap();
+            let found = endings.iter().find(|(key, _)| key == pane);
+            found.map(|(_, ending)| ending.clone())
+        })
     }
 
     fn exit(&self, path: &Path) -> Result<ShimExitRecord> {
@@ -309,6 +323,18 @@ impl NativePtyBackend {
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(true),
             _ => Ok(false),
         }
+    }
+
+    /// Whether this pane has certainly ended without a record of it: nobody
+    /// listens on its socket, and its program does not exist any more. Then the
+    /// socket goes, too. Only before any new pane is started.
+    pub async fn clear_lost(&self, pane: &str, instance: &InstanceId, child: (u32, u64)) -> bool {
+        let is_lost = crate::proc::is_gone(child.0, child.1)
+            && matches!(self.probe_shim_absent(pane, instance).await, Ok(true));
+        if is_lost && let Ok(path) = socket_path(&self.dir, pane) {
+            let _ = fs::remove_file(path);
+        }
+        is_lost
     }
 
     /// Capture the screen together with the shim's live monotonic `output_offset`
@@ -430,6 +456,10 @@ fn ends_with_paste_mode(snapshot: &[u8]) -> bool {
     last(b"\x1b[?2004h") > last(b"\x1b[?2004l")
 }
 
+fn read_ending(path: &Path) -> Result<Ending> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
 #[async_trait]
 impl Mux for NativePtyBackend {
     async fn spawn_pane(&self, request: SpawnRequest) -> Result<ShimHandshake> {
@@ -491,6 +521,11 @@ impl Mux for NativePtyBackend {
     async fn ack_exit_record(&self, pane: &str, id: &InstanceId) -> Result<()> {
         let path = exit_path(&self.dir, pane, id)?;
         self.exit(&path)?;
+        if let Ok(ending) = read_ending(&path) {
+            let mut endings = self.endings.lock().unwrap();
+            endings.truncate(63);
+            endings.push_front((pane.to_owned(), ending));
+        }
         fs::remove_file(path)?;
         self.controls
             .lock()

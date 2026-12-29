@@ -166,6 +166,8 @@ axon setup --uninstall          # 从各个 agent 里移除 hook 和 skill
 # 注册并启动用户级服务（Linux 用 systemd，macOS 用 launchd）
 axon service install
 axon service status
+# Linux 上退出登录时，systemd 会结束它和所有窗口，除非打开 linger：
+# sudo loginctl enable-linger $USER
 
 # 没有服务管理器时，在一个一直开着的终端（如 tmux）里直接运行
 axon daemon

@@ -56,6 +56,8 @@ pub(crate) struct Mailboxes {
     /// When one that takes prompts has gone, for a moment as a rule.
     left: Mutex<HashMap<InstanceId, Instant>>,
     unconfirmed: Mutex<HashMap<Uuid, oneshot::Sender<()>>>,
+    /// When one has taken what the user has written and has not confirmed it.
+    failed: Mutex<HashMap<InstanceId, Instant>>,
 }
 
 impl Mailboxes {
@@ -90,13 +92,36 @@ impl Mailboxes {
         left.contains_key(instance)
     }
 
+    /// A plugin that is broken can come back again and again. The user must get
+    /// another way in the meantime, as with the commands of the others.
+    fn has_failed(&self, instance: &InstanceId) -> bool {
+        let mut failed = self.failed.lock().unwrap();
+        failed.retain(|_, at| at.elapsed() < crate::courier::PAUSE);
+        failed.contains_key(instance)
+    }
+
     pub(crate) fn is_open(&self, instance: &InstanceId) -> bool {
         let waiting = self.waiting.lock().unwrap();
         waiting.get(instance).is_some_and(|r| !r.sender.is_closed())
     }
 
+    /// The same as `takes_prompts`, for whoever cannot wait.
+    pub(crate) fn is_reading(&self, instance: &InstanceId) -> bool {
+        let reads = |r: &Reader| r.takes_prompts && !r.sender.is_closed();
+        let is_there = self
+            .waiting
+            .lock()
+            .unwrap()
+            .get(instance)
+            .is_some_and(reads);
+        (is_there || self.is_back_soon(instance)) && !self.has_failed(instance)
+    }
+
     /// Whether the agent gets here what the user has written.
     pub(crate) async fn takes_prompts(&self, instance: &InstanceId) -> bool {
+        if self.has_failed(instance) {
+            return false;
+        }
         loop {
             if let Some(reader) = self.waiting.lock().unwrap().get(instance)
                 && reader.takes_prompts
@@ -128,6 +153,10 @@ impl Mailboxes {
                 }
             };
         self.unconfirmed.lock().unwrap().remove(&id);
+        if sent && !done && kind != Kind::News {
+            let mut failed = self.failed.lock().unwrap();
+            failed.insert(instance.clone(), Instant::now());
+        }
         done
     }
 

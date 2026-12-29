@@ -361,7 +361,7 @@ fn wrap_and_shared_attach() {
             .unwrap();
         assert!(!invalid.status.success());
         assert!(
-            String::from_utf8_lossy(&invalid.stderr).contains("400"),
+            String::from_utf8_lossy(&invalid.stderr).contains("Nothing was started: invalid"),
             "{invalid:?}"
         );
     }

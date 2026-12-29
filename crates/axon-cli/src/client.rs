@@ -1,5 +1,5 @@
 //! Daemon API client supporting local Unix sockets and direct remote HTTPS/WSS/QUIC endpoints.
-use crate::{Create, attach::AttachEndpoint};
+use crate::{Create, attach::AttachEndpoint, field};
 use anyhow::{Context, Result, bail, ensure};
 use axon_proto::{
     address::{PaneKey, validate_node_name},
@@ -613,6 +613,91 @@ impl ApiClient {
     }
 }
 
+/// Why a program that the user has started is not there.
+impl ApiClient {
+    /// `program` is what the user has typed, or its first word.
+    pub(crate) async fn check_start(
+        &self,
+        local_node: &str,
+        key: &PaneKey,
+        program: &str,
+    ) -> Result<()> {
+        let path = format!("/panes/{key}/early-end");
+        let asked = self.control_request(Method::GET, &path, Value::Null);
+        // An older daemon does not know, and the pane is there in any case.
+        let Ok(Ok(ending)) = tokio::time::timeout(Duration::from_secs(3), asked).await else {
+            return Ok(());
+        };
+        let code = ending["exitCode"].as_i64();
+        if ending.is_null() || code == Some(0) {
+            return Ok(());
+        }
+        let output = field(&ending, "lastOutput");
+        let how = match code {
+            // The shell names what it has not found, which can be a later command.
+            Some(127) => bail!(not_found(
+                missing_command(output).unwrap_or(program),
+                self.is_remote() || key.node_id() != local_node,
+            )),
+            Some(code) => format!("with exit code {code}"),
+            None => format!("by {}", field(&ending, "exitReason")),
+        };
+        let output = match output.is_empty() {
+            true => "It printed nothing.",
+            false => output,
+        };
+        bail!("The program ended right after its start, {how}. The window is closed.\n{output}")
+    }
+
+    /// The daemon's reason instead of its whole answer.
+    pub(crate) fn explain_start(
+        &self,
+        error: anyhow::Error,
+        program: &str,
+        is_local: bool,
+    ) -> anyhow::Error {
+        let answer = error.downcast_ref::<HttpError>();
+        let answer = answer.and_then(|e| serde_json::from_str::<Value>(&e.body).ok());
+        let Some(answer) = answer.filter(|answer| answer["createOutcome"] == "not_created") else {
+            return error;
+        };
+        let reason = field(&answer, "error");
+        match reason.ends_with("command not found") {
+            true => anyhow::anyhow!(not_found(program, self.is_remote() || !is_local)),
+            false => anyhow::anyhow!("Nothing was started: {reason}"),
+        }
+    }
+}
+
+/// `sh: line 1: claude: command not found`, or without `command`.
+fn missing_command(output: &str) -> Option<&str> {
+    let mut lines = output.lines().rev().map(str::trim_end);
+    let said = lines.find_map(|line| line.strip_suffix("not found"))?;
+    let said = said.trim_end().trim_end_matches("command").trim_end();
+    let name = said.strip_suffix(':')?.rsplit(": ").next()?;
+    Some(name).filter(|name| !name.is_empty())
+}
+
+fn not_found(program: &str, is_remote: bool) -> String {
+    let words = program.split_whitespace();
+    let mut words = words.skip_while(|word| *word == "exec" || word.contains('='));
+    let program = words.next().unwrap_or(program);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let is_here = !is_remote
+        && !program.contains('/')
+        && std::env::split_paths(&path).any(|dir| dir.join(program).is_file());
+    match is_here {
+        true => format!(
+            "{program}: command not found. Your shell finds it, but Axon still uses an older PATH. \
+             To update it: axon service install"
+        ),
+        false => format!(
+            "{program}: command not found. If you have just installed it, open a new terminal \
+             on that machine and run: axon service install"
+        ),
+    }
+}
+
 pub(crate) fn target_host(local_node: &str, host: Option<&str>) -> Result<String> {
     let Some(raw) = host else {
         return Ok(local_node.to_owned());
@@ -1147,5 +1232,17 @@ pub(crate) mod tests {
 
         let missing = fallback_token_for_socket_with("/tmp/real.sock", || bail!("missing config"));
         assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn shells_name_the_missing_command() {
+        for (said, name) in [
+            ("/bin/sh: line 1: claude: command not found", Some("claude")),
+            ("hi\n/bin/sh: 1: claude: not found\n", Some("claude")),
+            ("zsh: command not found: claude", None),
+            ("404 not found", None),
+        ] {
+            assert_eq!(super::missing_command(said), name, "{said}");
+        }
     }
 }

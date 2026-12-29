@@ -1,0 +1,194 @@
+//! What is left in the input box of an agent after a message has gone through it.
+use std::time::{Duration, Instant};
+
+use axon_proto::address::InstanceId;
+use axon_providers::AgentProvider;
+
+use crate::{DraftState, Mesh, without_space};
+
+/// No write takes so long.
+const LONGEST_WRITE: Duration = Duration::from_secs(30);
+
+/// The terminal may still take keys from a client that has left, for example once
+/// a message has gone that they had to wait for.
+const AFTER_CLIENT: Duration = Duration::from_secs(10);
+
+/// A report that comes later can be about anything.
+const REPORTED_WITHIN: Duration = Duration::from_secs(30);
+
+fn next_number() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A message that goes through the box together with what was there before.
+pub(crate) struct Boxed {
+    id: u64,
+    /// Without spaces.
+    text: String,
+    pub(crate) entered_at: Option<Instant>,
+    /// Something was pressed that may have come before Enter or after it.
+    is_disturbed: bool,
+}
+
+/// What stood in the box before a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Before {
+    Nothing,
+    /// Text that makes a prompt of all that follows.
+    Words,
+    Unsure,
+}
+
+impl DraftState {
+    pub(crate) fn disturb(&mut self) {
+        if let Some(message) = &mut self.boxed {
+            message.is_disturbed = true;
+        }
+    }
+
+    /// The agent has got this prompt, and not from elsewhere. Only that tells what
+    /// Enter has done: it may as well have made a new line, or chosen something.
+    pub(crate) fn prompt_reported(&mut self, prompt: &str) {
+        let prompt = without_space(prompt);
+        let is_this = |message: &mut Boxed| {
+            // With what was in the box before it, it is longer. The same words
+            // alone are those of another message.
+            message.entered_at.is_some()
+                && prompt.len() > message.text.len()
+                && prompt.ends_with(&message.text)
+        };
+        let Some(message) = self.boxed.take_if(is_this) else {
+            return;
+        };
+        let is_recent = |at: Instant| at.elapsed() < REPORTED_WITHIN;
+        if !message.is_disturbed && message.entered_at.is_some_and(is_recent) {
+            self.tracker.emptied();
+            self.dialog = Default::default();
+            self.interrupted = false;
+        }
+    }
+}
+
+/// Whether Esc may put the prompt back into the box.
+pub(crate) fn gives_back(provider: Option<&dyn AgentProvider>) -> bool {
+    provider.is_none_or(|p| p.returns_an_interrupted_prompt())
+}
+
+/// Keys that are on their way to the terminal.
+#[must_use]
+pub(crate) struct Keys {
+    mesh: Mesh,
+    instance: InstanceId,
+    number: u64,
+    is_written: bool,
+}
+
+impl Keys {
+    /// The terminal has taken them.
+    pub(crate) fn written(mut self) {
+        self.is_written = true;
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        let mut all = self.mesh.keys_under_way.lock().unwrap();
+        let Some(keys) = all.get_mut(&self.instance) else {
+            return;
+        };
+        if self.is_written {
+            keys.retain(|(number, _)| *number != self.number);
+        } else if let Some((_, until)) = keys.iter_mut().find(|(n, _)| *n == self.number) {
+            *until = Instant::now() + AFTER_CLIENT;
+        }
+        if keys.is_empty() {
+            all.remove(&self.instance);
+        }
+    }
+}
+
+impl Mesh {
+    /// Call this before anything is written that is no message.
+    pub(crate) fn keys(&self, instance: &InstanceId) -> Keys {
+        let number = next_number();
+        {
+            let mut all = self.keys_under_way.lock().unwrap();
+            let keys = all.entry(instance.clone()).or_default();
+            keys.push((number, Instant::now() + LONGEST_WRITE));
+        }
+        if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
+            draft.disturb();
+        }
+        Keys {
+            mesh: self.clone(),
+            instance: instance.clone(),
+            number,
+            is_written: false,
+        }
+    }
+
+    fn has_keys_under_way(&self, instance: &InstanceId) -> bool {
+        let mut all = self.keys_under_way.lock().unwrap();
+        let now = Instant::now();
+        all.retain(|_, keys| {
+            keys.retain(|(_, until)| *until > now);
+            !keys.is_empty()
+        });
+        all.contains_key(instance)
+    }
+
+    /// Notes these keys and writes them. Losing track of a draft must not lose
+    /// the key.
+    pub(crate) async fn write_keys<T, E>(
+        &self,
+        instance: &InstanceId,
+        bytes: &[u8],
+        write: impl Future<Output = std::result::Result<T, E>>,
+    ) -> std::result::Result<T, E> {
+        let keys = self.keys(instance);
+        if let Err(error) = self.note_input(instance, bytes).await {
+            tracing::warn!(%error, "cannot track the input box");
+        }
+        let written = write.await?;
+        keys.written();
+        Ok(written)
+    }
+
+    /// The terminal takes a message now, and no other input until its Enter.
+    /// Returns a number for `message_ended`.
+    pub(crate) fn message_begins(
+        &self,
+        instance: &InstanceId,
+        text: &str,
+    ) -> Option<(u64, Before)> {
+        let mut drafts = self.drafts.lock().unwrap();
+        let draft = drafts.get_mut(instance)?;
+        let before = match &draft.tracker {
+            tracker if tracker.starts_a_prompt() => Before::Words,
+            tracker if tracker.is_clean() => Before::Nothing,
+            _ => Before::Unsure,
+        };
+        let id = next_number();
+        draft.boxed = Some(Boxed {
+            id,
+            text: without_space(text),
+            entered_at: None,
+            is_disturbed: self.has_keys_under_way(instance) || !draft.tracker.is_between_keys(),
+        });
+        Some((id, before))
+    }
+
+    /// A report that came before this is about another message.
+    pub(crate) fn message_ended(&self, instance: &InstanceId, id: u64, is_entered: bool) {
+        let mut drafts = self.drafts.lock().unwrap();
+        let Some(draft) = drafts.get_mut(instance) else {
+            return;
+        };
+        if !is_entered {
+            draft.boxed.take_if(|message| message.id == id);
+        } else if let Some(message) = draft.boxed.as_mut().filter(|m| m.id == id) {
+            message.entered_at = Some(Instant::now());
+        }
+    }
+}

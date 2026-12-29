@@ -6,6 +6,8 @@ mod agent_fixture;
 mod agent_messages;
 mod asker;
 mod auth;
+#[cfg(test)]
+mod box_tests;
 mod bus;
 mod compat;
 mod control;
@@ -18,6 +20,7 @@ mod focus;
 mod headless;
 pub mod heap;
 mod history;
+mod input_box;
 mod interaction;
 mod invoke;
 mod listen;
@@ -40,6 +43,9 @@ mod refusal;
 mod rest;
 mod runtime;
 mod search;
+mod takes_draft;
+#[cfg(test)]
+mod takes_draft_tests;
 mod templates;
 mod term;
 mod tls;
@@ -97,6 +103,8 @@ struct DraftState {
     last_esc: Option<chrono::DateTime<chrono::Utc>>,
     /// When the daemon last pressed Esc to close whatever is open.
     freed: Option<chrono::DateTime<chrono::Utc>>,
+    /// The last message that went through the box, until the agent reports it.
+    boxed: Option<input_box::Boxed>,
 }
 
 /// What the hooks of an agent have reported since the daemon started.
@@ -124,6 +132,7 @@ impl DraftState {
             phone_command: None,
             last_esc: None,
             freed: None,
+            boxed: None,
         }
     }
 
@@ -438,6 +447,11 @@ struct Inner {
     started: chrono::DateTime<chrono::Utc>,
     /// When the daemon last began to write a message to this agent.
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
+    /// Each with a number, and until when the terminal may take them.
+    keys_under_way: Mutex<HashMap<axon_proto::address::InstanceId, Vec<(u64, std::time::Instant)>>>,
+    takes: Mutex<HashMap<axon_proto::address::InstanceId, takes_draft::Takes>>,
+    #[cfg(test)]
+    looks_for_a_way: std::sync::atomic::AtomicUsize,
     /// Prompts that agents reported since the last message was sent to them.
     /// Has an entry only for launches whose hooks are known to work.
     hook_reports: Mutex<HashMap<axon_proto::address::InstanceId, HookReports>>,
@@ -554,6 +568,13 @@ impl IntoResponse for ApiError {
                         .into_response()
                 }
             };
+        }
+        // Another machine knows best why it has not started a program.
+        if let Some(peer) = self.0.downcast_ref::<auth::PeerHttpError>()
+            && let Ok(body) = serde_json::from_str::<serde_json::Value>(&peer.body)
+            && body["createOutcome"] == "not_created"
+        {
+            return (peer.status, axum::Json(body)).into_response();
         }
         let (status, msg) = classify_api_error(&self.0);
         (status, axum::Json(json!({"error": msg}))).into_response()
@@ -746,6 +767,10 @@ impl Mesh {
             snapshots: Default::default(),
             started: chrono::Utc::now(),
             drafts: Mutex::default(),
+            keys_under_way: Mutex::default(),
+            takes: Mutex::default(),
+            #[cfg(test)]
+            looks_for_a_way: Default::default(),
             hook_reports: Mutex::default(),
             mailboxes: Default::default(),
             askers: Default::default(),
@@ -863,6 +888,8 @@ impl Mesh {
             .await?;
         let kept = |id: &axon_proto::address::InstanceId| !exited.contains(id);
         self.drafts.lock().unwrap().retain(|id, _| kept(id));
+        self.keys_under_way.lock().unwrap().retain(|id, _| kept(id));
+        self.takes.lock().unwrap().retain(|id, _| kept(id));
         self.hook_reports.lock().unwrap().retain(|id, _| kept(id));
         self.dialogs.lock().unwrap().retain(kept);
         self.statuses.lock().unwrap().retain(|id, _| kept(id));
@@ -1028,6 +1055,7 @@ impl Mesh {
         self.courier.forget(|id| id == instance);
         self.settle_input(instance, |d| {
             d.dialog = Default::default();
+            d.boxed = None;
             d.prompted();
             d.not_interrupted();
             (d.stopping, d.supposed_end) = (None, None);
@@ -1217,6 +1245,9 @@ impl Mesh {
                     d.prompted();
                     d.not_interrupted();
                 }
+                if kind == UserPrompt && !interrupted {
+                    d.prompt_reported(prompt);
+                }
             })?;
         }
         let mut reports = self.hook_reports.lock().unwrap();
@@ -1332,6 +1363,7 @@ impl Mesh {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
             state.last_key = Some(chrono::Utc::now());
+            state.disturb();
             let before = state.stored();
             if axon_mux::draft::has_esc(bytes) {
                 state.last_esc = state.last_key;
@@ -1391,6 +1423,7 @@ impl Mesh {
                     || menu_keys(bytes).is_some_and(|k| k.last() == Some(&MenuKey::Enter));
                 if status.is_none() && enter {
                     state.tracker = DraftTracker::default();
+                    state.boxed = None;
                 }
                 // Esc in an idle agent leaves the box as it is.
                 state.interrupted = state.tracker.escaped() && (state.interrupted || running);
@@ -1512,6 +1545,44 @@ impl Mesh {
             .with_state(self.clone())
     }
 
+    /// When a user logs out without lingering, systemd ends the daemon, the shims
+    /// and all programs at once. No record is left, and the machine has not
+    /// started again. Any doubt keeps a pane: most starts of the daemon are
+    /// updates, with all panes alive.
+    async fn lost_panes(
+        &self,
+        unverified: Vec<axon_dispatch::tree::PaneInstance>,
+        current_boot: &str,
+    ) -> (
+        Vec<axon_proto::v2::ShimExitRecord>,
+        Vec<axon_dispatch::tree::PaneInstance>,
+    ) {
+        let (mut lost, mut kept) = (Vec::new(), Vec::new());
+        for pane in unverified {
+            let id = pane.pane_key.pane_id();
+            let is_lost = match (pane.child_pid, pane.child_start_time) {
+                (Some(pid), Some(start)) if pane.boot_id.as_deref() == Some(current_boot) => {
+                    let child = (pid, start);
+                    self.mux.clear_lost(id, &pane.instance_id, child).await
+                }
+                _ => false,
+            };
+            if is_lost {
+                lost.push(axon_proto::v2::ShimExitRecord {
+                    pane_id: id.to_owned(),
+                    instance_id: pane.instance_id,
+                    exit_code: None,
+                    exit_reason: "shim_lost".into(),
+                    final_offset: 0,
+                    exited_at: chrono::Utc::now(),
+                });
+            } else {
+                kept.push(pane);
+            }
+        }
+        (lost, kept)
+    }
+
     async fn startup(&self) -> Result<()> {
         let report = self.mux.reconcile_shims().await?;
         let live_handshakes = report.live.clone();
@@ -1555,9 +1626,17 @@ impl Mesh {
         );
         let recovered_unknown_dispatches = actions.recovered_unknown_dispatches;
         let ack_exits = actions.ack_exits;
-        let unverified_panes = actions.unverified;
+        let (lost, unverified_panes) = self.lost_panes(actions.unverified, &current_boot).await;
+        let any_lost = !lost.is_empty();
         match self
             .db(move |m| {
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                for exit in &lost {
+                    tracing::info!(pane = %exit.pane_id, "nothing is left of this pane");
+                    if let Err(error) = tree.record_exit(exit) {
+                        tracing::warn!(pane = %exit.pane_id, %error, "cannot end a lost pane");
+                    }
+                }
                 let report = axon_dispatch::PersistService::new(m.store.clone())
                     .reconcile_startup(
                         &current_boot,
@@ -1569,19 +1648,23 @@ impl Mesh {
                     m.origins()
                         .migrate_sender(old_key, old_inst, new_key, new_inst);
                 }
+                if any_lost {
+                    // What waits for an agent that comes back stays.
+                    m.prune_dispatches_in_db()?;
+                }
                 Ok(report)
             })
             .await
         {
             Ok(persist_report) => {
                 if persist_report.pending_restore > 0
-                    || persist_report.dropped_empty_session > 0
+                    || persist_report.without_conversation > 0
                     || persist_report.dropped_same_boot_exit > 0
                 {
                     tracing::info!(
                         kept_live = persist_report.kept_live,
                         pending_restore = persist_report.pending_restore,
-                        dropped_empty_session = persist_report.dropped_empty_session,
+                        without_conversation = persist_report.without_conversation,
                         dropped_same_boot_exit = persist_report.dropped_same_boot_exit,
                         "persisted agent startup reconciliation"
                     );

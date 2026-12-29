@@ -657,14 +657,27 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        New { create, cmd } => println!("{}", api.create(&node, create, cmd, None).await?),
+        New { create, cmd } => {
+            let program = cmd.clone();
+            let is_local = client::target_host(&node, create.host.as_deref())? == node;
+            let created = api.create(&node, create, cmd, None).await;
+            let program = program.as_deref().unwrap_or_default();
+            let key = created.map_err(|error| api.explain_start(error, program, is_local))?;
+            if !program.is_empty() {
+                api.check_start(&node, &key, program).await?;
+            }
+            println!("{key}");
+        }
         Run {
             create,
             detach_key,
             cmd,
         } => {
             let detach = attach::parse_detach_key(&detach_key)?;
-            let key = api.create(&node, create, None, Some(cmd)).await?;
+            let program = cmd[0].clone();
+            let is_local = client::target_host(&node, create.host.as_deref())? == node;
+            let created = api.create(&node, create, None, Some(cmd)).await;
+            let key = created.map_err(|error| api.explain_start(error, &program, is_local))?;
             eprintln!("{key}");
             attach::attach(&api.attach_endpoint(), key, detach, false).await?;
         }
@@ -820,6 +833,12 @@ async fn run(cli: Cli) -> Result<()> {
                     "not persisted"
                 };
                 println!("{key}\t{state}");
+            }
+            if data["hasConversation"] == false {
+                eprintln!(
+                    "It has no conversation yet. Axon can bring it back after a restart only \
+                     once it has begun its first turn."
+                );
             }
         }
         Restore { host, list, json } => {

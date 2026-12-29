@@ -318,7 +318,11 @@ impl Mesh {
 
             let destination = match self.find_live_session_id(&session_name).await {
                 Ok(Some(existing_id)) => Destination::Window(existing_id),
-                _ => Destination::Session(session_name.clone()),
+                // Its own is still there, without windows.
+                _ => Destination::Remembered {
+                    id: root_row.session_id.clone(),
+                    name: session_name.clone(),
+                },
             };
 
             let root_key = match self
