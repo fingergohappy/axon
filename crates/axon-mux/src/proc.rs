@@ -128,6 +128,19 @@ pub fn program(pid: u32) -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Whether this process certainly does not exist any more. What cannot be read
+/// may still run.
+pub fn is_gone(pid: u32, start_time: u64) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only asks whether there is such a process.
+    let is_missing = unsafe { libc::kill(raw, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    // Another one may have its number by now.
+    is_missing || identity(pid).is_some_and(|info| info.start != start_time || info.zombie)
+}
+
 /// False once the process has exited, even while it still waits to be reaped.
 pub fn is_running(pid: u32, start_time: u64) -> bool {
     identity(pid).is_some_and(|info| info.start == start_time && !info.zombie)

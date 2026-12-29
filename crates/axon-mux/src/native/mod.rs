@@ -311,6 +311,18 @@ impl NativePtyBackend {
         }
     }
 
+    /// Whether this pane has certainly ended without a record of it: nobody
+    /// listens on its socket, and its program does not exist any more. Then the
+    /// socket goes, too. Only before any new pane is started.
+    pub async fn clear_lost(&self, pane: &str, instance: &InstanceId, child: (u32, u64)) -> bool {
+        let is_lost = crate::proc::is_gone(child.0, child.1)
+            && matches!(self.probe_shim_absent(pane, instance).await, Ok(true));
+        if is_lost && let Ok(path) = socket_path(&self.dir, pane) {
+            let _ = fs::remove_file(path);
+        }
+        is_lost
+    }
+
     /// Capture the screen together with the shim's live monotonic `output_offset`
     /// without an extra socket round-trip.
     pub async fn capture_with_offset(

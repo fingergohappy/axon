@@ -1459,6 +1459,44 @@ impl Mesh {
             .with_state(self.clone())
     }
 
+    /// When a user logs out without lingering, systemd ends the daemon, the shims
+    /// and all programs at once. No record is left, and the machine has not
+    /// started again. Any doubt keeps a pane: most starts of the daemon are
+    /// updates, with all panes alive.
+    async fn lost_panes(
+        &self,
+        unverified: Vec<axon_dispatch::tree::PaneInstance>,
+        current_boot: &str,
+    ) -> (
+        Vec<axon_proto::v2::ShimExitRecord>,
+        Vec<axon_dispatch::tree::PaneInstance>,
+    ) {
+        let (mut lost, mut kept) = (Vec::new(), Vec::new());
+        for pane in unverified {
+            let id = pane.pane_key.pane_id();
+            let is_lost = match (pane.child_pid, pane.child_start_time) {
+                (Some(pid), Some(start)) if pane.boot_id.as_deref() == Some(current_boot) => {
+                    let child = (pid, start);
+                    self.mux.clear_lost(id, &pane.instance_id, child).await
+                }
+                _ => false,
+            };
+            if is_lost {
+                lost.push(axon_proto::v2::ShimExitRecord {
+                    pane_id: id.to_owned(),
+                    instance_id: pane.instance_id,
+                    exit_code: None,
+                    exit_reason: "shim_lost".into(),
+                    final_offset: 0,
+                    exited_at: chrono::Utc::now(),
+                });
+            } else {
+                kept.push(pane);
+            }
+        }
+        (lost, kept)
+    }
+
     async fn startup(&self) -> Result<()> {
         let report = self.mux.reconcile_shims().await?;
         let live_handshakes = report.live.clone();
@@ -1502,9 +1540,17 @@ impl Mesh {
         );
         let recovered_unknown_dispatches = actions.recovered_unknown_dispatches;
         let ack_exits = actions.ack_exits;
-        let unverified_panes = actions.unverified;
+        let (lost, unverified_panes) = self.lost_panes(actions.unverified, &current_boot).await;
+        let any_lost = !lost.is_empty();
         match self
             .db(move |m| {
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                for exit in &lost {
+                    tracing::info!(pane = %exit.pane_id, "nothing is left of this pane");
+                    if let Err(error) = tree.record_exit(exit) {
+                        tracing::warn!(pane = %exit.pane_id, %error, "cannot end a lost pane");
+                    }
+                }
                 let report = axon_dispatch::PersistService::new(m.store.clone())
                     .reconcile_startup(
                         &current_boot,
@@ -1515,6 +1561,10 @@ impl Mesh {
                 for (old_key, old_inst, new_key, new_inst) in &report.adopted_restores {
                     m.origins()
                         .migrate_sender(old_key, old_inst, new_key, new_inst);
+                }
+                if any_lost {
+                    // What waits for an agent that comes back stays.
+                    m.prune_dispatches_in_db()?;
                 }
                 Ok(report)
             })

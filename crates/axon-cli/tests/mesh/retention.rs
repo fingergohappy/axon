@@ -1323,3 +1323,85 @@ fn topology_names_the_command_typed_to_start_an_agent() {
     node.cli(None, &["kill", &key.to_string()]);
     node.stop(false);
 }
+
+/// systemd ends the daemon and all programs of a user who logs out. The machine
+/// has not started again, and nothing has recorded the end of the panes.
+#[test]
+fn panes_that_ended_with_the_daemon_are_over_and_persisted_agents_come_back() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    let (bin, log) = (node.dir.join("bin"), node.dir.join("resumed"));
+    fs::create_dir(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 60\n",
+        log.display()
+    );
+    fs::write(bin.join("codex"), script).unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    node.start_with(&[("PATH", &path)]);
+
+    let new = |command: &str| -> PaneKey {
+        let args = ["new", "--session", "dev", "--cmd", command];
+        node.cli(None, &args).parse().unwrap()
+    };
+    let agent = new("stty raw -echo; exec ./codex");
+    node.started(&agent, "codex");
+    let shell = new("exec sleep 61");
+    // Its program outlives the terminal, so nobody can say that it is over.
+    let survivor = new("trap '' HUP; touch survivor; while :; do sleep 1; done");
+    let alive = new("exec sleep 62");
+    eventually("survivor", || node.dir.join("survivor").exists());
+    node.cli(None, &["persist", &agent.to_string()]);
+    db_rw(&node)
+        .execute("UPDATE persisted_agents SET native_session_id='t-1'", [])
+        .unwrap();
+
+    let snapshot = axon_mux::ProcessSnapshot::capture().unwrap();
+    let pids = |key: &PaneKey| {
+        let (_, pid, _, _) = node.pane(key);
+        (pid, snapshot.get(pid).unwrap().ppid)
+    };
+    let kill = |pid: u32| unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    let ended = [pids(&agent), pids(&shell)];
+    let (program, shim) = pids(&survivor);
+    node.stop(true);
+    for (program, shim) in ended {
+        // The shim first, or it would record the end of its program.
+        kill(shim);
+        kill(program);
+    }
+    kill(shim);
+    eventually("they are gone", || {
+        ended.iter().all(|(pid, start)| unsafe {
+            libc::kill(*pid as i32, 0) != 0 && libc::kill(*start as i32, 0) != 0
+        })
+    });
+
+    node.start_with(&[("PATH", &path)]);
+    eventually("the agent is back", || log.is_file());
+    assert_eq!(fs::read_to_string(&log).unwrap().trim(), "resume t-1");
+    let state = |key: &PaneKey| {
+        let sql = "SELECT lifecycle_state FROM pane_instances WHERE pane_key=? ORDER BY rowid DESC";
+        let row = node.db().query_row(sql, [key.to_string()], |r| r.get(0));
+        row.unwrap_or_else(|error| error.to_string())
+    };
+    assert_eq!(state(&shell), "exited");
+    assert_eq!(state(&survivor), "live");
+    assert_eq!(state(&alive), "live");
+    eventually("the agent is live", || state(&agent) == "live");
+    let tree = node.cli(None, &["tree"]);
+    assert!(!tree.contains(shell.pane_id()), "{tree}");
+    // All in the one session that was there before.
+    let sessions = "SELECT count(*) FROM workspace_sessions WHERE name='dev'";
+    let count: u32 = node.db().query_row(sessions, [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    let list = node.cli(None, &["restore", "--list"]);
+    assert!(list.contains("live") && list.contains("t-1"), "{list}");
+
+    kill(program);
+    for key in [&agent, &alive, &survivor] {
+        node.cli(None, &["kill", &key.to_string()]);
+    }
+    node.stop(false);
+}
