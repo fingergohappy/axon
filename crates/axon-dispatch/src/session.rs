@@ -603,6 +603,7 @@ impl SessionService {
         {
             return Err(Error::Conflict("stale pane instance"));
         }
+        let mut is_new = true;
         for old in records(
             tx,
             "id=? OR (active=1 AND pane_key=? AND ?)",
@@ -614,6 +615,7 @@ impl SessionService {
             {
                 return Err(Error::Conflict("session identity changed"));
             }
+            is_new &= old.session.id != s.id;
             let is_replaced = old.is_replaced_by(&record.process);
             if old.session.id != s.id
                 || old.run_id != record.run_id
@@ -671,11 +673,15 @@ impl SessionService {
                     record.hook_at
                 ],
             )?;
-        if record.active {
-            emit_upsert(tx, s)
-        } else {
-            emit_remove(tx, &s.id)
+        if !record.active {
+            return emit_remove(tx, &s.id);
         }
+        emit_upsert(tx, s)?;
+        if is_new {
+            let (instance, run) = (&record.instance_id, &record.run_id);
+            crate::dispatch::adopt_prompts(tx, &key, instance, &s.id, run)?;
+        }
+        Ok(())
     }
 }
 

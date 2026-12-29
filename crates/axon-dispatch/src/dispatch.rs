@@ -37,7 +37,7 @@ pub use queue::{
     Accepted, Claim, Delivery, Direct, PromptContext, QueueItem, WriteOutcome, is_command,
 };
 pub(crate) use queue::{
-    direct_blocked, move_prompts, recover_applying, retire_exited_instance,
+    adopt_prompts, direct_blocked, move_prompts, recover_applying, retire_exited_instance,
     retire_exited_instances, retire_prompts, write_blocked,
 };
 #[cfg(test)]

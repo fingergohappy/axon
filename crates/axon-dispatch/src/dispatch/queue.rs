@@ -794,8 +794,13 @@ pub(crate) fn recover_applying(tx: &Transaction<'_>) -> Result<(usize, Vec<Dispa
 }
 
 pub(crate) fn retire_prompts(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<()> {
+    // What waits for an agent that comes back stays.
     tx.execute(
-        "DELETE FROM delivery_queue WHERE pane_key=? AND instance_id=? AND dispatch_id IS NULL AND status IN ('queued','unknown')",
+        "DELETE FROM delivery_queue WHERE pane_key=?1 AND instance_id=?2 AND dispatch_id IS NULL
+         AND (status='unknown' OR status='queued' AND NOT EXISTS(
+             SELECT 1 FROM persisted_agents
+             WHERE pane_key=?1 AND instance_id=?2 AND pending_restore=1
+         ))",
         [pane, instance],
     )?;
     tx.execute(
@@ -845,6 +850,26 @@ pub(crate) fn move_prompts(
         [pane, instance, run],
     )?;
     Ok(())
+}
+
+/// An agent that was restored has a session of its own. What the user has written
+/// for the one before belongs to it now.
+pub(crate) fn adopt_prompts(
+    tx: &Transaction<'_>,
+    pane: &PaneKey,
+    instance: &str,
+    session: &str,
+    run: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE delivery_queue SET prompt_json=json_set(prompt_json,
+             '$.context.session_id',?3,'$.context.run_id',?4)
+         WHERE pane_key=?1 AND instance_id=?2 AND dispatch_id IS NULL AND status='queued'
+         AND EXISTS(SELECT 1 FROM sessions s
+             WHERE s.id=prompt_json ->> '$.context.session_id' AND s.instance_id<>?2)",
+        params![pane.to_string(), instance, session, run],
+    )?;
+    sync_prompts(tx, pane, None)
 }
 
 /// Retire queued and unknown delivery_queue rows for an exited pane instance.
