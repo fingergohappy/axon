@@ -90,5 +90,17 @@ pub enum Error {
     Poisoned,
 }
 
+impl Error {
+    /// Somebody else has held the database for too long.
+    pub fn is_busy(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        let Self::Sql(error) = self else { return false };
+        matches!(
+            error.sqlite_error_code(),
+            Some(DatabaseBusy | DatabaseLocked)
+        )
+    }
+}
+
 #[cfg(test)]
 mod nekox_tests;

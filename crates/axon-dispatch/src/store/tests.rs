@@ -770,3 +770,26 @@ fn indexes_are_added_to_any_database_and_keep_its_version() -> Result<()> {
     }
     Ok(())
 }
+
+/// A daemon that ends holds the database for a moment.
+#[test]
+fn the_name_of_the_owner_waits_for_who_holds_the_database() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("axon.db");
+    drop(Store::open(&file, "node")?);
+    let last = Connection::open(&file)?;
+    last.execute_batch(
+        "PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; UPDATE meta SET log_epoch=log_epoch; COMMIT;",
+    )?;
+    let other = Connection::open(&file)?;
+    other.busy_timeout(std::time::Duration::ZERO)?;
+    let error = other.query_row("SELECT 1 FROM meta", [], |_| Ok(()));
+    assert!(Error::from(error.unwrap_err()).is_busy());
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(last);
+    });
+    assert_eq!(Store::owner_of(&file)?.as_deref(), Some("node"));
+    ends.join().unwrap();
+    Ok(())
+}

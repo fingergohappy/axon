@@ -333,10 +333,15 @@ pub fn config_from(path: &Path, raw: &str) -> Result<(NodeConfig, PeersConfig)> 
     let local = raw.parse::<toml::Table>().unwrap_or_default();
     // The host name can change at any time, and the history belongs to the one
     // that the database has. What is wrong with that, the daemon will tell.
-    if !local.contains_key("node_id")
-        && let Ok(Some(owner)) = Store::owner_of(&node.db_path)
-    {
-        node.node_id = owner;
+    if !local.contains_key("node_id") {
+        match Store::owner_of(&node.db_path) {
+            Ok(Some(owner)) => node.node_id = owner,
+            // Then the name is known to be there, and the host name may be wrong.
+            Err(error) if error.is_busy() => {
+                return Err(error).with_context(|| format!("cannot read {}", node.db_path));
+            }
+            _ => {}
+        }
     }
     // The shared inventory may list the exact local ID. Normalizing another
     // spelling to it must never silently remove a different host.

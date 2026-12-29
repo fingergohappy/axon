@@ -147,6 +147,8 @@ impl Store {
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
+        // A daemon that ends holds it for a moment.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Ok(conn.query_row("SELECT owner_node_id FROM meta", [], |r| r.get(0))?)
     }
 
