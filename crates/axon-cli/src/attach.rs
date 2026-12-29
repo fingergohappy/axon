@@ -1079,6 +1079,17 @@ async fn read_keys(stdin: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<usize
     }
 }
 
+/// None if stdout is no terminal or does not know its size.
+pub(crate) fn columns() -> Option<usize> {
+    // SAFETY: TIOCGWINSZ writes one winsize into the provided storage.
+    let (failed, size) = unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        let status = libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size);
+        (status < 0, size)
+    };
+    (!failed && size.ws_col > 0).then_some(size.ws_col.into())
+}
+
 fn dimensions() -> io::Result<(u16, u16)> {
     // SAFETY: TIOCGWINSZ writes one winsize into the provided storage.
     let size: libc::winsize = unsafe {

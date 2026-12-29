@@ -138,6 +138,18 @@ pub struct Snapshot {
 }
 
 impl Store {
+    /// The machine name that a database belongs to. None if there is no file.
+    pub fn owner_of(path: impl AsRef<Path>) -> Result<Option<String>> {
+        use rusqlite::OpenFlags;
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        Ok(conn.query_row("SELECT owner_node_id FROM meta", [], |r| r.get(0))?)
+    }
+
     pub fn open(path: impl AsRef<Path>, owner: &str) -> Result<Self> {
         validate_node_name(owner)?;
         let mut path = path.as_ref();
@@ -183,7 +195,11 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > MIGRATIONS.len() {
-            return Err(Error::Conflict("unsupported schema version"));
+            return Err(Error::Newer {
+                path: path.display().to_string(),
+                found: version,
+                known: MIGRATIONS.len(),
+            });
         }
         for (index, migration) in MIGRATIONS.iter().enumerate().skip(version) {
             for sql in *migration {
@@ -204,7 +220,11 @@ impl Store {
         }
         let stored: String = tx.query_row("SELECT owner_node_id FROM meta", [], |r| r.get(0))?;
         if stored != owner {
-            return Err(Error::Conflict("database belongs to another owner"));
+            return Err(Error::Renamed {
+                path: path.display().to_string(),
+                stored,
+                owner: owner.into(),
+            });
         }
         let has_history = cursor(&tx)?.seq > 0;
         tx.commit()?;

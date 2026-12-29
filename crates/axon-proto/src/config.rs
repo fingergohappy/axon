@@ -8,7 +8,7 @@ use std::{
     str::FromStr,
 };
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use url::{Url, form_urlencoded};
 
@@ -21,18 +21,24 @@ use crate::{
 
 pub const DEFAULT_MAX_HEADLESS_WORKERS: usize = 4;
 
+/// Forwards to APNs for the App Store build of Nekox. See `deploy/push-relay`.
+pub const DEFAULT_PUSH_RELAY_URL: &str =
+    "https://nekox-push-relay.finger-private-121b45be.workers.dev";
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
-    // Avoid propagating source lines that may contain credentials.
-    #[error("invalid configuration TOML at byte {0}")]
-    InvalidToml(usize),
-    #[error("node identifier has no usable characters")]
+    /// Names the key, never a value: that may be a credential.
+    #[error("line {line}: {problem}")]
+    InvalidToml { line: usize, problem: String },
+    #[error("a machine name (node_id, id) needs at least one letter or digit")]
     EmptyNodeId,
-    #[error("invalid node identifier: {0}")]
+    #[error("invalid machine name (node_id, id): {0}")]
     InvalidNodeId(#[from] AddressError),
     #[error("listen must not be empty")]
     EmptyListen,
-    #[error("non-loopback listen requires a non-empty auth_token")]
+    #[error(
+        "other machines get in at this address, so auth_token must not be empty. To make one: axon pair"
+    )]
     EmptyAuthTokenForRemoteListen,
     #[error("auth_token must not have leading or trailing whitespace")]
     InvalidAuthToken,
@@ -58,9 +64,123 @@ pub enum ConfigError {
     InvalidPeerQuicAddr(String),
 }
 
-impl From<toml::de::Error> for ConfigError {
-    fn from(error: toml::de::Error) -> Self {
-        Self::InvalidToml(error.span().map_or(0, |span| span.start))
+fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|error| {
+        let start = error.span().map_or(0, |span| span.start.min(text.len()));
+        let line = text.as_bytes()[..start]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        let source = text.lines().nth(line).unwrap_or_default();
+        let is_syntax = text.parse::<toml::Table>().is_err();
+        ConfigError::InvalidToml {
+            line: line + 1,
+            problem: match is_syntax {
+                // The parser describes these without a word of the file.
+                true => format!("this is not valid TOML: {}", error.message()),
+                false => wrong_value(source, error.message()),
+            },
+        }
+    })
+}
+
+/// From a message of serde, which quotes the value.
+fn wrong_value(source: &str, message: &str) -> String {
+    let mut quoted = message.split('`').skip(1).step_by(2);
+    if message.starts_with("missing field") {
+        return format!("the key `{}` is missing", quoted.next().unwrap_or_default());
+    }
+    if message.starts_with("unknown field") {
+        let name = quoted.next().unwrap_or_default();
+        return match closest(name, quoted) {
+            Some(key) => format!("unknown key `{name}`. Did you mean `{key}`?"),
+            None => format!("unknown key `{name}`"),
+        };
+    }
+    let key = source.split_once('=').map(|(key, _)| key.trim());
+    let is_key = |key: &&str| {
+        let is_plain = |b: u8| b.is_ascii_alphanumeric() || b"_-.".contains(&b);
+        !key.is_empty() && key.bytes().all(is_plain)
+    };
+    let what = match key.filter(is_key) {
+        Some(key) => format!("`{key}`"),
+        None => "this value".into(),
+    };
+    match message.rsplit_once(", expected ") {
+        Some((_, "usize")) => format!("{what} must be a whole number"),
+        Some((_, expected)) => format!("{what} must be {expected}"),
+        None => format!("{what} is not valid"),
+    }
+}
+
+/// The known key that somebody most likely meant.
+fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let changes = |key: &str| {
+        let mut row: Vec<usize> = (0..=key.len()).collect();
+        for (i, a) in name.bytes().enumerate() {
+            let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+            for (j, b) in key.bytes().enumerate() {
+                let above = row[j + 1];
+                let other = usize::from(!a.eq_ignore_ascii_case(&b));
+                row[j + 1] = (diagonal + other).min(above + 1).min(row[j] + 1);
+                diagonal = above;
+            }
+        }
+        row[key.len()]
+    };
+    // `token` for `auth_token`.
+    let is_part = |key: &str| name.len() > 3 && key.split('_').any(|part| part == name);
+    known
+        .map(|key| (if is_part(key) { 1 } else { changes(key) }, key))
+        .filter(|(count, _)| *count <= 1 + name.len() / 4)
+        .min_by_key(|(count, _)| *count)
+        .map(|(_, key)| key)
+}
+
+impl ConfigError {
+    /// Where in this text the error is, counted from 1.
+    pub fn line(&self, text: &str) -> Option<usize> {
+        let find = |matches: &dyn Fn(&str) -> bool| Some(text.lines().position(matches)? + 1);
+        let of_key = |key: &str| {
+            find(&|line| {
+                let rest = line.trim_start().strip_prefix(key);
+                rest.is_some_and(|rest| rest.trim_start().starts_with('='))
+            })
+        };
+        let of_peer = |id: &str| {
+            let of = |line: &str| {
+                let value = line.trim_start().strip_prefix("id")?.trim_start();
+                let value = value.strip_prefix('=')?.split('#').next()?.trim();
+                normalized_node_name(value.trim_matches(['"', '\'']))
+            };
+            find(&|line| of(line).as_deref() == Some(id))
+        };
+        match self {
+            Self::InvalidToml { line, .. } => Some(*line),
+            Self::EmptyNodeId | Self::InvalidNodeId(_) => of_key("node_id"),
+            Self::EmptyListen => of_key("listen"),
+            Self::EmptyAuthTokenForRemoteListen => {
+                let is_local = |at: usize| {
+                    let line = text.lines().nth(at - 1).unwrap_or_default();
+                    let local = ["127.", "localhost", "[::1]"];
+                    local.iter().any(|address| line.contains(address))
+                };
+                let of_remote = |key| of_key(key).filter(|at| !is_local(*at));
+                of_remote("listen").or_else(|| of_remote("quic_listen"))
+            }
+            Self::InvalidAuthToken => of_key("auth_token"),
+            Self::EmptyDbPath => of_key("db_path"),
+            Self::IncompleteTls => of_key("tls_cert").or_else(|| of_key("tls_key")),
+            Self::QuicRequiresTls | Self::InvalidQuicListen => of_key("quic_listen"),
+            Self::InvalidAnswerMode => of_key("question_answer_mode"),
+            Self::ZeroHeadlessWorkers => of_key("max_headless_workers"),
+            Self::InvalidWorkerProfile(name) => {
+                find(&|line| line.trim_start().starts_with('[') && line.contains(name.as_str()))
+            }
+            Self::DuplicatePeer(id) | Self::InvalidPeerUrl(id) | Self::InvalidPeerQuicAddr(id) => {
+                of_peer(id)
+            }
+        }
     }
 }
 
@@ -160,6 +280,7 @@ pub struct NodeConfig {
     pub apns_sandbox: bool,
     #[serde(default)]
     pub apns_endpoint: String,
+    /// Empty for the default, "off" for none. See [`NodeConfig::push_relay`].
     #[serde(default)]
     pub push_relay_url: String,
     #[serde(default)]
@@ -248,7 +369,7 @@ impl FromStr for NodeConfig {
     type Err = ConfigError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let config: Self = toml::from_str(s)?;
+        let config: Self = parse(s)?;
         config.validate()?;
         Ok(config)
     }
@@ -306,6 +427,27 @@ impl NodeConfig {
         !self.tls_cert.trim().is_empty() && !self.tls_key.trim().is_empty()
     }
 
+    /// The address and bearer token of the relay for phone notifications. The
+    /// default one, which gets no token, serves only nodes on which nothing
+    /// about pushing is set up, not even in part.
+    pub fn push_relay(&self) -> Option<(&str, &str)> {
+        match self.push_relay_url.trim() {
+            "" => [
+                &self.apns_key_path,
+                &self.apns_key_id,
+                &self.apns_team_id,
+                &self.apns_bundle_id,
+                &self.bark_url,
+                &self.push_relay_token,
+            ]
+            .iter()
+            .all(|v| v.trim().is_empty())
+            .then_some((DEFAULT_PUSH_RELAY_URL, "")),
+            url if url.eq_ignore_ascii_case("off") => None,
+            url => Some((url, self.push_relay_token.trim())),
+        }
+    }
+
     /// As in siligod, pairing is unavailable when client authentication is off.
     /// The URI contains the credential and must not be logged.
     pub fn pairing_uri(&self) -> String {
@@ -323,7 +465,7 @@ impl NodeConfig {
             .append_pair("token", token)
             .append_pair("name", &self.node_id)
             .finish();
-        format!("siligo://pair?{query}")
+        format!("nekox://pair?{query}")
     }
 }
 
@@ -385,7 +527,7 @@ impl FromStr for PeersConfig {
     type Err = ConfigError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let config: Self = toml::from_str(s)?;
+        let config: Self = parse(s)?;
         config.validate()?;
         Ok(config)
     }
@@ -524,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn answer_modes_accept_siligo_and_legacy_names() {
+    fn answer_modes_accept_current_and_legacy_names() {
         for mode in ["native", "tui", "escape", "chat"] {
             let cfg: NodeConfig = format!("question_answer_mode = '{mode}'").parse().unwrap();
             assert_eq!(cfg.question_answer_mode, mode);
@@ -610,12 +752,12 @@ mod tests {
         assert_eq!(cfg.node_id, "edge-1");
         assert_eq!(
             cfg.pairing_uri(),
-            "siligo://pair?url=https%3A%2F%2F127.0.0.1%3A7420&token=demo%2B%26+%3D&name=edge-1"
+            "nekox://pair?url=https%3A%2F%2F127.0.0.1%3A7420&token=demo%2B%26+%3D&name=edge-1"
         );
         cfg.public_url = "https://proxy.example/path/".into();
         assert_eq!(
             cfg.pairing_uri(),
-            "siligo://pair?url=https%3A%2F%2Fproxy.example%2Fpath&token=demo%2B%26+%3D&name=edge-1"
+            "nekox://pair?url=https%3A%2F%2Fproxy.example%2Fpath&token=demo%2B%26+%3D&name=edge-1"
         );
         for secret in [
             &cfg.auth_token,
@@ -627,6 +769,47 @@ mod tests {
             &cfg.bark_url,
         ] {
             assert!(!format!("{cfg:?}").contains(secret));
+        }
+    }
+
+    #[test]
+    fn the_default_push_relay_serves_only_nodes_without_another_way_to_push() {
+        let relay = |toml: &str| {
+            let cfg: NodeConfig = toml.parse().unwrap();
+            cfg.push_relay()
+                .map(|(url, token)| (url.to_owned(), token.to_owned()))
+        };
+        let default = Some((DEFAULT_PUSH_RELAY_URL.to_owned(), String::new()));
+        for unset in [
+            "",
+            "push_relay_url = ''",
+            "push_relay_url = ' '\nbark_url = ' '",
+            "apns_sandbox = true",
+        ] {
+            assert_eq!(relay(unset), default, "{unset}");
+        }
+        for other in [
+            "push_relay_url = 'off'",
+            "push_relay_url = ' OFF '\npush_relay_token = 'secret'",
+            "apns_key_path = 'key.p8'\napns_key_id = 'K'\napns_team_id = 'T'\napns_bundle_id = 'B'",
+            // Incomplete. The daemon reports it instead of using the relay.
+            "apns_key_id = 'K'",
+            "bark_url = 'https://bark.example/key'",
+            // Of a relay whose address is missing.
+            "push_relay_token = 'secret'",
+        ] {
+            assert_eq!(relay(other), None, "{other}");
+        }
+        let own = "push_relay_url = ' https://push.example/x '\npush_relay_token = ' secret '";
+        for more in [
+            "",
+            "\napns_key_id = 'K'",
+            "\nbark_url = 'https://bark.example/key'",
+        ] {
+            assert_eq!(
+                relay(&format!("{own}{more}")),
+                Some(("https://push.example/x".into(), "secret".into()))
+            );
         }
     }
 
@@ -855,5 +1038,76 @@ openai_api_key = "oai-secret-test-value"
         let debug = format!("{configured:?}");
         assert!(!debug.contains("gem-secret-test-value"));
         assert!(!debug.contains("oai-secret-test-value"));
+    }
+
+    #[test]
+    fn a_wrong_file_is_explained_without_its_values() {
+        let explain = |text: &str| {
+            let error = text.parse::<NodeConfig>().unwrap_err();
+            assert!(!format!("{error} {error:?}").contains("hunter2"), "{error}");
+            (error.line(text), error.to_string())
+        };
+        for (text, line, expected) in [
+            (
+                "node_id = 'a'\nliste = '127.0.0.1:1'",
+                2,
+                "line 2: unknown key `liste`. Did you mean `listen`?",
+            ),
+            (
+                "token = 'hunter2'",
+                1,
+                "line 1: unknown key `token`. Did you mean `auth_token`?",
+            ),
+            ("\n\nport = 7420", 3, "line 3: unknown key `port`"),
+            (
+                "cpu_priority = 'hunter2'",
+                1,
+                "line 1: `cpu_priority` must be a boolean",
+            ),
+            (
+                "# x\nauth_token = 7420",
+                2,
+                "line 2: `auth_token` must be a string",
+            ),
+            (
+                "max_headless_workers = -1",
+                1,
+                "line 1: `max_headless_workers` must be a whole number",
+            ),
+            (
+                "allowed_workspaces = [\n 'hunter2',\n 3]",
+                3,
+                "line 3: this value must be a string",
+            ),
+            (
+                "[worker_profiles.x]\nprovider = 'claude'\nenvs = {}",
+                3,
+                "line 3: unknown key `envs`. Did you mean `env`?",
+            ),
+        ] {
+            assert_eq!(explain(text), (Some(line), expected.to_owned()));
+        }
+        for text in [
+            "a = 1\nauth_token = \"hunter2",
+            "a = 1\nauth_token hunter2",
+            "a = 1\nauth_token = hunter2",
+            "a = 1\nauth_token = 'x' hunter2",
+        ] {
+            let (line, error) = explain(text);
+            assert_eq!(line, Some(2), "{error}");
+            assert!(error.contains("not valid TOML"), "{error}");
+        }
+        // These are wrong only as a whole.
+        let (line, error) = explain("node_id = 'a'\n  listen='192.0.2.1:1'");
+        assert!(line == Some(2) && error.contains("axon pair"), "{error}");
+        let (line, _) = explain("\nquestion_answer_mode = 'hunter2'");
+        assert_eq!(line, Some(2));
+        let peers =
+            "[[peers]]\nid = 'a'\nurl = 'http://a'\n[[peers]]\nid = 'B' # x\nurl = 'hunter2'";
+        let error = peers.parse::<PeersConfig>().unwrap_err();
+        assert_eq!(error, ConfigError::InvalidPeerUrl("b".into()));
+        assert_eq!(error.line(peers), Some(5));
+        let error = "[[peers]]\nid = 'a'".parse::<PeersConfig>().unwrap_err();
+        assert!(error.to_string().contains("`url` is missing"), "{error}");
     }
 }

@@ -1,6 +1,8 @@
 //! Exercise the CLI protocol, real shim/PTY and the two mesh listeners.
 //! SQL is read-only evidence of durable state, never a way to drive the workers.
 mod common;
+#[path = "common/config.rs"]
+mod config;
 #[path = "mesh/control.rs"]
 mod control;
 #[path = "mesh/files.rs"]
@@ -11,6 +13,8 @@ mod headless;
 mod interaction;
 #[path = "mesh/invoke.rs"]
 mod invoke;
+#[path = "mesh/nekox.rs"]
+mod nekox;
 #[cfg(target_os = "linux")]
 #[path = "mesh/priority.rs"]
 mod priority;
@@ -18,8 +22,6 @@ mod priority;
 mod retention;
 #[path = "mesh/shutdown.rs"]
 mod shutdown;
-#[path = "mesh/siligo.rs"]
-mod siligo;
 #[path = "mesh/templates.rs"]
 mod templates;
 #[path = "mesh/terminal.rs"]
@@ -118,9 +120,9 @@ impl Node {
         copy_cat(&dir.join("codex"));
         fs::create_dir_all(dir.join("docs/axon-channel")).unwrap();
         fs::write(dir.join("peers.toml"), peers).unwrap();
-        fs::write(
-            dir.join("config.toml"),
-            format!(
+        config::write(
+            &dir.join("config.toml"),
+            &format!(
                 r#"node_id = "{id}"
 listen = "{addr}"
 auth_token = "{TOKEN}"
@@ -132,8 +134,7 @@ unix_socket = "{}/axon.sock"
                 dir.display(),
                 dir.display()
             ),
-        )
-        .unwrap();
+        );
         Self {
             id,
             dir,
@@ -144,6 +145,7 @@ unix_socket = "{}/axon.sock"
     }
 
     fn command(&self) -> Command {
+        config::assert_push_is_off(&self.dir.join("config.toml"));
         let mut cmd = Command::new(AXON);
         cmd.current_dir(&self.dir)
             .stdin(Stdio::null())
@@ -1364,7 +1366,7 @@ fn three_node_mesh() {
     control::exercise(&a, &mut b);
     terminal::exercise(&a, &b);
     templates::exercise(&a, &b);
-    siligo::exercise(&a, &mut b);
+    nekox::exercise(&a, &mut b);
     interaction::run(&b, &a);
     a.stop(false);
     b.stop(false);

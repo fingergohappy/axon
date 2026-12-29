@@ -22,7 +22,7 @@ CREATE TABLE questions (
 ) STRICT;
 ";
 
-/// This is the durable execution state. The SiliGo status carries the user's
+/// This is the durable execution state. The Nekox status carries the user's
 /// decision and remains pending while the owner applies it.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PromptState {

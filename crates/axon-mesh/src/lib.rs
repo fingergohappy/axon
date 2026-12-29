@@ -20,6 +20,7 @@ pub mod heap;
 mod history;
 mod interaction;
 mod invoke;
+mod listen;
 mod mailbox;
 #[cfg(test)]
 mod naming_tests;
@@ -35,6 +36,7 @@ mod projection;
 mod push;
 #[cfg(feature = "quic")]
 pub mod quic;
+mod refusal;
 mod rest;
 mod runtime;
 mod search;
@@ -208,7 +210,7 @@ use axon_mux::{Mux, NativePtyBackend};
 use axon_proto::v1::{ProviderId, SessionStatus};
 use axon_proto::{
     address::ChannelId,
-    config::{NodeConfig, PeerEntry, PeersConfig},
+    config::{ConfigError, NodeConfig, PeerEntry, PeersConfig},
     v1::HealthResponse,
     v2::ADAPTER_CAPABILITIES,
 };
@@ -259,27 +261,66 @@ pub fn config_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
-    let explicit = path.map(PathBuf::from).or_else(config_from_env);
-    let path = match &explicit {
-        Some(p) => PathBuf::from(expand(p.to_str().context("invalid config path")?)?),
-        None => expand("~/.config/axon/config.toml")?.into(),
-    };
-    let _ = files::CONFIG.set(path.clone());
-    let read = |path: &Path, required: bool| -> io::Result<String> {
-        match fs::read_to_string(path) {
-            Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-            other => other,
+/// A configuration file that Axon cannot use.
+#[derive(Debug)]
+pub struct BadConfig {
+    path: PathBuf,
+    line: Option<usize>,
+    pub error: ConfigError,
+}
+
+impl std::fmt::Display for BadConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.path.display())?;
+        match (&self.error, self.line) {
+            // That has the line itself.
+            (ConfigError::InvalidToml { .. }, _) => write!(f, ", {}", self.error),
+            (_, Some(line)) => write!(f, ", line {line}: {}", self.error),
+            (_, None) => write!(f, ": {}", self.error),
         }
+    }
+}
+
+impl std::error::Error for BadConfig {}
+
+/// This one, that of the environment or the usual one. It need not exist.
+pub fn config_path(path: Option<&Path>) -> Result<PathBuf> {
+    let explicit = path.map(PathBuf::from).or_else(config_from_env);
+    let path = explicit.as_deref();
+    let path = path.unwrap_or(Path::new("~/.config/axon/config.toml"));
+    Ok(expand(path.to_str().context("invalid config path")?)?.into())
+}
+
+fn read_config(path: &Path, is_required: bool) -> Result<String> {
+    match fs::read_to_string(path) {
+        Err(e) if !is_required && e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
+        Ok(text) => Ok(text),
+    }
+}
+
+pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
+    let is_explicit = path.is_some() || config_from_env().is_some();
+    let path = config_path(path)?;
+    let _ = files::CONFIG.set(path.clone());
+    config_from(&path, &read_config(&path, is_explicit)?)
+}
+
+/// What a daemon would make of this text in this file.
+pub fn config_from(path: &Path, raw: &str) -> Result<(NodeConfig, PeersConfig)> {
+    let bad = |path: &Path, text: &str, error: ConfigError| BadConfig {
+        path: path.to_owned(),
+        line: error.line(text),
+        error,
     };
-    let raw = read(&path, explicit.is_some())?;
-    let table = read(&path.with_file_name("peers.toml"), false)?;
-    let mut node: NodeConfig = raw.parse()?;
-    let peers: PeersConfig = table.parse()?;
+    let peers_path = path.with_file_name("peers.toml");
+    let table = read_config(&peers_path, false)?;
+    let mut node: NodeConfig = raw.parse().map_err(|e| bad(path, raw, e))?;
+    let peers: PeersConfig = table.parse().map_err(|e| bad(&peers_path, &table, e))?;
     // The shared inventory may list the exact local ID. Normalizing another
     // spelling to it must never silently remove a different host.
     let literal = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
-    let local = literal(&raw);
+    let local = literal(raw);
     let local = local
         .get("node_id")
         .and_then(|v| v.as_str())
@@ -289,7 +330,7 @@ pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
             if p.id == node.node_id {
                 ensure!(
                     entry["id"].as_str() == Some(local),
-                    "ambiguous local node alias"
+                    "peers.toml spells the name of this machine another way than node_id ({local}). Write it the same way in both"
                 );
             }
         }
@@ -435,6 +476,8 @@ struct Inner {
     topology_wake: Notify,
     outbox_wake: Notify,
     heartbeat_wake: Notify,
+    noted: refusal::Noted,
+    listening: listen::Listening,
     headless: headless::Headless,
     outbox_result: tokio::sync::broadcast::Sender<(ChannelId, String)>,
     lifecycle: tokio::sync::Mutex<()>,
@@ -454,7 +497,9 @@ fn classify_api_error(err: &anyhow::Error) -> (StatusCode, String) {
     let status = match err.downcast_ref::<axon_dispatch::Error>() {
         Some(NotFound) => StatusCode::NOT_FOUND,
         Some(Forbidden) => StatusCode::FORBIDDEN,
-        Some(Conflict(_) | RevisionConflict) => StatusCode::CONFLICT,
+        Some(Conflict(_) | RevisionConflict | Newer { .. } | Renamed { .. }) => {
+            StatusCode::CONFLICT
+        }
         _ if err.is::<bus::ExternalEditConflict>() => StatusCode::CONFLICT,
         _ if err.is::<headless::PeerRefusal>() => err
             .downcast_ref::<headless::PeerRefusal>()
@@ -570,8 +615,12 @@ fn bind_local(path: &Path) -> Result<(Local, SocketGuard)> {
         "unix_socket requires a private directory (0700) owned by the daemon user"
     );
     let lock = fs::File::open(parent)?;
-    lock.try_lock()
-        .context("runtime directory already in use")?;
+    lock.try_lock().with_context(|| {
+        format!(
+            "another Axon runs already, with the socket {}",
+            path.display()
+        )
+    })?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         ensure!(
             meta.file_type().is_socket(),
@@ -727,6 +776,8 @@ impl Mesh {
             topology_wake: Notify::new(),
             outbox_wake: Notify::new(),
             heartbeat_wake: Notify::new(),
+            noted: refusal::Noted::default(),
+            listening: listen::Listening::default(),
             headless: headless::Headless::default(),
             outbox_result: tokio::sync::broadcast::channel(128).0,
             lifecycle: tokio::sync::Mutex::default(),
@@ -1406,6 +1457,7 @@ impl Mesh {
                     "/internal/node",
                     get(|State(m): State<Mesh>| async move { Json(m.config.node_id.clone()) }),
                 )
+                .route("/internal/listeners", get(listen::list))
                 .route("/internal/hook", post(runtime::hook))
                 .route("/internal/approval", post(asker::wait))
                 .route("/internal/inbox", post(mailbox::wait))
@@ -1435,7 +1487,7 @@ impl Mesh {
             .route("/peer/v1/devices/sync", post(rest::devices::sync))
             .route("/peer/v1/presence", post(events::presence))
             .route("/peer/v1/desktop-presence", post(presence::peer_sync))
-            .route("/peer/v1/health", get(peers::health))
+            .route(refusal::HEALTH, get(peers::health))
             .route("/peer/v1/snapshot", get(peers::snapshot))
             .route("/peer/v1/events", get(peers::events))
             .route("/peer/v1/dispatch", post(bus::receive))
@@ -1450,7 +1502,8 @@ impl Mesh {
                 post(invoke::receive).layer(DefaultBodyLimit::max(invoke::MAX_PEER_REQUEST)),
             )
             .route("/peer/v1/term", get(term::peer))
-            .route_layer(middleware::from_fn_with_state(self.clone(), auth::peer));
+            .route_layer(middleware::from_fn_with_state(self.clone(), auth::peer))
+            .route_layer(middleware::from_fn_with_state(self.clone(), refusal::layer));
         clients
             .merge(control)
             .merge(peers)
@@ -1776,6 +1829,15 @@ const _: () = {
     assert!(steps < END_LIMIT.as_millis());
 };
 
+async fn listen(config: &NodeConfig) -> Result<TcpListener> {
+    let tcp = TcpListener::bind(config.listen.trim()).await?;
+    ensure!(
+        !config.auth_token.is_empty() || tcp.local_addr()?.ip().is_loopback(),
+        "unsafe listener"
+    );
+    Ok(tcp)
+}
+
 pub async fn serve(
     config: NodeConfig,
     inventory: PeersConfig,
@@ -1793,17 +1855,22 @@ pub async fn serve(
     let mut urls = std::collections::HashSet::new();
     for mut p in inventory.peers {
         let url = url::Url::parse(&p.url)?;
-        ensure!(urls.insert(url.clone()), "duplicate peer URL");
+        ensure!(
+            urls.insert(url.clone()),
+            "peers.toml has the address {url} twice"
+        );
         if p.id != config.node_id {
             ensure!(
                 !config.cluster_secret.trim().is_empty(),
-                "peers require cluster_secret"
+                "peers.toml has other machines, so config.toml needs a cluster_secret, the same on all of them"
             );
             ensure!(
                 url.host_str()
                     .zip(url.port_or_known_default())
                     .is_none_or(|(h, p)| format!("{h}:{p}") != config.listen),
-                "peer aliases local listener"
+                "peers.toml calls this machine {} (its url is the `listen` address), but its name is {}. Use the same name there and in node_id",
+                p.id,
+                config.node_id
             );
             p.url = url.as_str().trim_end_matches('/').into();
             peers.insert(p.id.clone(), p);
@@ -1815,11 +1882,6 @@ pub async fn serve(
             "peer quic_addr configured without --features quic, falling back to WebSocket (WSS for HTTPS peers)"
         );
     }
-    let tcp = TcpListener::bind(config.listen.trim()).await?;
-    ensure!(
-        !config.auth_token.is_empty() || tcp.local_addr()?.ip().is_loopback(),
-        "unsafe listener"
-    );
     let (config, store, channels, mux, uds, _guard, acceptor) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let acceptor = tls::acceptor(&config)?;
@@ -1862,8 +1924,10 @@ pub async fn serve(
         .await??;
     let (stop, wait) = tokio::sync::watch::channel(false);
     let (mesh, worker) = Mesh::new(config, peers, store, channels, mux, wait.clone(), observer)?;
+    // Only now is it certain that no other daemon runs here.
+    let tcp = listen(&mesh.config).await;
     #[cfg(feature = "quic")]
-    let udp = quic::Server::bind(&mesh.config, acceptor.as_ref()).await?;
+    let udp = quic::Server::bind(&mesh.config, acceptor.as_ref()).await;
     let database = mesh.database.clone();
     let (reader, cancel) = tokio::sync::oneshot::channel();
     let mut transcripts = None;
@@ -1878,22 +1942,39 @@ pub async fn serve(
             }
         };
         let public = async {
-            let routes = mesh.routes(false);
-            let stopped = wait_for_stop();
-            if let Some(acceptor) = acceptor {
-                axum::serve(tls::TlsListener::new(tcp, acceptor), routes)
-                    .with_graceful_shutdown(stopped)
-                    .await
-            } else {
-                axum::serve(tcp, routes)
-                    .with_graceful_shutdown(stopped)
-                    .await
+            let address = mesh.config.listen.trim();
+            let again = || listen(&mesh.config);
+            let mut tried = tcp;
+            loop {
+                let tcp = listen::wait(&mesh, listen::TCP, address, tried, again).await;
+                let Some(tcp) = tcp else {
+                    return Ok(());
+                };
+                let at = tcp.local_addr().ok();
+                let routes = mesh.routes(false);
+                let stopped = wait_for_stop();
+                let served = async {
+                    if let Some(acceptor) = acceptor.clone() {
+                        axum::serve(tls::TlsListener::new(tcp, acceptor), routes)
+                            .with_graceful_shutdown(stopped)
+                            .await
+                    } else {
+                        axum::serve(tcp, routes)
+                            .with_graceful_shutdown(stopped)
+                            .await
+                    }
+                };
+                tokio::select! {
+                    result = served => return result,
+                    _ = listen::is_gone(at) => {}
+                }
+                tried = again().await;
             }
         };
         let servers = async {
             #[cfg(feature = "quic")]
             let public =
-                async { tokio::try_join!(public, quic::serve(udp, mesh.clone())).map(|_| ()) };
+                async { tokio::try_join!(public, quic::run(udp, &mesh, acceptor.as_ref())).map(|_| ()) };
             tokio::try_join!(
                 public,
                 axum::serve(

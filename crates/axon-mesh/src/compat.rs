@@ -1,4 +1,4 @@
-//! SiliGo's historical /tmux routes operate exclusively on the owner's
+//! Nekox's historical /tmux routes operate exclusively on the owner's
 //! native workspace. Adapter surfaces and arbitrary socket IDs are excluded.
 use crate::{
     Mesh, files, interaction,

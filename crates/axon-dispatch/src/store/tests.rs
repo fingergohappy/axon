@@ -5,6 +5,7 @@ use crate::ReadStateService;
 fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("private/state.db");
+    assert_eq!(Store::owner_of(&file)?, None);
     let db = Store::open(&file, "node")?;
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
@@ -28,10 +29,10 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
     ReadStateService::new(db.clone()).mark_done(&key)?;
     let cursor = db.cursor()?;
     drop(db);
-    assert!(matches!(
-        Store::open(&file, "other"),
-        Err(Error::Conflict(_))
-    ));
+    assert_eq!(Store::owner_of(&file)?.as_deref(), Some("node"));
+    let error = Store::open(&file, "other").err().unwrap();
+    assert!(matches!(error, Error::Renamed { .. }));
+    assert!(error.to_string().contains(r#"node_id = "node""#), "{error}");
     let db = Store::open(&file, "node")?;
     assert_eq!(db.cursor()?, cursor);
     let rebuilt = db.rebuild_log()?;
@@ -51,10 +52,10 @@ fn wal_pragmas_migration_owner_and_epoch_survive_restart() -> Result<()> {
     assert_eq!(db.cursor()?.seq, 1);
     db.write(|tx| Ok(tx.pragma_update(None, "user_version", 999)?))?;
     drop(db);
-    assert!(matches!(
-        Store::open(&file, "node"),
-        Err(Error::Conflict(_))
-    ));
+    let error = Store::open(&file, "node").err().unwrap();
+    assert!(matches!(error, Error::Newer { found: 999, .. }));
+    let error = error.to_string();
+    assert!(error.contains("newer version of Axon") && error.contains("state.db"));
     Ok(())
 }
 

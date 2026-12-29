@@ -36,7 +36,7 @@ def run(root):
                AXON_CONFIG=str(root / "config.toml"))
     (root / "config.toml").write_text(
         f'node_id="bench"\nlisten="127.0.0.1:0"\nunix_socket="{root}/axon.sock"\n'
-        f'db_path="{root}/axon.db"\n'
+        f'db_path="{root}/axon.db"\npush_relay_url="off"\n'
     )
 
     def cli(*args):

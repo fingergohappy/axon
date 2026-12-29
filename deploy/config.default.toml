@@ -1,0 +1,26 @@
+# The settings of Axon on this machine. After a change: axon service restart
+# All of them: https://github.com/fingergohappy/axon/blob/main/deploy/config.example.toml
+# Nobody else may read this file, because it holds secrets (mode 600).
+
+# What other machines and phones call this one. The database belongs to this
+# name: with another one Axon does not start before you move the database away,
+# and its history goes with it. So choose it before you use Axon.
+# node_id = "alpha"
+
+# Only programs on this machine get in here. `axon pair` changes it for a phone,
+# and other machines need an address in the LAN or in Tailscale, too.
+listen = "127.0.0.1:7420"
+
+# The password for phones and other clients. `axon pair` makes one.
+auth_token = ""
+
+# The same long random text on all machines that work together. They are listed
+# in peers.toml next to this file. See "Connect Several Machines" in the README.
+cluster_secret = ""
+
+# Where a phone reaches this machine if that is not `listen`, as behind a proxy.
+# public_url = "https://axon.example.com"
+
+# Notifications go through the relay of the project, which can read their title
+# and text. "off" for none.
+# push_relay_url = "off"

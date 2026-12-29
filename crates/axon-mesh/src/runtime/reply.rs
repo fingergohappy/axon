@@ -86,6 +86,12 @@ struct Turn {
     rows: BTreeMap<(i64, Row), String>,
     /// The last step that was read from the file. Hooks tell of calls that it does not have yet.
     read: i64,
+    /// Its end was told, and no prompt has come since.
+    is_over: bool,
+    /// How often a prompt came after an end.
+    next: usize,
+    /// How many ends hooks have told of. Not each turn begins with a prompt.
+    ended: usize,
 }
 
 impl Turn {
@@ -183,6 +189,7 @@ impl Turn {
             self.echoes.push_back(end.clone());
         }
         self.unhooked = Some(end);
+        self.is_over = true;
     }
 }
 
@@ -233,6 +240,10 @@ impl Turns {
             let is_error = event.event_type == Event::Error;
             let end = match event.event_type {
                 Event::UserPrompt => {
+                    // Or the end is known, and still waits for its hook.
+                    let is_next = turn.is_over || turn.found.iter().any(|f| !f.is_over);
+                    turn.is_over = false;
+                    turn.next += usize::from(is_next);
                     turn.begin();
                     match event.first_step {
                         Some(step) => turn.call(step),
@@ -272,6 +283,7 @@ impl Turns {
             {
                 return false;
             }
+            turn.is_over = true;
             if let Some((_, ends)) = &mut turn.call {
                 *ends += 1;
             }
@@ -292,6 +304,7 @@ impl Turns {
                     turn.echoes.pop_front();
                 }
             }
+            turn.ended += 1;
             true
         })
     }
@@ -353,13 +366,22 @@ impl Turns {
     }
 
     /// An end that was put off is told now.
-    pub(super) fn told_late(&self, record: &SessionRecord) {
+    pub(crate) fn told_late(&self, record: &SessionRecord) {
         self.with(record, |turn| {
             turn.found.retain(|f| f.is_over);
-            if let Some(end) = turn.end.clone() {
-                turn.told_without_hook(end);
+            match turn.end.clone() {
+                Some(end) => turn.told_without_hook(end),
+                None => turn.is_over = true,
             }
         });
+    }
+
+    /// How many turns have begun after another, and how many have ended. Only hooks count, so that
+    /// a prompt that is read late from the session file does not.
+    pub(crate) fn number(&self, session: &str, run: &str) -> (usize, usize) {
+        let turns = self.turns.lock().unwrap();
+        let turn = turns.get(session).filter(|(known, _)| known == run);
+        turn.map_or((0, 0), |(_, turn)| (turn.next, turn.ended))
     }
 
     /// How the last turn has ended.

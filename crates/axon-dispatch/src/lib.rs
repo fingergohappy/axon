@@ -68,6 +68,22 @@ pub enum Error {
     Invalid(&'static str),
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    #[error(
+        "the database {path} comes from a newer version of Axon (format {found}, this one knows up to {known}). Install that version again, or move the file away to start with an empty one"
+    )]
+    Newer {
+        path: String,
+        found: usize,
+        known: usize,
+    },
+    #[error(
+        "the database {path} belongs to the machine name {stored}, but the name is {owner} now. Set node_id = \"{stored}\" in config.toml, or move the file away to start with an empty one"
+    )]
+    Renamed {
+        path: String,
+        stored: String,
+        owner: String,
+    },
     #[error("stale window revision")]
     RevisionConflict,
     #[error("database connection poisoned")]
@@ -75,4 +91,4 @@ pub enum Error {
 }
 
 #[cfg(test)]
-mod siligo_tests;
+mod nekox_tests;

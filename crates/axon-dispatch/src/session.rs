@@ -1,4 +1,4 @@
-//! SiliGo session snapshots and append-only timeline. Only wire data goes
+//! Nekox session snapshots and append-only timeline. Only wire data goes
 //! into session.upsert. Native IDs and transcript paths stay owner-local.
 use axon_proto::{
     address::PaneKey,
@@ -265,7 +265,7 @@ pub fn apply_custom_name(session: &mut AgentSession, name: Option<&str>) -> bool
     true
 }
 
-/// Mirror pane changes into the active SiliGo snapshot in the caller's
+/// Mirror pane changes into the active Nekox snapshot in the caller's
 /// transaction. Reading an old completion cannot dismiss a new prompt.
 pub(crate) fn sync_pane(
     tx: &Transaction<'_>,

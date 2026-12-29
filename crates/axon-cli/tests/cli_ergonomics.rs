@@ -1,6 +1,8 @@
 //! End-to-end tests for CLI ergonomics, remote creation and global search.
 //! Runs on isolated temp directories, ephemeral loopback ports, and self-signed TLS.
 mod common;
+#[path = "common/config.rs"]
+mod config;
 
 use axon_proto::{
     address::PaneKey,
@@ -74,7 +76,7 @@ unix_socket = \"{}/axon.sock\"\n",
             dir.display(),
             dir.display(),
         );
-        fs::write(dir.join("config.toml"), cfg).unwrap();
+        config::write(&dir.join("config.toml"), &cfg);
         let child = Command::new(AXON)
             .env_clear()
             .env("HOME", &dir)
@@ -139,6 +141,7 @@ unix_socket = \"{}/axon.sock\"\n",
 
     fn restart(&mut self) {
         self.stop();
+        config::assert_push_is_off(&self.dir.join("config.toml"));
         let sock = self.dir.join("axon.sock");
         let _ = fs::remove_file(&sock);
         let child = Command::new(AXON)
@@ -908,9 +911,9 @@ fn cli_six_ergonomics_end_to_end() {
     assert!(tree_json["windows"].as_array().unwrap().len() >= 2);
     assert!(tree_json["panes"].as_array().unwrap().len() >= 2);
 
-    // Help covers both pane names and the existing SiliGo workbench command.
+    // Help covers both pane names and the existing workbench command.
     let rename_help = a.cli(&["rename", "--help"]);
-    for term in ["TARGET", "NEW_NAME", "--clear", "SiliGo"] {
+    for term in ["TARGET", "NEW_NAME", "--clear", "Nekox"] {
         assert!(rename_help.contains(term), "{rename_help}");
     }
 

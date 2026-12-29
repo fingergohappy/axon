@@ -1,4 +1,4 @@
-//! SiliGo v1 wire types shared by the REST and event APIs.
+//! Nekox v1 wire types shared by the REST and event APIs.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -101,7 +101,7 @@ pub struct ErrorBody {
 
 pub type ApiError = ErrorBody;
 
-/// SiliGo MachineNode retains the legacy hub fields even on peer-only clusters.
+/// Nekox MachineNode retains the legacy hub fields even on peer-only clusters.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineInfo {
@@ -118,7 +118,7 @@ pub struct MachineInfo {
     pub session_count: i64,
 }
 
-/// SiliGo BarePane describes a shell that can launch an agent.
+/// Nekox BarePane describes a shell that can launch an agent.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaneInfo {
@@ -520,7 +520,7 @@ pub struct AttachmentSource {
     pub path: String,
 }
 
-/// SiliGo's flat tagged union. Preserve provider extensions for transcript replay.
+/// Nekox's flat tagged union. Preserve provider extensions for transcript replay.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineItem {

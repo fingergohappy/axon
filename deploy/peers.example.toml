@@ -1,4 +1,5 @@
 # Optional ~/.config/axon/peers.toml for nodes sharing a cluster_secret.
+# Steps: "Connect Several Machines" in the README.
 # Replace the example hostnames before enabling the mesh.
 [[peers]]
 id = "alpha"

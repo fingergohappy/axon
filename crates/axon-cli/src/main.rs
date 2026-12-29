@@ -8,6 +8,7 @@ mod client;
 mod history;
 mod hook;
 mod mac;
+mod pair;
 mod search;
 mod service;
 mod setup;
@@ -116,13 +117,9 @@ enum Command {
     /// Manage the user service for this daemon.
     #[command(subcommand)]
     Service(service::Action),
-    /// Print a credential-bearing pairing URI. Keep this output private.
-    Pair {
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    /// Connect a phone: print a link with the token of this machine, in a terminal
+    /// also as a QR code. Keep this output private.
+    Pair(pair::Pair),
     /// Forward a provider hook from stdin over the private daemon socket.
     Hook {
         #[arg(long,value_parser=["agy","claude","codex","pi","opencode"])]
@@ -436,42 +433,8 @@ fn main() -> Result<()> {
     if let Command::Service(action) = cli.command {
         return service::run(action, cli.config);
     }
-    if let Command::Pair { name, json } = cli.command {
-        let (mut config, _) = axon_mesh::load_config(cli.config.as_deref())?;
-        ensure!(!config.auth_token.is_empty(), "pair requires auth_token");
-        config.public_url = cli
-            .url
-            .unwrap_or(config.public_url)
-            .trim()
-            .trim_end_matches('/')
-            .into();
-        ensure!(
-            !config.public_url.is_empty(),
-            "pair requires public_url or --url"
-        );
-        axon_proto::config::PeerEntry {
-            id: config.node_id.clone(),
-            url: config.public_url.clone(),
-            quic_addr: String::new(),
-        }
-        .validate()
-        .context("invalid public_url or --url")?;
-        // pairing_uri uses the node ID only as the display label.
-        if let Some(label) = name {
-            let label = label.trim();
-            ensure!(!label.is_empty(), "empty --name");
-            config.node_id = label.into();
-        }
-        let uri = config.pairing_uri();
-        if json {
-            println!(
-                "{}",
-                json!({"uri": uri, "url": config.public_url, "name": config.node_id})
-            );
-        } else {
-            println!("{uri}");
-        }
-        return Ok(());
+    if let Command::Pair(options) = cli.command {
+        return options.run(cli.config, cli.url);
     }
     let is_daemon = matches!(cli.command, Command::Daemon);
     if is_daemon {
@@ -559,9 +522,11 @@ async fn run(cli: Cli) -> Result<()> {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .init();
-        let (cfg, peers) =
-            tokio::task::spawn_blocking(move || axon_mesh::load_config(cli.config.as_deref()))
-                .await??;
+        let (cfg, peers) = tokio::task::spawn_blocking(move || {
+            service::write_default_config(cli.config.as_deref());
+            axon_mesh::load_config(cli.config.as_deref())
+        })
+        .await??;
         let stop = asked_to_stop()?;
         tokio::spawn(setup::keep_installed(cfg.db_path.clone().into()));
         return axon_mesh::serve(cfg, peers, None, async move {
@@ -635,7 +600,7 @@ async fn run(cli: Cli) -> Result<()> {
         | Setup(_)
         | ShellInit { .. }
         | Service(_)
-        | Pair { .. }
+        | Pair(_)
         | Grep(_)
         | History(_)
         | Mac(_) => {
@@ -647,16 +612,16 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{peers}");
             } else {
                 for p in rows(&peers) {
-                    println!(
-                        "{}\t{}\t{} ms",
-                        field(p, "id"),
-                        if p["online"] == true {
-                            "online"
-                        } else {
-                            "offline"
-                        },
-                        p["rttMs"]
-                    );
+                    let is_online = p["online"] == true;
+                    let state = if is_online { "online" } else { "offline" };
+                    let id = field(p, "id");
+                    let error = p["error"].as_str().filter(|e| !is_online && !e.is_empty());
+                    let error = error.map(|error| format!("\t{error}"));
+                    let error = error.unwrap_or_default();
+                    println!("{id}\t{state}\t{} ms{error}", p["rttMs"]);
+                }
+                for problem in api.listener_problems().await {
+                    eprintln!("warning: {problem}");
                 }
             }
         }
@@ -1167,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_preserves_siligo_syntax_and_rejects_mixed_arguments() {
+    fn rename_preserves_the_agent_syntax_and_rejects_mixed_arguments() {
         for args in [
             vec![],
             vec!["--task", "v2", "--pane", "mini:p-123", "--json"],
@@ -1175,7 +1140,7 @@ mod tests {
             let cli =
                 Cli::try_parse_from(["axon", "rename", "ship"].into_iter().chain(args)).unwrap();
             let Command::Agent(agent::Action::Rename { rename, .. }) = cli.command else {
-                panic!("expected SiliGo rename");
+                panic!("expected Nekox rename");
             };
             assert!(!rename.is_pane_rename());
             assert_eq!(rename.target, "ship");

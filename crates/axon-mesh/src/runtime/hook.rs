@@ -164,7 +164,7 @@ impl Mesh {
         popup_snapshot: Option<String>,
     ) -> Result<Taken> {
         let caller_pid = caller.as_ref().map(|c| c.pid);
-        // The CLI envelopes the provider payload. Also accept SiliGo's flat
+        // The CLI envelopes the provider payload. Also accept Nekox's flat
         // provider fields, with the same mandatory native launch fence.
         let mut payload = req
             .fields

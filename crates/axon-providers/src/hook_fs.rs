@@ -144,6 +144,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Resu
     } else {
         tmp.persist_noclobber(path)?;
     }
+    // Without this the old file can be back after a power failure.
+    let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
     Ok(())
 }
 

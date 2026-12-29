@@ -1,0 +1,48 @@
+name = "nekox-push-relay"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = true
+# Earlier versions must not stay reachable under addresses of their own.
+preview_urls = false
+
+[vars]
+APNS_BUNDLE_ID = "com.siligo.ios.SiliGo"
+# "on" serves requests without a bearer token, within the limits below. Any
+# other value refuses them all. Requests with the token are never affected.
+PUBLIC_ACCESS = "on"
+# Pushes without the token in one UTC day, all together. Half of the 100,000
+# requests of the free plan. On a paid plan it bounds what pushes cost, but not
+# what refused requests cost.
+PUBLIC_DAILY_LIMIT = "50000"
+
+# One object counts the pushes of the UTC day: by device token, and in total.
+[[durable_objects.bindings]]
+name = "QUOTA"
+class_name = "DailyQuota"
+
+[exports.DailyQuota]
+type = "durable-object"
+storage = "sqlite"
+
+# Against floods from one address, before QUOTA has to look at them. High enough
+# that phones do not suffer from what others in their network try. Approximate,
+# and separate in each Cloudflare location.
+[[ratelimits]]
+name = "IP_LIMIT"
+namespace_id = "7420"
+
+  [ratelimits.simple]
+  limit = 300
+  period = 60
+
+# Traces record the URL of outgoing requests, and that of APNs ends with the
+# device token. Keep all of these off.
+[observability]
+enabled = false
+
+  [observability.logs]
+  enabled = false
+  invocation_logs = false
+
+  [observability.traces]
+  enabled = false

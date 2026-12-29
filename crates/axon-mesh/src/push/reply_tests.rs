@@ -12,7 +12,9 @@ use axon_proto::{
 };
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
-use std::{cell::Cell, collections::HashMap, io::Write, path::Path};
+use std::{
+    cell::Cell, collections::HashMap, io::Write, path::Path, rc::Rc, sync::atomic::AtomicU32,
+};
 use tempfile::TempDir;
 use tokio::{
     net::TcpListener,
@@ -329,10 +331,25 @@ where
     F: Future<Output = Result<()>>,
 {
     let endpoint = TcpListener::bind("127.0.0.1:0").await?;
+    let address = endpoint.local_addr()?;
+    with_relay(root, provider, address, async { Ok(endpoint) }, test).await
+}
+
+/// With a relay at this address that listens from some time on.
+async fn with_relay<F>(
+    root: &Path,
+    provider: &'static str,
+    address: std::net::SocketAddr,
+    endpoint: impl Future<Output = Result<TcpListener>>,
+    test: impl FnOnce(Mesh, Agent, Agent, Phone) -> F,
+) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
     let config = NodeConfig {
         node_id: "node".into(),
         db_path: root.join("axon.db").to_string_lossy().into(),
-        push_relay_url: format!("http://{}", endpoint.local_addr()?),
+        push_relay_url: format!("http://{address}"),
         ..Default::default()
     };
     let store = Store::open(&config.db_path, "node")?;
@@ -397,7 +414,9 @@ where
     let result = tokio::select! {
         result = timeout(Duration::from_secs(25), test(mesh.clone(), one, two, Phone(sent))) => result?,
         _ = axum::serve(uds, mesh.routes(true)) => anyhow::bail!("UDS stopped"),
-        _ = axum::serve(endpoint, relay) => anyhow::bail!("relay stopped"),
+        _ = async { axum::serve(endpoint.await?, relay).await?; Ok::<_, anyhow::Error>(()) } => {
+            anyhow::bail!("relay stopped")
+        }
         _ = mesh.collect_providers() => anyhow::bail!("watcher stopped"),
         _ = mesh.pushes(worker) => anyhow::bail!("push worker stopped"),
     };
@@ -898,4 +917,251 @@ fn opencode_reports_no_turns() {
         let hook = json!({"hook_event_name": event, "last_assistant_message": "Done."});
         assert!(opencode.normalize_hook(&hook).is_none());
     }
+}
+
+/// Runs `before` while there is no relay, and `after` once there is one.
+async fn without_relay<B, A>(
+    before: impl FnOnce(Mesh, Rc<Agent>) -> B,
+    after: impl FnOnce(Phone) -> A,
+) -> Result<()>
+where
+    B: Future<Output = Result<()>>,
+    A: Future<Output = Result<()>>,
+{
+    let tmp = TempDir::new()?;
+    // The system gives these ports to nobody by itself. One that is bound without a listener
+    // refuses nothing on macOS: the first try would wait until there is one.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let address = loop {
+        let n = std::process::id() * 100 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 20_000 + (n % 12_000) as u16));
+        if std::net::TcpListener::bind(address).is_ok() {
+            break address;
+        }
+    };
+    let open = Rc::new(Notify::new());
+    let opened = open.clone();
+    let endpoint = async move {
+        opened.notified().await;
+        Ok(TcpListener::bind(address).await?)
+    };
+    with_relay(
+        tmp.path(),
+        "claude",
+        address,
+        endpoint,
+        |mesh, agent, _, phone| async move {
+            agent.prompted().await?;
+            before(mesh, Rc::new(agent)).await?;
+            open.notify_one();
+            after(phone).await
+        },
+    )
+    .await
+}
+
+/// Long enough for a first try, and shorter than the pause after it.
+const TRY: Duration = Duration::from_millis(600);
+
+async fn asks(agent: &Agent) -> Result<()> {
+    agent
+        .hook(
+            json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+            "tool_use_id": "t1", "tool_input": {"command": "make"}}),
+        )
+        .await
+}
+
+async fn gets_only(mut phone: Phone, body: &str) -> Result<()> {
+    assert_eq!(phone.body().await, body);
+    phone.is_quiet(PAUSE.as_millis() as u64 + 600).await
+}
+
+#[tokio::test]
+async fn a_notice_without_a_connection_is_sent_once_more() -> Result<()> {
+    without_relay(
+        |_, agent| async move {
+            agent.stopped(Some("All done.")).await?;
+            sleep(TRY).await;
+            Ok(())
+        },
+        |phone| gets_only(phone, "All done."),
+    )
+    .await?;
+    without_relay(
+        |_, agent| async move {
+            asks(&agent).await?;
+            sleep(TRY).await;
+            Ok(())
+        },
+        |phone| gets_only(phone, "Bash: make"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn there_is_no_third_try() -> Result<()> {
+    without_relay(
+        |_, agent| async move {
+            agent.stopped(Some("All done.")).await?;
+            sleep(PAUSE + 2 * TRY).await;
+            Ok(())
+        },
+        |mut phone| async move { phone.is_quiet(2 * PAUSE.as_millis() as u64).await },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_second_try_leaves_out_what_is_out_of_date() -> Result<()> {
+    let quiet =
+        |mut phone: Phone| async move { phone.is_quiet(PAUSE.as_millis() as u64 + 600).await };
+    // The next turn goes on.
+    without_relay(
+        |_, agent| async move {
+            agent.stopped(Some("One.")).await?;
+            sleep(TRY).await;
+            agent.prompted().await
+        },
+        quiet,
+    )
+    .await?;
+    // It is even over.
+    without_relay(
+        |_, agent| async move {
+            agent.stopped(Some("One.")).await?;
+            sleep(TRY).await;
+            agent.prompted().await?;
+            agent.stopped(Some("Two.")).await
+        },
+        |phone| gets_only(phone, "Two."),
+    )
+    .await?;
+    // Somebody has answered in the terminal.
+    without_relay(
+        |_, agent| async move {
+            asks(&agent).await?;
+            sleep(TRY).await;
+            agent
+                .hook(
+                    json!({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                    "tool_use_id": "t1"}),
+                )
+                .await
+        },
+        quiet,
+    )
+    .await?;
+    // The user does not want to hear of the session any more.
+    without_relay(
+        |mesh, agent| async move {
+            agent.stopped(Some("One.")).await?;
+            sleep(TRY).await;
+            let sessions = SessionService::new(mesh.store.clone());
+            let mut record = sessions
+                .by_instance(agent.pane.instance_id.as_str())?
+                .unwrap();
+            record.session.muted = true;
+            sessions.upsert(&record)?;
+            Ok(())
+        },
+        quiet,
+    )
+    .await
+}
+
+/// Each way in which a turn can end and the next one begin.
+#[tokio::test]
+async fn the_second_try_knows_every_kind_of_turn() -> Result<()> {
+    // Only the session file tells the ends, and the next prompt comes before a hook could.
+    without_relay(
+        |_, agent| async move {
+            agent.write(agent.user("Fix it"));
+            agent.write(agent.reply("One."));
+            sleep(TRY).await;
+            agent.prompted().await?;
+            sleep(TRY).await;
+            agent.write(agent.user("Fix it"));
+            agent.write(agent.reply("Two."));
+            Ok(())
+        },
+        |phone| gets_only(phone, "Two."),
+    )
+    .await?;
+    // The agent goes on by itself, which no hook tells.
+    without_relay(
+        |_, agent| async move {
+            agent.stopped(Some("One.")).await?;
+            sleep(TRY).await;
+            agent.stopped(Some("Two.")).await
+        },
+        |phone| gets_only(phone, "Two."),
+    )
+    .await?;
+    // The screen shows the end of the first turn since the start.
+    without_relay(
+        |mesh, agent| async move {
+            let sessions = SessionService::new(mesh.store.clone());
+            let record = sessions
+                .by_instance(agent.pane.instance_id.as_str())?
+                .unwrap();
+            let turns = &mesh.providers.turns;
+            let number = || turns.number(&record.session.id, &record.run_id);
+            turns.told_late(&record);
+            let before = number();
+            agent.prompted().await?;
+            assert_ne!(number(), before);
+            Ok(())
+        },
+        |_| async { Ok(()) },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_second_try_does_not_wait_for_the_desktop_again() -> Result<()> {
+    let delay = Duration::from_secs(3);
+    without_relay(
+        |mesh, agent| async move {
+            mesh.set_waiting_fallback_delay(delay);
+            mesh.desktop_presence
+                .insert_local_for_test("mac", Duration::from_secs(60));
+            asks(&agent).await?;
+            sleep(delay + TRY).await;
+            Ok(())
+        },
+        |mut phone| async move {
+            assert_eq!(timeout(delay, phone.body()).await?, "Bash: make");
+            phone.is_quiet(delay.as_millis() as u64 + 600).await
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn few_pushes_wait_for_a_second_try() -> Result<()> {
+    without_relay(
+        |mesh, agent| async move {
+            for n in 0..SECOND_TRIES + 2 {
+                let mut phone = DeviceRecord {
+                    device_id: format!("phone{n}"),
+                    apns_token: format!("token{n}"),
+                    updated_at: Utc::now(),
+                    ..Default::default()
+                };
+                phone.field_versions.apns_token = 1;
+                DeviceService::new(mesh.store.clone()).merge(&phone)?;
+            }
+            agent.stopped(Some("All done.")).await?;
+            sleep(TRY).await;
+            Ok(())
+        },
+        |mut phone| async move {
+            for _ in 0..SECOND_TRIES {
+                assert_eq!(phone.body().await, "All done.");
+            }
+            phone.is_quiet(PAUSE.as_millis() as u64 + 600).await
+        },
+    )
+    .await
 }

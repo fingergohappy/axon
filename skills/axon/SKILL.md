@@ -1,12 +1,12 @@
 ---
 name: axon
 description: |
-  Show pictures to the user in Nekox, and manage Axon workspaces, windows, splits, persistence, search, history resume, and SiliGo mobile workbench / file & image delivery across local and remote nodes (`ffl`, `mini`, `mbp`). Use whenever you hand over a screenshot, chart, mockup or comparison from an Axon pane, and for "给我看看截图", "发图看看", "show me the screenshot", "新建 window", "在 mini/ffl 上开个窗口", "启动个 agy/claude/codex", "分屏", "看下有哪些窗口", "看一下某个窗口屏幕", "重命名窗口", "用 XX 模板开一个", "启动模板", "start a template", "持久化这个 agent", "全局搜索", "搜历史对话", "接入 siligo", "连上手机", "发到手机", "发图/发文件到手机", "把截图发给我", "siligo 改名", "退出 siligo".
+  Show pictures to the user in Nekox, and manage Axon workspaces, windows, splits, persistence, search, history resume, and Nekox mobile workbench / file & image delivery across local and remote nodes (`ffl`, `mini`, `mbp`). Use whenever you hand over a screenshot, chart, mockup or comparison from an Axon pane, and for "给我看看截图", "发图看看", "show me the screenshot", "新建 window", "在 mini/ffl 上开个窗口", "启动个 agy/claude/codex", "分屏", "看下有哪些窗口", "看一下某个窗口屏幕", "重命名窗口", "用 XX 模板开一个", "启动模板", "start a template", "持久化这个 agent", "全局搜索", "搜历史对话", "接入 nekox", "接入 siligo", "连上手机", "发到手机", "发图/发文件到手机", "把截图发给我", "nekox 改名", "退出 nekox", "siligo 改名", "退出 siligo".
 ---
 
 # axon
 
-Control native PTY windows, panes, persistence, cross-node search/history, and SiliGo mobile delivery through the `axon` CLI.
+Control native PTY windows, panes, persistence, cross-node search/history, and Nekox mobile delivery through the `axon` CLI.
 
 ## Target syntax
 
@@ -136,7 +136,7 @@ In an Axon pane (`$AXON_PANE_KEY` is set) this is how the user gets to see a pic
 axon send "/abs/path/登录页-改前.png" "/abs/path/登录页-改后.png" --text "登录页改版" --silent --no-attach
 ```
 
-- Keep both flags: without `--silent` the phone gets a notification, without `--no-attach` the pane is added to SiliGo.
+- Keep both flags: without `--silent` the phone gets a notification, without `--no-attach` the pane is added to Nekox.
 - The file name is the caption, so name the file after what it shows. Copy it first if the name says nothing.
 - PNG, JPEG, GIF or WebP; at most 10 files per call and 20 MiB per file. Every call adds pictures, none replaces an earlier one.
 - Nekox can zoom and scroll a picture.
@@ -146,20 +146,20 @@ axon send "/abs/path/登录页-改前.png" "/abs/path/登录页-改后.png" --te
 
 `axon send /abs/path/plan.md --text "..." --silent --no-attach` puts a document button on your pane in Nekox. It opens the file itself, always in its latest version, with tables, highlighted code, Mermaid diagrams and LaTeX formulas. Send each file once: later changes show by themselves. The user can also ⌘-click any `.md` path you print, so a path in your reply is enough for a file that is only worth a look.
 
-## SiliGo mobile workbench & file/image delivery
+## Nekox mobile workbench & file/image delivery
 
-Connect this pane to SiliGo iOS (`接入 siligo` / `连上手机`):
+Connect this pane to Nekox iOS (`接入 nekox` / `连上手机`):
 - If the user gave a name, pass `--name "<alias>"` directly; if not, ask in one short line before running `axon join`.
 - Do **not** manually call `axon send` for normal text replies — replies sync to iPhone automatically via Axon's native transcript watcher.
 
 ```bash
 axon join --name "<alias>" [--task "<one-line summary>"] [--pin]
 axon rename "<new-alias>" [--task "<summary>"]
-axon leave   # disconnects from SiliGo without killing the pane
+axon leave   # disconnects from Nekox without killing the pane
 ```
 
 Receive images/files from iPhone:
-- When the user sends an image or file from SiliGo iOS, Axon saves it locally and injects `图片在: /abs/path/...` or `文件在: /abs/path/...` into your pane — inspect it directly with your file-reading tool.
+- When the user sends an image or file from Nekox iOS, Axon saves it locally and injects `图片在: /abs/path/...` or `文件在: /abs/path/...` into your pane — inspect it directly with your file-reading tool.
 
 Send images, screenshots, diagrams, or files to iPhone (`发到手机` / `把截图发给我`):
 

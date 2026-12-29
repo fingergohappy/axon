@@ -31,7 +31,7 @@ chmod 600 "$HOME/.config/axon/config.toml"
 - 每台机器指定唯一 `node_id`。为 `auth_token`、`cluster_secret`、`hook_secret` 分别生成独立随机值。仅同一集群的节点共享 `cluster_secret`。初期保留回环监听，单机可省略 `peers.toml`。需要派工文档时，把已存在、可信的工作区绝对路径加入 `allowed_workspaces`。
 - 对外开放前，设置非空 `auth_token`、成对的 PEM 文件路径 `tls_cert` 与 `tls_key`，仅绑定需要的接口。将客户端能访问且匹配证书的 HTTPS 地址写入 `public_url`。续期时在同目录写临时文件并依次原子替换证书链和私钥，新握手加载匹配的新证书。
 - 组网时将 `peers.example.toml` 中的域名和 ID 换成实际值，再保存为同目录的 `peers.toml`。私有 CA 可在 **daemon 进程环境** 设置 `AXON_TLS_CA_FILE=/absolute/path/to/root-bundle.pem`，作为出站 HTTPS、WSS 和推送的额外根证书。修改根证书后需重启 daemon。服务托管时用 systemd 用户单元的 drop-in 环境变量或 launchd 的 `EnvironmentVariables`，重新加载对应单元。安装命令不会复制交互式 shell 的环境。
-- 先留空推送配置。切换时按节点配置 APNs 的私钥路径、Key ID、Team ID、Bundle ID 和沙盒开关，或配置 Relay 的 HTTPS 基址与 Bearer token。Relay 客户端追加 `/v1/notify`。同时启用两条路径可能重复投递。Bark 使用管理员配置的全局 `bark_url`，同一事件只推一次，忽略设备上报的 URL。保护配置、私钥及含密钥的 URL，不要上传或写入日志。
+- 双跑期间先把 `push_relay_url` 改成 `"off"`，不配 APNs 和 Bark。留空不等于关闭：Axon 会改走项目的默认中转，和旧服务重复推送。切换时改掉它：按节点配置 APNs 的私钥路径、Key ID、Team ID、Bundle ID 和沙盒开关，或配置 Relay 的 HTTPS 基址与 Bearer token。Relay 客户端追加 `/v1/notify`。同时启用两条路径可能重复投递。Bark 使用管理员配置的全局 `bark_url`，同一事件只推一次，忽略设备上报的 URL。保护配置、私钥及含密钥的 URL，不要上传或写入日志。
 
 ## 3. 并行上线并验证
 
