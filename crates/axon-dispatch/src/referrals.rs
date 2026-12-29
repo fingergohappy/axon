@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Error, Result, Store,
+    Error, Result, Store, TimelineService,
     prompts::{self, PromptState},
 };
 
@@ -363,6 +363,36 @@ impl ReferralService {
                 }
             }
             Ok(Some(r))
+        })
+    }
+
+    /// The judgement of the lead, when the user has the request already without
+    /// one. It comes onto the same card, and nothing rings again. False if there
+    /// is one, or somebody decides or has decided.
+    pub fn add_note(&self, id: &str, note: &str) -> Result<bool> {
+        self.0.write(|tx| {
+            let (state, mut r) = load(tx, id)?.ok_or(Error::NotFound)?;
+            if state != ReferralState::User
+                || !r.note.is_empty()
+                || request_state(tx, &r)? != Some(PromptState::Pending)
+            {
+                return Ok(false);
+            }
+            r.note = note.into();
+            store(tx, state, &r)?;
+            let add = |title: &mut String| {
+                *title = format!("{title} · 派单的「{}」补充，它的判断：{note}", r.lead_name);
+            };
+            match r.is_question {
+                true => {
+                    prompts::revise(tx, r.key(), |q: &mut PendingQuestion| add(&mut q.title))?;
+                }
+                false => {
+                    prompts::revise(tx, r.key(), |a: &mut PendingApproval| add(&mut a.summary))?;
+                }
+            }
+            TimelineService::emit_request(tx, &r.session_id, &r.request_id)?;
+            Ok(true)
         })
     }
 

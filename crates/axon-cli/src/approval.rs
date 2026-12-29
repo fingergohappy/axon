@@ -60,9 +60,15 @@ impl Action {
                 println!("Refused. The agent has your reason and goes on.");
             }
             Self::AskUser { id, note } => {
-                act(&id, json!({"do": "ask-user", "note": note})).await?;
+                let done = act(&id, json!({"do": "ask-user", "note": note})).await?;
                 println!(
-                    "The user has it now, with your note on top. Axon sets no more time limit."
+                    "{}",
+                    match done["late"] == true {
+                        true =>
+                            "The user had it already. Your note is on the same card now, and nothing rings again.",
+                        false =>
+                            "The user has it now, with your note on top. Axon sets no more time limit.",
+                    }
                 );
             }
             Self::Answer { id, answers } => {
@@ -221,8 +227,13 @@ fn show(id: &str, found: &Value, mark: &str) -> String {
         );
     }
     if has_user {
-        out += "The user has it already, so there is nothing to pass on. Whoever decides first counts.\n";
-    } else {
+        out += "The user has it already. Whoever decides first counts.\n";
+    }
+    let has_note = r["note"].as_str().is_some_and(|note| !note.is_empty());
+    if has_user && !has_note {
+        out += "You can still put your judgement on the card, once:\n";
+    }
+    if !has_note {
         out += &format!(
             "  axon approval ask-user {id} --note \"<what it does, what can go wrong, whether you would allow it; at most 300 characters>\"\n"
         );
@@ -308,6 +319,11 @@ mod tests {
         let mut found = found(json!("not an object"), false);
         assert!(show("b/1a", &found, "0f").contains("not an object"));
         found["state"] = "user".into();
+        let late = show("b/1a", &found, "0f");
+        assert!(
+            late.contains("once:\n  axon approval ask-user b/1a"),
+            "{late}"
+        );
         found["referral"]["note"] = "I would allow it".into();
         let text = show("b/1a", &found, "0f");
         assert!(

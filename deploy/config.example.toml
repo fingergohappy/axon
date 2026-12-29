@@ -46,7 +46,6 @@ bark_url = ""
 # [approvals]
 # ask = ["ffl:p-0123456789abcdef"]
 # Seconds until the user is notified anyway, 10 to 170. With permissions bypassed
-# Claude itself refuses a dangerous rm two minutes after it has asked, so of these
-# the user has 30 seconds left after 90. Less gives the user more, and so does
-# CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT=1 in the environment of that Claude.
-# wait = 90
+# Claude itself refuses a dangerous rm two minutes after it has asked, and this
+# time counts: with 45 the user has 75 seconds left.
+# wait = 45

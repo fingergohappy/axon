@@ -776,6 +776,24 @@ impl TimelineService {
         )
     }
 
+    /// The card of this approval or question, as it is now. Clients put it in the
+    /// place of the one that they have, and do not notify the user of it.
+    pub(crate) fn emit_request(tx: &Transaction<'_>, session_id: &str, id: &str) -> Result<()> {
+        let item = tx
+            .query_row(
+                "SELECT item_json FROM timeline_items WHERE session_id=?1
+                 AND ?2 IN (item_json->>'$.approval.permId', item_json->>'$.question.askId')
+                 ORDER BY ordinal DESC LIMIT 1",
+                [session_id, id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(item) = item else { return Ok(()) };
+        let mut item: TimelineItem = serde_json::from_str(&item)?;
+        Self::hydrate_item(tx, session_id, &mut item)?;
+        Self::emit_only(tx, session_id, &item)
+    }
+
     fn insert_row(tx: &Transaction<'_>, session_id: &str, item: &TimelineItem) -> Result<bool> {
         if item.id.is_empty() {
             return Err(Error::Invalid("timeline item id"));

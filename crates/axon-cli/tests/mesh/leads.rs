@@ -495,6 +495,26 @@ fn the_user_sees_what_a_lead_decides_about_and_can_be_quicker() {
     let id = lead.told(3);
     sleep(Duration::from_secs(6));
     eventually("the user is told", || rang(node, "rm -rf three"));
+    // It can still say what it thinks, once. Nothing rings again.
+    let unread = session(node, &worker)["unreadCount"].clone();
+    lead.axon(&format!("approval show {id}"));
+    let late = format!("approval ask-user {id} --note 'too late, but fine'");
+    let said = lead.axon(&late);
+    assert!(said.contains("on the same card"), "{said}");
+    let said = lead.axon(&late);
+    assert!(said.contains("has it already, with your note"), "{said}");
+    let found = card(node, "rm -rf three").unwrap();
+    assert!(
+        found["summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("判断：too late, but fine")
+    );
+    assert!(node.logged("timeline.append", |e| {
+        e.to_string().contains("too late, but fine")
+    }));
+    assert!(!rang(node, "too late, but fine"));
+    assert_eq!(session(node, &worker)["unreadCount"], unread);
     decide(node, &card(node, "rm -rf three").unwrap(), "allow");
     lead.hears(&format!("{id} | The user allowed it"));
 

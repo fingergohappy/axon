@@ -329,7 +329,7 @@ impl Default for Approvals {
     fn default() -> Self {
         Self {
             ask: Vec::new(),
-            wait: 90,
+            wait: 45,
         }
     }
 }
@@ -1162,6 +1162,7 @@ openai_api_key = "oai-secret-test-value"
             Approvals::default()
         );
         assert!(Approvals::default().ask.is_empty());
+        assert_eq!(Approvals::default().wait_secs(), 45);
         let set = Approvals::read("x = 1\n[approvals]\nask = [\"a:p-0123456789abcdef\"]\nwait = 1")
             .unwrap();
         assert_eq!((set.ask.len(), set.wait_secs()), (1, 10));

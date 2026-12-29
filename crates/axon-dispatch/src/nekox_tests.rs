@@ -1468,6 +1468,27 @@ fn a_request_and_who_is_asked_about_it_are_stored_together() -> Result<()> {
     assert_eq!(state, ReferralState::Ended);
     assert_eq!(r.outcome, Some(Outcome::Terminal));
 
+    // A judgement that comes late is put on the card. That does not ring.
+    ask("d", Some(&referral("d")))?;
+    assert!(!referrals.add_note("of-d", "early")?);
+    referrals.to_user("of-d", None, "no answer in time")?;
+    let before = store.cursor()?.seq;
+    assert!(referrals.add_note("of-d", "I would allow it")?);
+    assert!(!referrals.add_note("of-d", "once more")?);
+    let events = store.events_after(before, 10)?.events;
+    assert_eq!(events.len(), 1);
+    let event = serde_json::to_value(&events[0])?;
+    assert_eq!(event["type"], "timeline.append");
+    let item = &event["payload"]["item"];
+    assert_eq!(item["id"], "item-d");
+    let summary = item["approval"]["summary"].as_str().unwrap();
+    assert!(
+        summary.ends_with("补充，它的判断：I would allow it"),
+        "{summary}"
+    );
+    end("d")?;
+    approvals.resolve("node:s", "run", "d", ApprovalStatus::Approved)?;
+
     // What was asked is kept for 7 days after that, and the rest for 90.
     let (now, day) = (chrono::Utc::now().timestamp(), 86_400);
     let card = || {
@@ -1478,7 +1499,7 @@ fn a_request_and_who_is_asked_about_it_are_stored_together() -> Result<()> {
     };
     referrals.prune(now + 6 * day)?;
     assert!(!of("of-b")?.1.is_cut && card().0.contains("secret"));
-    assert_eq!(referrals.prune(now + 8 * day)?, 2);
+    assert_eq!(referrals.prune(now + 8 * day)?, 3);
     let (_, r, _) = of("of-b")?;
     assert!(r.is_cut && !serde_json::to_string(&r)?.contains("secret"));
     assert_eq!((r.outcome, r.length), (Some(Outcome::UserAllowed), 6));

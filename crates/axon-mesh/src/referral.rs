@@ -849,17 +849,26 @@ impl Mesh {
                     .collect::<Result<Vec<_>>>()?;
                 interaction::answer_for_lead(self, &r, &answers).await
             }
-            Action::AskUser { .. } if state != ReferralState::Asked => {
-                return no("the user has it already");
+            Action::AskUser { .. } if state != ReferralState::Asked && !r.note.is_empty() => {
+                return no("the user has it already, with your note");
             }
             Action::AskUser { note } => {
                 let note = words(&note, "the note", MAX_NOTE)?;
                 let id = r.id.clone();
-                let passed = self.db(move |m| m.pass_to_user(&id, Some(&note), ""));
-                if !passed.await? {
+                let passed = self.db(move |m| {
+                    if m.pass_to_user(&id, Some(&note), "")? {
+                        return Ok(json!({ "ok": true }));
+                    }
+                    // The time is over, but the user can still read it.
+                    let late = ReferralService::new(m.store.clone()).add_note(&id, &note)?;
+                    m.notify.notify_one();
+                    Ok(json!({ "ok": late, "late": true }))
+                });
+                let passed = passed.await?;
+                if passed["ok"] != true {
                     return no("somebody else was quicker: axon approval show");
                 }
-                Ok(())
+                return Ok(passed);
             }
         };
         if let Err(error) = done {

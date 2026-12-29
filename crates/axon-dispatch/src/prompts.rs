@@ -232,12 +232,20 @@ fn claim<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<P> {
     })
 }
 
-/// Tells about a request that was held back until now, or has changed.
+/// Tells about a request that was held back until now.
 pub(crate) fn announce<P: Prompt>(
     tx: &Transaction<'_>,
     key: [&str; 3],
     change: impl FnOnce(&mut P),
 ) -> Result<()> {
+    revise(tx, key, change)?.emit(tx, key[1], "requested")
+}
+
+pub(crate) fn revise<P: Prompt>(
+    tx: &Transaction<'_>,
+    key: [&str; 3],
+    change: impl FnOnce(&mut P),
+) -> Result<P> {
     let (_, mut item) = get::<P>(tx, key)?.ok_or(Error::NotFound)?;
     change(&mut item);
     tx.execute(
@@ -248,7 +256,7 @@ pub(crate) fn announce<P: Prompt>(
         ),
         params![serde_json::to_string(&item)?, key[0], key[1], key[2]],
     )?;
-    item.emit(tx, key[1], "requested")
+    Ok(item)
 }
 
 /// Nothing was done about it after all, so it can be answered again.
