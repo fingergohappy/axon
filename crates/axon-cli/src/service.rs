@@ -868,8 +868,10 @@ mod tests {
             assert_eq!(name().as_deref(), Some("odd"));
             // The usual one, which need not exist.
             install(None);
-            assert_eq!(name(), Some(NodeConfig::default().node_id));
             let usual = home.path().join(".config/axon/config.toml");
+            // Whoever runs this may have a database, which has a name too.
+            let unnamed = axon_mesh::config_from(&usual, "").unwrap().0.node_id;
+            assert_eq!(name(), Some(unnamed));
             fs::create_dir_all(usual.parent().unwrap()).unwrap();
             fs::write(&usual, "node_id = 'usual'").unwrap();
             assert_eq!(name().as_deref(), Some("usual"));
