@@ -1057,9 +1057,12 @@ async fn an_agent_of_another_agent_pushes_only_what_it_needs_from_the_user() -> 
             live: Default::default(),
             words: None,
             wait: None,
+            status: record.session.status,
+            turn: 0,
+            again: None,
         };
         Ok(mesh
-            .reserve(&job, None, false, |_| Ok(Some(())))
+            .reserve(&job, None, false, |_, _| Ok(Some(())))
             .await?
             .is_some())
     };

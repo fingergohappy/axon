@@ -57,6 +57,20 @@ pub(super) struct InvalidTokens {
     pub live: bool,
 }
 
+/// Of what one notice sends to a phone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Parts {
+    pub alert: bool,
+    pub live: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Sent {
+    pub invalid: InvalidTokens,
+    /// These have certainly not left this machine.
+    pub unsent: Parts,
+}
+
 pub(super) struct PushClient {
     apns: Option<apns::Apns>,
     sandbox: bool,
@@ -98,6 +112,8 @@ fn builder() -> Result<reqwest::ClientBuilder> {
     Ok(crate::tls::http_client_builder()?
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        // Before the end of the whole time, which does not tell whether the request was sent.
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(8)))
 }
 
@@ -153,21 +169,24 @@ impl PushClient {
     }
 
     // Only the node operator can select an outbound Bark endpoint.
-    pub(super) async fn bark(&self, n: &Notification) {
-        let Some(url) = &self.bark else { return };
+    /// Whether it has certainly not been sent.
+    pub(super) async fn bark(&self, n: &Notification) -> bool {
+        let Some(url) = &self.bark else { return false };
         let response = self
             .http
             .post(url.clone())
             .timeout(Duration::from_secs(6))
             .json(&json!({
-                "title": n.title, "body": n.body, "group": "SiliGo",
+                "title": n.title, "body": n.body, "group": "Nekox",
                 "url": format!("siligo://session/{}", n.session_id),
             }))
             .send()
             .await;
+        let unsent = response.as_ref().is_err_and(reqwest::Error::is_connect);
         if !response.is_ok_and(|r| r.status().is_success()) {
-            tracing::warn!("Bark notification failed");
+            tracing::warn!(unsent, "Bark notification failed");
         }
+        unsent
     }
 
     fn environment(&self, device: &DeviceRecord) -> Option<&'static str> {
@@ -193,31 +212,49 @@ impl PushClient {
             && (!device.apns_token.is_empty() || has_activity(device, session_id))
     }
 
-    pub(super) async fn send(
+    pub(super) async fn send<'a>(
         &self,
         device: &DeviceRecord,
-        n: &Notification,
+        n: impl Into<Option<&'a Notification>>,
         live: Option<&LiveActivityUpdate>,
-    ) -> InvalidTokens {
+    ) -> Sent {
         let Some(env) = self.environment(device) else {
-            return InvalidTokens::default();
+            return Sent::default();
         };
-        let (apns, live) = tokio::join!(
-            self.deliver(&device.apns_token, env, Message::Alert(n)),
+        let n = n.into();
+        let (alert, live) = tokio::join!(
+            async {
+                match n {
+                    Some(n) => {
+                        self.deliver(&device.apns_token, env, Message::Alert(n))
+                            .await
+                    }
+                    None => Outcome::Skipped,
+                }
+            },
             async {
                 match live {
                     Some(update) if has_activity(device, &update.session_id) => {
                         self.deliver(&device.live_activity_token, env, Message::Live(update))
                             .await
                     }
-                    _ => false,
+                    _ => Outcome::Skipped,
                 }
             }
         );
-        InvalidTokens { apns, live }
+        Sent {
+            invalid: InvalidTokens {
+                apns: alert == Outcome::Invalid,
+                live: live == Outcome::Invalid,
+            },
+            unsent: Parts {
+                alert: alert == Outcome::Unsent,
+                live: live == Outcome::Unsent,
+            },
+        }
     }
 
-    async fn deliver(&self, token: &str, env: &str, message: Message<'_>) -> bool {
+    async fn deliver(&self, token: &str, env: &str, message: Message<'_>) -> Outcome {
         // Device registrations are external input. Never accept path syntax
         // for a token, whether we or the relay construct the APNs request.
         if token.is_empty()
@@ -225,9 +262,9 @@ impl PushClient {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return false;
+            return Outcome::Skipped;
         }
-        let (direct, relay) = tokio::join!(
+        let paths = tokio::join!(
             async {
                 match &self.apns {
                     Some(apns) => apns.send(token, env, message).await,
@@ -236,10 +273,15 @@ impl PushClient {
             },
             self.relay(token, env, message)
         );
-        // A success on either path contradicts a permanent rejection.
-        !matches!(direct, Outcome::Accepted)
-            && !matches!(relay, Outcome::Accepted)
-            && (matches!(direct, Outcome::Invalid) || matches!(relay, Outcome::Invalid))
+        use Outcome::*;
+        match paths {
+            // A success on either path contradicts a permanent rejection.
+            (Accepted, _) | (_, Accepted) => Accepted,
+            (Invalid, _) | (_, Invalid) => Invalid,
+            (Unsent, Unsent | Skipped) | (Skipped, Unsent) => Unsent,
+            (Skipped, Skipped) => Skipped,
+            _ => Failed,
+        }
     }
 
     async fn relay(&self, token: &str, env: &str, message: Message<'_>) -> Outcome {
@@ -279,15 +321,27 @@ enum Outcome {
     Skipped,
     Accepted,
     Invalid,
+    /// It has certainly not been sent, because there was no connection.
+    Unsent,
+    /// Refused, or nobody knows.
     Failed,
     /// Too many requests, and how long to wait if the reply says so.
     Limited(Option<Duration>),
 }
 
 async fn post(request: RequestBuilder, relay: bool) -> Outcome {
-    let Ok(mut response) = request.send().await else {
-        tracing::warn!(relay, "push transport failed");
-        return Outcome::Failed;
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            // Its text can contain the URL.
+            let unsent = error.is_connect();
+            tracing::warn!(relay, unsent, "push transport failed");
+            return if unsent {
+                Outcome::Unsent
+            } else {
+                Outcome::Failed
+            };
+        }
     };
     let status = response.status();
     if status.is_success() {

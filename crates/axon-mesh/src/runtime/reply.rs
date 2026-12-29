@@ -86,6 +86,10 @@ struct Turn {
     rows: BTreeMap<(i64, Row), String>,
     /// The last step that was read from the file. Hooks tell of calls that it does not have yet.
     read: i64,
+    /// Its end was told, and no prompt has come since.
+    is_over: bool,
+    /// How often a prompt came after such an end.
+    next: usize,
 }
 
 impl Turn {
@@ -183,6 +187,7 @@ impl Turn {
             self.echoes.push_back(end.clone());
         }
         self.unhooked = Some(end);
+        self.is_over = true;
     }
 }
 
@@ -234,6 +239,7 @@ impl Turns {
             let end = match event.event_type {
                 Event::UserPrompt => {
                     turn.begin();
+                    turn.next += usize::from(std::mem::take(&mut turn.is_over));
                     match event.first_step {
                         Some(step) => turn.call(step),
                         // The place of an earlier call says nothing about this one.
@@ -272,6 +278,7 @@ impl Turns {
             {
                 return false;
             }
+            turn.is_over = true;
             if let Some((_, ends)) = &mut turn.call {
                 *ends += 1;
             }
@@ -360,6 +367,14 @@ impl Turns {
                 turn.told_without_hook(end);
             }
         });
+    }
+
+    /// Another number than before if another turn has begun since. Only hooks count, so that a
+    /// prompt that is read late from the session file does not.
+    pub(crate) fn number(&self, session: &str, run: &str) -> usize {
+        let turns = self.turns.lock().unwrap();
+        let turn = turns.get(session).filter(|(known, _)| known == run);
+        turn.map_or(0, |(_, turn)| turn.next)
     }
 
     /// How the last turn has ended.

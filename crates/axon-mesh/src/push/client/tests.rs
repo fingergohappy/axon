@@ -214,7 +214,7 @@ async fn apns_h2_signed_alert_live_and_per_token_rejections() {
         ..Default::default()
     };
     let start = Utc::now().timestamp();
-    let result = client.send(&device, &alert(), Some(&live())).await;
+    let result = client.send(&device, &alert(), Some(&live())).await.invalid;
     assert!(result.apns && result.live);
     let mut calls = [requests.try_recv().unwrap(), requests.try_recv().unwrap()];
     calls.sort_by(|a, b| a.path.cmp(&b.path));
@@ -271,7 +271,8 @@ async fn apns_h2_signed_alert_live_and_per_token_rejections() {
                 ..live()
             }),
         )
-        .await;
+        .await
+        .invalid;
     assert!(!result.apns && result.live);
     assert!(
         std::iter::from_fn(|| requests.try_recv().ok()).any(|r| r.body["aps"]["event"] == "end")
@@ -296,7 +297,7 @@ async fn relay_bearer_payload_scoped_activity_and_bark() {
         bark_url: format!("{url}/untrusted"),
         ..Default::default()
     };
-    let rejected = client.send(&device, &alert(), Some(&live())).await;
+    let rejected = client.send(&device, &alert(), Some(&live())).await.invalid;
     assert!(rejected.apns && !rejected.live);
     let req = requests.try_recv().unwrap();
     assert_eq!(req.path, "/bridge/v1/notify");
@@ -310,7 +311,7 @@ async fn relay_bearer_payload_scoped_activity_and_bark() {
     assert!(!client.can_send(&device, "s1"));
     device.session_id = "s1".into();
     assert!(client.can_send(&device, "s1"));
-    let rejected = client.send(&device, &alert(), Some(&live())).await;
+    let rejected = client.send(&device, &alert(), Some(&live())).await.invalid;
     assert!(!rejected.apns && rejected.live);
     let req = requests.try_recv().unwrap();
     assert_eq!(req.body["environment"], "production");
@@ -318,7 +319,7 @@ async fn relay_bearer_payload_scoped_activity_and_bark() {
     assert_eq!(req.body["update"]["stepText"], "building");
     assert_eq!(req.headers[AUTHORIZATION], "Bearer secret");
     device.apns_token = "retry".into();
-    assert!(!client.send(&device, &alert(), None).await.apns);
+    assert!(!client.send(&device, &alert(), None).await.invalid.apns);
     assert_eq!(requests.try_recv().unwrap().body["apnsToken"], "retry");
     assert!(client.has_bark());
     client.bark(&alert()).await;
@@ -328,7 +329,7 @@ async fn relay_bearer_payload_scoped_activity_and_bark() {
     assert_eq!(
         req.body,
         json!({
-            "title":"Session","body":"Allow build?","group":"SiliGo","url":"siligo://session/s1"
+            "title":"Session","body":"Allow build?","group":"Nekox","url":"siligo://session/s1"
         })
     );
     assert!(requests.try_recv().is_err());
@@ -345,7 +346,7 @@ async fn accepted_token_survives_conflicting_response_and_untrusted_paths_are_no
         apns_token: "gone".into(),
         ..Default::default()
     };
-    assert!(!client.send(&device, &alert(), None).await.apns);
+    assert!(!client.send(&device, &alert(), None).await.invalid.apns);
     let mut paths = [
         requests.try_recv().unwrap().path,
         requests.try_recv().unwrap().path,
@@ -354,10 +355,10 @@ async fn accepted_token_survives_conflicting_response_and_untrusted_paths_are_no
     assert_eq!(paths, ["/3/device/gone", "/bridge/v1/notify"]);
     device.environment = "unknown".into();
     assert!(!client.can_send(&device, "s1"));
-    assert!(!client.send(&device, &alert(), None).await.apns);
+    assert!(!client.send(&device, &alert(), None).await.invalid.apns);
     device.environment = "production".into();
     device.apns_token = "../foo?secret".into();
-    assert!(!client.send(&device, &alert(), None).await.apns);
+    assert!(!client.send(&device, &alert(), None).await.invalid.apns);
     assert!(requests.try_recv().is_err());
     cfg.bark_url = "http://example.invalid/secret".into();
     let diagnostic = PushClient::new(&cfg).err().unwrap();
@@ -450,7 +451,8 @@ async fn a_limit_pauses_one_device_token_and_never_removes_it() {
     let mut sent = async |apns: &str, activity: &str| {
         let gone = client
             .send(&device(apns, activity), &alert(), Some(&live()))
-            .await;
+            .await
+            .invalid;
         assert!(!gone.apns && !gone.live, "{apns} {activity}");
         let mut tokens = Vec::new();
         while let Ok((token, authorized)) = calls.try_recv() {
@@ -469,4 +471,82 @@ async fn a_limit_pauses_one_device_token_and_never_removes_it() {
     // Without a time to wait for, the next notification may try.
     assert_eq!(sent("vague", "").await, ["vague"]);
     assert_eq!(sent("vague", "").await, ["vague"]);
+}
+
+#[tokio::test]
+async fn only_what_never_got_a_connection_counts_as_unsent() {
+    const NOTHING: Parts = Parts {
+        alert: false,
+        live: false,
+    };
+    const ALL: Parts = Parts {
+        alert: true,
+        live: true,
+    };
+    let device = DeviceRecord {
+        apns_token: "phone".into(),
+        live_activity_token: "activity".into(),
+        ..Default::default()
+    };
+    let unsent = async |cfg: &NodeConfig| {
+        let client = PushClient::new(cfg).unwrap();
+        client.send(&device, &alert(), Some(&live())).await.unsent
+    };
+    let relay = |url: String| NodeConfig {
+        push_relay_url: url,
+        ..Default::default()
+    };
+    // Bound, so that nobody else gets the port, but without a listener.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refused = format!("http://{}", closed.local_addr().unwrap());
+    assert_eq!(unsent(&relay(refused.clone())).await, ALL);
+    assert_eq!(unsent(&relay("https://relay.invalid".into())).await, ALL);
+
+    // It takes the connection and never answers in TLS.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", silent.local_addr().unwrap());
+    assert_eq!(unsent(&relay(url)).await, ALL);
+
+    // It takes the request and hangs up, so it may have passed it on.
+    let rude = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", rude.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        while let Ok((mut socket, _)) = rude.accept().await {
+            let _ = socket.read(&mut [0; 64]).await;
+        }
+    });
+    assert_eq!(unsent(&relay(url)).await, NOTHING);
+    for status in [400, 429, 500, 503] {
+        let code = StatusCode::from_u16(status).unwrap();
+        let url = serve(Router::new().fallback(post(move || async move { code }))).await;
+        assert_eq!(unsent(&relay(url)).await, NOTHING, "{status}");
+    }
+
+    let dir = TempDir::new().unwrap();
+    let (direct, _) = config(&dir, &refused);
+    assert_eq!(unsent(&direct).await, ALL);
+    let url = serve(Router::new().fallback(post(|| async { StatusCode::OK }))).await;
+    let error =
+        serve(Router::new().fallback(post(|| async { StatusCode::INTERNAL_SERVER_ERROR }))).await;
+    // Nobody knows about the other way.
+    let unclear = NodeConfig {
+        push_relay_url: error,
+        ..direct.clone()
+    };
+    assert_eq!(unsent(&unclear).await, NOTHING);
+    // It has arrived there.
+    let both = NodeConfig {
+        push_relay_url: url.clone(),
+        bark_url: refused,
+        ..direct
+    };
+    assert_eq!(unsent(&both).await, NOTHING);
+    assert!(PushClient::new(&both).unwrap().bark(&alert()).await);
+    let bark = NodeConfig {
+        bark_url: url,
+        ..Default::default()
+    };
+    assert!(!PushClient::new(&bark).unwrap().bark(&alert()).await);
 }
