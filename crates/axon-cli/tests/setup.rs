@@ -1,3 +1,6 @@
+#[path = "common/config.rs"]
+mod config;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -420,14 +423,13 @@ fn daemon_adds_hooks_to_a_new_account_until_they_are_uninstalled() {
     let root = tmp.path();
     let state = root.join(".local/state/axon");
     let config = root.join("config.toml");
-    fs::write(
+    config::write(
         &config,
-        format!(
-            "node_id = \"n\"\nlisten = \"127.0.0.1:0\"\npush_relay_url = \"off\"\nunix_socket = \"{0}/axon.sock\"\ndb_path = \"{0}/axon.db\"\n",
+        &format!(
+            "node_id = \"n\"\nlisten = \"127.0.0.1:0\"\nunix_socket = \"{0}/axon.sock\"\ndb_path = \"{0}/axon.db\"\n",
             state.display()
         ),
-    )
-    .unwrap();
+    );
     let axon = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_axon"));
         cmd.env_clear()
@@ -437,6 +439,7 @@ fn daemon_adds_hooks_to_a_new_account_until_they_are_uninstalled() {
         cmd
     };
     let daemon = || {
+        config::assert_push_is_off(&config);
         Daemon(
             axon(&["--config", config.to_str().unwrap(), "daemon"])
                 .stderr(Stdio::null())

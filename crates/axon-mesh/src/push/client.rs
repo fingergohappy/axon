@@ -1,6 +1,6 @@
 //! Per-node push transports. Keep credentials, notification bodies and URLs
 //! (including reqwest errors that can contain them) out of diagnostics.
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
 use axon_proto::{config::NodeConfig, v1::DeviceRecord};
@@ -8,6 +8,7 @@ use http::StatusCode;
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 mod apns;
 mod pause;
@@ -79,6 +80,7 @@ pub(super) struct PushClient {
     relay_token: String,
     paused: pause::Pauses,
     bark: Option<Url>,
+    pub(super) second_tries: Arc<Semaphore>,
 }
 
 fn endpoint(raw: &str) -> Result<Url> {
@@ -138,6 +140,7 @@ impl PushClient {
             bark: (!cfg.bark_url.trim().is_empty())
                 .then(|| endpoint(&cfg.bark_url))
                 .transpose()?,
+            second_tries: Arc::new(Semaphore::new(super::SECOND_TRIES)),
         })
     }
 

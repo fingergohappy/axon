@@ -1,4 +1,7 @@
 //! What somebody meets who has just installed Axon.
+#[path = "common/config.rs"]
+mod config;
+
 use std::{
     fs,
     net::{TcpListener, TcpStream},
@@ -40,6 +43,11 @@ struct Daemon(Child);
 
 impl Daemon {
     fn start(home: &Path) -> Self {
+        // The very first start has none. It knows no phone either.
+        let path = home.join(".config/axon/config.toml");
+        if path.exists() {
+            config::assert_push_is_off(&path);
+        }
         let mut command = axon(home, &["daemon"]);
         command.stdout(Stdio::null());
         command.stderr(fs::File::create(home.join("log")).unwrap());
@@ -62,11 +70,7 @@ impl Drop for Daemon {
 fn configure(home: &Path, text: &str) {
     let dir = home.join(".config/axon");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("config.toml"),
-        format!("push_relay_url = 'off'\n{text}"),
-    )
-    .unwrap();
+    config::write(&dir.join("config.toml"), text);
 }
 
 #[test]
@@ -83,12 +87,10 @@ fn the_first_start_leaves_a_file_with_the_defaults() {
     );
     drop(daemon);
 
-    fs::write(&path, "# mine\nlisten = '127.0.0.1:0'\n").unwrap();
+    let mine = "# mine\nlisten = '127.0.0.1:0'\npush_relay_url = 'off'\n";
+    fs::write(&path, mine).unwrap();
     drop(Daemon::start(home.path()));
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "# mine\nlisten = '127.0.0.1:0'\n"
-    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), mine);
 
     // A wrong path stays an error.
     let wrong = home.path().join("wrong.toml");

@@ -1,6 +1,8 @@
 //! Exercise the CLI protocol, real shim/PTY and the two mesh listeners.
 //! SQL is read-only evidence of durable state, never a way to drive the workers.
 mod common;
+#[path = "common/config.rs"]
+mod config;
 #[path = "mesh/control.rs"]
 mod control;
 #[path = "mesh/files.rs"]
@@ -118,23 +120,21 @@ impl Node {
         copy_cat(&dir.join("codex"));
         fs::create_dir_all(dir.join("docs/axon-channel")).unwrap();
         fs::write(dir.join("peers.toml"), peers).unwrap();
-        fs::write(
-            dir.join("config.toml"),
-            format!(
+        config::write(
+            &dir.join("config.toml"),
+            &format!(
                 r#"node_id = "{id}"
 listen = "{addr}"
 auth_token = "{TOKEN}"
 cluster_secret = "{SECRET}"
 allowed_workspaces = [{dir:?}]
-push_relay_url = "off"
 db_path = "{}/axon.db"
 unix_socket = "{}/axon.sock"
 "#,
                 dir.display(),
                 dir.display()
             ),
-        )
-        .unwrap();
+        );
         Self {
             id,
             dir,
@@ -145,6 +145,7 @@ unix_socket = "{}/axon.sock"
     }
 
     fn command(&self) -> Command {
+        config::assert_push_is_off(&self.dir.join("config.toml"));
         let mut cmd = Command::new(AXON);
         cmd.current_dir(&self.dir)
             .stdin(Stdio::null())

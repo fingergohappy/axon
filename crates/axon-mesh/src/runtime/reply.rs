@@ -88,8 +88,10 @@ struct Turn {
     read: i64,
     /// Its end was told, and no prompt has come since.
     is_over: bool,
-    /// How often a prompt came after such an end.
+    /// How often a prompt came after an end.
     next: usize,
+    /// How many ends hooks have told of. Not each turn begins with a prompt.
+    ended: usize,
 }
 
 impl Turn {
@@ -238,8 +240,11 @@ impl Turns {
             let is_error = event.event_type == Event::Error;
             let end = match event.event_type {
                 Event::UserPrompt => {
+                    // Or the end is known, and still waits for its hook.
+                    let is_next = turn.is_over || turn.found.iter().any(|f| !f.is_over);
+                    turn.is_over = false;
+                    turn.next += usize::from(is_next);
                     turn.begin();
-                    turn.next += usize::from(std::mem::take(&mut turn.is_over));
                     match event.first_step {
                         Some(step) => turn.call(step),
                         // The place of an earlier call says nothing about this one.
@@ -299,6 +304,7 @@ impl Turns {
                     turn.echoes.pop_front();
                 }
             }
+            turn.ended += 1;
             true
         })
     }
@@ -360,21 +366,22 @@ impl Turns {
     }
 
     /// An end that was put off is told now.
-    pub(super) fn told_late(&self, record: &SessionRecord) {
+    pub(crate) fn told_late(&self, record: &SessionRecord) {
         self.with(record, |turn| {
             turn.found.retain(|f| f.is_over);
-            if let Some(end) = turn.end.clone() {
-                turn.told_without_hook(end);
+            match turn.end.clone() {
+                Some(end) => turn.told_without_hook(end),
+                None => turn.is_over = true,
             }
         });
     }
 
-    /// Another number than before if another turn has begun since. Only hooks count, so that a
-    /// prompt that is read late from the session file does not.
-    pub(crate) fn number(&self, session: &str, run: &str) -> usize {
+    /// How many turns have begun after another, and how many have ended. Only hooks count, so that
+    /// a prompt that is read late from the session file does not.
+    pub(crate) fn number(&self, session: &str, run: &str) -> (usize, usize) {
         let turns = self.turns.lock().unwrap();
         let turn = turns.get(session).filter(|(known, _)| known == run);
-        turn.map_or(0, |(_, turn)| turn.next)
+        turn.map_or((0, 0), |(_, turn)| (turn.next, turn.ended))
     }
 
     /// How the last turn has ended.

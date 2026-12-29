@@ -1058,7 +1058,8 @@ async fn an_agent_of_another_agent_pushes_only_what_it_needs_from_the_user() -> 
             words: None,
             wait: None,
             status: record.session.status,
-            turn: 0,
+            turn: (0, 0),
+            has_waited: false,
             again: None,
         };
         Ok(mesh

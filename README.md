@@ -216,7 +216,7 @@ axon setup --uninstall          # remove them, and the daemon leaves them off
 axon pair
 ```
 
-Run it in a terminal on the machine with your agents. Out of the box Axon listens on `127.0.0.1` only, where no phone gets in. So it shows the addresses of this machine in your LAN and in Tailscale and asks for one, saves `listen` and a new `auth_token` in `~/.config/axon/config.toml`, offers to restart the service and draws a QR code. Scan it in [Nekox for iOS](https://apps.apple.com/app/id6849102298), 1.0.4 or later.
+Run it in a terminal on the machine with your agents. Out of the box Axon listens on `127.0.0.1` only, where no phone gets in. So it shows the addresses of this machine in your LAN and in Tailscale and asks for one, saves `listen` and a new `auth_token` in `~/.config/axon/config.toml`, offers to restart the service and draws a QR code. Scan it in [Nekox for iOS](https://apps.apple.com/app/id6849102298), 1.0.4 or later. Older versions, and Nekox for macOS up to 0.3.0, cannot read this link.
 
 - The phone has to be in the same network. With Tailscale on both, that is everywhere, and encrypted. In a LAN the connection is plain HTTP: whoever listens there can read it, the token included.
 - Axon never offers a public address. To come in from the internet, put a proxy with HTTPS in front of it and set `public_url = "https://axon.example.com"`.
@@ -370,9 +370,9 @@ axon mac script 'tell application "Notes" to activate'
 
 Nekox for iOS gets notifications without any setup. **By default, their title and text go through a relay that this project runs** on Cloudflare ([`deploy/push-relay`](./deploy/push-relay)), which hands them to Apple. Nothing is sent before a phone has registered for notifications.
 
-- **What it receives**: the device token of the phone; a title with the name of the session (by default that of its folder) and of the machine; a text of at most 160 characters; the IDs of the session and the request, and which agent it is. The text is what the agent said last, or what it asks you to approve, which can be **the command it wants to run**. A Live Activity also gets the state of the agent, at most 80 characters of that text and how full its context is.
+- **What it receives**: the device token of the phone; the IP address of the machine that sends; a title with the name of the session (by default that of its folder) and of the machine; a text of at most 160 characters; the IDs of the session and the request, which agent it is and what kind of notification. The text is what the agent said last, what it asks you, the reason of an error, what somebody wrote with `axon send`, or what you have to approve, which can be **the command it wants to run**. A Live Activity also gets the state of the agent, what it waits for, at most 80 characters of that text and how full its context is.
 - **What it can see**: all of this. The connections are encrypted, but not end to end.
-- **What it keeps**: no titles, no texts and no logs. To count, it keeps a shortened hash of the device token, the day of its last notification and a number. After more than 7 days without a notification, these are deleted when the next one passes through without a bearer token, whoever it is for.
+- **What it keeps**: no titles, no texts and no logs. To count, it keeps a shortened hash of the device token, the day of its last notification and a number. The IP address only serves to limit how much one sender can send. The relay writes it nowhere. After more than 7 days without a notification, these are deleted when the next one passes through without a bearer token, whoever it is for.
 - Each device token gets at most 1000 notifications a day.
 - If Axon cannot connect at all, it tries once more after 5 seconds, unless the request is settled or the next turn has begun by then. Anything else is not repeated.
 

@@ -1,6 +1,8 @@
 //! End-to-end tests for CLI ergonomics, remote creation and global search.
 //! Runs on isolated temp directories, ephemeral loopback ports, and self-signed TLS.
 mod common;
+#[path = "common/config.rs"]
+mod config;
 
 use axon_proto::{
     address::PaneKey,
@@ -66,7 +68,6 @@ cluster_secret = \"{SECRET}\"\n\
 tls_cert = \"{}\"\n\
 tls_key = \"{}\"\n\
 allowed_workspaces = [\"{}\"]\n\
-push_relay_url = \"off\"\n\
 db_path = \"{}/axon.db\"\n\
 unix_socket = \"{}/axon.sock\"\n",
             cert_path.display(),
@@ -75,7 +76,7 @@ unix_socket = \"{}/axon.sock\"\n",
             dir.display(),
             dir.display(),
         );
-        fs::write(dir.join("config.toml"), cfg).unwrap();
+        config::write(&dir.join("config.toml"), &cfg);
         let child = Command::new(AXON)
             .env_clear()
             .env("HOME", &dir)
@@ -140,6 +141,7 @@ unix_socket = \"{}/axon.sock\"\n",
 
     fn restart(&mut self) {
         self.stop();
+        config::assert_push_is_off(&self.dir.join("config.toml"));
         let sock = self.dir.join("axon.sock");
         let _ = fs::remove_file(&sock);
         let child = Command::new(AXON)

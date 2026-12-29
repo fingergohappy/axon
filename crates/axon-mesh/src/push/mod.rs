@@ -38,6 +38,9 @@ const TURN_WAIT: Duration = Duration::from_secs(5);
 /// Before the second and last try, if there was no connection.
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 5000 });
 
+/// So many of them can wait for it at the same time.
+const SECOND_TRIES: usize = if cfg!(test) { 4 } else { 64 };
+
 pub(crate) enum Notice<'a> {
     Approval(&'a str, i64),
     Question(&'a str, i64),
@@ -73,7 +76,10 @@ struct Job {
     wait: Option<Wait>,
     /// How things were then.
     status: SessionStatus,
-    turn: usize,
+    /// Its number, and how many have ended.
+    turn: (usize, usize),
+    /// It has waited for the desktop.
+    has_waited: bool,
     /// On the second try, what the first one has not sent.
     again: Option<Parts>,
 }
@@ -257,6 +263,7 @@ impl Mesh {
                 wait,
                 status: s.status,
                 turn: self.providers.turns.number(&s.id, &r.run_id),
+                has_waited: false,
                 again: None,
             })
             .is_err()
@@ -387,7 +394,7 @@ impl Mesh {
         if !client.has_bark() {
             return Ok(());
         }
-        if desktop_active {
+        if desktop_active && !job.has_waited {
             match job.kind {
                 PushKind::Done | PushKind::Error => return Ok(()),
                 PushKind::Approval(_) | PushKind::Question(_) => {
@@ -421,7 +428,8 @@ impl Mesh {
         Ok(())
     }
 
-    fn schedule_delayed_bark(&self, client: Arc<PushClient>, job: Job) {
+    fn schedule_delayed_bark(&self, client: Arc<PushClient>, mut job: Job) {
+        job.has_waited = true;
         let mesh = self.clone();
         tokio::spawn(async move {
             let delay = mesh.waiting_fallback_delay();
@@ -439,7 +447,8 @@ impl Mesh {
         });
     }
 
-    fn schedule_delayed_device(&self, client: Arc<PushClient>, job: Job, device_id: String) {
+    fn schedule_delayed_device(&self, client: Arc<PushClient>, mut job: Job, device_id: String) {
+        job.has_waited = true;
         let mesh = self.clone();
         tokio::spawn(async move {
             let delay = mesh.waiting_fallback_delay();
@@ -472,12 +481,17 @@ impl Mesh {
         if job.again.is_some() {
             return;
         }
+        let Ok(place) = client.second_tries.clone().try_acquire_owned() else {
+            tracing::warn!("too many pushes wait for a second try, so one gets none");
+            return;
+        };
         let (mesh, client, mut job) = (self.clone(), client.clone(), job.clone());
         // The first try has claimed the other key.
         job.key = format!("again:{}", job.key);
         job.again = Some(unsent);
         let device_id = device_id.map(str::to_owned);
         tokio::spawn(async move {
+            let _place = place;
             let mut stop = mesh.stop.clone();
             tokio::select! {
                 biased;
@@ -539,12 +553,14 @@ impl Mesh {
                 {
                     return Ok(None);
                 }
-                if is_again
-                    && !is_prompt
-                    && (m.providers.turns.number(&id, &run) != turn
-                        || status == SessionStatus::Idle && record.session.status != status)
-                {
-                    return Ok(None);
+                if is_again && !is_prompt {
+                    let (begun, ended) = m.providers.turns.number(&id, &run);
+                    if begun != turn.0
+                        || kind != PushKind::Message && ended != turn.1
+                        || status == SessionStatus::Idle && record.session.status != status
+                    {
+                        return Ok(None);
+                    }
                 }
                 let Some(fresh) = load(m, &record)? else {
                     return Ok(None);
@@ -600,7 +616,7 @@ impl Mesh {
         id: &str,
         desktop_active: bool,
     ) -> Result<()> {
-        if desktop_active && !matches!(job.kind, PushKind::Message) {
+        if desktop_active && !job.has_waited && !matches!(job.kind, PushKind::Message) {
             let lookup_id = id.to_owned();
             let device = self
                 .db(move |m| Ok(DeviceService::new(m.store.clone()).get(&lookup_id)?))

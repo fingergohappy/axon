@@ -1061,3 +1061,97 @@ async fn the_second_try_leaves_out_what_is_out_of_date() -> Result<()> {
     )
     .await
 }
+
+/// Each way in which a turn can end and the next one begin.
+#[tokio::test]
+async fn the_second_try_knows_every_kind_of_turn() -> Result<()> {
+    // Only the session file tells the first end, and the next prompt comes before its hook.
+    without_relay(
+        |_, agent| async move {
+            agent.write(agent.user("Fix it"));
+            agent.write(agent.reply("One."));
+            sleep(TRY).await;
+            agent.prompted().await?;
+            sleep(TRY).await;
+            agent.stopped(Some("Two.")).await
+        },
+        |phone| gets_only(phone, "Two."),
+    )
+    .await?;
+    // The agent goes on by itself, which no hook tells.
+    without_relay(
+        |_, agent| async move {
+            agent.stopped(Some("One.")).await?;
+            sleep(TRY).await;
+            agent.stopped(Some("Two.")).await
+        },
+        |phone| gets_only(phone, "Two."),
+    )
+    .await?;
+    // The screen shows the end of the first turn since the start.
+    without_relay(
+        |mesh, agent| async move {
+            let sessions = SessionService::new(mesh.store.clone());
+            let record = sessions
+                .by_instance(agent.pane.instance_id.as_str())?
+                .unwrap();
+            let turns = &mesh.providers.turns;
+            let number = || turns.number(&record.session.id, &record.run_id);
+            turns.told_late(&record);
+            let before = number();
+            agent.prompted().await?;
+            assert_ne!(number(), before);
+            Ok(())
+        },
+        |_| async { Ok(()) },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_second_try_does_not_wait_for_the_desktop_again() -> Result<()> {
+    let delay = Duration::from_secs(3);
+    without_relay(
+        |mesh, agent| async move {
+            mesh.set_waiting_fallback_delay(delay);
+            mesh.desktop_presence
+                .insert_local_for_test("mac", Duration::from_secs(60));
+            asks(&agent).await?;
+            sleep(delay + TRY).await;
+            Ok(())
+        },
+        |mut phone| async move {
+            assert_eq!(timeout(delay, phone.body()).await?, "Bash: make");
+            phone.is_quiet(delay.as_millis() as u64 + 600).await
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn few_pushes_wait_for_a_second_try() -> Result<()> {
+    without_relay(
+        |mesh, agent| async move {
+            for n in 0..SECOND_TRIES + 2 {
+                let mut phone = DeviceRecord {
+                    device_id: format!("phone{n}"),
+                    apns_token: format!("token{n}"),
+                    updated_at: Utc::now(),
+                    ..Default::default()
+                };
+                phone.field_versions.apns_token = 1;
+                DeviceService::new(mesh.store.clone()).merge(&phone)?;
+            }
+            agent.stopped(Some("All done.")).await?;
+            sleep(TRY).await;
+            Ok(())
+        },
+        |mut phone| async move {
+            for _ in 0..SECOND_TRIES {
+                assert_eq!(phone.body().await, "All done.");
+            }
+            phone.is_quiet(PAUSE.as_millis() as u64 + 600).await
+        },
+    )
+    .await
+}
