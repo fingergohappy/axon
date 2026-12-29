@@ -743,7 +743,7 @@ impl Mesh {
     }
 
     /// Past the input box, or not at all.
-    async fn say(
+    pub(crate) async fn say(
         &self,
         record: &SessionRecord,
         pane: &PaneKey,
@@ -754,12 +754,12 @@ impl Mesh {
         let route = self
             .route_or_why(record, pane.pane_id(), instance, idle, false)
             .await
-            .map_err(|why| refusal(StatusCode::CONFLICT, format!("no way to the lead: {why}")))?;
+            .map_err(|why| refusal(StatusCode::CONFLICT, format!("no way to the agent: {why}")))?;
         match self.put(instance, &route, text, idle, Kind::News).await {
             WriteOutcome::Delivered => Ok(()),
             _ => Err(refusal(
                 StatusCode::CONFLICT,
-                "the lead did not take the message",
+                "the agent did not take the message",
             )),
         }
     }

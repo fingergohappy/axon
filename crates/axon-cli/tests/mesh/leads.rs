@@ -90,6 +90,18 @@ impl<'a> FakeClaude<'a> {
         );
     }
 
+    /// What it has asked for was allowed, and is done.
+    fn ran(&self, command: &str) {
+        self.hook(
+            &format!("{command}-ran"),
+            json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": self.dir,
+                "tool_input": {"command": format!("rm -rf {command}"), "description": "harmless"}}),
+        );
+        eventually("it has said so", || {
+            self.answer(&format!("{command}-ran")).is_some()
+        });
+    }
+
     fn answer(&self, name: &str) -> Option<String> {
         fs::read_to_string(self.dir.join(format!("{name}.answer"))).ok()
     }
@@ -281,6 +293,7 @@ fn through_the_lead(owner: &Node, lead: &Node, gateway: &Node) {
     assert!(!lead.inbox().contains("approval="));
     decide(gateway, &card("off").unwrap(), "allow");
     assert_eq!(worker.decision(&n("off"))["behavior"], "allow");
+    worker.ran(&n("off"));
 
     // The lead refuses, and the agent goes on.
     set_leads(owner, &[&lead.key], 60);
@@ -306,9 +319,13 @@ fn through_the_lead(owner: &Node, lead: &Node, gateway: &Node) {
     assert_eq!(decision["interrupt"], Value::Null);
     let message = decision["message"].as_str().unwrap();
     assert!(
-        message.contains("not the user") && message.contains("): name the full path\n"),
+        message.contains("It is not the user")
+            && message.contains("one call: name the full path\n"),
         "{message}"
     );
+    // Also as a message, by the way that the task has come.
+    let followed = "| Follow-up to your task, on the call that was just refused: name the full path | This is from the agent that gave you the task, not from the user.";
+    worker.hears(followed);
     assert!(!rang("one") && card("one").is_none());
     let again = lead.axon(&format!("approval deny {id} --reason no"));
     assert!(again.contains("is over"), "{again}");
@@ -334,6 +351,7 @@ fn through_the_lead(owner: &Node, lead: &Node, gateway: &Node) {
     assert!(summary.ends_with("判断：Deletes a copy. Nothing is lost. I would allow it."));
     decide(gateway, &found, "allow");
     assert_eq!(worker.decision(&n("two")), json!({"behavior": "allow"}));
+    worker.ran(&n("two"));
     lead.hears(&format!("{id} | The user allowed it"));
 
     // A question. It can be answered as soon as the lead knows of it.
@@ -347,9 +365,10 @@ fn through_the_lead(owner: &Node, lead: &Node, gateway: &Node) {
     let decision = worker.decision("question");
     assert_eq!(decision["behavior"], "deny", "{decision}");
     let message = decision["message"].as_str().unwrap();
-    assert!(message.contains("not the words of the user"), "{message}");
-    assert!(message.contains("go on with this answer"), "{message}");
+    assert!(message.contains("It is not the user"), "{message}");
+    assert!(message.contains("The user has set Axon up so"), "{message}");
     assert!(message.contains("\"Which?\" -> y"), "{message}");
+    worker.hears("| Follow-up to your task, the answer to your question: y | This is from");
 
     // The lead does nothing. The user is told in the end, without a word from it.
     set_leads(owner, &[&lead.key], 10);

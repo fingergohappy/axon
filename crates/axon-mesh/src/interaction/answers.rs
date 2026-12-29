@@ -745,12 +745,44 @@ pub(super) struct Lead<'a> {
     name: &'a str,
     /// Why it refuses. An answer has none.
     words: &'a str,
+    /// As the agent has got them with its task.
+    dispatch: &'a str,
+    pane: &'a PaneKey,
 }
 
 impl Lead<'_> {
     /// The user can see on the card that it was not them.
     fn title(&self, what: &str) -> String {
         axon_providers::clip_line(&format!("派单的「{}」{what}", self.name), 300)
+    }
+
+    /// What it says to its agent. That has to hear why somebody else than the user
+    /// speaks here, or it takes this for the words of a stranger.
+    fn says(&self, what: &str, then: &str) -> String {
+        format!(
+            "[axon] dispatch={} from={} | {what}\n\nThis is from {1}, the agent that wrote the task document and gets your report. It is not the user. The user has set Axon up so that requests of a dispatched agent go to the sender of its task first, which can refuse or answer them, but never allow anything. {then}",
+            self.dispatch, self.pane
+        )
+    }
+
+    /// The same once more, by the way that the task has come. An agent has good
+    /// reason to doubt a tool result that speaks for somebody, and some do not
+    /// follow it. This can only be sent when the dialog is closed.
+    async fn follow_up(&self, m: &Mesh, record: &SessionRecord, pane: &PaneKey, what: &str) {
+        let text = format!(
+            "[axon] dispatch={} from={} | Follow-up to your task, {} | This is from the agent that gave you the task, not from the user. It allows nothing",
+            self.dispatch,
+            self.pane,
+            flatten(what)
+        );
+        let sent = match record.instance_id.parse() {
+            Ok(instance) => m.say(record, pane, &instance, &text).await,
+            Err(error) => Err(anyhow::Error::from(error)),
+        };
+        // The tool result says it all, too.
+        if let Err(error) = sent {
+            tracing::debug!(%error, dispatch = self.dispatch, "no follow-up");
+        }
     }
 }
 
@@ -761,8 +793,13 @@ pub(crate) async fn refuse_for_lead(m: &Mesh, referral: &Referral, reason: &str)
     let lead = Lead {
         name: &referral.lead_name,
         words: reason,
+        dispatch: &referral.dispatch_id,
+        pane: &referral.lead,
     };
-    approve(m, record, body, Some(lead)).await.map(drop)
+    approve(m, record.clone(), body, Some(lead)).await?;
+    let text = format!("on the call that was just refused: {reason}");
+    lead.follow_up(m, &record, &referral.pane_key, &text).await;
+    Ok(())
 }
 
 /// `given`: for each question the number of an option, several with commas, or text.
@@ -787,12 +824,21 @@ pub(crate) async fn answer_for_lead(m: &Mesh, referral: &Referral, given: &[Stri
         .zip(given)
         .map(|(q, text)| (q.id.clone(), chosen(q, text)))
         .collect();
+    let question = Mesh::as_put(question, Some(referral));
+    let said = replies(&question, &answers);
+    let said = said.values().filter_map(Value::as_str).collect::<Vec<_>>();
+    let said = said.join(" / ");
     let body = json!({"askId": referral.request_id, "answers": answers});
     let lead = Lead {
         name: &referral.lead_name,
         words: "",
+        dispatch: &referral.dispatch_id,
+        pane: &referral.lead,
     };
-    answer(m, record, body, Some(lead)).await.map(drop)
+    answer(m, record.clone(), body, Some(lead)).await?;
+    let text = format!("the answer to your question: {said}");
+    lead.follow_up(m, &record, &referral.pane_key, &text).await;
+    Ok(())
 }
 
 fn chosen(q: &PromptQuestion, text: &str) -> QuestionAnswer {
@@ -842,12 +888,14 @@ pub(super) async fn approve(
     ensure!(!(allow && by_lead), "only the user can allow this");
     let lead = lead.map(|lead| {
         let title = lead.title(&format!("拒绝了：{}", lead.words));
-        (title, lead.words.to_owned())
+        let says = lead.says(
+            &format!("The sender of your task refuses this one call: {}", lead.words),
+            "The reason is newer than the task document, so follow it where the two differ. If it names another way, take that way now and go on with the task. If it does not, leave this step out, do the others, and report it. Do not get the same effect in a way that the reason does not name.",
+        );
+        (title, lead.words.to_owned(), says)
     });
     let reply = match &lead {
-        Some((_, reason)) => Reply::Lead(format!(
-            "[axon] The agent that gave you this task refused this one call (not the user, who may not know of it): {reason}\nIf this names another way, take that way now and go on with the task; it counts like a follow-up to the task. If it does not, leave this step out, do the others, and report it. Do not get the same effect in a way that it does not name."
-        )),
+        Some((_, _, says)) => Reply::Lead(says.clone()),
         None if allow => Reply::Allow,
         None => Reply::Deny,
     };
@@ -961,7 +1009,7 @@ pub(super) async fn approve(
         }
         let key = [&r.session.id, &r.run_id, &id].map(String::as_str);
         match &lead {
-            Some((title, reason)) => a.refused_by_lead(key, title, reason)?,
+            Some((title, reason, _)) => a.refused_by_lead(key, title, reason)?,
             None => a.resolve(&r.session.id, &r.run_id, &id, decision)?,
         }
         // A refusal stops the agent, but not one whose subagent had asked.
@@ -1071,13 +1119,17 @@ pub(super) async fn answer(
     let said = replies(&question, &req.answers);
     let lead = lead.map(|lead| {
         let words = said.values().filter_map(Value::as_str).collect::<Vec<_>>();
-        (lead.title("回答了"), words.join(" / "))
+        let says = lead.says(
+            &format!("The sender of your task answers your question:\n{}", listed(&said)),
+            "So this is the answer to your question: go on with it as if it stood in the task document. If you report who has answered, name the sender of the task.",
+        );
+        (lead.title("回答了"), words.join(" / "), says)
     });
     let by_lead = lead.is_some();
-    let reply = by_hook.then(|| match plan {
-        Some(_) if by_lead => Reply::Lead(from_lead(&said)),
-        Some(_) => Reply::Answers(said.clone()),
-        None => Reply::Deny,
+    let reply = by_hook.then(|| match (&plan, &lead) {
+        (Some(_), Some((_, _, says))) => Reply::Lead(says.clone()),
+        (Some(_), None) => Reply::Answers(said.clone()),
+        (None, _) => Reply::Deny,
     });
     #[cfg(test)]
     m.pause("before the answer").await;
@@ -1146,7 +1198,7 @@ pub(super) async fn answer(
         } else {
             let key = [&r.session.id, &r.run_id, id].map(String::as_str);
             match &lead {
-                Some((title, words)) => {
+                Some((title, words, _)) => {
                     q.answered_by_lead(key, title, req.answers, words)?;
                     "派单的 agent 已回答，继续执行中"
                 }
@@ -1272,14 +1324,11 @@ fn plan(
     Ok(Plan { native, chat })
 }
 
-fn from_lead(said: &Map<String, Value>) -> String {
+fn listed(said: &Map<String, Value>) -> String {
     let said = said
         .iter()
-        .map(|(question, answer)| format!("{question:?} -> {}\n", answer.as_str().unwrap_or("")));
-    format!(
-        "[axon] Your question is answered, by the agent that gave you this task. It decides such things about its task, so go on with this answer as with a follow-up to the task. These are not the words of the user, so do not report them as such:\n{}",
-        said.collect::<String>()
-    )
+        .map(|(question, answer)| format!("{question:?} -> {}", answer.as_str().unwrap_or("")));
+    said.collect::<Vec<_>>().join("\n")
 }
 
 /// The answers as Claude's own dialog gives them. `plan` has checked them.
