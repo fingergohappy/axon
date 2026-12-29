@@ -1519,3 +1519,29 @@ fn who_starts_a_program_hears_why_it_is_not_there() {
     node.cli(None, &["kill", &stays]);
     node.stop(false);
 }
+
+/// Nothing says so at first, and it cannot come back.
+#[test]
+fn an_agent_without_a_conversation_is_not_forgotten_without_a_word() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    node.start();
+    let key = node.agent();
+    let persist = |key: &PaneKey| {
+        let mut command = node.command();
+        let output = command.args(["persist", &key.to_string()]).output();
+        String::from_utf8(output.unwrap().stderr).unwrap()
+    };
+    assert!(persist(&key).contains("no conversation yet"));
+    let (_, pid, _, _) = node.pane(&key);
+    let snapshot = axon_mux::ProcessSnapshot::capture().unwrap();
+    let shim = snapshot.get(pid).unwrap().ppid;
+    node.stop(true);
+    for pid in [shim, pid] {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    node.start();
+    let list = node.cli(None, &["restore", "--list"]);
+    assert!(list.contains("before its first turn"), "{list}");
+    node.stop(false);
+}

@@ -424,6 +424,7 @@ async fn patch_pane(
                 .map(|name| (window.summary.window_id.as_str(), window.revision, name));
             let (updated, window_name) = metadata.patch_and_describe(&key, patch, rename)?;
             let persist = PersistService::new(m.store.clone());
+            let has_conversation = (persist_target.as_ref()).map(|(_, id, _, _)| !id.is_empty());
             if let Some((provider, native_session_id, cwd, live_spec)) = persist_target {
                 let latest_window = m.window(&key)?;
                 let existing = persist.get(&key)?;
@@ -460,13 +461,17 @@ async fn patch_pane(
             } else if req.persisted == Some(false) {
                 persist.clear_for_pane(&key)?;
             }
-            Ok(json!({
+            let mut answer = json!({
                 "paneKey":key,
                 "windowName":window_name,
                 "displayName":updated.custom_name.unwrap_or_default(),
                 "pinned":updated.pinned,
                 "persisted":updated.persisted
-            }))
+            });
+            if let Some(has_conversation) = has_conversation {
+                answer["hasConversation"] = has_conversation.into();
+            }
+            Ok(answer)
         })
         .await?;
     Ok(Json(result))

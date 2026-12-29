@@ -94,7 +94,7 @@ pub struct PersistedAgentRow {
 pub struct ReconcilePersistReport {
     pub kept_live: usize,
     pub pending_restore: usize,
-    pub dropped_empty_session: usize,
+    pub without_conversation: usize,
     pub dropped_same_boot_exit: usize,
     pub adopted_restores: Vec<(PaneKey, String, PaneKey, axon_proto::address::InstanceId)>,
 }
@@ -318,7 +318,7 @@ impl PersistService {
     ///   and present in `ack_exits`), drop the persisted record (user closed it).
     /// - Otherwise (machine rebooted `boot_id != current_boot_id` even if OS sent
     ///   `SIGTERM`, or shim disappeared unverified):
-    ///   - If `native_session_id` is empty, drop it (no session to resume).
+    ///   - If `native_session_id` is empty, there is nothing to resume: say so.
     ///   - Else mark `pending_restore = 1` for auto-restore.
     pub fn reconcile_startup(
         &self,
@@ -431,7 +431,7 @@ impl PersistService {
                     }
                     if row.native_session_id.trim().is_empty() {
                         clear_for_pane_in_tx(tx, &row.pane_key)?;
-                        report.dropped_empty_session += 1;
+                        report.without_conversation += 1;
                         continue;
                     }
                     report.pending_restore += 1;
@@ -490,8 +490,14 @@ impl PersistService {
                     continue;
                 }
                 if row.native_session_id.trim().is_empty() {
-                    clear_for_pane_in_tx(tx, &row.pane_key)?;
-                    report.dropped_empty_session += 1;
+                    // Whoever has persisted it expects to find it.
+                    tx.execute(
+                        "UPDATE persisted_agents
+                         SET restore_failed=1, restore_error=?2, updated_at=unixepoch()
+                         WHERE pane_key=?1",
+                        params![row.pane_key.to_string(), NO_CONVERSATION],
+                    )?;
+                    report.without_conversation += 1;
                     continue;
                 }
                 tx.execute(
@@ -824,6 +830,9 @@ pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Res
     Ok(())
 }
 
+const NO_CONVERSATION: &str =
+    "it ended before its first turn, so there is no conversation to resume";
+
 fn is_fast_restore_failure(row: &PersistedAgentRow, exit: &ShimExitRecord) -> bool {
     row.restored_at > 0
         && exit.exit_code != Some(0)
@@ -1141,14 +1150,15 @@ mod tests {
         let report = persist.reconcile_startup("boot-1", &live, &ack_exits, &[])?;
         assert_eq!(report.kept_live, 1);
         assert_eq!(report.dropped_same_boot_exit, 1);
-        assert_eq!(report.dropped_empty_session, 1);
+        assert_eq!(report.without_conversation, 1);
         assert_eq!(report.pending_restore, 1);
 
         let pending = persist.pending_restore()?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].pane_key.to_string(), "ffl:p-reboot");
         assert!(!read.get(&r_same_exit.pane_key)?.persisted);
-        assert!(!read.get(&r_empty.pane_key)?.persisted);
+        let empty = persist.get(&r_empty.pane_key)?.unwrap();
+        assert!(empty.restore_failed && empty.restore_error == NO_CONVERSATION);
 
         // Complete restore transfers metadata & persisted flag to new pane key.
         let tree = WorkspaceTreeService::new(store.clone());

@@ -869,6 +869,12 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 println!("{key}\t{state}");
             }
+            if data["hasConversation"] == false {
+                eprintln!(
+                    "It has no conversation yet. Axon can bring it back after a restart only \
+                     once it has begun its first turn."
+                );
+            }
         }
         Restore { host, list, json } => {
             if list {

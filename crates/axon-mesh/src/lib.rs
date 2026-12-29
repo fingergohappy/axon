@@ -1579,13 +1579,13 @@ impl Mesh {
         {
             Ok(persist_report) => {
                 if persist_report.pending_restore > 0
-                    || persist_report.dropped_empty_session > 0
+                    || persist_report.without_conversation > 0
                     || persist_report.dropped_same_boot_exit > 0
                 {
                     tracing::info!(
                         kept_live = persist_report.kept_live,
                         pending_restore = persist_report.pending_restore,
-                        dropped_empty_session = persist_report.dropped_empty_session,
+                        without_conversation = persist_report.without_conversation,
                         dropped_same_boot_exit = persist_report.dropped_same_boot_exit,
                         "persisted agent startup reconciliation"
                     );
