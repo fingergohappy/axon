@@ -45,6 +45,17 @@ impl std::fmt::Display for ExternalEditConflict {
 
 impl std::error::Error for ExternalEditConflict {}
 
+/// Says which document is not there, in the words of the caller, who may be on
+/// another node.
+fn no_doc(error: Error, which: &str) -> anyhow::Error {
+    let is_missing = matches!(error, Error::NotFound);
+    let error = anyhow::Error::from(error);
+    match is_missing {
+        true => error.context(format!("no such document: {which}")),
+        false => error,
+    }
+}
+
 fn is_retryable_transport_error(err: &anyhow::Error) -> bool {
     crate::auth::peer_http_status(err).is_none()
         && err
@@ -140,7 +151,12 @@ pub(super) async fn create(State(m): State<Mesh>, Json(req): Json<Create>) -> Ap
         m.db(move |m| {
             Ok(match req.task {
                 Some(task) => m.channels.create(req.doc_path, &task)?,
-                None => m.channels.register(req.doc_path)?,
+                None => {
+                    let path = req.doc_path.clone();
+                    m.channels
+                        .register(req.doc_path)
+                        .map_err(|e| no_doc(e, &path))?
+                }
             })
         })
         .await?,
@@ -160,7 +176,8 @@ pub(super) async fn read(
 ) -> Api<String> {
     let id = channel(&m, path, peer)?;
     Ok(Json(if id.owner_node_id() == m.store.owner() {
-        m.db(move |m| Ok(m.channels.read(&id)?)).await?
+        m.db(move |m| m.channels.read(&id).map_err(|e| no_doc(e, &id.to_string())))
+            .await?
     } else {
         m.get(id.owner_node_id(), &format!("/peer/v1/channels/{id}"))
             .await?
@@ -190,7 +207,10 @@ pub(super) async fn accept(
     let id = channel(&m, path, peer)?;
     let meta = if id.owner_node_id() == m.store.owner() {
         let meta = m
-            .db(move |m| Ok(m.channels.accept_external_edit(&id)?))
+            .db(move |m| {
+                let meta = m.channels.accept_external_edit(&id);
+                meta.map_err(|e| no_doc(e, &id.to_string()))
+            })
             .await?;
         m.outbox_wake.notify_one();
         meta
@@ -212,7 +232,10 @@ pub(super) async fn accept_by_path(
         (Some(id), None) => {
             if id.owner_node_id() == m.store.owner() {
                 let meta = m
-                    .db(move |m| Ok(m.channels.accept_external_edit(&id)?))
+                    .db(move |m| {
+                        let meta = m.channels.accept_external_edit(&id);
+                        meta.map_err(|e| no_doc(e, &id.to_string()))
+                    })
                     .await?;
                 m.outbox_wake.notify_one();
                 meta
@@ -227,7 +250,10 @@ pub(super) async fn accept_by_path(
         }
         (None, Some(path)) => {
             let meta = m
-                .db(move |m| Ok(m.channels.accept_external_edit_by_path(path)?))
+                .db(move |m| {
+                    let meta = m.channels.accept_external_edit_by_path(&path);
+                    meta.map_err(|e| no_doc(e, &path))
+                })
                 .await?;
             m.outbox_wake.notify_one();
             meta
@@ -387,7 +413,10 @@ pub(super) async fn dispatch(
                     "a headless worker cannot dispatch: it has no terminal to receive the reply. End the turn with QUESTION: and let the lead dispatch"
                 );
             }
-            let req = m.channels.prepare_dispatch(req)?;
+            let channel = req.channel_id.as_ref().map(ToString::to_string);
+            let path = req.doc_path.clone().or(channel).unwrap_or_default();
+            let req = m.channels.prepare_dispatch(req);
+            let req = req.map_err(|e| no_doc(e, &path))?;
             let service = DispatchService::new(m.store.clone());
             // Check the stored fingerprint before forwarding any retry.
             let old = if req.target.node_id() != m.store.owner() {
@@ -1021,7 +1050,7 @@ impl Mesh {
                 Err(Error::Conflict(msg)) if msg.contains("external") => {
                     Err(ExternalEditConflict(msg.to_owned()).into())
                 }
-                Err(err) => Err(err.into()),
+                Err(err) => Err(no_doc(err, &id.to_string())),
             })
             .await?;
         } else {
@@ -1205,7 +1234,10 @@ pub(super) async fn reply(
             }
             let id = match (req.channel_id, req.doc_path) {
                 (Some(id), None) => id,
-                (None, Some(path)) => m.channels.register(path)?.channel_id,
+                (None, Some(path)) => {
+                    let channel = m.channels.register(&path);
+                    channel.map_err(|e| no_doc(e, &path))?.channel_id
+                }
                 _ => return Err(Error::Invalid("expected channelId or local docPath").into()),
             };
             let mut report = req.report;
@@ -1884,6 +1916,16 @@ async fn remote_dispatch_persists_before_first_rpc_and_checks_all_attempts_for_o
     )?;
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (mesh, _worker) = Mesh::new(cfg, peer_map, store, channels, mux, stop_rx, None)?;
+
+    let missing = dir.path().join("missing.md").display().to_string();
+    let request = Create {
+        doc_path: missing.clone(),
+        task: None,
+    };
+    let error = create(State(mesh.clone()), Json(request)).await;
+    let (status, text) = crate::classify_api_error(&error.err().unwrap().0);
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(text, format!("no such document: {missing}"));
 
     let doc = dir.path().join("task.md");
     std::fs::write(&doc, "# Task\n\n## Task\n\nhello\n")?;
