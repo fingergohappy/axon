@@ -946,7 +946,12 @@ impl Mesh {
             .gate_with_meta(key, &physical.instance_id, sender)
             .await;
         held.reason = refusal.map(|refusal| match refusal {
-            gate::Refusal::Draft if held.direct == crate::courier::AFTER_TURN => WaitsFor::Turn,
+            // That way does not need the box, whatever is in it or over it.
+            gate::Refusal::Draft | gate::Refusal::MaybeMenu
+                if held.direct == crate::courier::AFTER_TURN =>
+            {
+                WaitsFor::Turn
+            }
             gate::Refusal::Draft if self.is_typing(&physical.instance_id) => WaitsFor::Typing,
             refusal => refusal.waits_for(),
         });
@@ -3814,6 +3819,50 @@ async fn an_esc_is_not_for_the_turn_after_it() -> Result<()> {
     assert_eq!(unread()?, 2, "the end is told");
     assert!(ends()?);
     assert_eq!(unread()?, 2, "and only once");
+    f.close().await;
+    Ok(())
+}
+
+/// The next turn can end before anything has reported that it began. Both the
+/// hook and the session file tell the end.
+#[tokio::test]
+async fn a_supposed_end_is_not_told_with_the_next_turn() -> Result<()> {
+    use axon_proto::v1::SessionStatus::{Idle, Running};
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let id = &f.pane.instance_id;
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    let set = |status, unread| -> Result<()> {
+        let mut record = sessions.by_instance(id.as_str())?.expect("a session");
+        record.session.status = status;
+        record.session.unread_count = unread;
+        Ok(sessions.upsert(&record)?)
+    };
+    let end = || {
+        let end = serde_json::json!({"hookEventName": "Stop", "fullyIdle": true});
+        crate::runtime::hook_from(&f.mesh, &f.pane, "agy", end)
+    };
+    f.draw("working\n").await?;
+    f.mesh.sample_screen(f.pane.clone()).await?;
+    for from_the_phone in [true, false] {
+        f.report(Running)?;
+        f.keys("\x1b").await?;
+        tokio::time::sleep(quiet).await;
+        f.mesh.sample_screen(f.pane.clone()).await?;
+        assert_eq!(f.status()?, Idle);
+        if from_the_phone {
+            f.mesh.sent_after_esc(id, Utc::now());
+        } else {
+            f.keys("go on").await?;
+            f.keys("\r").await?;
+        }
+        // As a delivery does it, without a word to the rest of the daemon.
+        set(Running, 1)?;
+        assert!(end()?);
+        assert!(end()?);
+        let record = sessions.by_instance(id.as_str())?.expect("a session");
+        assert_eq!(record.session.unread_count, 2, "{from_the_phone}");
+    }
     f.close().await;
     Ok(())
 }

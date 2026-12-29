@@ -24,6 +24,24 @@ mod tools;
 #[derive(Default)]
 pub struct CodexProvider;
 
+/// Whether hooks come from the process that Codex shares among its terminals.
+/// `argv`: that of a process above the hook.
+pub fn is_shared_process(argv: &[String]) -> bool {
+    let mut args = argv.iter().map(String::as_str);
+    let program = Path::new(args.next().unwrap_or_default());
+    // Some have the name of the platform behind their own.
+    let is_codex = (program.file_name())
+        .is_some_and(|name| name == "codex" || name.to_string_lossy().starts_with("codex-"));
+    if !is_codex || !args.any(|arg| arg == "app-server") {
+        return false;
+    }
+    let args: Vec<_> = args.collect();
+    args.iter().enumerate().any(|(i, arg)| {
+        let next = args.get(i + 1).copied().unwrap_or_default();
+        arg.starts_with("--listen=unix") || *arg == "--listen" && next.starts_with("unix")
+    })
+}
+
 pub(crate) fn home_dir(env: &EnvMap) -> Option<PathBuf> {
     let home = user_home(env);
     match get_env(env, "CODEX_HOME").trim() {

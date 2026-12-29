@@ -17,7 +17,7 @@ use axon_proto::{
     },
     v2::PaneLifecycleState,
 };
-use axon_providers::{LaunchSpec, format_resume_command, resume_argv};
+use axon_providers::{LaunchSpec, ProviderId, format_resume_command, resume_argv};
 use axum::{
     Extension, Json,
     extract::{Path as AxumPath, State},
@@ -243,6 +243,8 @@ impl Mesh {
         let current_boot = axon_mux::boot_id();
         let mut response = RestoreAgentsResponse::default();
         let mut groups: BTreeMap<(String, u32, String), Vec<RestoreItem>> = BTreeMap::new();
+        // The daemon is not ready before this is over, so Codex is asked once.
+        let mut own_codex = None;
         for row in pending {
             if row.native_session_id.trim().is_empty() {
                 let key = row.pane_key.clone();
@@ -257,7 +259,22 @@ impl Mesh {
                 args: row.launch_args.clone(),
             };
             let argv = match resume_argv(row.provider, &row.native_session_id, &spec) {
-                Ok(argv) => argv,
+                Ok(mut argv) => {
+                    if row.provider == ProviderId::Codex {
+                        let is_possible = match own_codex {
+                            Some(known) => known,
+                            None => {
+                                use crate::own_codex::{LIMIT_AT_START, is_possible};
+                                is_possible(LIMIT_AT_START).await
+                            }
+                        };
+                        own_codex = Some(is_possible);
+                        if is_possible {
+                            argv.insert(1, "--no-daemon".into());
+                        }
+                    }
+                    argv
+                }
                 Err(reason) => {
                     tracing::warn!(
                         pane = %row.pane_key,

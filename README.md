@@ -209,7 +209,10 @@ axon setup --uninstall          # remove them, and the daemon leaves them off
 - Agents that are already running get the hooks after a restart.
 - If you run the daemon without `axon service install`, run `axon setup` once. From then on the daemon looks after the hooks.
 - Messages from the phone and tasks from other agents reach an agent past its input box, so what you have typed there stays. Commands such as `/compact` still need the box. For agy this works once it has run any `axon` command. After you stop Claude or Codex with Esc, the next message goes through the box again.
-- Codex asks once whether to trust the hooks. In an Axon pane, start it as `codex --no-daemon`. By default all Codex windows share one background server, which also runs their hooks, so Axon cannot tell which pane a hook belongs to.
+- Codex asks once whether to trust the hooks. By default all Codex windows share one background server, which also runs their hooks, so Axon cannot tell which pane a hook belongs to and shows no state.
+  - Put `alias codex="codex --no-daemon"` in your shell's startup file. Each Codex has its own process then. Axon adds the option itself to a Codex that it resumes, but not to commands that you give it, such as `axon new --cmd codex`.
+  - With the alias, write `command codex queue ...` and `command codex --remote ...`: both refuse `--no-daemon`.
+  - A turn ends when you close its terminal, and each further Codex takes about 70 MB instead of 25.
 - A settings file that is a symlink is not changed. Setup reports it as `skipped` and exits with an error.
 
 ### 3. Pair a Phone

@@ -1029,11 +1029,13 @@ fn describe(status: ExitStatus) -> String {
 
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            std::fs::metadata(dir.join(program))
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+        std::env::split_paths(&path).any(|dir| is_executable(&dir.join(program)))
     })
+}
+
+pub(crate) fn is_executable(program: &Path) -> bool {
+    std::fs::metadata(program)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Peer errors normally hide their text. Here it says what to correct, such as
