@@ -141,6 +141,13 @@ pub fn is_gone(pid: u32, start_time: u64) -> bool {
     is_missing || identity(pid).is_some_and(|info| info.start != start_time || info.zombie)
 }
 
+/// Whether a process with this name can be this program. The system cuts long
+/// names, and it does not tell every one.
+fn may_run(comm: &str, program: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    program.as_bytes().starts_with(comm.as_bytes())
+}
+
 /// Whether there is a shim that may belong to one of these panes, although their
 /// programs are gone. `live` are the programs of the panes that answer.
 pub(crate) fn has_ending_shim(
@@ -155,7 +162,10 @@ pub(crate) fn has_ending_shim(
                 && argv[1] == "shim"
                 && std::path::Path::new(&argv[0]).file_name() == Some(program)
         };
-        !info.stat.starts_with('Z') && argv(info.pid).is_some_and(is_it)
+        // Asking every process for its command line takes long on a Mac.
+        may_run(&info.comm, program)
+            && !info.stat.starts_with('Z')
+            && argv(info.pid).is_some_and(is_it)
     };
     let is_of_another = |pid: &u32| {
         let env = || read_process_env_keys(*pid, &["AXON_INSTANCE_ID"])?.remove("AXON_INSTANCE_ID");
@@ -1833,5 +1843,14 @@ mod tests {
             ])
         );
         assert!(!parsed.contains_key("SECRET"));
+    }
+
+    #[test]
+    fn only_a_name_that_cannot_be_the_program_is_passed_over() {
+        let may = |comm| may_run(comm, "axon-of-tomorrow-morning".as_ref());
+        assert!(may("axon-of-tomorrow-morning"));
+        assert!(may("axon-of-tomorro"), "Linux keeps 15 bytes");
+        assert!(may(""), "a Mac may not tell");
+        assert!(!may("bash") && !may("axon-of-tomorrow-morning-2"));
     }
 }
