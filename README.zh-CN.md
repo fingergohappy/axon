@@ -151,6 +151,8 @@ axon daemon
 # 或直接注册并启动用户级服务（Linux/Fedora 使用 systemd --user，macOS 使用 launchd）
 axon service install
 axon service status
+# Linux 上退出登录时，systemd 会结束它和所有窗口，除非打开 linger：
+# sudo loginctl enable-linger $USER
 
 # 可选：让 Agent 按你实际敲的命令命名（例如 alias `clt`），加到 ~/.zshrc
 eval "$(axon shell-init zsh)"

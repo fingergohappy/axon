@@ -151,6 +151,8 @@ axon daemon
 # Or install and start as a user service (systemd on Linux/Fedora, launchd on macOS)
 axon service install
 axon service status
+# On Linux, systemd stops it and all windows when you log out, unless lingering is on:
+# sudo loginctl enable-linger $USER
 
 # Optional: name agents after the command you type (e.g. an alias `clt`); add to ~/.zshrc
 eval "$(axon shell-init zsh)"
