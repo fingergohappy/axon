@@ -1267,3 +1267,80 @@ fn a_report_closes_the_earlier_tasks_of_its_channel() -> Result<()> {
     }
     Ok(())
 }
+
+fn reports(store: &Store, named: Option<&str>, channel: &str, t: i64) -> Result<()> {
+    let report = serde_json::from_value(json!({
+        "dispatchId": named, "sectionId": format!("s{t}"), "kind": "report",
+        "heading": "## Report", "body": "", "statusLine": "DONE: x"
+    }))?;
+    crate::OutboxService::new(store.clone()).enqueue(
+        &channel.parse()?,
+        &report,
+        None,
+        START + t,
+    )?;
+    Ok(())
+}
+
+fn present(svc: &WatchdogService, t: i64) -> Result<Vec<String>> {
+    let work = svc.present_work(
+        &"edge:target".parse()?,
+        &"targetInstance".parse()?,
+        START + t,
+    )?;
+    Ok(work.into_iter().map(|task| task.dispatch_id).collect())
+}
+
+#[test]
+fn a_task_with_a_later_report_in_its_channel_is_no_present_work() -> Result<()> {
+    let svc = three_tasks(Store::open(":memory:", "edge")?, deliver)?;
+    assert_eq!(present(&svc, 1)?, ["d1", "d2", "d3"]);
+    // One from before, and one of another agent that had the same document.
+    reports(&svc.store, None, "origin/task", -1)?;
+    let other = DispatchRequest {
+        dispatch_id: "o1".into(),
+        target: "edge:other".parse()?,
+        ..request()
+    };
+    deliver(&svc.store, &other)?;
+    reports(&svc.store, Some("o1"), "origin/task", 2)?;
+    assert_eq!(present(&svc, 3)?, ["d1", "d2", "d3"]);
+    // It names the earlier one, which closes only that.
+    reports(&svc.store, Some("d1"), "origin/task", 4)?;
+    assert_eq!(present(&svc, 5)?, ["d3"]);
+    // It names none.
+    reports(&svc.store, None, "origin/other", 6)?;
+    assert!(present(&svc, 7)?.is_empty());
+    // Their senders may not know of it, so the watchdog goes on.
+    assert_eq!(svc.active_dispatches()?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn a_task_that_was_left_does_not_count_for_ever() -> Result<()> {
+    let svc = target()?;
+    tick(&svc, 1, Gate(Running), true)?;
+    tick(&svc, 2, Gate(Idle), false)?;
+    assert_eq!(present(&svc, 31)?, ["d1"]);
+    assert_eq!(
+        tick(&svc, 32, Gate(Idle), false)?,
+        [Kind::IdleWithoutReport]
+    );
+    assert!(present(&svc, 33)?.is_empty(), "nothing has happened since");
+    // It goes on, perhaps with this.
+    tick(&svc, 100, Gate(Running), true)?;
+    assert_eq!(present(&svc, 101)?, ["d1"]);
+    // After an hour, that can be anything.
+    tick(&svc, 3631, Gate(Running), true)?;
+    assert_eq!(present(&svc, 3631)?, ["d1"]);
+    tick(&svc, 3632, Gate(Running), true)?;
+    assert!(present(&svc, 3632)?.is_empty());
+
+    // One that has never been idle.
+    let svc = target()?;
+    let day = 24 * 3600;
+    tick(&svc, day - 1, Gate(Running), true)?;
+    assert_eq!(present(&svc, day - 1)?, ["d1"]);
+    assert!(present(&svc, day)?.is_empty());
+    Ok(())
+}

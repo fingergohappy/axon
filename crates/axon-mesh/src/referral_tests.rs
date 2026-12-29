@@ -318,3 +318,72 @@ fn an_id_from_a_peer_is_one_of_its_own() {
         assert!(!is_id_of("b", id), "{id}");
     }
 }
+
+/// Gives `target` a task from somebody else, so many seconds ago.
+fn has_task(
+    f: &AgentFixture,
+    (target, instance): (&PaneKey, &InstanceId),
+    id: &str,
+    ago: i64,
+) -> Result<()> {
+    let task = DispatchRequest {
+        target: target.clone(),
+        channel_id: Some("boss/ch-2".parse()?),
+        sender_node_id: "boss".into(),
+        sender_pane_key: Some("boss:p-boss".parse()?),
+        ..f.dispatch(id, DispatchDeliveryMode::Safe)?
+    };
+    let gate = axon_proto::v2::GateObservation {
+        instance_id: instance.clone(),
+        run_id: Some("run".into()),
+        state: axon_proto::v2::GateState::Idle,
+        source: "hook".into(),
+        observed_at: Utc::now(),
+    };
+    let service = DispatchService::new(f.mesh.store.clone());
+    service.submit(&task, Some(&gate))?;
+    let claim = service.claim(target, &gate)?.expect("a claim");
+    let at = Utc::now().timestamp() - ago;
+    service.finish(&claim, WriteOutcome::Delivered, at)?;
+    Ok(())
+}
+
+const DAYS: i64 = 4 * 24 * 3600;
+
+#[tokio::test]
+async fn a_lead_with_an_old_task_of_its_own_is_asked_again() -> Result<()> {
+    let (f, lead) = agents().await?;
+    let ask = Ask {
+        id: "origin/1a".into(),
+        dispatch_id: "task".into(),
+        lead: f.sender.clone(),
+        instance: None,
+        pane_key: f.pane.pane_key.clone(),
+        tool: "Bash".into(),
+        is_question: false,
+        length: 1,
+        wait_secs: 60,
+    };
+    has_task(&f, (&f.sender, &lead), "old", DAYS)?;
+    f.mesh.hand_to_lead(&ask).await?;
+    has_task(&f, (&f.sender, &lead), "new", 60)?;
+    let error = f.mesh.hand_to_lead(&ask).await.unwrap_err();
+    assert!(error.to_string().contains("works for another"), "{error}");
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_old_task_of_somebody_else_does_not_hide_whose_this_one_is() -> Result<()> {
+    let (f, _lead) = agents().await?;
+    let agent = (&f.pane.pane_key, &f.pane.instance_id);
+    has_task(&f, agent, "old", DAYS)?;
+    asks(&f, permission())?;
+    has_task(&f, agent, "new", 60)?;
+    let mut second = permission();
+    second["permId"] = "r-2".into();
+    let id = crate::runtime::ask_lead(&f.mesh, &f.pane, &f.sender, second)?;
+    assert_eq!(id, None, "nobody knows whose it is");
+    f.close().await;
+    Ok(())
+}

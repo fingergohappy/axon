@@ -374,22 +374,37 @@ impl Mesh {
     /// The task that this agent works on. None also if it has several from
     /// different agents: nobody knows whose it is about.
     fn task_of(&self, pane: &PaneInstance) -> Result<Option<DispatchRequest>> {
-        let tasks = WatchdogService::new(self.store.clone()).active_dispatches()?;
-        let mut tasks = tasks.into_iter().filter(|(task, instance)| {
-            task.target == pane.pane_key
-                && *instance == pane.instance_id
-                && of_task(&task.dispatch_id)
-        });
-        let Some((mut task, _)) = tasks.next() else {
-            return Ok(None);
+        let watchdog = WatchdogService::new(self.store.clone());
+        let mut tasks: Vec<_> = watchdog
+            .active_dispatches()?
+            .into_iter()
+            .filter(|(task, instance)| {
+                task.target == pane.pane_key
+                    && *instance == pane.instance_id
+                    && of_task(&task.dispatch_id)
+            })
+            .map(|(task, _)| task)
+            .collect();
+        let is_of_one = |tasks: &[DispatchRequest]| {
+            tasks
+                .windows(2)
+                .all(|two| two[0].sender_pane_key == two[1].sender_pane_key)
         };
-        for (other, _) in tasks {
-            if other.sender_pane_key != task.sender_pane_key {
+        if !is_of_one(&tasks) {
+            // An old one that nobody has closed does not count beside others.
+            tasks = self.present_work(&pane.pane_key, &pane.instance_id)?;
+            if !is_of_one(&tasks) {
                 return Ok(None);
             }
-            task = other;
         }
-        Ok(Some(task))
+        Ok(tasks.pop())
+    }
+
+    fn present_work(&self, pane: &PaneKey, instance: &InstanceId) -> Result<Vec<DispatchRequest>> {
+        let watchdog = WatchdogService::new(self.store.clone());
+        let mut work = watchdog.present_work(pane, instance, Utc::now().timestamp())?;
+        work.retain(|task| of_task(&task.dispatch_id));
+        Ok(work)
     }
 
     /// Who is to be asked first about this request, if anybody.
@@ -680,11 +695,7 @@ impl Mesh {
                         ));
                     }
                 }
-                let works = watchdog
-                    .active_dispatches()?
-                    .iter()
-                    .any(|(task, _)| task.target == lead && of_task(&task.dispatch_id));
-                if works {
+                if !m.present_work(&lead, &instance)?.is_empty() {
                     return Err(no("the lead works for another agent itself"));
                 }
                 let record = SessionService::new(m.store.clone()).by_instance(instance.as_str())?;
