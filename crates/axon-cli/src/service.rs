@@ -220,6 +220,7 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
         execute,
     );
     if matches!(manager, Manager::Systemd)
+        && (result.is_ok() || !matches!(action, Action::Install))
         && let Some(user) = ends_at_logout(action, loginctl)
     {
         eprintln!(
