@@ -317,10 +317,18 @@ pub fn config_from(path: &Path, raw: &str) -> Result<(NodeConfig, PeersConfig)> 
     let table = read_config(&peers_path, false)?;
     let mut node: NodeConfig = raw.parse().map_err(|e| bad(path, raw, e))?;
     let peers: PeersConfig = table.parse().map_err(|e| bad(&peers_path, &table, e))?;
+    node.db_path = expand(&node.db_path)?;
+    let local = raw.parse::<toml::Table>().unwrap_or_default();
+    // The host name can change at any time, and the history belongs to the one
+    // that the database has. What is wrong with that, the daemon will tell.
+    if !local.contains_key("node_id")
+        && let Ok(Some(owner)) = Store::owner_of(&node.db_path)
+    {
+        node.node_id = owner;
+    }
     // The shared inventory may list the exact local ID. Normalizing another
     // spelling to it must never silently remove a different host.
     let literal = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
-    let local = literal(raw);
     let local = local
         .get("node_id")
         .and_then(|v| v.as_str())
@@ -336,7 +344,6 @@ pub fn config_from(path: &Path, raw: &str) -> Result<(NodeConfig, PeersConfig)> 
         }
     }
     node.unix_socket = expand(&node.unix_socket)?;
-    node.db_path = expand(&node.db_path)?;
     for root in &mut node.allowed_workspaces {
         *root = expand(root)?;
     }
@@ -2107,6 +2114,27 @@ mod tests {
     }
 
     #[cfg(not(feature = "quic"))]
+    /// It may be called something else every day, for example by the network.
+    #[test]
+    fn a_new_host_name_does_not_rename_the_machine() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (file, db) = (dir.path().join("config.toml"), dir.path().join("axon.db"));
+        let name = |line: &str| -> Result<String> {
+            let text = format!("{line}\ndb_path = \"{}\"\n", db.display());
+            Ok(config_from(&file, &text)?.0.node_id)
+        };
+        let of_the_host = NodeConfig::default().node_id;
+        assert_eq!(name("")?, of_the_host, "there is no database yet");
+        assert!(!db.exists());
+        drop(Store::open(&db, "as-it-was")?);
+        assert_eq!(name("")?, "as-it-was");
+        // Then the daemon says what to do.
+        assert_eq!(name("node_id = \"other\"")?, "other");
+        fs::write(&db, "no database")?;
+        assert_eq!(name("")?, of_the_host);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rejects_quic_listener_before_opening_sockets_or_tls_files() {
         let config = super::NodeConfig {
