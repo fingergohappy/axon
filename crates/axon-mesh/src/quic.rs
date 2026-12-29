@@ -286,14 +286,22 @@ pub(super) async fn run(
         return Ok(());
     }
     let again = || Server::bind(&mesh.config, acceptor);
-    let server = listen::wait(mesh, listen::QUIC, address, tried, again).await;
-    let Some(server) = server.flatten() else {
-        return Ok(());
-    };
-    let at = server.endpoint.local_addr().ok();
-    tokio::select! {
-        result = serve(Some(server), mesh.clone()) => result,
-        _ = listen::watch(mesh, listen::QUIC, address, at) => Ok(()),
+    let mut tried = tried;
+    loop {
+        let server = listen::wait(mesh, listen::QUIC, address, tried, again).await;
+        let Some(server) = server.flatten() else {
+            return Ok(());
+        };
+        let endpoint = server.endpoint.clone();
+        tokio::select! {
+            result = serve(Some(server), mesh.clone()) => return result,
+            _ = listen::is_gone(endpoint.local_addr().ok()) => {}
+        }
+        // Until its connections have ended, it keeps the port.
+        endpoint.close(0u32.into(), b"address gone");
+        let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+        drop(endpoint);
+        tried = again().await;
     }
 }
 

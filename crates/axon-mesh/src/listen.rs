@@ -15,10 +15,8 @@ use std::{
     time::Duration,
 };
 
+/// Both a try to listen and a look at an address take next to no time.
 const RETRY: Duration = Duration::from_secs(3);
-/// An address that goes away takes no listener with it: that one works again
-/// when the address is back. This is only to tell.
-const CHECK: Duration = Duration::from_secs(15);
 
 /// The keys in config.toml.
 pub(crate) const TCP: &str = "listen";
@@ -113,20 +111,21 @@ pub(crate) async fn wait<T, F: Future<Output = Result<T>>>(
     }
 }
 
-/// Tells when the address of a listener goes away and comes back. Never ends.
-pub(crate) async fn watch(m: &Mesh, key: &'static str, address: &str, at: Option<SocketAddr>) {
+/// Ends when this machine does not have the address any more. Not every system
+/// lets an old listener work again when the address is back, so the caller has
+/// to make a new one.
+pub(crate) async fn is_gone(at: Option<SocketAddr>) {
     let at = at.filter(|at| !at.ip().is_loopback() && !at.ip().is_unspecified());
     let Some(mut at) = at else {
         return std::future::pending().await;
     };
     at.set_port(0);
     loop {
-        tokio::time::sleep(CHECK).await;
-        let gone = UdpSocket::bind(at)
-            .err()
-            .filter(|error| error.kind() == io::ErrorKind::AddrNotAvailable);
-        let gone = gone.map(|error| problem(key, &error.into()));
-        m.listening.set(key, address, gone);
+        tokio::time::sleep(RETRY).await;
+        let probe = UdpSocket::bind(at);
+        if probe.is_err_and(|error| error.kind() == io::ErrorKind::AddrNotAvailable) {
+            return;
+        }
     }
 }
 
@@ -157,6 +156,16 @@ mod tests {
         let all = list(State(m.clone())).await.ok().unwrap().0;
         assert_eq!((all[0].key, &all[0].problem), (TCP, &None));
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_address_that_is_missing_is_gone() {
+        let is_gone = async |at: &str| {
+            let at = is_gone(Some(at.parse().unwrap()));
+            tokio::time::timeout(4 * RETRY, at).await.is_ok()
+        };
+        assert!(is_gone("192.0.2.1:7420").await);
+        assert!(!is_gone("127.0.0.1:7420").await && !is_gone("0.0.0.0:7420").await);
     }
 
     #[tokio::test]

@@ -291,31 +291,36 @@ pub fn config_path(path: Option<&Path>) -> Result<PathBuf> {
     Ok(expand(path.to_str().context("invalid config path")?)?.into())
 }
 
+fn read_config(path: &Path, is_required: bool) -> Result<String> {
+    match fs::read_to_string(path) {
+        Err(e) if !is_required && e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
+        Ok(text) => Ok(text),
+    }
+}
+
 pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
     let is_explicit = path.is_some() || config_from_env().is_some();
     let path = config_path(path)?;
     let _ = files::CONFIG.set(path.clone());
-    let read = |path: &Path, required: bool| -> Result<String> {
-        match fs::read_to_string(path) {
-            Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
-            Ok(text) => Ok(text),
-        }
-    };
+    config_from(&path, &read_config(&path, is_explicit)?)
+}
+
+/// What a daemon would make of this text in this file.
+pub fn config_from(path: &Path, raw: &str) -> Result<(NodeConfig, PeersConfig)> {
     let bad = |path: &Path, text: &str, error: ConfigError| BadConfig {
         path: path.to_owned(),
         line: error.line(text),
         error,
     };
-    let raw = read(&path, is_explicit)?;
     let peers_path = path.with_file_name("peers.toml");
-    let table = read(&peers_path, false)?;
-    let mut node: NodeConfig = raw.parse().map_err(|e| bad(&path, &raw, e))?;
+    let table = read_config(&peers_path, false)?;
+    let mut node: NodeConfig = raw.parse().map_err(|e| bad(path, raw, e))?;
     let peers: PeersConfig = table.parse().map_err(|e| bad(&peers_path, &table, e))?;
     // The shared inventory may list the exact local ID. Normalizing another
     // spelling to it must never silently remove a different host.
     let literal = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
-    let local = literal(&raw);
+    let local = literal(raw);
     let local = local
         .get("node_id")
         .and_then(|v| v.as_str())
@@ -1877,7 +1882,6 @@ pub async fn serve(
             "peer quic_addr configured without --features quic, falling back to WebSocket (WSS for HTTPS peers)"
         );
     }
-    let tcp = listen(&config).await;
     let (config, store, channels, mux, uds, _guard, acceptor) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let acceptor = tls::acceptor(&config)?;
@@ -1920,6 +1924,8 @@ pub async fn serve(
         .await??;
     let (stop, wait) = tokio::sync::watch::channel(false);
     let (mesh, worker) = Mesh::new(config, peers, store, channels, mux, wait.clone(), observer)?;
+    // Only now is it certain that no other daemon runs here.
+    let tcp = listen(&mesh.config).await;
     #[cfg(feature = "quic")]
     let udp = quic::Server::bind(&mesh.config, acceptor.as_ref()).await;
     let database = mesh.database.clone();
@@ -1938,26 +1944,31 @@ pub async fn serve(
         let public = async {
             let address = mesh.config.listen.trim();
             let again = || listen(&mesh.config);
-            let Some(tcp) = listen::wait(&mesh, listen::TCP, address, tcp, again).await else {
-                return Ok(());
-            };
-            let at = tcp.local_addr().ok();
-            let routes = mesh.routes(false);
-            let stopped = wait_for_stop();
-            let served = async {
-                if let Some(acceptor) = acceptor.clone() {
-                    axum::serve(tls::TlsListener::new(tcp, acceptor), routes)
-                        .with_graceful_shutdown(stopped)
-                        .await
-                } else {
-                    axum::serve(tcp, routes)
-                        .with_graceful_shutdown(stopped)
-                        .await
+            let mut tried = tcp;
+            loop {
+                let tcp = listen::wait(&mesh, listen::TCP, address, tried, again).await;
+                let Some(tcp) = tcp else {
+                    return Ok(());
+                };
+                let at = tcp.local_addr().ok();
+                let routes = mesh.routes(false);
+                let stopped = wait_for_stop();
+                let served = async {
+                    if let Some(acceptor) = acceptor.clone() {
+                        axum::serve(tls::TlsListener::new(tcp, acceptor), routes)
+                            .with_graceful_shutdown(stopped)
+                            .await
+                    } else {
+                        axum::serve(tcp, routes)
+                            .with_graceful_shutdown(stopped)
+                            .await
+                    }
+                };
+                tokio::select! {
+                    result = served => return result,
+                    _ = listen::is_gone(at) => {}
                 }
-            };
-            tokio::select! {
-                result = served => result,
-                _ = listen::watch(&mesh, listen::TCP, address, at) => Ok(()),
+                tried = again().await;
             }
         };
         let servers = async {

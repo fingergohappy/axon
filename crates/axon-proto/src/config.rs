@@ -158,7 +158,16 @@ impl ConfigError {
         match self {
             Self::InvalidToml { line, .. } => Some(*line),
             Self::EmptyNodeId | Self::InvalidNodeId(_) => of_key("node_id"),
-            Self::EmptyListen | Self::EmptyAuthTokenForRemoteListen => of_key("listen"),
+            Self::EmptyListen => of_key("listen"),
+            Self::EmptyAuthTokenForRemoteListen => {
+                let is_local = |at: usize| {
+                    let line = text.lines().nth(at - 1).unwrap_or_default();
+                    let local = ["127.", "localhost", "[::1]"];
+                    local.iter().any(|address| line.contains(address))
+                };
+                let of_remote = |key| of_key(key).filter(|at| !is_local(*at));
+                of_remote("listen").or_else(|| of_remote("quic_listen"))
+            }
             Self::InvalidAuthToken => of_key("auth_token"),
             Self::EmptyDbPath => of_key("db_path"),
             Self::IncompleteTls => of_key("tls_cert").or_else(|| of_key("tls_key")),
