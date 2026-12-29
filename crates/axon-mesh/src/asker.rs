@@ -24,6 +24,10 @@ const CHECK: Duration = Duration::from_secs(2);
 /// How long the process of a new request may take until it waits.
 const START: Duration = Duration::from_secs(10);
 
+/// How soon after a request its process waits, if there is one. The user can be
+/// quicker, for they are told at the same time.
+const SOON: Duration = Duration::from_secs(3);
+
 type Key = (InstanceId, String);
 
 /// What the user says elsewhere.
@@ -72,6 +76,19 @@ impl Askers {
         let all = self.0.lock().unwrap();
         let sender = all.get(&(instance.clone(), id.into()));
         sender.is_some_and(|s| !s.is_closed())
+    }
+
+    /// As `has`, but the process of a new request may still be on its way.
+    pub(crate) async fn has_soon(&self, instance: &InstanceId, id: &str) -> bool {
+        let is_new = || {
+            let expected = self.1.lock().unwrap();
+            let mut all = expected.iter();
+            all.any(|((i, r), at)| i == instance && r == id && at.elapsed() < SOON)
+        };
+        while !self.has(instance, id) && is_new() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        self.has(instance, id)
     }
 
     /// Whether a process of this agent waits for any answer.
@@ -188,7 +205,10 @@ impl Mesh {
 
 #[cfg(test)]
 mod tests {
+    use axon_proto::v1::SessionStatus;
+
     use super::*;
+    use crate::agent_fixture::AgentFixture;
 
     #[test]
     fn only_a_process_that_still_waits_can_be_answered() {
@@ -221,5 +241,60 @@ mod tests {
         drop(old);
         askers.take(&one, "a").unwrap().send(Reply::Deny).unwrap();
         assert_eq!(new.try_recv().unwrap(), Reply::Deny);
+    }
+
+    /// The user hears of a request before the process of its hook waits.
+    #[tokio::test]
+    async fn an_answer_can_be_quicker_than_the_process_that_takes_it() -> Result<()> {
+        let permission = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+            "permId": "r-1", "tool_input": {"command": "rm -rf x"}});
+        let question = json!({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+            "tool_use_id": "r-1", "tool_input": {"questions": [{"question": "Which?",
+                "options": [{"label": "x"}, {"label": "y"}]}]}});
+        for (action, payload) in [("approve", permission), ("answer", question)] {
+            let f = AgentFixture::new().await?;
+            f.report(SessionStatus::Running)?;
+            f.hook(payload)?;
+            let sessions = SessionService::new(f.mesh.store.clone());
+            let record = sessions.by_instance(f.pane.instance_id.as_str())?.unwrap();
+            let (body, reply) = match sessions.pending_questions()?.first() {
+                None => {
+                    let body = json!({"permId": "r-1", "decision": "allow"});
+                    (body, Reply::Allow)
+                }
+                Some(asked) => {
+                    let one = &asked.questions[0];
+                    let given = json!({(one.id.clone()): {"selectedIds": [one.options[1].id]}});
+                    let said = json!({"Which?": "y"}).as_object().unwrap().clone();
+                    (
+                        json!({"askId": "r-1", "answers": given}),
+                        Reply::Answers(said),
+                    )
+                }
+            };
+            let (mesh, instance) = (f.mesh.clone(), f.pane.instance_id.clone());
+            let process = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                mesh.askers.wait(&instance, "r-1").await
+            });
+            let method = reqwest::Method::POST;
+            crate::interaction::handle(&f.mesh, record, action, None, method, body).await?;
+            assert_eq!(process.await??, reply);
+            assert_eq!(f.received().await?, "", "no key is pressed");
+            f.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_long_for_a_process_that_does_not_come() {
+        let askers = Askers::default();
+        let one: InstanceId = "i-1".parse().unwrap();
+        let start = Instant::now();
+        assert!(!askers.has_soon(&one, "a").await);
+        askers.expect(&one, "a");
+        askers.forget("a");
+        assert!(!askers.has_soon(&one, "a").await);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

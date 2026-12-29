@@ -871,11 +871,12 @@ pub(super) async fn approve(
         .await?;
     let asked_for = approval.command.clone();
     let instance: InstanceId = r.instance_id.parse()?;
+    let by_hook = m.askers.has_soon(&instance, &id).await;
     let answered = m.dialogs.lock().unwrap().was_answered(&instance, &id);
     let checked = if answered {
         // A key now could go to the next dialog.
         Err(error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting"))
-    } else if m.askers.has(&instance, &id) {
+    } else if by_hook {
         Ok(None)
     } else if by_lead {
         Err(NobodyWaits.into())
@@ -1038,6 +1039,7 @@ pub(super) async fn answer(
         Some(plan(r.session.provider, &question, &req.answers, chat)?)
     };
     let instance: InstanceId = r.instance_id.parse()?;
+    let by_hook = m.askers.has_soon(&instance, &req.ask_id).await;
     let is_touched = m.dialogs.lock().unwrap().is_touched(&instance, &req.ask_id);
     let plan = plan.map(|mut plan: Plan| {
         // Its cursor is not where the keys for an option begin.
@@ -1046,7 +1048,7 @@ pub(super) async fn answer(
         }
         plan
     });
-    let writer = if m.askers.has(&instance, &req.ask_id) {
+    let writer = if by_hook {
         None
     } else if lead.is_some() {
         // Perhaps the user has just answered.
@@ -1066,7 +1068,6 @@ pub(super) async fn answer(
         verify_prompt_screen(m, &r, |clean| question_matches_screen(clean, &question)).await?;
         Some(writer)
     };
-    let by_hook = writer.is_none();
     let said = replies(&question, &req.answers);
     let lead = lead.map(|lead| {
         let words = said.values().filter_map(Value::as_str).collect::<Vec<_>>();
