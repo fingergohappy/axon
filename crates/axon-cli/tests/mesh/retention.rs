@@ -1405,3 +1405,59 @@ fn a_codex_that_axon_resumes_has_its_own_process() {
     assert_eq!(restore(&mut node), format!(":{resumed}"));
     node.stop(false);
 }
+
+/// The daemon is not ready before all agents are back.
+#[test]
+fn codex_is_asked_once_for_all_agents_that_come_back() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    let (bin, log) = (node.dir.join("bin"), node.dir.join("log"));
+    fs::create_dir(&bin).unwrap();
+    // An old one, and one that hangs.
+    for help in ["exit", "exec sleep 30"] {
+        let script = format!(
+            "#!/bin/sh\necho \"$1\" >> '{}'\nif [ \"$*\" = --help ]; then {help}; fi\nexec sleep 60\n",
+            log.display()
+        );
+        fs::write(bin.join("codex"), script).unwrap();
+        fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let come_back = |node: &mut Node| {
+            node.start_with(&[("PATH", &path)]);
+            node.stop(false);
+            fs::remove_file(&log).ok();
+            for n in 1..=4 {
+                db_rw(node)
+                    .execute(
+                        "INSERT OR REPLACE INTO persisted_agents(
+                            pane_key, instance_id, boot_id, session_id, session_name,
+                            window_id, window_name, window_index, split_tree_json,
+                            display_name, pinned, provider, native_session_id, cwd,
+                            launch_args_json, pending_restore, updated_at
+                         ) VALUES('a:p-'||?1,'i-'||?1,'an-earlier-boot','s-1','work','w-'||?1,'x',?1,
+                                  '{\"root\":{\"kind\":\"leaf\",\"paneId\":\"p-'||?1||'\"},\"focusedPaneId\":\"p-'||?1||'\"}',
+                                  'x',0,'codex','t-1',?2,'[]',0,unixepoch())",
+                        rusqlite::params![n, root.path().to_string_lossy()],
+                    )
+                    .unwrap();
+            }
+            let began = Instant::now();
+            node.start_with(&[("PATH", &path)]);
+            let took = began.elapsed();
+            eventually("all are back", || {
+                let live = "SELECT count(*) FROM pane_instances WHERE lifecycle_state='live'";
+                node.db().query_row(live, [], |r| r.get(0)) == Ok(4)
+            });
+            for n in 1..=4 {
+                node.cli(None, &["kill", &format!("a:p-{n}")]);
+            }
+            let log = fs::read_to_string(&log).unwrap_or_default();
+            (log.lines().filter(|l| *l == "--help").count(), took)
+        };
+        let (asked, took) = come_back(&mut node);
+        assert_eq!(asked, 1, "{help}");
+        // It would be 20 if each of them waited for as long as a client does.
+        assert!(took < Duration::from_secs(10), "{help}: {took:?}");
+        node.stop(false);
+    }
+}
