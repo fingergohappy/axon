@@ -1021,9 +1021,14 @@ pub(super) async fn answer(
             if state != PromptState::Pending {
                 return Err(error(ERR_CONFLICT, "question already claimed"));
             }
+            let referral = ReferralService::new(m.store.clone());
+            let referral = referral.of(&r.session.id, &r.run_id, &req.ask_id)?;
+            let question = Mesh::as_put(question, referral.as_ref());
             Ok((r, req, question))
         })
         .await?;
+    #[cfg(test)]
+    m.pause("the question is read").await;
     let provider = provider(m, &r)?;
     let esc = provider.dismiss_question_esc_count(question.questions.len());
     let chat = matches!(m.config.question_answer_mode.as_str(), "chat" | "escape");
@@ -1044,7 +1049,15 @@ pub(super) async fn answer(
     let writer = if m.askers.has(&instance, &req.ask_id) {
         None
     } else if lead.is_some() {
-        return Err(NobodyWaits.into());
+        // Perhaps the user has just answered.
+        let state = m.db(move |m| {
+            let found = QuestionService::new(m.store.clone());
+            Ok(found.get(&r.session.id, &r.run_id, &req.ask_id)?)
+        });
+        return Err(match state.await? {
+            Some((PromptState::Pending, _)) => NobodyWaits.into(),
+            _ => error(ERR_CONFLICT, "question already claimed"),
+        });
     } else {
         let writer = Input::waiting(m, &r, &req.ask_id).await?;
         if plan.as_ref().is_some_and(|plan| plan.native.is_empty()) {

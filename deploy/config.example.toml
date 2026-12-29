@@ -45,7 +45,7 @@ bark_url = ""
 # know it, which would not start.
 # [approvals]
 # ask = ["ffl:p-0123456789abcdef"]
-# Seconds until the user is notified anyway, 10 to 170. With permissions bypassed
+# Seconds until the user is notified anyway, 10 to 90. With permissions bypassed
 # Claude itself refuses a dangerous rm two minutes after it has asked, and this
 # time counts: with 45 the user has 75 seconds left.
 # wait = 45

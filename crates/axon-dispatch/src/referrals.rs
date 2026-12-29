@@ -258,18 +258,6 @@ impl ReferralService {
         })
     }
 
-    pub fn state(&self, id: &str) -> Result<Option<ReferralState>> {
-        self.0.read(|tx| {
-            let state = tx
-                .prepare_cached("SELECT state FROM referrals WHERE id=?")?
-                .query_row([id], |r| r.get::<_, String>(0))
-                .optional()?;
-            Ok(state
-                .map(|s| serde_json::from_value(s.into()))
-                .transpose()?)
-        })
-    }
-
     /// The one about this request.
     pub fn of(&self, session: &str, run: &str, request: &str) -> Result<Option<Referral>> {
         self.0.read(|tx| {
@@ -315,13 +303,25 @@ impl ReferralService {
     }
 
     /// Who is asked. Before the message goes out: the answer can be quick.
-    pub fn is_asked(&self, id: &str, lead: Option<(&InstanceId, &str)>) -> Result<()> {
-        self.change(id, |r| {
-            r.lead_instance = lead.map(|(instance, _)| instance.clone());
-            if let Some((_, name)) = lead {
+    /// False if somebody decides or has decided: then this lead is not asked, and
+    /// is not to hear of it.
+    pub fn is_asked(&self, id: &str, (lead, name): (&InstanceId, &str)) -> Result<bool> {
+        self.0.write(|tx| {
+            let (state, mut r) = load(tx, id)?.ok_or(Error::NotFound)?;
+            let is_open = state == ReferralState::Asked
+                && request_state(tx, &r)? == Some(PromptState::Pending);
+            if is_open {
+                r.lead_instance = Some(lead.clone());
                 r.lead_name = name.into();
+                store(tx, state, &r)?;
             }
+            Ok(is_open)
         })
+    }
+
+    /// The message did not reach the lead after all.
+    pub fn is_not_asked(&self, id: &str) -> Result<()> {
+        self.change(id, |r| r.lead_instance = None)
     }
 
     pub fn shown(&self, id: &str) -> Result<()> {
@@ -337,12 +337,19 @@ impl ReferralService {
     }
 
     /// The user is told of it now. `note`: the judgement of the lead.
-    /// None if the user has it already, or somebody decides or has decided.
+    /// None if the user has it already, or somebody decides or has decided. If that
+    /// decision fails, the user is told soon: the time of the lead is over.
     pub fn to_user(&self, id: &str, note: Option<&str>, why: &str) -> Result<Option<Referral>> {
         self.0.write(|tx| {
             let (state, mut r) = load(tx, id)?.ok_or(Error::NotFound)?;
-            if state != ReferralState::Asked || request_state(tx, &r)? != Some(PromptState::Pending)
-            {
+            if state != ReferralState::Asked {
+                return Ok(None);
+            }
+            if request_state(tx, &r)? != Some(PromptState::Pending) {
+                if note.is_none() {
+                    r.wait_secs = 0;
+                    store(tx, state, &r)?;
+                }
                 return Ok(None);
             }
             r.note = note.unwrap_or_default().into();

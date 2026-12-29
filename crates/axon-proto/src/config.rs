@@ -345,10 +345,10 @@ impl Approvals {
         toml::from_str::<Part>(text).map(|part| part.approvals)
     }
 
-    /// Less than the 180 seconds after which the watchdog reports that an agent
-    /// waits: the lead would get two messages about the same thing.
+    /// Claude itself refuses a dangerous rm after 120 seconds, and the user needs
+    /// some of them.
     pub fn wait_secs(&self) -> u64 {
-        self.wait.clamp(10, 170)
+        self.wait.clamp(10, 90)
     }
 }
 
@@ -1167,7 +1167,7 @@ openai_api_key = "oai-secret-test-value"
             .unwrap();
         assert_eq!((set.ask.len(), set.wait_secs()), (1, 10));
         let long = Approvals::read("[approvals]\nwait = 1000").unwrap();
-        assert_eq!(long.wait_secs(), 170);
+        assert_eq!(long.wait_secs(), 90);
         assert!(Approvals::read("[approvals]\nask = [\"nonsense\"]").is_err());
         assert!(Approvals::read("[approvals]\nallow = true").is_err());
     }

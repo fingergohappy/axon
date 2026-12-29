@@ -22,7 +22,7 @@ use axon_dispatch::{
 use axon_proto::{
     address::{InstanceId, PaneKey},
     config::Approvals,
-    v1::{PendingApproval, ProviderId, SessionStatus},
+    v1::{PendingApproval, PendingQuestion, ProviderId, SessionStatus},
     v2::DispatchRequest,
 };
 use axum::{
@@ -453,6 +453,45 @@ impl Mesh {
         }))
     }
 
+    /// The same for a question, which is all on the card already.
+    pub(crate) fn complete_question(question: &mut PendingQuestion) {
+        question.title = one_line(&question.title);
+        for q in &mut question.questions {
+            q.header = one_line(&q.header);
+            q.question = visible(&q.question);
+            for option in &mut q.options {
+                option.label = visible(&option.label);
+                option.description = visible(&option.description);
+            }
+        }
+    }
+
+    /// A question as the agent has put it, not as the card shows it. The agent
+    /// and its screen know nothing else.
+    pub(crate) fn as_put(mut question: PendingQuestion, r: Option<&Referral>) -> PendingQuestion {
+        let Some(r) = r else { return question };
+        let put = r.input["questions"].as_array().into_iter().flatten();
+        let put: Vec<&str> = put
+            .flat_map(|q| {
+                let options = q["options"].as_array().into_iter().flatten();
+                let labels = options.map(|o| o["label"].as_str().or(o.as_str()));
+                std::iter::once(q["question"].as_str()).chain(labels)
+            })
+            .flatten()
+            .map(str::trim)
+            .collect();
+        let restore = |text: &mut String| {
+            if let Some(put) = put.iter().find(|put| visible(put) == *text) {
+                *text = (*put).into();
+            }
+        };
+        for q in &mut question.questions {
+            restore(&mut q.question);
+            q.options.iter_mut().for_each(|o| restore(&mut o.label));
+        }
+        question
+    }
+
     /// Puts all that matters on the card of a request that a lead is asked about.
     pub(crate) fn complete(r: &mut Referral, approval: &mut PendingApproval) {
         r.command = std::mem::replace(&mut approval.command, card(&r.input));
@@ -480,26 +519,21 @@ impl Mesh {
 
     /// `why` the user gets it when the time is over.
     async fn see_it_through(&self, id: String, why: &str) {
-        let wanted = id.clone();
-        let found = self.db(move |m| Ok(ReferralService::new(m.store.clone()).get(&wanted)?));
-        let Ok(Some((_, r, _))) = found.await else {
-            return;
-        };
-        let end = r.created_at + r.wait_secs as i64;
         let mut stop = self.stop.clone();
         loop {
             let wanted = id.clone();
-            let state = self.db(move |m| Ok(ReferralService::new(m.store.clone()).state(&wanted)?));
-            let pause = match state.await {
-                Ok(Some(ReferralState::Ended)) => break,
+            let found = self.db(move |m| Ok(ReferralService::new(m.store.clone()).get(&wanted)?));
+            let pause = match found.await {
+                Ok(Some((ReferralState::Ended, ..))) => break,
                 Ok(None) => return,
-                Ok(Some(ReferralState::Asked)) => {
-                    if Utc::now().timestamp() >= end {
+                Ok(Some((ReferralState::Asked, r, _))) => {
+                    // It can be over early, see `to_user`.
+                    if Utc::now().timestamp() >= r.created_at + r.wait_secs as i64 {
                         self.leave_to_user(&id, why).await;
                     }
                     1
                 }
-                Ok(Some(ReferralState::User)) | Err(_) => 2,
+                Ok(Some((ReferralState::User, ..))) | Err(_) => 2,
             };
             tokio::select! {
                 // The next start goes on with it.
@@ -578,25 +612,25 @@ impl Mesh {
         };
         let asked = self.reach(&ask).await.map_err(|(error, _)| error)?;
         ask.instance = Some(asked.instance.clone());
+        #[cfg(test)]
+        self.pause("the lead is found").await;
         // The lead can be quicker than the answer to this message.
         let wanted = id.to_owned();
         let open = self.db(move |m| {
-            let service = ReferralService::new(m.store.clone());
             let name = plain_name(&asked.name);
-            service.is_asked(&wanted, Some((&asked.instance, &name)))?;
-            let found = service.get(&wanted)?;
-            Ok(found.is_some_and(|(state, _, open)| open && state == ReferralState::Asked))
+            let service = ReferralService::new(m.store.clone());
+            Ok(service.is_asked(&wanted, (&asked.instance, &name))?)
         });
         if !open.await? {
-            // The user was quicker.
-            return Ok(());
+            // If that fails, it goes to the user and not to the lead.
+            anyhow::bail!("the user was about to decide");
         }
         let Err((error, is_certain)) = self.reach(&ask).await else {
             return Ok(());
         };
         if is_certain {
             let id = id.to_owned();
-            self.db(move |m| Ok(ReferralService::new(m.store.clone()).is_asked(&id, None)?))
+            self.db(move |m| Ok(ReferralService::new(m.store.clone()).is_not_asked(&id)?))
                 .await?;
         }
         Err(error)

@@ -37,6 +37,12 @@ pub(crate) struct Hook {
     fields: serde_json::Map<String, Value>,
 }
 
+impl Hook {
+    fn instance(&self) -> Option<&str> {
+        self.instance_id.as_deref().filter(|id| !id.is_empty())
+    }
+}
+
 /// What became of a hook.
 #[derive(Default)]
 pub(super) struct Taken {
@@ -123,7 +129,7 @@ pub(crate) async fn hook(
     };
     let approvals = match asks_for(&request) {
         true => {
-            let named = request.instance_id.as_deref().map(str::parse);
+            let named = request.instance().map(str::parse);
             let agent = match (named, caller_pid) {
                 (Some(named), _) => named.ok(),
                 (None, Some(pid)) => {
@@ -464,8 +470,13 @@ impl Mesh {
         // Those that are still open keep the session waiting.
         for id in &gone {
             if payload["tool_response"]["answers"].is_object() {
-                let answers = |q: &PendingQuestion| given(q, &payload["tool_response"]["answers"]);
                 let key = [&record.session.id, &record.run_id, id].map(String::as_str);
+                let referral =
+                    ReferralService::new(self.store.clone()).of(key[0], key[1], key[2])?;
+                let answers = |q: &PendingQuestion| {
+                    let put = Self::as_put(q.clone(), referral.as_ref());
+                    given(&put, &payload["tool_response"]["answers"])
+                };
                 QuestionService::new(self.store.clone()).answered_in_terminal(key, answers)?;
             }
             sessions.expire_prompt(&record.session.id, &record.run_id, id)?;
@@ -523,6 +534,9 @@ impl Mesh {
         let referral = referral.map(|mut referral| {
             if let Some(approval) = prompt.as_mut().and_then(|i| i.approval.as_mut()) {
                 Self::complete(&mut referral, approval);
+            }
+            if let Some(question) = prompt.as_mut().and_then(|i| i.question.as_mut()) {
+                Self::complete_question(question);
             }
             // The user is not told of it yet.
             record.session.unread_count = unread;
@@ -904,4 +918,15 @@ fn answers_from_the_terminal_name_the_options() {
     assert_eq!(chosen("all", "Fast, Safe"), pair("o0 o2", ""));
     assert_eq!(chosen("all", "Safe, 1, 2"), pair("o2", "1, 2"));
     assert_eq!(chosen("all", ""), pair("", ""));
+}
+
+#[test]
+fn an_empty_instance_is_none() {
+    let of = |id: Value| {
+        let hook = json!({"provider": "claude", "instanceId": id});
+        let hook: Hook = serde_json::from_value(hook).unwrap();
+        hook.instance().map(str::to_owned)
+    };
+    assert_eq!(of("".into()), None);
+    assert_eq!(of("i-1".into()), Some("i-1".into()));
 }
