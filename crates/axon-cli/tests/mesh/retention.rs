@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::{fs::PermissionsExt as _, process::CommandExt as _};
 
 /// macOS puts the temp directory behind the `/var` symlink. The daemon compares
 /// documents with canonical workspace roots, so use the real path throughout.
@@ -1839,8 +1839,9 @@ fn a_pane_that_ends_while_the_daemon_starts_is_not_lost() {
             socket.display()
         );
         fs::write(old.join("shim"), script).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", old.join("axon")).unwrap();
-        let mut shim = Command::new(old.join("axon"))
+        // The system knows it by another name, as a Mac does behind a link.
+        let mut shim = Command::new("/bin/sh")
+            .arg0(old.join("axon"))
             .arg("shim")
             .current_dir(&old)
             // Tests at the same time must not wait for it.
