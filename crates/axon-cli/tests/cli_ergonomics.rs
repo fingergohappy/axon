@@ -384,6 +384,8 @@ fn wrap_and_shared_attach() {
         &probe,
         r#"#!/bin/sh
 [ "$1 $2 $3 $4" = "display-message -p -t %12" ] || exit 1
+# As on a machine that is busy.
+PATH=/bin:/usr/bin sleep 1.2
 printf '产品 dev.v2\t后端 api\t5\t2\t3\n'
 "#,
     )

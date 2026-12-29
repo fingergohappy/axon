@@ -99,7 +99,8 @@ async fn tmux(args: &[&str]) -> Option<String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = timeout(Duration::from_secs(1), child.output())
+    // Without an answer the pane gets other names, which nobody expects.
+    let output = timeout(Duration::from_secs(5), child.output())
         .await
         .ok()?
         .ok()?;
