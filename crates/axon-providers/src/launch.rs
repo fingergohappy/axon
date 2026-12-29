@@ -469,13 +469,34 @@ pub fn format_resume_command(
     Some(parts.join(" "))
 }
 
+const SHARED_RESUME: &str = "codex resume ";
+const OWN_RESUME: &str = "codex --no-daemon resume ";
+
+/// The command that resumes this conversation of Codex in a process of its own.
+/// None if it is not what `format_resume_command` gives for the history, which
+/// stays as it is: older clients and nodes accept nothing else.
+pub fn own_process_command(command: &str) -> Option<String> {
+    let id = command.rsplit(' ').next()?;
+    let env = command.strip_suffix(id)?.strip_suffix(SHARED_RESUME)?;
+    valid_history_resume_command(ProviderId::Codex, id, command)
+        .then(|| format!("{env}{OWN_RESUME}{id}"))
+}
+
 /// Parses leading whitelisted `KEY=VAL ` prefixes from a history `resumeCommand`
-/// and verifies strict round-trip equality with `format_resume_command`.
+/// and verifies strict round-trip equality with `format_resume_command`. Codex
+/// may have a process of its own.
 pub fn valid_history_resume_command(
     provider: ProviderId,
     native_session_id: &str,
     command: &str,
 ) -> bool {
+    if provider == ProviderId::Codex
+        && let Some(env) =
+            (command.strip_suffix(native_session_id)).and_then(|rest| rest.strip_suffix(OWN_RESUME))
+    {
+        let shared = format!("{env}{SHARED_RESUME}{native_session_id}");
+        return valid_history_resume_command(provider, native_session_id, &shared);
+    }
     let Some(base) = format_resume_command(provider, native_session_id, &LaunchSpec::default())
     else {
         return false;
@@ -728,6 +749,62 @@ mod tests {
             format_resume_command(ProviderId::OpenCode, "oc-1", &oc_spec).as_deref(),
             Some("XDG_CONFIG_HOME=/home/u/.cfg opencode --auto --session oc-1")
         );
+    }
+
+    #[test]
+    fn a_conversation_of_codex_can_have_its_own_process() {
+        for (shared, own) in [
+            ("codex resume t-1", "codex --no-daemon resume t-1"),
+            (
+                "CODEX_HOME=/a codex resume t-1",
+                "CODEX_HOME=/a codex --no-daemon resume t-1",
+            ),
+            (
+                "CODEX_HOME='/a codex resume b' codex resume t-1",
+                "CODEX_HOME='/a codex resume b' codex --no-daemon resume t-1",
+            ),
+        ] {
+            assert_eq!(own_process_command(shared).as_deref(), Some(own));
+            for command in [shared, own] {
+                assert!(valid_history_resume_command(
+                    ProviderId::Codex,
+                    "t-1",
+                    command
+                ));
+                assert!(!valid_history_resume_command(
+                    ProviderId::Codex,
+                    "t-2",
+                    command
+                ));
+            }
+        }
+        // The user or a client wrote these.
+        for command in [
+            "codex",
+            "codex resume",
+            "codex resume --last",
+            "codex --no-daemon resume t-1",
+            "codex resume t-1 go",
+            "codex  resume t-1",
+            "FOO=1 codex resume t-1",
+            "CODEX_HOME=a codex resume t-1",
+            "cd /a; codex resume t-1",
+            "claude --resume t-1",
+        ] {
+            assert_eq!(own_process_command(command), None, "{command}");
+        }
+        for command in [
+            "codex --no-daemon --no-daemon resume t-1",
+            "codex resume --no-daemon t-1",
+            "FOO=1 codex --no-daemon resume t-1",
+            "id; codex --no-daemon resume t-1",
+        ] {
+            assert!(!valid_history_resume_command(
+                ProviderId::Codex,
+                "t-1",
+                command
+            ));
+        }
     }
 
     #[test]

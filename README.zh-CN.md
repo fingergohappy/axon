@@ -187,7 +187,10 @@ axon setup --uninstall          # 卸载，之后 daemon 也不会再装
 - 已经在运行的 agent 要重开才会加载 hook。
 - 如果没用 `axon service install`，而是自己启动 daemon，先跑一次 `axon setup`，之后就由 daemon 维护。
 - 手机发来的消息和其他 agent 派来的任务不经过输入框，你打了一半的字不受影响。`/compact` 这类命令仍然走输入框。agy 要先运行过任意一条 `axon` 命令才行。用 Esc 停掉 Claude 或 codex 之后，下一条消息会改走输入框。
-- codex 会问一次是否信任这些 hook。在 Axon 窗口里请用 `codex --no-daemon` 启动：默认所有 codex 窗口共用一个后台服务，hook 也在那里运行，Axon 就分不清是哪个窗口。
+- codex 会问一次是否信任这些 hook。默认所有 codex 窗口共用一个后台服务，hook 也在那里运行，Axon 分不清是哪个窗口，也就没有状态。
+  - 请在 shell 的启动文件里加上 `alias codex="codex --no-daemon"`，让每个 codex 用自己的进程。由 Axon 恢复的 codex 会自动加这个参数；你自己给的命令不会改，例如 `axon new --cmd codex`。
+  - 加了 alias 之后，`codex queue` 和 `codex --remote` 要写成 `command codex queue ...`、`command codex --remote ...`，它们不接受 `--no-daemon`。
+  - 关掉终端，正在进行的那一轮就结束；每多开一个 codex 约占 70 MB，共用时约 25 MB。
 - 配置文件如果是软链接，不会改动它，会报告 `skipped` 并以错误退出。
 
 ### 3. 工作区、窗口、分屏与接管

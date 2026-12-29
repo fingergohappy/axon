@@ -17,7 +17,7 @@ use axon_proto::{
     },
     v2::PaneLifecycleState,
 };
-use axon_providers::{LaunchSpec, format_resume_command, resume_argv};
+use axon_providers::{LaunchSpec, ProviderId, format_resume_command, resume_argv};
 use axum::{
     Extension, Json,
     extract::{Path as AxumPath, State},
@@ -257,7 +257,12 @@ impl Mesh {
                 args: row.launch_args.clone(),
             };
             let argv = match resume_argv(row.provider, &row.native_session_id, &spec) {
-                Ok(argv) => argv,
+                Ok(mut argv) => {
+                    if row.provider == ProviderId::Codex && crate::own_codex::is_possible().await {
+                        argv.insert(1, "--no-daemon".into());
+                    }
+                    argv
+                }
                 Err(reason) => {
                     tracing::warn!(
                         pane = %row.pane_key,

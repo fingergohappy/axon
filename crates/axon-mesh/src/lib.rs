@@ -26,6 +26,7 @@ mod naming_tests;
 #[cfg(test)]
 mod new_conversation_tests;
 mod origins;
+mod own_codex;
 mod panes;
 mod peers;
 mod persist;

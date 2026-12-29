@@ -334,7 +334,11 @@ impl Mesh {
         let display_name = req.display_name().map_err(not_created)?;
         let parent_pane_key = req.parent_pane_key;
         let window_name = req.window.or_else(|| display_name.clone());
-        let argv = launch_argv(req.argv, req.command).map_err(not_created)?;
+        let command = match req.command {
+            Some(command) => Some(crate::own_codex::resume_command(command).await),
+            None => None,
+        };
+        let argv = launch_argv(req.argv, command).map_err(not_created)?;
         if argv[0].is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
             return Err(not_created(anyhow::anyhow!("invalid argv")));
         }
