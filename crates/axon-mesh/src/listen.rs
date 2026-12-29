@@ -38,6 +38,11 @@ pub(crate) struct Listener {
 pub(crate) struct Listening(Mutex<BTreeMap<&'static str, Listener>>);
 
 impl Listening {
+    #[cfg(all(test, feature = "quic"))]
+    pub(crate) fn is_well(&self, key: &str) -> Option<bool> {
+        Some(self.0.lock().unwrap().get(key)?.problem.is_none())
+    }
+
     /// Logs only what is new.
     fn set(&self, key: &'static str, address: &str, problem: Option<String>) {
         let mut all = self.0.lock().unwrap();
@@ -84,12 +89,12 @@ fn problem(key: &str, error: &anyhow::Error) -> String {
 }
 
 /// Goes on with the first try until it works. None if the daemon stops first.
-pub(crate) async fn wait<T>(
+pub(crate) async fn wait<T, F: Future<Output = Result<T>>>(
     m: &Mesh,
     key: &'static str,
     address: &str,
     mut tried: Result<T>,
-    mut again: impl AsyncFnMut() -> Result<T>,
+    mut again: impl FnMut() -> F,
 ) -> Option<T> {
     let mut stop = m.stop.clone();
     loop {
@@ -137,16 +142,15 @@ mod tests {
         let other = std::net::TcpListener::bind("127.0.0.1:0")?;
         let address = other.local_addr()?.to_string();
         let mut count = 0;
-        let bind = async || Ok(TcpListener::bind(&address).await?);
+        let bind = || async { Ok(TcpListener::bind(&address).await?) };
         let tried = bind().await;
         let mut other = Some(other);
-        let again = async || {
+        let again = || {
             count += 1;
-            let all = list(State(m.clone())).await.ok().unwrap().0;
-            let problem = all[0].problem.clone().unwrap();
-            assert!(problem.contains("another program"), "{problem}");
+            let problem = m.listening.0.lock().unwrap()[TCP].problem.clone();
+            assert!(problem.unwrap().contains("another program"));
             other.take();
-            bind().await
+            bind()
         };
         let listener = wait(&m, TCP, &address, tried, again).await.unwrap();
         assert_eq!((count, listener.local_addr()?.to_string()), (1, address));
@@ -160,7 +164,7 @@ mod tests {
         let (_dir, m, stop) = node("a", "b", "http://127.0.0.1:1".into())?;
         // TEST-NET-1, which no machine has.
         let address = "192.0.2.1:7420";
-        let bind = async || Ok(TcpListener::bind(address).await?);
+        let bind = || async { Ok(TcpListener::bind(address).await?) };
         let tried = bind().await;
         let waiting = wait(&m, TCP, address, tried, bind);
         tokio::pin!(waiting);

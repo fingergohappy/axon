@@ -285,7 +285,7 @@ pub(super) async fn run(
     if address.is_empty() {
         return Ok(());
     }
-    let again = async || Server::bind(&mesh.config, acceptor).await;
+    let again = || Server::bind(&mesh.config, acceptor);
     let server = listen::wait(mesh, listen::QUIC, address, tried, again).await;
     let Some(server) = server.flatten() else {
         return Ok(());

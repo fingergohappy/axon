@@ -49,10 +49,14 @@ async fn finish(
     }
     // A daemon that somebody has started by hand has this lock, and its windows.
     let lock = fs::File::open(state)?;
-    // launchd does not wait for the end of the one that it has stopped.
+    // systemctl waits for the end of the one that it stops, launchctl does not.
+    let limit = match cfg!(target_os = "macos") {
+        true => axon_mesh::END_LIMIT,
+        false => Duration::ZERO,
+    };
     let start = Instant::now();
     let mut is_free = lock.try_lock().is_ok();
-    while !is_free && start.elapsed() < axon_mesh::END_LIMIT {
+    while !is_free && start.elapsed() < limit {
         tokio::time::sleep(Duration::from_millis(100)).await;
         is_free = lock.try_lock().is_ok();
     }

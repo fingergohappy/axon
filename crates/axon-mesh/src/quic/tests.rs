@@ -178,17 +178,31 @@ async fn exercise_stream0() -> Result<()> {
     let identity = generate_simple_self_signed(vec!["127.0.0.1".into()])?;
     fs::write(env::var("AXON_TLS_CA_FILE")?, identity.cert.pem())?;
     replace(root, &identity)?;
-    let config = node_config(root);
-    let server = Server::bind(&config, tls::acceptor(&config)?.as_ref())
-        .await?
-        .unwrap();
-    let addr = server.endpoint.local_addr()?.to_string();
+    let mut config = node_config(root);
+    // Another program has the port at first.
+    let other = UdpSocket::bind("127.0.0.1:0")?;
+    let addr = other.local_addr()?.to_string();
+    config.quic_listen = addr.clone();
+    let acceptor = tls::acceptor(&config)?;
+    let tried = Server::bind(&config, acceptor.as_ref()).await;
+    assert!(tried.is_err());
     let (stop, wait) = watch::channel(false);
     let store = Store::open(root.join("store"), "owner")?;
     let channels = ChannelService::new(store.clone(), &[])?;
     let mux = NativePtyBackend::new("owner", root.join("s"), root.join("sock"), "unused")?;
     let (mesh, _) = Mesh::new(config, Default::default(), store, channels, mux, wait, None)?;
-    let task = tokio::spawn(serve(Some(server), mesh.clone()));
+    let task = tokio::spawn({
+        let mesh = mesh.clone();
+        async move { run(tried, &mesh, acceptor.as_ref()).await }
+    });
+    let is_free = async |expected: bool| {
+        while mesh.listening.is_well(listen::QUIC) != Some(expected) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), is_free(false)).await?;
+    drop(other);
+    timeout(Duration::from_secs(10), is_free(true)).await?;
 
     let (conn, _tx, mut rx) = stream0_auth(&addr, "bad", false).await?;
     assert!(read_json::<Value>(&mut rx).await.is_err());

@@ -1937,7 +1937,7 @@ pub async fn serve(
         };
         let public = async {
             let address = mesh.config.listen.trim();
-            let again = async || listen(&mesh.config).await;
+            let again = || listen(&mesh.config);
             let Some(tcp) = listen::wait(&mesh, listen::TCP, address, tcp, again).await else {
                 return Ok(());
             };
