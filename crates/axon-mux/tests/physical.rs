@@ -643,8 +643,18 @@ async fn a_connected_shim_is_not_asked_again_too_soon_and_its_end_is_noticed() {
     let other = t.backend();
     let theirs = other.reconcile_shims_within(long).await.unwrap();
     assert_eq!(theirs.live[0].output_offset, before + 4);
-    let ours = b.reconcile_shims_within(long).await.unwrap();
-    assert!(ours.live[0].control_gen > theirs.live[0].control_gen);
+    // The shim answers the other one first, and then hangs up.
+    timeout(WAIT, async {
+        loop {
+            let ours = b.reconcile_shims_within(long).await.unwrap();
+            if ours.live[0].control_gen > theirs.live[0].control_gen {
+                break;
+            }
+            sleep(SHORT).await;
+        }
+    })
+    .await
+    .unwrap();
     let a = attach(&b, true, 80).await;
     a.input(&a.lease().unwrap(), b"\n").await.unwrap();
     timeout(WAIT, async {

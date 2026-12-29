@@ -1768,15 +1768,18 @@ fn lose(node: &mut Node, panes: &[&PaneKey]) {
         .iter()
         .map(|key| node.pane(key).1)
         .flat_map(|pid| [snapshot.get(pid).unwrap().ppid, pid])
+        .map(|pid| (pid, axon_mux::read_start_time(pid).unwrap()))
         .collect();
     node.stop(true);
     // Each shim before its program, or it would record the end of that.
-    for pid in &pids {
+    for (pid, _) in &pids {
         unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
     }
+    // Another test may have made this process the one that has to reap them.
     eventually("they are gone", || {
-        pids.iter()
-            .all(|pid| unsafe { libc::kill(*pid as i32, 0) } != 0)
+        !pids
+            .iter()
+            .any(|(pid, start)| axon_mux::is_running(*pid, *start))
     });
 }
 
