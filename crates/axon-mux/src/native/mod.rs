@@ -357,7 +357,15 @@ impl NativePtyBackend {
         let ids: Vec<_> = lost.iter().map(|p| p.instance.to_string()).collect();
         let live: Vec<_> = live.iter().map(|hello| hello.child_pid).collect();
         let name = self.program.file_name().unwrap_or_default().to_owned();
-        let look = move || crate::proc::has_ending_shim(&name, &ids, &live);
+        // No other shim can come: there is no new pane yet.
+        let find = {
+            let name = name.clone();
+            move || crate::proc::shims(&name)
+        };
+        let Ok(Ok(shims)) = tokio::task::spawn_blocking(find).await else {
+            return Vec::new();
+        };
+        let look = move || crate::proc::has_ending_shim(&shims, &name, &ids, &live);
         let until = Instant::now() + SHIM_ENDS;
         loop {
             let look = look.clone();

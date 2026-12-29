@@ -236,7 +236,7 @@ Run it in a terminal on the machine with your agents. Out of the box Axon listen
 
 Windows, search and dispatches then work across all of them. The machines have to reach each other by LAN or Tailscale. In this example they are `alpha` (192.168.1.10) and `beta` (192.168.1.11), and Axon is installed and running on both.
 
-1. **Look up the name of each machine** with `axon tree`: the first line. It is `node_id` in `~/.config/axon/config.toml`, at first the host name, and has to be different on every machine. The database belongs to this name, so Axon does not start with another one. If two machines have the same name, stop one of them with `axon service stop`, set `node_id = "gamma"` in step 3 and move `~/.local/state/axon/axon.db*` away. Its history goes with it.
+1. **Look up the name of each machine** with `axon tree`: the first line. It is `node_id` in `~/.config/axon/config.toml`, at first the host name, and has to be different on every machine. If two machines have the same name, stop one of them with `axon service stop` and set `node_id = "gamma"` in step 3. That is all as long as it has not had a window yet. After that its database belongs to the old name and Axon does not start with another one, so move `~/.local/state/axon/axon.db*` away, too. Its history goes with it.
 
 2. **Make one shared secret**, on any of them: `openssl rand -hex 32`, or any other long random text.
 

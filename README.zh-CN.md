@@ -236,7 +236,7 @@ axon pair
 
 连上之后，窗口、搜索和派单都能跨机器用。机器之间要能通过局域网或 Tailscale 互相访问。下面的例子是 `alpha`（192.168.1.10）和 `beta`（192.168.1.11），两台都已装好 Axon 并在运行。
 
-1. **查每台机器的名字**：运行 `axon tree`，看第一行。它就是 `~/.config/axon/config.toml` 里的 `node_id`，最初取主机名，每台必须不同。数据库归这个名字所有，换了名字 Axon 就启动不了。两台重名时，在其中一台运行 `axon service stop`，在第 3 步里加上 `node_id = "gamma"`，再把 `~/.local/state/axon/axon.db*` 移走，那台之前的记录也就不在了。
+1. **查每台机器的名字**：运行 `axon tree`，看第一行。它就是 `~/.config/axon/config.toml` 里的 `node_id`，最初取主机名，每台必须不同。两台重名时，在其中一台运行 `axon service stop`，在第 3 步里加上 `node_id = "gamma"`。那台还没开过窗口的话，这样就行了。开过以后，数据库归旧名字所有，换了名字 Axon 就启动不了，还要把 `~/.local/state/axon/axon.db*` 移走，那台之前的记录也就不在了。
 
 2. **生成一个共用密钥**，在任意一台上：`openssl rand -hex 32`，别的够长的随机文字也行。
 

@@ -851,6 +851,17 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_installed_service() {
         let home = tempfile::tempdir().unwrap();
+        // Without a name in the file it is the one in the database of the user.
+        const ALONE: &str = "AXON_TEST_HAS_ITS_OWN_HOME";
+        if env::var_os(ALONE).is_none() {
+            let name = "service::tests::the_settings_are_those_of_the_installed_service";
+            let mut again = Command::new(env::current_exe().unwrap());
+            again.args(["--exact", name]).env("HOME", home.path());
+            let done = again.env(ALONE, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         let odd = home.path().join("an \"odd\" 100%$ \\ name.toml");
         fs::write(&odd, "node_id = 'odd'").unwrap();
         let shell = home.path().join("shell.toml");
@@ -868,10 +879,8 @@ mod tests {
             assert_eq!(name().as_deref(), Some("odd"));
             // The usual one, which need not exist.
             install(None);
+            assert_eq!(name(), Some(NodeConfig::default().node_id));
             let usual = home.path().join(".config/axon/config.toml");
-            // Whoever runs this may have a database, which has a name too.
-            let unnamed = axon_mesh::config_from(&usual, "").unwrap().0.node_id;
-            assert_eq!(name(), Some(unnamed));
             fs::create_dir_all(usual.parent().unwrap()).unwrap();
             fs::write(&usual, "node_id = 'usual'").unwrap();
             assert_eq!(name().as_deref(), Some("usual"));

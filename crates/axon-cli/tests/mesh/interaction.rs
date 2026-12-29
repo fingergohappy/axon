@@ -25,6 +25,20 @@ pub(super) fn ok((code, value): (StatusCode, Value)) -> Value {
     value
 }
 
+/// As the gateway shows it, which hears of it a moment later.
+fn session_of(gateway: &Node, owner: &Node, key: &PaneKey) -> Value {
+    let mut session = None;
+    eventually("the session is on the gateway", || {
+        let boot = ok(request(gateway, Method::GET, "bootstrap", Value::Null));
+        let mut all = boot["sessions"].as_array().unwrap().iter();
+        session = all
+            .find(|s| s["paneId"] == key.pane_id() && s["machineId"] == owner.id)
+            .cloned();
+        session.is_some()
+    });
+    session.unwrap()
+}
+
 pub(super) fn run(owner: &Node, gateway: &Node) {
     let key: PaneKey = owner
         .cli(
@@ -80,13 +94,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         assert_eq!(result["accepted"], true);
     };
     hook(json!({"hook_event_name":"SessionStart","session_id":"interaction","cwd":owner.dir}));
-    let boot = ok(request(gateway, Method::GET, "bootstrap", Value::Null));
-    let session = boot["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["paneId"] == key.pane_id() && s["machineId"] == owner.id)
-        .unwrap();
+    let session = session_of(gateway, owner, &key);
     let base = format!("sessions/{}/", session["id"].as_str().unwrap());
     let post =
         |path: &str, body: Value| request(gateway, Method::POST, &format!("{base}{path}"), body);
@@ -467,15 +475,8 @@ fn native_trigger(owner: &Node, gateway: &Node, uds: &Client) {
         .json()
         .unwrap();
     assert_eq!(result["accepted"], true);
-    let boot = ok(request(gateway, Method::GET, "bootstrap", Value::Null));
-    let id = boot["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["paneId"] == key.pane_id() && s["machineId"] == owner.id)
-        .unwrap()["id"]
-        .as_str()
-        .unwrap();
+    let session = session_of(gateway, owner, &key);
+    let id = session["id"].as_str().unwrap();
     let (_terminal, _) = Terminal::open(gateway, &key);
     let response = ok(request(
         gateway,

@@ -141,22 +141,34 @@ pub fn is_gone(pid: u32, start_time: u64) -> bool {
     is_missing || identity(pid).is_some_and(|info| info.start != start_time || info.zombie)
 }
 
-/// Whether there is a shim that may belong to one of these panes, although their
+fn is_shim(info: &ProcessInfo, program: &std::ffi::OsStr) -> bool {
+    let is_it = |argv: Vec<String>| {
+        argv.len() == 2
+            && argv[1] == "shim"
+            && std::path::Path::new(&argv[0]).file_name() == Some(program)
+    };
+    // The name of the process does not tell: behind a link, a Mac gives the name
+    // of the file that the link leads to.
+    !info.stat.starts_with('Z') && argv(info.pid).is_some_and(is_it)
+}
+
+/// The shims of all panes. This asks every process for its command line: nothing
+/// to repeat all the time while one waits.
+pub(crate) fn shims(program: &std::ffi::OsStr) -> io::Result<Vec<u32>> {
+    let all = ProcessSnapshot::capture()?;
+    let shims = all.by_pid.values().filter(|info| is_shim(info, program));
+    Ok(shims.map(|info| info.pid).collect())
+}
+
+/// Whether one of these shims may belong to one of these panes, although their
 /// programs are gone. `live` are the programs of the panes that answer.
 pub(crate) fn has_ending_shim(
+    shims: &[u32],
     program: &std::ffi::OsStr,
     instances: &[String],
     live: &[u32],
 ) -> io::Result<bool> {
     let all = ProcessSnapshot::capture()?;
-    let is_shim = |info: &ProcessInfo| {
-        let is_it = |argv: Vec<String>| {
-            argv.len() == 2
-                && argv[1] == "shim"
-                && std::path::Path::new(&argv[0]).file_name() == Some(program)
-        };
-        !info.stat.starts_with('Z') && argv(info.pid).is_some_and(is_it)
-    };
     let is_of_another = |pid: &u32| {
         let env = || read_process_env_keys(*pid, &["AXON_INSTANCE_ID"])?.remove("AXON_INSTANCE_ID");
         live.contains(pid)
@@ -170,9 +182,9 @@ pub(crate) fn has_ending_shim(
                 }),
             }
     };
-    Ok(all.by_pid.values().any(|info| {
+    Ok(shims.iter().filter_map(|pid| all.get(*pid)).any(|info| {
         let programs = || all.children.get(&info.pid).into_iter().flatten();
-        is_shim(info) && !programs().any(is_of_another)
+        is_shim(info, program) && !programs().any(is_of_another)
     }))
 }
 
