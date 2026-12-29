@@ -1832,8 +1832,10 @@ fn a_pane_that_ends_while_the_daemon_starts_is_not_lost() {
         fs::write(old.join("record"), serde_json::to_vec(&record).unwrap()).unwrap();
         fs::set_permissions(old.join("record"), fs::Permissions::from_mode(0o600)).unwrap();
         let exit = shims.join(format!("{}.{instance}.exit", key.pane_id()));
+        // Of the programs of the system, a Mac does not show the environment.
+        copy_program("/bin/bash", &old.join("bash"));
         let script = format!(
-            "sleep {writes_for}\nmv '{}' '{}'\nrm -f '{}'\n",
+            "mkfifo never\n./bash -c 'read -t {writes_for} <> never'\nmv '{}' '{}'\nrm -f '{}'\n",
             old.join("record").display(),
             exit.display(),
             socket.display()
