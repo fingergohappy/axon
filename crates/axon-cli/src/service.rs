@@ -951,7 +951,7 @@ mod tests {
         assert_eq!(run(Status, false, true), (neo(), false));
         assert_eq!(run(Status, true, true), (None, false));
         assert_eq!(run(Restart, false, true), (None, false));
-        assert_eq!(run(Uninstall, false, true), (None, false));
+        assert_eq!(run(UNINSTALL, false, true), (None, false));
         // Without systemd-logind there is nothing to say.
         assert_eq!(ends_at_logout(Install, |_| None), None);
     }

@@ -1333,7 +1333,7 @@ fn panes_that_ended_with_the_daemon_are_over_and_persisted_agents_come_back() {
     let (bin, log) = (node.dir.join("bin"), node.dir.join("resumed"));
     fs::create_dir(&bin).unwrap();
     let script = format!(
-        "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 60\n",
+        "#!/bin/sh\n[ \"$1\" = --help ] && exit\necho \"$*\" >> '{}'\nexec sleep 60\n",
         log.display()
     );
     fs::write(bin.join("codex"), script).unwrap();

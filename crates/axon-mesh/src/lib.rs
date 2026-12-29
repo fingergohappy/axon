@@ -2199,7 +2199,6 @@ mod tests {
         Ok((dir, mesh))
     }
 
-    #[cfg(not(feature = "quic"))]
     /// It may be called something else every day, for example by the network.
     #[test]
     fn a_new_host_name_does_not_rename_the_machine() -> Result<()> {
@@ -2221,6 +2220,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "quic"))]
     #[tokio::test]
     async fn rejects_quic_listener_before_opening_sockets_or_tls_files() {
         let config = super::NodeConfig {
