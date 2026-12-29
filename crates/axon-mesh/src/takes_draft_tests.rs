@@ -446,6 +446,10 @@ async fn a_new_message_can_say_that_too() -> Result<()> {
         let sent = prompt("one", false).await?;
         assert_eq!(sent["deliveryApplied"], "queued", "{delivery}");
         assert_eq!(sent["queuedItem"]["takesDraft"], true, "{delivery}");
+        assert_eq!(
+            sent["session"]["queue"][0]["takesDraft"], true,
+            "{delivery}"
+        );
         assert_eq!(code(Ok(sent)).await?, "unsent_text", "{delivery}");
         assert!(record(&f)?.session.queue[0].takes_draft, "{delivery}");
         assert_eq!(f.received().await?, "half ", "{delivery}");
@@ -488,6 +492,52 @@ async fn text_that_is_typed_meanwhile_stays_too() -> Result<()> {
         assert!(record(&f)?.session.queue[0].takes_draft, "{point}");
         f.close().await;
     }
+    Ok(())
+}
+
+/// The user has pressed Esc, and what they had sent is in the box again.
+#[tokio::test]
+async fn a_prompt_that_was_given_back_stays_too() -> Result<()> {
+    for action in ["send_now", "cut_in", "interrupt"] {
+        let f = resting("claude").await?;
+        let id = &f.pane.instance_id;
+        f.report(SessionStatus::Running)?;
+        send(&f, "one", "queue").await?;
+        f.mesh.settle_input(id, |d| d.interrupted = true)?;
+        let refused = choose(&f, action, json!(false)).await;
+        assert_eq!(code(refused).await?, "unsent_text", "{action}");
+        assert_eq!(f.received().await?, "", "{action}");
+        let session = record(&f)?.session;
+        assert!(session.queue[0].takes_draft, "{action}");
+        f.close().await;
+    }
+    // Pressed while the daemon was about to.
+    let f = resting("claude").await?;
+    f.report(SessionStatus::Running)?;
+    send(&f, "one", "queue").await?;
+    let (mesh, id) = (f.mesh.clone(), f.pane.instance_id.clone());
+    at(&f, "before the lock", async move {
+        mesh.settle_input(&id, |d| d.interrupted = true).unwrap();
+    });
+    let refused = choose(&f, "interrupt", json!(false)).await;
+    assert_eq!(code(refused).await?, "unsent_text");
+    assert_eq!(f.received().await?, "");
+    f.close().await;
+
+    // The message had a way of its own, which has failed.
+    let f = resting("claude").await?;
+    let reader = f.mesh.mailboxes.silent_reader(&f.pane.instance_id);
+    f.mesh
+        .settle_input(&f.pane.instance_id, |d| d.interrupted = true)?;
+    let body = json!({"text": "one", "delivery": "interrupt", "messageId": "one",
+        "takesDraft": false});
+    f.report(SessionStatus::Running)?;
+    let sent = phone(&f, "prompt", None, body).await?;
+    assert!(reader.await?);
+    assert_eq!(sent["queuedItem"]["takesDraft"], true, "{sent}");
+    assert_eq!(sent["session"]["queue"][0]["takesDraft"], true, "{sent}");
+    assert_eq!(code(Ok(sent)).await?, "unsent_text");
+    f.close().await;
     Ok(())
 }
 

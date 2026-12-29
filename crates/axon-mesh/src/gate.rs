@@ -651,7 +651,8 @@ impl Mesh {
             // Once the message is in the box, no other key gets there before Enter.
             meta.keeps_draft = sender == Sender::UserUnasked
                 && draft_policy == DraftPolicy::BlockPaste
-                && self.has_unsent_keys(instance);
+                // If that cannot be told, the message waits.
+                && self.has_unsent_text(instance).await.unwrap_or(true);
             (meta.dialog_open, meta.dialog_closing) = {
                 let dialogs = self.dialogs.lock().unwrap();
                 (dialogs.is_open(instance), dialogs.is_closing(instance))

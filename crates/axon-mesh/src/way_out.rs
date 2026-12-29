@@ -267,8 +267,7 @@ impl Mesh {
                 Ok(need) => need,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            // Not after the first Esc: that may have put a prompt there itself.
-            if text == Text::Stays && self.has_unsent_keys(instance) {
+            if text == Text::Stays && self.has_unsent_text(instance).await? {
                 return Ok(Err(Refusal::TakesDraft));
             }
             #[cfg(test)]

@@ -115,8 +115,13 @@ async fn refused(m: &Mesh, r: &SessionRecord, text: Text, otherwise: &str) -> an
 async fn refusal_now(m: &Mesh, r: &SessionRecord, text: Text) -> Result<Option<Refusal>> {
     let instance = r.instance_id.parse()?;
     let refusal = m.refusal(&r.pane_key.parse()?, &instance).await;
-    let is_typed = refusal.is_none() && text == Text::Stays && m.has_unsent_keys(&instance);
-    Ok(refusal.or(is_typed.then_some(Refusal::TakesDraft)))
+    if text == Text::Stays
+        && matches!(refusal, None | Some(Refusal::Draft))
+        && m.has_unsent_text(&instance).await?
+    {
+        return Ok(Some(Refusal::TakesDraft));
+    }
+    Ok(refusal)
 }
 
 fn refusal_error(refusal: Refusal) -> anyhow::Error {
@@ -421,18 +426,18 @@ async fn submit(
 async fn waits(
     m: &Mesh,
     r: &SessionRecord,
-    session: AgentSession,
+    mut session: AgentSession,
     id: &str,
     refusal: Option<Refusal>,
 ) -> Result<Value> {
     if refusal == Some(Refusal::TakesDraft) {
         note_draft(m, r, id.parse()?).await?;
+        // This one was read before.
+        for item in session.queue.iter_mut().filter(|item| item.id == id) {
+            item.takes_draft = true;
+        }
     }
-    let mut response = queued(session, id, refusal);
-    if refusal == Some(Refusal::TakesDraft) && response["queuedItem"].is_object() {
-        response["queuedItem"]["takesDraft"] = true.into();
-    }
-    Ok(response)
+    Ok(queued(session, id, refusal))
 }
 
 /// Why a message waits, unless the user wants that or the agent works.
@@ -524,7 +529,7 @@ async fn apply(
             if outcome == WriteOutcome::ZeroWritten
                 && (discard_unsent || interrupt || is_told)
                 && on_computer == Text::Stays
-                && (has_text || m.has_unsent_keys(instance))
+                && (has_text || m.has_unsent_text(instance).await?)
             {
                 refusal = Some(Refusal::TakesDraft);
             } else if outcome == WriteOutcome::ZeroWritten

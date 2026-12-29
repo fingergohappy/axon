@@ -52,13 +52,6 @@ pub(crate) struct Takes {
 /// The number of a message, when it was written, and why it waits.
 type Noted = Option<(i64, i64, WaitsFor)>;
 
-impl DraftState {
-    /// Text that was typed, into the box or as an answer.
-    fn has_keys(&self) -> bool {
-        self.tracker.holds_text() || self.dialog.holds_text()
-    }
-}
-
 impl Mesh {
     /// The way past the box for a message that is to be sent now. None if it has
     /// to go through the box.
@@ -242,17 +235,15 @@ impl Mesh {
         let id = instance.clone();
         self.db(move |m| {
             let record = SessionService::new(m.store.clone()).by_instance(id.as_str())?;
+            // Esc of the user has put a prompt back then. That of the daemon is not
+            // noted there.
             let gives_back = record.is_none_or(|r| m.gives_back(&r));
-            m.look_at_draft(&id, |d| d.has_keys() || gives_back && d.interrupted)
+            m.look_at_draft(&id, |d| {
+                let has_keys = d.tracker.holds_text() || d.dialog.holds_text();
+                has_keys || gives_back && d.interrupted
+            })
         })
         .await
-    }
-
-    /// The same without a prompt that Esc has put back. What was stored before
-    /// this daemon started has to be loaded already.
-    pub(crate) fn has_unsent_keys(&self, instance: &InstanceId) -> bool {
-        let drafts = self.drafts.lock().unwrap();
-        drafts.get(instance).is_some_and(DraftState::has_keys)
     }
 
     /// Whether somebody has typed text that is still in the box.
