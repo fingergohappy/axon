@@ -355,6 +355,10 @@ pub(crate) async fn introduce(
     Ok(Json(json!({ "ok": known.await?? })))
 }
 
+/// Why there is no way yet: it opens with the end of the turn, and what is in the
+/// input box does not matter then.
+pub(crate) const AFTER_TURN: &str = "it goes when the turn is over";
+
 impl Mesh {
     async fn note_line(&self, request: Introduction, caller: Option<u32>) -> Result<bool> {
         let token = &request.token;
@@ -426,35 +430,60 @@ impl Mesh {
         idle: bool,
         needs_prompts: bool,
     ) -> Option<Route> {
+        let route = self.route_or_why(record, pane_id, instance, idle, needs_prompts);
+        route.await.ok()
+    }
+
+    /// The same, or why there is none, for the log.
+    pub(crate) async fn route_or_why(
+        &self,
+        record: &SessionRecord,
+        pane_id: &str,
+        instance: &InstanceId,
+        idle: bool,
+        needs_prompts: bool,
+    ) -> Result<Route, &'static str> {
         let provider = record.session.provider;
         if matches!(provider, ProviderId::Claude | ProviderId::Codex)
             && self.is_stopped(record, instance).await
         {
-            return None;
+            return Err("its last turn was stopped with Esc");
         }
         if self.mailboxes.takes_prompts(instance).await
             || !needs_prompts && self.mailboxes.is_open(instance)
         {
-            return Some(Route::Mailbox);
+            return Ok(Route::Mailbox);
         }
         // Codex would only begin with it after the turn. Until then the message
         // is better off here.
-        if !(provider == ProviderId::Agy || provider == ProviderId::Codex && idle) {
-            return None;
+        if provider == ProviderId::Codex && !idle {
+            return Err(AFTER_TURN);
+        }
+        if !matches!(provider, ProviderId::Agy | ProviderId::Codex) {
+            return Err("its plugin is not connected");
         }
         let session = &record.native_session_id;
         if session.is_empty() {
-            return None;
+            return Err("its conversation is not known");
         }
         // To look at the processes is more work than this.
         let (line, home) = match provider {
-            ProviderId::Agy => (Some(self.courier.line(instance)?), None),
-            _ => (None, Some(codex_home(&record.transcript_path)?.to_owned())),
+            ProviderId::Agy => {
+                let line = self.courier.line(instance);
+                (Some(line.ok_or("agy has not told its address")?), None)
+            }
+            _ => {
+                let home = codex_home(&record.transcript_path);
+                let home = home.ok_or("the home of Codex is not known")?;
+                (None, Some(home.to_owned()))
+            }
         };
-        let processes = self.mux.inspect_pane_processes(pane_id).await.ok()?;
-        let pid = foreground_agent(&processes, provider)?;
+        const NOT_IN_FRONT: &str = "the agent is not in front";
+        let processes = self.mux.inspect_pane_processes(pane_id).await;
+        let processes = processes.map_err(|_| NOT_IN_FRONT)?;
+        let pid = foreground_agent(&processes, provider).ok_or(NOT_IN_FRONT)?;
         if self.courier.has_failed(instance, pid) {
-            return None;
+            return Err("its command has failed before");
         }
         let route = match (line, home) {
             (Some(line), _) if line.pid == pid => {
@@ -465,11 +494,14 @@ impl Mesh {
                 let thread = session.clone();
                 Route::Codex { pid, thread, home }
             }
-            _ => return None,
+            _ => return Err("agy has not told its address since it was started"),
         };
         // Both would also take it for a conversation that the user has left.
-        let shown = self.shown_session(provider, pid).await?;
-        (shown == *session).then_some(route)
+        match self.shown_session(provider, pid).await {
+            Some(shown) if shown == *session => Ok(route),
+            Some(_) => Err("it shows another conversation"),
+            None => Err("it is not known which conversation it shows"),
+        }
     }
 }
 

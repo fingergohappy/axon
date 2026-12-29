@@ -1,6 +1,6 @@
-use std::sync::Mutex;
+use std::{path::PathBuf, sync::Mutex};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axon_proto::config::NodeConfig;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -25,6 +25,14 @@ pub(super) struct Apns {
     jwt: Mutex<Option<(i64, String)>>,
 }
 
+/// Where the key is read from, if there is one.
+pub(crate) fn key_path(config: &NodeConfig) -> Result<Option<PathBuf>> {
+    let path = config.apns_key_path.trim();
+    (!path.is_empty())
+        .then(|| crate::expand(path).map(PathBuf::from))
+        .transpose()
+}
+
 impl Apns {
     pub(super) fn load(cfg: &NodeConfig) -> Result<Option<Self>> {
         let credentials = [
@@ -40,7 +48,7 @@ impl Apns {
             credentials.iter().all(|s| !s.trim().is_empty()),
             "incomplete APNs credentials"
         );
-        let der = PrivatePkcs8KeyDer::from_pem_file(crate::expand(cfg.apns_key_path.trim())?)
+        let der = PrivatePkcs8KeyDer::from_pem_file(key_path(cfg)?.context("missing APNs key")?)
             .map_err(|_| anyhow!("cannot read APNs PKCS#8 PEM"))?;
         // Apple .p8 files can omit the optional ECPrivateKey publicKey.
         let key = SigningKey::from_pkcs8_der(der.secret_pkcs8_der())

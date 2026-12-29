@@ -1,10 +1,13 @@
 use super::*;
-use crate::asker::Reply;
+use crate::{asker::Reply, way_out::EscKey};
 use axon_dispatch::{ApprovalService, PromptState, QuestionService};
 use axon_providers::NormalizedHookEventType as Event;
 use axon_providers::usage::{ScreenActivity, detect_screen_activity, strip_ansi};
 use serde_json::Map;
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 fn distinctive_tokens(text: &str) -> Vec<String> {
     const GENERIC: &[&str] = &[
@@ -584,13 +587,33 @@ struct Input {
     mesh: Mesh,
     key: PaneKey,
     initial: GateObservation,
+    esc: EscKey,
+    /// Later keys in the terminal may have closed what was looked at.
+    last_key: Option<chrono::DateTime<chrono::Utc>>,
+    /// What the user answers.
+    request: String,
+    /// What else was asked at that time.
+    others: Vec<String>,
+    /// Whether anything may have reached the terminal.
+    is_written: AtomicBool,
+    /// Whether Esc has closed it.
+    is_dismissed: AtomicBool,
+    /// Whether another request, or the user in the terminal, has kept it from
+    /// going on.
+    is_kept: AtomicBool,
 }
 
 impl Input {
-    async fn waiting(m: &Mesh, r: &SessionRecord) -> Result<Self> {
+    async fn waiting(m: &Mesh, r: &SessionRecord, request: &str) -> Result<Self> {
         let key: PaneKey = r.pane_key.parse()?;
         let instance: InstanceId = r.instance_id.parse()?;
+        // Nobody else presses Esc until the answer is given, and it is looked at
+        // the dialog only when Esc can follow at once.
+        let esc = m.esc_key(&key, &instance).await;
+        m.rest_after_esc(&instance).await;
+        let last_key = m.last_key(&instance);
         let initial = m.gate_settled(&key, &instance, Sender::User).await;
+        let others = m.dialogs.lock().unwrap().requests(&instance);
         if initial.state == GateState::Unknown {
             return Err(error(ERR_SCREEN_UNAVAILABLE, "unverified foreground agent"));
         }
@@ -609,10 +632,71 @@ impl Input {
             mesh: m.clone(),
             key,
             initial,
+            esc,
+            last_key,
+            request: request.to_owned(),
+            others,
+            is_written: false.into(),
+            is_dismissed: false.into(),
+            is_kept: false.into(),
         })
     }
 
+    fn asks_something_else(&self) -> anyhow::Error {
+        self.is_kept.store(true, Relaxed);
+        error(ERR_CONFLICT, "the agent asks something else")
+    }
+
+    /// A key could answer what has come up since. Ask right before each one.
+    fn check_requests(&self) -> Result<()> {
+        let dialogs = self.mesh.dialogs.lock().unwrap();
+        let open = dialogs.requests(&self.initial.instance_id);
+        let is_known = |id: &String| *id == self.request || self.others.contains(id);
+        if open.iter().all(is_known) {
+            return Ok(());
+        }
+        Err(self.asks_something_else())
+    }
+
+    /// With the question gone, any other request gets the text that is typed
+    /// next. Ask before Esc, when all can stay as it is, and after it.
+    async fn check_alone(&self, r: &SessionRecord) -> Result<()> {
+        let (session, run) = (r.session.id.clone(), r.run_id.clone());
+        let instance = self.initial.instance_id.clone();
+        let open = self.mesh.db(move |m| {
+            let mut open = SessionService::new(m.store.clone()).open_requests(&session, &run)?;
+            open.extend(m.dialogs.lock().unwrap().requests(&instance));
+            Ok(open)
+        });
+        if open.await?.iter().all(|id| *id == self.request) {
+            return Ok(());
+        }
+        Err(self.asks_something_else())
+    }
+
+    /// Whether it is as open as before, although the answer has failed.
+    fn is_still_asked(&self) -> bool {
+        let is_kept = self.is_kept.load(Relaxed);
+        !self.is_dismissed.load(Relaxed) && (is_kept || !self.is_written.load(Relaxed))
+    }
+
+    async fn press_esc(&self) -> Result<()> {
+        #[cfg(test)]
+        self.mesh.pause("before Esc").await;
+        self.check_requests()?;
+        let written = self.mesh.write_esc(&self.esc, self.last_key).await;
+        if matches!(written, Ok(false)) {
+            self.is_kept.store(true, Relaxed);
+            return Err(error(ERR_CONFLICT, "the terminal is in use"));
+        }
+        self.is_written.store(true, Relaxed);
+        self.is_dismissed.store(written.is_ok(), Relaxed);
+        written.map(drop)
+    }
+
     async fn send(&self, bytes: &[u8]) -> Result<()> {
+        self.check_requests()?;
+        self.is_written.store(true, Relaxed);
         input(&self.mesh, &self.key, &self.initial.instance_id, bytes).await
     }
 
@@ -666,7 +750,7 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
     } else if m.askers.has(&instance, &id) {
         Ok(None)
     } else {
-        match Input::waiting(m, &r).await {
+        match Input::waiting(m, &r, &id).await {
             Ok(writer) => {
                 let matches = |clean: &str| approval_matches_screen(clean, &approval);
                 let shown = verify_prompt_screen(m, &r, matches).await;
@@ -702,8 +786,9 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
             Ok((r, id))
         })
         .await?;
-    let sent = match writer {
-        Some(writer) => writer.send(if allow { b"\r" } else { b"\x1b" }).await,
+    let sent = match &writer {
+        Some(writer) if allow => writer.send(b"\r").await,
+        Some(writer) => writer.press_esc().await,
         // Only one request can have claimed the approval, so no other takes it.
         None => m
             .askers
@@ -719,6 +804,14 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
         let r = current(m, &r)?;
         let a = ApprovalService::new(m.store.clone());
         if let Err(err) = sent {
+            if writer.as_ref().is_some_and(Input::is_still_asked) {
+                // If it is over by now, there is nothing to answer again.
+                if let Err(error) = a.release(&r.session.id, &r.run_id, &id) {
+                    tracing::debug!(%error, "the approval is over");
+                }
+                return Err(err);
+            }
+            m.dialogs.lock().unwrap().doubt(&instance, &id);
             a.resolve(
                 &r.session.id,
                 &r.run_id,
@@ -731,7 +824,6 @@ pub(super) async fn approve(m: &Mesh, r: SessionRecord, body: Value) -> Result<V
             return Err(err);
         }
         a.resolve(&r.session.id, &r.run_id, &id, decision)?;
-        let instance = r.instance_id.parse()?;
         // A refusal stops the agent, but not one whose subagent had asked.
         let running = {
             let mut dialogs = m.dialogs.lock().unwrap();
@@ -791,10 +883,21 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         Some(plan(r.session.provider, &question, &req.answers, chat)?)
     };
     let instance: InstanceId = r.instance_id.parse()?;
+    let is_touched = m.dialogs.lock().unwrap().is_touched(&instance, &req.ask_id);
+    let plan = plan.map(|mut plan: Plan| {
+        // Its cursor is not where the keys for an option begin.
+        if is_touched {
+            plan.native.clear();
+        }
+        plan
+    });
     let writer = if m.askers.has(&instance, &req.ask_id) {
         None
     } else {
-        let writer = Input::waiting(m, &r).await?;
+        let writer = Input::waiting(m, &r, &req.ask_id).await?;
+        if plan.as_ref().is_some_and(|plan| plan.native.is_empty()) {
+            writer.check_alone(&r).await?;
+        }
         verify_prompt_screen(m, &r, |clean| question_matches_screen(clean, &question)).await?;
         Some(writer)
     };
@@ -818,13 +921,14 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
             // At once: what was said in the terminal may be reported next.
             if let Some(Err(_)) = &taken {
                 q.lost(&r.session.id, &r.run_id, &req.ask_id)?;
+                m.dialogs.lock().unwrap().doubt(&asking, &req.ask_id);
             }
             Ok((r, req, taken))
         })
         .await?;
-    let sent = match (writer, plan) {
-        (Some(writer), Some(plan)) => plan.execute(&r, &writer, &question, esc).await,
-        (Some(writer), None) => dismiss(&writer, esc).await,
+    let sent = match (&writer, plan) {
+        (Some(writer), Some(plan)) => plan.execute(&r, writer, &question, esc).await,
+        (Some(writer), None) => dismiss(&r, writer, esc).await,
         (None, _) => taken.unwrap_or(Ok(())),
     };
     m.db(move |m| {
@@ -832,7 +936,23 @@ pub(super) async fn answer(m: &Mesh, r: SessionRecord, mut body: Value) -> Resul
         let q = QuestionService::new(m.store.clone());
         let id = &req.ask_id;
         if let Err(err) = sent {
-            if !by_hook {
+            if let Some(writer) = &writer {
+                let mut dialogs = m.dialogs.lock().unwrap();
+                if writer.is_still_asked() {
+                    if writer.is_written.load(Relaxed) {
+                        dialogs.touch(&instance, id);
+                    }
+                    drop(dialogs);
+                    if let Err(error) = q.release(&r.session.id, &r.run_id, id) {
+                        tracing::debug!(%error, "the question is over");
+                    }
+                    return Err(err);
+                }
+                match writer.is_dismissed.load(Relaxed) {
+                    true => _ = dialogs.settled(&instance, Event::Question, id),
+                    false => dialogs.doubt(&instance, id),
+                }
+                drop(dialogs);
                 q.cancel(&r.session.id, &r.run_id, id)?;
             }
             if r.session.status == SessionStatus::Waiting {
@@ -984,12 +1104,17 @@ fn replies(q: &PendingQuestion, answers: &QuestionAnswers) -> Map<String, Value>
     all
 }
 
-async fn dismiss(writer: &Input, count: usize) -> Result<()> {
+async fn dismiss(r: &SessionRecord, writer: &Input, count: usize) -> Result<()> {
     for i in 0..count {
-        if i > 0 {
-            sleep(Duration::from_millis(120)).await
+        writer
+            .mesh
+            .rest_after_esc(&writer.initial.instance_id)
+            .await;
+        // The first may have been enough.
+        if i > 0 && writer.verify(r, false).await.is_err() {
+            break;
         }
-        writer.send(b"\x1b").await?;
+        writer.press_esc().await?;
     }
     Ok(())
 }
@@ -1082,10 +1207,14 @@ impl Plan {
             }
             verify().await?;
         }
-        dismiss(writer, count).await?;
+        writer.check_alone(r).await?;
+        dismiss(r, writer, count).await?;
+        #[cfg(test)]
+        writer.mesh.pause("after Esc").await;
         sleep(Duration::from_millis(250)).await;
         // Esc can close the TUI and leave the same agent idle or running.
         writer.verify(r, true).await?;
+        writer.check_alone(r).await?;
         // This is an explicit reply to the claimed question. Keep the
         // general prompt gate closed to queued work until resolution.
         writer
@@ -1573,7 +1702,7 @@ mod tests {
             deferred_done_at: None,
             state_known: false,
             process: String::new(),
-            hook_reported: false,
+            hook_at: None,
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",
@@ -1683,7 +1812,7 @@ mod tests {
             deferred_done_at: None,
             state_known: false,
             process: String::new(),
-            hook_reported: false,
+            hook_at: None,
             transcript_path: String::new(),
             session: serde_json::from_value(json!({
                 "id": "node:s1", "title": "", "shortTitle": "", "taskTitle": "", "provider": "claude",

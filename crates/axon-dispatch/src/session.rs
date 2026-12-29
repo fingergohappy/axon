@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::{
-    Error, Result, Store, prompts,
+    Error, Result, Store,
+    dispatch::waits,
+    prompts,
     store::{cursor, emit_session},
 };
 
@@ -47,9 +49,21 @@ pub(crate) const DEFERRED_DONE_MIGRATION: &str =
 pub(crate) const STATE_KNOWN_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN state_known INTEGER NOT NULL DEFAULT 0;";
 
+/// Includes the sessions that are over, unlike `active_session_per_pane`.
+pub(crate) const BY_PANE: &str = "CREATE INDEX IF NOT EXISTS session_pane ON sessions(pane_key);";
+
 pub(crate) const PROCESS_MIGRATION: &str =
     "ALTER TABLE sessions ADD COLUMN process TEXT NOT NULL DEFAULT '';
-     ALTER TABLE sessions ADD COLUMN hook_reported INTEGER NOT NULL DEFAULT 0;";
+     ALTER TABLE sessions ADD COLUMN hook_at INTEGER;";
+
+/// Changes with the state of an agent, not with what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMark {
+    run_id: String,
+    status: String,
+    state_known: bool,
+    process: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
@@ -67,9 +81,10 @@ pub struct SessionRecord {
     /// The process of the agent: its PID and when it was started. Empty as long
     /// as it is not known.
     pub process: String,
-    /// The hooks of this process work: one has reported something. Those that
-    /// ran while the daemon was away are lost, though.
-    pub hook_reported: bool,
+    /// When a hook of this process last reported something, in milliseconds.
+    /// None if its hooks are not known to work. Those that ran while the daemon
+    /// was away are lost.
+    pub hook_at: Option<i64>,
 }
 
 impl SessionRecord {
@@ -87,10 +102,10 @@ pub struct SessionService(Store);
 
 const MAX_ROWS: usize = 5000;
 const ACTIVE_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_reported
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_at
      FROM sessions INDEXED BY active_session_per_pane WHERE active=1 ORDER BY pane_key LIMIT ?";
 const CLOSED_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_reported
+    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_at
      FROM sessions WHERE active=0 ORDER BY rowid DESC LIMIT ?";
 const ACTIVE_ORDINAL: &str = "SELECT ordinal FROM timeline_items INDEXED BY timeline_page
      WHERE session_id=?1 AND ordinal<=?2 ORDER BY ordinal DESC LIMIT 1";
@@ -112,7 +127,8 @@ impl SearchRows {
                 self.truncated = true;
                 break;
             }
-            let record = session_record(row)?;
+            let mut record = session_record(row)?;
+            waits::fill(tx, &mut record.session)?;
             self.sessions.insert(record.session.id.clone(), record);
         }
         Ok(())
@@ -157,7 +173,14 @@ fn records(
     limit: i64,
 ) -> Result<Vec<SessionRecord>> {
     let mut stmt = tx.prepare_cached(&format!("SELECT * FROM sessions WHERE {filter} ORDER BY active DESC,updated_at DESC,rowid DESC LIMIT {limit}"))?;
-    stmt.query(args)?.and_then(session_record).collect()
+    let mut found: Vec<_> = stmt
+        .query(args)?
+        .and_then(session_record)
+        .collect::<Result<_>>()?;
+    for record in &mut found {
+        waits::fill(tx, &mut record.session)?;
+    }
+    Ok(found)
 }
 
 fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
@@ -172,11 +195,22 @@ fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
         deferred_done_at: r.get("deferred_done_at")?,
         state_known: r.get("state_known")?,
         process: r.get("process")?,
-        hook_reported: r.get("hook_reported")?,
+        hook_at: r.get("hook_at")?,
     })
 }
 
-fn emit_upsert(tx: &Transaction<'_>, session: &AgentSession) -> Result<()> {
+/// Tells of the session as it is.
+pub(crate) fn tell_active(tx: &Transaction<'_>, pane: &str) -> Result<()> {
+    match records(tx, "pane_key=? AND active=1", [pane], 1)?.pop() {
+        Some(record) => emit_upsert(tx, &record.session),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn emit_upsert(tx: &Transaction<'_>, session: &AgentSession) -> Result<()> {
+    // Whoever changed it may have read it a while ago.
+    let mut session = session.clone();
+    waits::fill(tx, &mut session)?;
     emit_session(
         tx,
         "session.upsert",
@@ -257,7 +291,7 @@ pub(crate) fn sync_pane(
         session.updated_at = chrono::Utc::now();
         tx.execute(
             "UPDATE sessions SET session_json=? WHERE id=?",
-            params![serde_json::to_string(&session)?, session.id],
+            params![waits::to_store(&session)?, session.id],
         )?;
         emit_upsert(tx, &session)?;
     }
@@ -288,6 +322,27 @@ impl SessionService {
 
     pub fn list(&self) -> Result<Vec<SessionRecord>> {
         self.0.read(|tx| records(tx, "active=1", [], -1))
+    }
+
+    /// What there is of `list` to notice a change by, without the rest.
+    pub fn marks(&self) -> Result<HashMap<String, SessionMark>> {
+        self.0.read(|tx| {
+            tx.prepare_cached(
+                "SELECT instance_id,run_id,status,state_known,process FROM sessions
+                 WHERE active=1",
+            )?
+            .query([])?
+            .and_then(|r| {
+                let mark = SessionMark {
+                    run_id: r.get(1)?,
+                    status: r.get(2)?,
+                    state_known: r.get(3)?,
+                    process: r.get(4)?,
+                };
+                Ok((r.get(0)?, mark))
+            })
+            .collect()
+        })
     }
 
     /// Snapshot only raw message bodies. The caller decodes and matches them
@@ -338,6 +393,33 @@ impl SessionService {
                 "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND run_id=?2 AND status IN ('pending','applying'))
               OR EXISTS(SELECT 1 FROM questions WHERE session_id=?1 AND run_id=?2 AND status IN ('pending','applying'))",
                 [session_id, run_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// The approvals and questions that nobody has settled yet, by their ids.
+    pub fn open_requests(&self, session_id: &str, run_id: &str) -> Result<Vec<String>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare_cached(
+                "SELECT permission_id FROM approvals WHERE session_id=?1 AND run_id=?2 AND status IN ('pending','applying')
+                 UNION ALL
+                 SELECT ask_id FROM questions WHERE session_id=?1 AND run_id=?2 AND status IN ('pending','applying')",
+            )?;
+            let ids = stmt.query_map([session_id, run_id], |r| r.get(0))?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Whether this one was open once and is settled now.
+    pub fn is_settled(&self, session_id: &str, run_id: &str, id: &str) -> Result<bool> {
+        self.0.read(|tx| {
+            Ok(tx.query_row(
+                "SELECT count(*) > 0 AND sum(status IN ('pending','applying')) = 0 FROM (
+                 SELECT status FROM approvals WHERE session_id=?1 AND run_id=?2 AND permission_id=?3
+                 UNION ALL
+                 SELECT status FROM questions WHERE session_id=?1 AND run_id=?2 AND ask_id=?3)",
+                [session_id, run_id, id],
                 |r| r.get(0),
             )?)
         })
@@ -568,12 +650,12 @@ impl SessionService {
             }
         }
         tx.execute(
-                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known,process,hook_reported)
+                "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known,process,hook_at)
                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
                  native_session_id=excluded.native_session_id,transcript_path=excluded.transcript_path,
                  active=excluded.active,session_json=excluded.session_json,
                  deferred_done_at=excluded.deferred_done_at,state_known=excluded.state_known,
-                 process=excluded.process,hook_reported=excluded.hook_reported",
+                 process=excluded.process,hook_at=excluded.hook_at",
                 params![
                     s.id,
                     record.pane_key,
@@ -582,11 +664,11 @@ impl SessionService {
                     record.native_session_id,
                     record.transcript_path,
                     record.active,
-                    serde_json::to_string(s)?,
+                    waits::to_store(s)?,
                     record.deferred_done_at,
                     record.state_known,
                     record.process,
-                    record.hook_reported
+                    record.hook_at
                 ],
             )?;
         if record.active {

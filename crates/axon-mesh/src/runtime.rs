@@ -1,9 +1,13 @@
 //! Native provider state. Process samples, private hooks and transcript batches
 //! revalidate the launch inside Mesh::db before merging into its current run.
 mod hook;
+pub(crate) mod pages;
+pub(crate) mod reply;
 pub(crate) mod screen;
 pub(crate) mod transcript;
 
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) use hook::agent_of;
 pub(crate) use hook::hook;
 
 use std::{
@@ -67,9 +71,11 @@ pub(crate) struct Providers {
     pub(crate) registry: Arc<Registry>,
     pub(crate) env: EnvMap,
     ready: tokio::sync::Notify,
+    readers: pages::Readers,
     bindings: tokio::sync::Mutex<Option<transcript::Bindings>>,
     trackers: Mutex<HashMap<String, BackgroundTaskTracker>>,
     echoed_prompts: Mutex<HashMap<String, HashSet<String>>>,
+    pub(crate) turns: reply::Turns,
     persisted_launch_pid: Mutex<HashMap<String, (ProviderId, u32)>>,
 }
 
@@ -81,9 +87,11 @@ impl Default for Providers {
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect(),
             ready: Default::default(),
+            readers: Default::default(),
             bindings: Default::default(),
             trackers: Default::default(),
             echoed_prompts: Default::default(),
+            turns: Default::default(),
             persisted_launch_pid: Default::default(),
         }
     }
@@ -203,7 +211,7 @@ impl Providers {
             deferred_done_at: None,
             state_known: false,
             process: String::new(),
-            hook_reported: false,
+            hook_at: None,
             session: AgentSession {
                 id: format!("{}:{}", key.node_id(), fresh_id()),
                 machine_id: key.node_id().to_owned(),
@@ -357,7 +365,15 @@ impl Mesh {
             updated_at: session.updated_at,
         };
         let sessions = SessionService::new(self.store.clone());
-        let open = self.askers.of(&record.instance_id.parse()?);
+        let instance = record.instance_id.parse()?;
+        let mut open = self.askers.of(&instance);
+        let new = items.iter().find_map(|i| {
+            let question = i.question.as_ref().map(|q| &q.ask_id);
+            i.approval.as_ref().map(|a| &a.perm_id).or(question)
+        });
+        if let Some(id) = new {
+            open.extend(self.dialogs.lock().unwrap().beside(&instance, id));
+        }
         let seq =
             sessions.ingest_with_options(record, &event, done, items, persist_items, &open)?;
         self.note_status(record)?;
@@ -387,8 +403,18 @@ pub(crate) fn hook_from_agent(
     pane: &axon_dispatch::tree::PaneInstance,
     payload: serde_json::Value,
 ) -> Result<bool> {
+    hook_from(mesh, pane, "claude", payload)
+}
+
+#[cfg(test)]
+pub(crate) fn hook_from(
+    mesh: &Mesh,
+    pane: &axon_dispatch::tree::PaneInstance,
+    provider: &str,
+    payload: serde_json::Value,
+) -> Result<bool> {
     let req = serde_json::from_value(serde_json::json!({
-        "provider": "claude",
+        "provider": provider,
         "paneId": pane.pane_key.pane_id(),
         "instanceId": pane.instance_id.as_str(),
         "payload": payload,
@@ -404,8 +430,10 @@ pub(crate) fn fixture() -> SessionRecord {
         bindings: Default::default(),
         trackers: Default::default(),
         echoed_prompts: Default::default(),
+        turns: Default::default(),
         persisted_launch_pid: Default::default(),
         ready: Default::default(),
+        readers: Default::default(),
     };
     providers
         .new_session(
@@ -865,12 +893,13 @@ mod agy_background_done_tests {
             let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
             record.session.status = SessionStatus::Idle;
             record.session.background_tasks = vec![running_bg_task()];
-            record.deferred_done_at = Some(now - (AGY_BG_DONE_FALLBACK_SECS - 5));
+            // Far from the end, for a busy machine takes its time.
+            record.deferred_done_at = Some(now - AGY_BG_DONE_FALLBACK_SECS / 2);
             SessionService::new(mesh.store.clone()).upsert(&record)?;
             pane
         };
 
-        // Simulate daemon restart #1: 595s elapsed (< 600s) -> must NOT fire yet.
+        // Simulate daemon restart #1: 300s elapsed (< 600s) -> must NOT fire yet.
         let idle_screen = "────────────────────\n❯ \n────────────────────\n";
         {
             let (mesh, mut push_worker, pane2) = mesh_at(&db_path, dir.path())?;

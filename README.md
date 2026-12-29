@@ -4,7 +4,7 @@
 
 **Decentralized Rust Agent Mesh Daemon · Native PTY Host (`axon-shim`) · Cross-Machine Dispatch Bus**
 
-English | [简体中文](./README.zh-CN.md)
+English | [简体中文](./README.zh-CN.md) · [Nekox for macOS](https://github.com/fingergohappy/nekox-macos) · [Website](https://fingergohappy.github.io/nekox-macos/en/)
 
 [![Release](https://img.shields.io/github/v/release/fingergohappy/axon?include_prereleases&style=flat-square)](https://github.com/fingergohappy/axon/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/fingergohappy/axon/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/fingergohappy/axon/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@ English | [简体中文](./README.zh-CN.md)
 
 `axon` is a **zero-SPOF, single-binary (`daemon` + `CLI`)** Rust service for managing AI coding agents (`claude`, `codex`, `agy`, `pi`, `opencode`) and interactive shells across multiple machines.
 
-Every machine runs an identical, symmetric `axon` peer — there is no central hub or consensus cluster. Whichever node runs a session is its source of truth. If any machine goes offline, the remaining nodes continue to dispatch tasks, host shared Markdown channels, search terminal/session history, and serve **Nekox (macOS)** and **SiliGo (iOS)** clients without interruption.
+Every machine runs an identical, symmetric `axon` peer — there is no central hub or consensus cluster. Whichever node runs a session is its source of truth. If any machine goes offline, the remaining nodes continue to dispatch tasks, host shared Markdown channels, search terminal/session history, and serve **[Nekox (macOS)](https://github.com/fingergohappy/nekox-macos)** and **SiliGo (iOS)** clients without interruption.
 
 ## Highlights
 
@@ -74,6 +74,14 @@ Every machine runs an identical, symmetric `axon` peer — there is no central h
 
 ## Installation
 
+### Quick Install (macOS & Linux)
+
+```bash
+curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
+```
+
+[The script](https://github.com/fingergohappy/nekox-macos/blob/main/site/axon.sh) downloads the latest release, checks it against `SHA256SUMS.txt`, installs it to `~/.local/bin/axon` and starts the service. Run it again to update. If you installed `axon` from the `.rpm` or `.deb`, update that package instead.
+
 ### Prebuilt Binaries (GitHub Releases)
 
 Download the latest release from [GitHub Releases](https://github.com/fingergohappy/axon/releases) and verify with `SHA256SUMS.txt`.
@@ -100,8 +108,8 @@ axon --version
 
 ```bash
 # Example: macOS Apple Silicon
-tar -xzf axon-v0.2.1-aarch64-apple-darwin.tar.gz
-install -m 755 axon-v0.2.1-aarch64-apple-darwin/axon ~/.local/bin/axon
+tar -xzf axon-v0.3.0-aarch64-apple-darwin.tar.gz
+install -m 755 axon-v0.3.0-aarch64-apple-darwin/axon ~/.local/bin/axon
 axon --version
 ```
 
@@ -148,11 +156,11 @@ axon service status
 eval "$(axon shell-init zsh)"
 ```
 
-### 2. Install the Agent Hooks
+### 2. Install the Agent Hooks and Skills
 
-Axon learns from hooks whether an agent runs, waits for you or is done. Without them the state can stay unknown, and Axon then does not deliver dispatched tasks by itself.
+Axon learns from hooks whether an agent runs, waits for you or is done. Without them the state can stay unknown, and Axon then does not deliver dispatched tasks by itself. The [skills](#documentation--agent-skills) tell the agents how to use Axon: to hand out tasks, to report back, to show you a picture.
 
-After `axon service install` there is nothing to do: the daemon installs them, and checks every minute for a new account, a new agent or an outdated hook. It only touches agents that were used on this machine. Without the service, or to do it by hand:
+After `axon service install` there is nothing to do: the daemon installs both, and checks every minute for a new account, a new agent or anything outdated. It only touches agents that were used on this machine. Without the service, or to do it by hand:
 
 ```bash
 axon setup                      # all agents; or one of them: --provider claude
@@ -168,7 +176,14 @@ axon setup --uninstall          # remove them, and the daemon leaves them off
 | pi | `~/.pi/agent/extensions/axon-hook.ts` |
 | opencode | needs none |
 
+| Agent | Where the skills go |
+| :--- | :--- |
+| claude | `~/.claude/skills/`, and `skills/` of every other account in `~/.claude-*` |
+| codex, agy, pi | `~/.agents/skills/`, one folder for all of them. opencode reads it, too |
+
 - Your own hooks stay. Running it again changes nothing that is already in place.
+- A skill of yours with the same name stays, also if it is a link. So does one from Axon that you changed: setup reports it as `kept`. The others follow the version of Axon.
+- To do without a skill, delete its folder. Only `axon setup` brings it back.
 - Agents that are already running get the hooks after a restart.
 - If you run the daemon without `axon service install`, run `axon setup` once. From then on the daemon looks after the hooks.
 - Messages from the phone and tasks from other agents reach an agent past its input box, so what you have typed there stays. Commands such as `/compact` still need the box. For agy this works once it has run any `axon` command. After you stop Claude or Codex with Esc, the next message goes through the box again.
@@ -305,6 +320,14 @@ With your own APNs key (`apns_*`) or Bark (`bark_url`), the relay is not used un
 - **[skills/agent-crew/SKILL.md](./skills/agent-crew/SKILL.md)** — Agent skill for running codex / pi / agy side by side to do, split, duplicate or review work
 - **[skills/lane-lead/SKILL.md](./skills/lane-lead/SKILL.md)** — Agent skill for leading Claude Code workers, one window per job
 - **[skills/ui-test-lead/SKILL.md](./skills/ui-test-lead/SKILL.md)** — Agent skill for leading manual UI tests done by a tester agent in a real browser
+
+Axon installs them [with the hooks](#2-install-the-agent-hooks-and-skills). Version 0.2.1 and older do not; copy them yourself there, for Claude Code:
+
+```bash
+git clone https://github.com/fingergohappy/axon.git
+mkdir -p ~/.claude/skills
+cp -R axon/skills/* ~/.claude/skills/
+```
 
 ## Roadmap
 

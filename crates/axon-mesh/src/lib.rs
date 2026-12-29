@@ -10,11 +10,13 @@ mod bus;
 mod compat;
 mod control;
 mod courier;
+mod database;
 mod dialogs;
 mod events;
 mod files;
 mod focus;
 mod headless;
+pub mod heap;
 mod history;
 mod interaction;
 mod invoke;
@@ -28,6 +30,7 @@ mod panes;
 mod peers;
 mod persist;
 mod presence;
+pub mod priority;
 mod projection;
 mod push;
 #[cfg(feature = "quic")]
@@ -38,6 +41,8 @@ mod search;
 mod templates;
 mod term;
 mod tls;
+#[cfg(test)]
+mod waits_tests;
 mod way_out;
 #[cfg(test)]
 mod way_out_tests;
@@ -59,6 +64,14 @@ struct DraftState {
     /// The user stopped a running turn and has sent nothing since. The agent
     /// may have put the stopped prompt back into the box.
     interrupted: bool,
+    /// When Esc was pressed during the turn that is under way, whatever the box
+    /// holds. Not every agent reports that it has stopped.
+    stopping: Option<chrono::DateTime<chrono::Utc>>,
+    /// Since when the agent has gone on drawing after that.
+    draws_since: Option<std::time::Instant>,
+    /// When the silence after Esc was taken for the end of the turn. If the agent
+    /// then reports an end, that was wrong.
+    supposed_end: Option<chrono::DateTime<chrono::Utc>>,
     /// What was typed into a dialog, which is not in the box. It counts if the
     /// dialog is gone: maybe it was gone already when the user typed.
     dialog: axon_mux::draft::DraftTracker,
@@ -76,8 +89,10 @@ struct DraftState {
     /// When it was last known that no menu is open: at a new turn, or after Esc.
     /// A report can come before the daemon hears that its command has arrived.
     menu_closed: Option<chrono::DateTime<chrono::Utc>>,
-    /// When the user last pressed Enter, which ends most menus.
-    chosen: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the last command from the phone was written, whatever it opens.
+    phone_command: Option<chrono::DateTime<chrono::Utc>>,
+    /// When Esc was last pressed, here or in the terminal.
+    last_esc: Option<chrono::DateTime<chrono::Utc>>,
     /// When the daemon last pressed Esc to close whatever is open.
     freed: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -94,6 +109,9 @@ impl DraftState {
         Self {
             tracker: axon_mux::draft::DraftTracker::restored(stored.has_text, stored.interrupted),
             interrupted: stored.interrupted,
+            stopping: stored.interrupted.then(chrono::Utc::now),
+            draws_since: None,
+            supposed_end: None,
             dialog: Default::default(),
             last_key: None,
             passed: None,
@@ -101,7 +119,8 @@ impl DraftState {
             conversation: None,
             commanded: None,
             menu_closed: None,
-            chosen: None,
+            phone_command: None,
+            last_esc: None,
             freed: None,
         }
     }
@@ -141,6 +160,32 @@ impl DraftState {
     fn not_interrupted(&mut self) {
         self.interrupted = false;
         self.tracker.forget_esc();
+    }
+
+    /// Another turn has begun then, so an earlier Esc was not for this one.
+    fn turn_began(&mut self, at: chrono::DateTime<chrono::Utc>) {
+        self.stopping = self.stopping.filter(|esc| *esc > at);
+    }
+
+    /// The agent works, or not, as it has drawn something now or was silent for
+    /// this time. One that goes on for a while was not stopped by Esc.
+    fn seen_drawing(&mut self, silence: Duration) {
+        let now = chrono::Utc::now();
+        let long_ago = |at: Option<chrono::DateTime<chrono::Utc>>, seconds| {
+            at.is_none_or(|at| now - at >= chrono::Duration::seconds(seconds))
+        };
+        // Keys are drawn too. And it takes a moment to stop.
+        if silence >= Duration::from_secs(1)
+            || !long_ago(self.last_key, 1)
+            || !long_ago(self.stopping, 2)
+        {
+            self.draws_since = None;
+            return;
+        }
+        let since = *self.draws_since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() >= Duration::from_secs(2) {
+            self.stopping = None;
+        }
     }
 
     fn summary(&self) -> InputDraft {
@@ -220,6 +265,7 @@ pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
         Some(p) => PathBuf::from(expand(p.to_str().context("invalid config path")?)?),
         None => expand("~/.config/axon/config.toml")?.into(),
     };
+    let _ = files::CONFIG.set(path.clone());
     let read = |path: &Path, required: bool| -> io::Result<String> {
         match fs::read_to_string(path) {
             Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
@@ -298,7 +344,7 @@ struct Inner {
     peer_event_slots: HashMap<String, Arc<Semaphore>>,
     store: Store,
     stop: tokio::sync::watch::Receiver<bool>,
-    database: Arc<Semaphore>,
+    database: database::Database,
     channels: ChannelService,
     mux: Arc<NativePtyBackend>,
     http: reqwest::Client,
@@ -306,6 +352,8 @@ struct Inner {
     nonces: Mutex<HashMap<(String, String), i64>>,
     dispatch_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     in_flight_dispatches: Mutex<HashSet<String>>,
+    /// By their number in the queue.
+    waiting: Mutex<HashMap<i64, workers::Waiting>>,
     defer_blocked_since: Mutex<
         HashMap<
             String,
@@ -332,6 +380,14 @@ struct Inner {
     unreported_quiet_ms: std::sync::atomic::AtomicU64,
     /// How long an agent gets to act on Esc.
     esc_rest_ms: std::sync::atomic::AtomicU64,
+    /// Who may press Esc, see `EscKey`.
+    esc_keys: Mutex<HashMap<axon_proto::address::InstanceId, Arc<tokio::sync::Mutex<()>>>>,
+    /// What a test does at a point between the checks and the key.
+    #[cfg(test)]
+    pauses: Mutex<HashMap<&'static str, futures_util::future::BoxFuture<'static, ()>>>,
+    /// Another program that has the terminal, for a test.
+    #[cfg(test)]
+    in_front: Mutex<Option<axon_mux::ProcessInfo>>,
     /// Takes the shims for old ones, which do not report terminal modes.
     #[cfg(test)]
     old_shims: std::sync::atomic::AtomicBool,
@@ -591,7 +647,7 @@ impl Mesh {
         let mesh = Mesh(Arc::new(Inner {
             config,
             stop,
-            database: Arc::new(Semaphore::new(1)),
+            database: database::Database::start()?,
             peer_wakes: peers
                 .keys()
                 .map(|id| (id.clone(), Arc::new(Notify::new())))
@@ -616,6 +672,7 @@ impl Mesh {
             dispatch_locks: Mutex::default(),
             in_flight_dispatches: Mutex::default(),
             defer_blocked_since: Mutex::default(),
+            waiting: Mutex::default(),
             defer_notified: Mutex::default(),
             draft_defer_notify_secs: std::sync::atomic::AtomicU64::new(
                 std::env::var("AXON_DRAFT_DEFER_NOTIFY_SECS")
@@ -629,6 +686,11 @@ impl Mesh {
             modes_read: Mutex::default(),
             unreported_quiet_ms: std::sync::atomic::AtomicU64::new(10_000),
             esc_rest_ms: std::sync::atomic::AtomicU64::new(1000),
+            esc_keys: Mutex::default(),
+            #[cfg(test)]
+            pauses: Mutex::default(),
+            #[cfg(test)]
+            in_front: Mutex::default(),
             #[cfg(test)]
             old_shims: Default::default(),
             #[cfg(test)]
@@ -917,7 +979,20 @@ impl Mesh {
             d.dialog = Default::default();
             d.prompted();
             d.not_interrupted();
+            (d.stopping, d.supposed_end) = (None, None);
         })
+    }
+
+    /// Something was sent then from here, which begins a turn or belongs to the
+    /// one that is under way. An Esc before it tells nothing any more.
+    fn sent_after_esc(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
+            draft.turn_began(at);
+        }
     }
 
     /// What may have reached the last agent is not in the box of the next one,
@@ -1071,6 +1146,11 @@ impl Mesh {
         }
         if interrupted || matches!(kind, SessionStart | UserPrompt) && !by_itself {
             self.settle_input(instance, |d| {
+                // A new turn has begun, whoever has asked for it. The report of
+                // one that was stopped at once can be late.
+                if !interrupted {
+                    d.turn_began(chrono::Utc::now() - chrono::Duration::seconds(2));
+                }
                 let ours = match prompt.trim().is_empty() {
                     true => d.passed == Some(d.tracker.submits()),
                     false => self.courier.has_sent(instance, prompt),
@@ -1148,6 +1228,11 @@ impl Mesh {
         let instance: axon_proto::address::InstanceId = record.instance_id.parse()?;
         if record.session.status != SessionStatus::Idle {
             self.starting.lock().unwrap().remove(&instance);
+            // What is open after a turn is not from the command before it.
+            if let Some(draft) = self.drafts.lock().unwrap().get_mut(&instance) {
+                draft.phone_command = None;
+                draft.supposed_end = None;
+            }
         }
         self.statuses
             .lock()
@@ -1190,15 +1275,15 @@ impl Mesh {
         // Loads what was stored before the daemon started.
         self.input_draft(instance).await?;
         let mut choices = 0;
+        // Whether these keys refuse the dialog, and whether by Esc.
+        let mut refuses = None;
         let changed = {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
             state.last_key = Some(chrono::Utc::now());
             let before = state.stored();
-            if bytes.contains(&b'\r')
-                || menu_keys(bytes).is_some_and(|k| k.contains(&MenuKey::Enter))
-            {
-                state.chosen = state.last_key;
+            if axon_mux::draft::has_esc(bytes) {
+                state.last_esc = state.last_key;
             }
             if status == Some(SessionStatus::Waiting) {
                 // These keys go to the dialog, not into the input box.
@@ -1207,12 +1292,16 @@ impl Mesh {
                 {
                     let takes = |k: &&MenuKey| matches!(k, MenuKey::Enter | MenuKey::Number(1..=3));
                     choices = keys.iter().filter(takes).count();
+                    refuses = keys.contains(&MenuKey::No).then_some(false);
                 } else {
                     let typed = state.dialog.holds_text();
                     state.dialog.feed(bytes);
                     // The text belongs to the choice.
                     let enter = menu_keys(bytes) == Some(vec![MenuKey::Enter]);
                     choices = usize::from(typed && !state.dialog.holds_text() && enter);
+                }
+                if axon_mux::draft::has_esc(bytes) {
+                    refuses = Some(true);
                 }
             } else {
                 if state.dialog.holds_text() {
@@ -1235,6 +1324,7 @@ impl Mesh {
                 }
                 let (submits, menu) = (state.tracker.submits(), state.tracker.has_menu());
                 let exits = state.tracker.exits();
+                let escs = state.tracker.free_escs();
                 state.tracker.feed(bytes);
                 if state.tracker.exits() != exits {
                     state.menu_closed = state.last_key;
@@ -1253,9 +1343,18 @@ impl Mesh {
                 }
                 // Esc in an idle agent leaves the box as it is.
                 state.interrupted = state.tracker.escaped() && (state.interrupted || running);
+                if state.tracker.submits() != submits {
+                    state.stopping = None;
+                } else if running && state.tracker.free_escs() != escs {
+                    state.stopping = state.last_key;
+                    state.draws_since = None;
+                }
             }
             state.stored() != before
         };
+        if let Some(by_esc) = refuses {
+            self.dialogs.lock().unwrap().refuse_first(instance, by_esc);
+        }
         for _ in 0..choices {
             self.note_choice(instance);
         }
@@ -1278,13 +1377,8 @@ impl Mesh {
         &self,
         f: impl FnOnce(&Mesh) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = self.database.clone().acquire_owned().await?;
         let m = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            f(&m)
-        })
-        .await?
+        self.database.call(move || f(&m)).await
     }
 
     fn routes(&self, private: bool) -> Router {
@@ -1623,6 +1717,65 @@ fn gone(before: Vec<String>, now: &[String]) -> Vec<String> {
     before.into_iter().filter(|id| !now.contains(id)).collect()
 }
 
+/// How long the steps at the end may take, one after the other. Whoever started
+/// the daemon kills it at some time after it has asked it to stop: launchd after
+/// 5 s, systemd after 45 s on Fedora and 90 s elsewhere.
+struct End {
+    servers: Duration,
+    workers: Duration,
+    /// The reader of the transcripts writes what it has read.
+    transcripts: Duration,
+    sockets: Duration,
+    /// Writes that have been asked for, and the one that is under way.
+    database: Duration,
+}
+
+const END: End = if cfg!(target_os = "macos") {
+    End {
+        servers: Duration::from_millis(1000),
+        workers: Duration::from_millis(1000),
+        transcripts: Duration::from_millis(1500),
+        sockets: Duration::from_millis(500),
+        database: Duration::from_millis(1000),
+    }
+} else {
+    End {
+        servers: Duration::from_secs(5),
+        workers: Duration::from_secs(6),
+        transcripts: Duration::from_secs(15),
+        sockets: Duration::from_secs(1),
+        database: Duration::from_secs(15),
+    }
+};
+
+/// After `serve`, for threads that still read or write a file.
+pub const LAST_THREADS: Duration = if cfg!(target_os = "macos") {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(1)
+};
+
+/// From the wish to stop to the end of the process, whatever hangs. More than all
+/// of the steps, and less than what would kill it.
+pub const END_LIMIT: Duration = if cfg!(target_os = "macos") {
+    Duration::from_millis(4600)
+} else {
+    Duration::from_secs(40)
+};
+
+/// Since the wish to stop, for a text file that is being replaced.
+const LAST_WRITE: Duration = END_LIMIT
+    .saturating_sub(LAST_THREADS)
+    .saturating_sub(Duration::from_millis(100));
+
+const _: () = {
+    let steps = END.servers.as_millis() + END.workers.as_millis() + END.transcripts.as_millis();
+    let steps = steps + END.sockets.as_millis() + END.database.as_millis();
+    // The first two are taken at the same time.
+    let steps = steps - END.servers.as_millis() + LAST_THREADS.as_millis();
+    assert!(steps < END_LIMIT.as_millis());
+};
+
 pub async fn serve(
     config: NodeConfig,
     inventory: PeersConfig,
@@ -1681,6 +1834,11 @@ pub async fn serve(
                 env::current_exe()?,
             )?;
             let store = Store::open(&config.db_path, &config.node_id)?;
+            files::start_writing(
+                Path::new(&config.db_path)
+                    .parent()
+                    .unwrap_or(Path::new(".")),
+            )?;
             let channels = if config.allowed_workspaces.is_empty() {
                 ChannelService::new_unrestricted(store.clone())?
             } else {
@@ -1706,8 +1864,13 @@ pub async fn serve(
     let (mesh, worker) = Mesh::new(config, peers, store, channels, mux, wait.clone(), observer)?;
     #[cfg(feature = "quic")]
     let udp = quic::Server::bind(&mesh.config, acceptor.as_ref()).await?;
-    mesh.startup().await?;
-    {
+    let database = mesh.database.clone();
+    let (reader, cancel) = tokio::sync::oneshot::channel();
+    let mut transcripts = None;
+    let mut stopped = None;
+    let result = async {
+        mesh.startup().await?;
+        let transcripts = transcripts.insert(mesh.follow_transcripts(cancel));
         let wait_for_stop = move || {
             let mut rx = wait.clone();
             async move {
@@ -1748,15 +1911,17 @@ pub async fn serve(
             result = &mut servers => { result?; }
             _ = shutdown => {
                 stop.send_replace(true);
+                files::stop_writing();
+                stopped = Some(tokio::time::Instant::now());
                 let (srv_res, _) = tokio::join!(
-                    tokio::time::timeout(Duration::from_secs(5), &mut servers),
-                    tokio::time::timeout(Duration::from_secs(6), &mut workers),
+                    tokio::time::timeout(END.servers, &mut servers),
+                    tokio::time::timeout(END.workers, &mut workers),
                 );
                 if let Ok(result) = srv_res {
                     result?;
                 }
             }
-            result = mesh.collect_providers() => { result?; anyhow::bail!("provider worker stopped") },
+            result = transcripts => { result??; anyhow::bail!("provider worker stopped") },
             _ = mesh.project() => anyhow::bail!("event projection stopped"),
             _ = &mut workers => anyhow::bail!("delivery workers stopped"),
             _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
@@ -1765,13 +1930,43 @@ pub async fn serve(
             _ = mesh.sync_desktop_presence() => anyhow::bail!("desktop presence sync stopped"),
             _ = mesh.outbox() => anyhow::bail!("outbox stopped"),
             _ = mesh.maintenance() => anyhow::bail!("maintenance stopped"),
+            _ = priority::watch(mesh.config.cpu_priority) => anyhow::bail!("priority watch stopped"),
+        }
+        Ok(())
+    }
+    .await;
+    stop.send_replace(true);
+    // It may not have come so far that it heeds the other.
+    drop(reader);
+    if let Some(transcripts) = transcripts.filter(|t| !t.is_finished()) {
+        let ended = async { transcripts.await? };
+        let ended = tokio::time::timeout(END.transcripts, ended).await;
+        if let Err(error) = ended.map_err(anyhow::Error::from).flatten() {
+            tracing::warn!(%error, "the transcripts did not end well");
         }
     }
     // Hyper may finish the HTTP handshake before the upgraded task exits.
     // Keep the runtime alive long enough for the final stream-state frames.
     drop(mesh);
-    let _ = tokio::time::timeout(Duration::from_secs(1), stop.closed()).await;
-    Ok(())
+    let _ = tokio::time::timeout(END.sockets, stop.closed()).await;
+    if tokio::time::timeout(END.database, database.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("the database is still busy at the end");
+    }
+    // It has had all the time since the wish to stop. If it is not ready even now,
+    // the next start clears up.
+    files::stop_writing();
+    let stopped = stopped.unwrap_or_else(tokio::time::Instant::now);
+    let written = tokio::task::spawn_blocking(files::wait_for_write);
+    if tokio::time::timeout_at(stopped + LAST_WRITE, written)
+        .await
+        .is_err()
+    {
+        tracing::warn!("a file is still being written at the end");
+    }
+    result
 }
 
 #[cfg(test)]

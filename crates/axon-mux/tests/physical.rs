@@ -594,6 +594,55 @@ async fn durable_exit_until_matching_ack() {
 }
 
 #[tokio::test]
+async fn a_connected_shim_is_not_asked_again_too_soon_and_its_end_is_noticed() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    let h = t
+        .start(
+            &b,
+            "stty raw -echo; printf READY; read x; printf MORE; read x; exit 3",
+        )
+        .await;
+    let long = Duration::from_secs(600);
+    let a = attach(&b, true, 80).await;
+    let before = b.reconcile_shims().await.unwrap().live[0].output_offset;
+    a.input(&a.lease().unwrap(), b"\n").await.unwrap();
+    timeout(WAIT, async {
+        while b.capture_with_offset("p", 5, false).await.unwrap().1 == before {
+            sleep(SHORT).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Whoever takes over the shim makes the last answer worthless.
+    let other = t.backend();
+    let theirs = other.reconcile_shims_within(long).await.unwrap();
+    assert_eq!(theirs.live[0].output_offset, before + 4);
+    let ours = b.reconcile_shims_within(long).await.unwrap();
+    assert!(ours.live[0].control_gen > theirs.live[0].control_gen);
+    let a = attach(&b, true, 80).await;
+    a.input(&a.lease().unwrap(), b"\n").await.unwrap();
+    timeout(WAIT, async {
+        loop {
+            let r = b.reconcile_shims_within(long).await.unwrap();
+            if let [exit] = &r.exits[..] {
+                assert_eq!(
+                    (&exit.instance_id, exit.exit_code),
+                    (&h.instance_id, Some(3))
+                );
+                // It writes this down before it goes.
+                if r.live.is_empty() {
+                    break;
+                }
+            }
+            sleep(SHORT).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn kill_waits_for_nested_pty_processes() {
     let t = Sandbox::new();
     let b = t.backend();

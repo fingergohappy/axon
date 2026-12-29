@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     sync::{Arc, Mutex},
@@ -74,6 +75,10 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::session::PROCESS_MIGRATION],
 ];
 
+/// Not a migration: an index changes nothing for an older version, which could
+/// not open the database any more after a migration.
+const INDEXES: &[&str] = &[outbox::BY_DISPATCH, crate::session::BY_PANE];
+
 /// The events are a queue to the clients and peers that are connected, not a
 /// record: what agents say is in their own files, the state of everything else
 /// in the other tables. So they stay in memory. Who has missed some, also
@@ -110,6 +115,9 @@ pub struct Store {
     wake: broadcast::Sender<()>,
     owner_wake: broadcast::Sender<()>,
     pruned_target_log: Arc<Mutex<PrunedTargetLog>>,
+    /// When the watchdog looked at an open task last and found nothing new. A
+    /// time that is only here is lost with a restart, and nothing is wrong then.
+    pub(crate) last_looks: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 enum TransactionKind {
@@ -183,6 +191,9 @@ impl Store {
             }
             tx.pragma_update(None, "user_version", index + 1)?;
         }
+        for sql in INDEXES {
+            tx.execute_batch(sql)?;
+        }
         if version == 0 {
             // Seed new files independently of OS boot, so replacing a lost
             // database does not routinely reuse the previous epoch.
@@ -201,6 +212,9 @@ impl Store {
         // the copy, or with the file in use, the next start tries again.
         let _ = shrink(&conn);
         conn.execute_batch(EVENTS)?;
+        crate::dispatch::waits::prepare(&conn)?;
+        // The same few dozen statements run several times a second.
+        conn.set_prepared_statement_cache_capacity(128);
         let initial_proven_since = if has_history {
             Utc::now().timestamp()
         } else {
@@ -215,6 +229,7 @@ impl Store {
                 proven_since: initial_proven_since,
                 entries: Vec::new(),
             })),
+            last_looks: Default::default(),
         })
     }
 
@@ -622,14 +637,14 @@ fn timestamp(seconds: i64) -> Result<chrono::DateTime<Utc>> {
 }
 
 pub(crate) fn cursor(tx: &Transaction<'_>) -> Result<HostCursor> {
-    Ok(
-        tx.query_row("SELECT log_epoch,latest_seq FROM meta", [], |r| {
+    Ok(tx
+        .prepare_cached("SELECT log_epoch,latest_seq FROM meta")?
+        .query_row([], |r| {
             Ok(HostCursor {
                 log_epoch: r.get(0)?,
                 seq: r.get(1)?,
             })
-        })?,
-    )
+        })?)
 }
 
 pub(crate) fn emit(tx: &Transaction<'_>, kind: &str, payload: Value) -> Result<()> {

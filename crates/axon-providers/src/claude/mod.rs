@@ -116,7 +116,10 @@ impl AgentProvider for ClaudeProvider {
             }
             // The agent itself goes on.
             "SubagentStop" | "PostToolBatch" => Event::ToolUse,
-            "Stop" => Event::TurnDone,
+            "Stop" => {
+                summary = field(raw, "last_assistant_message").into();
+                Event::TurnDone
+            }
             "Interrupt" => {
                 summary = "interrupted".into();
                 Event::TurnDone
@@ -183,6 +186,7 @@ impl AgentProvider for ClaudeProvider {
             summary,
             questions,
             fully_idle: None,
+            first_step: None,
             provider_id: self.id(),
             pane_id: field(raw, "paneId").into(),
             session_id: field(raw, "session_id").into(),
@@ -288,6 +292,10 @@ impl AgentProvider for ClaudeProvider {
                 "/login",
             ],
         )
+    }
+
+    fn shows_menu(&self, command: &str) -> bool {
+        self.opens_menu(command)
     }
 
     fn accepts_input_while_running(&self) -> bool {

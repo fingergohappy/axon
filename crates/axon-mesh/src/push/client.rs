@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 mod apns;
 mod pause;
+pub(crate) use apns::key_path as apns_key_path;
 #[cfg(test)]
 mod tests;
 

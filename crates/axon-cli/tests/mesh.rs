@@ -11,17 +11,26 @@ mod headless;
 mod interaction;
 #[path = "mesh/invoke.rs"]
 mod invoke;
+#[cfg(target_os = "linux")]
+#[path = "mesh/priority.rs"]
+mod priority;
 #[path = "mesh/retention.rs"]
 mod retention;
+#[path = "mesh/shutdown.rs"]
+mod shutdown;
 #[path = "mesh/siligo.rs"]
 mod siligo;
 #[path = "mesh/templates.rs"]
 mod templates;
 #[path = "mesh/terminal.rs"]
 mod terminal;
+#[path = "mesh/text_files.rs"]
+mod text_files;
+#[path = "mesh/typing.rs"]
+mod typing;
 
 use std::{
-    fs,
+    env, fs,
     net::{SocketAddr, TcpStream},
     os::unix::{
         fs::{DirBuilderExt, PermissionsExt},

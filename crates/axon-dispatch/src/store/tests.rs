@@ -709,3 +709,63 @@ fn events_of_another_connection_are_not_skipped_silently() -> Result<()> {
     assert_eq!(a.events_after(2, 10)?.events[0].seq, 3);
     Ok(())
 }
+
+#[test]
+fn frequent_lookups_use_an_index() -> Result<()> {
+    let db = Store::open(":memory:", "node")?;
+    db.read(|tx| {
+        for (sql, index) in [
+            (
+                "SELECT 1 FROM reply_outbox WHERE status IN ('pending_owner', 'acked')
+                 AND json_extract(report_json, '$.dispatchId') = ?1",
+                "USING COVERING INDEX reply_dispatch",
+            ),
+            (
+                "SELECT * FROM sessions WHERE pane_key=? ORDER BY active DESC",
+                "USING INDEX session_pane",
+            ),
+        ] {
+            let plan: String =
+                tx.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), ["x"], |r| r.get(3))?;
+            assert!(plan.contains(index), "{plan}");
+        }
+        Ok(())
+    })
+}
+
+/// A database may come from the version before, from one that has all migrations
+/// but not the indexes, or from this one. That it stays at 16 lets the version
+/// without the indexes open it again.
+#[test]
+fn indexes_are_added_to_any_database_and_keep_its_version() -> Result<()> {
+    const LAST_MIGRATION: usize = 16;
+    let dir = tempfile::tempdir()?;
+    for from in [15, 16] {
+        let path = dir.path().join(format!("v{from}.db"));
+        let conn = Connection::open(&path)?;
+        for sql in MIGRATIONS[..from].iter().copied().flatten() {
+            conn.execute_batch(sql)?;
+        }
+        conn.pragma_update(None, "user_version", from)?;
+        conn.execute(
+            "INSERT INTO meta(singleton,owner_node_id,log_epoch,latest_seq) VALUES(1,'node',7,0)",
+            [],
+        )?;
+        drop(conn);
+        for _ in 0..2 {
+            Store::open(&path, "node")?.read(|tx| {
+                let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                assert_eq!(version, LAST_MIGRATION);
+                let indexes: i64 = tx.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='index'
+                     AND name IN ('reply_dispatch','session_pane')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(indexes, 2);
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}

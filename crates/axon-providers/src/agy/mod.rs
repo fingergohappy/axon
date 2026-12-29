@@ -155,7 +155,8 @@ impl AgentProvider for AgyProvider {
         let mut commands = CommandList::default();
         let project = (!cwd.trim().is_empty()).then(|| Path::new(cwd).join(".gemini/skills"));
         let global = gemini(env).map(|root| root.join("config/skills"));
-        for root in [project, global].into_iter().flatten() {
+        let shared = Path::new(user_home(env)).join(".agents/skills");
+        for root in [project, global, Some(shared)].into_iter().flatten() {
             commands.skills(&root);
         }
         commands.finish()
@@ -163,6 +164,11 @@ impl AgentProvider for AgyProvider {
 
     fn returns_an_interrupted_prompt(&self) -> bool {
         false
+    }
+
+    // Ten times a second, also while a tool runs. It has no hook for a stop.
+    fn always_draws_at_work(&self) -> bool {
+        true
     }
 
     // The question whether to trust the folder hides the cursor.
@@ -176,6 +182,20 @@ impl AgentProvider for AgyProvider {
     // `/mcp`. Only a free text as the answer to a question shows the cursor.
     fn menus(&self) -> Menus {
         Menus::HideCursor
+    }
+
+    fn shows_menu(&self, command: &str) -> bool {
+        crate::commands::is_one_of(
+            command,
+            &[
+                "/model",
+                "/permissions",
+                "/resume",
+                "/settings",
+                "/rewind",
+                "/mcp",
+            ],
+        )
     }
 
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
@@ -195,7 +215,7 @@ impl AgentProvider for AgyProvider {
             }
             "PostToolUse" => (Event::ToolUse, tool, None),
             "Stop" if !error.is_empty() => (Event::Error, error, None),
-            "Stop" if reason.eq_ignore_ascii_case("ERROR") => (Event::Error, reason, None),
+            "Stop" if reason.eq_ignore_ascii_case("ERROR") => (Event::Error, "任务执行失败", None),
             "Stop"
                 if reason.eq_ignore_ascii_case("USER_CANCELED")
                     || reason.eq_ignore_ascii_case("USER_CANCELLED") =>
@@ -216,6 +236,7 @@ impl AgentProvider for AgyProvider {
             summary: summary.into(),
             questions,
             fully_idle,
+            first_step: raw["initialNumSteps"].as_i64(),
             ts: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         })
     }

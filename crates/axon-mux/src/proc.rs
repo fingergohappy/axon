@@ -5,14 +5,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", test))]
 use std::process::Command;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-
-#[cfg(target_os = "macos")]
-use std::collections::HashMap;
 
 /// Cached per process. An empty value means the boot could not be identified.
 pub fn boot_id() -> String {
@@ -168,6 +165,52 @@ fn parse_stat(stat: &[u8]) -> Option<Identity> {
     })
 }
 
+/// What `ps` shows of a process, if this is its terminal.
+#[cfg(target_os = "linux")]
+fn parse_row(pid: u32, stat: &[u8], tty: u64) -> Option<ProcessInfo> {
+    let begin = stat.iter().position(|&b| b == b'(')?;
+    let end = stat.iter().rposition(|&b| b == b')')?;
+    let comm = String::from_utf8_lossy(stat.get(begin + 1..end)?);
+    let fields: Vec<&str> = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_ascii_whitespace()
+        .collect();
+    // They are numbered as in proc(5).
+    let field = |n: usize| fields.get(n - 3)?.parse::<i64>().ok();
+    // The kernel packs major and minor into 32 bits.
+    let dev = field(7)? as u32;
+    let (major, minor) = ((dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & 0xfff00));
+    if libc::makedev(major, minor) != tty {
+        return None;
+    }
+    let (pgid, nice) = (field(5)?, field(19)?);
+    let mut state = fields.first()?.to_string();
+    for (flag, is_set) in [
+        ('<', nice < 0),
+        ('N', nice > 0),
+        ('s', field(6)? == i64::from(pid)),
+        ('l', field(20)? > 1),
+        ('+', field(8)? == pgid),
+    ] {
+        if is_set {
+            state.push(flag);
+        }
+    }
+    Some(ProcessInfo {
+        pid,
+        ppid: field(4)?.try_into().ok()?,
+        pgid: pgid.try_into().ok()?,
+        stat: state,
+        tty: String::new(),
+        comm: comm.rsplit('/').next().unwrap_or_default().to_owned(),
+        args: String::new(),
+        argv: Vec::new(),
+        holds_tty: None,
+        tty_raw: None,
+        modes: None,
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn platform_identity(pid: u32) -> Option<Identity> {
     // The BSD process record retains microseconds lost in ps -o lstart.
@@ -293,6 +336,9 @@ pub struct TermModes {
 pub struct ProcessSnapshot {
     by_pid: BTreeMap<u32, ProcessInfo>,
     children: BTreeMap<u32, Vec<u32>>,
+    /// The processes of each session, in order. The snapshot is shared by all
+    /// panes, and this asks for every process of the system.
+    sessions: OnceLock<HashMap<u32, Vec<u32>>>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -752,6 +798,42 @@ impl ProcessSnapshot {
         Self::capture_args(&args)
     }
 
+    /// The processes of the session of `root` on its terminal, which belongs to
+    /// one session only. `ps -t` finds the same ones, but reads all about every
+    /// process of the system first. None if the root is not what it should be.
+    #[cfg(target_os = "linux")]
+    fn capture_session(root: u32, short: &str) -> Option<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if session_of(root) != Some(root) {
+            return None;
+        }
+        let tty = std::fs::metadata(format!("/dev/{short}")).ok()?;
+        let tty = tty.file_type().is_char_device().then(|| tty.rdev())?;
+        let mut snapshot = Self::default();
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            let pid = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok());
+            let Some(pid) = pid.filter(|&pid| session_of(pid) == Some(root)) else {
+                continue;
+            };
+            let stat = std::fs::read(format!("/proc/{pid}/stat"));
+            let Some(mut info) = stat.ok().and_then(|stat| parse_row(pid, &stat, tty)) else {
+                continue;
+            };
+            info.tty = short.to_owned();
+            info.argv = linux_proc_argv(pid).unwrap_or_default();
+            info.args = match info.argv.is_empty() {
+                true => format!("[{}]", info.comm),
+                false => info.argv.join(" ").replace(char::is_control, "?"),
+            };
+            snapshot.children.entry(info.ppid).or_default().push(pid);
+            snapshot.by_pid.insert(pid, info);
+        }
+        snapshot.by_pid.contains_key(&root).then_some(snapshot)
+    }
+
     #[cfg(target_os = "linux")]
     fn capture_args(args: &[&str]) -> io::Result<Self> {
         let output = Command::new("/bin/ps")
@@ -874,6 +956,19 @@ impl ProcessSnapshot {
         rows
     }
 
+    fn session(&self, sid: u32) -> &[u32] {
+        let sessions = self.sessions.get_or_init(|| {
+            let mut sessions = HashMap::<_, Vec<_>>::new();
+            for &pid in self.by_pid.keys() {
+                if let Some(sid) = session_of(pid) {
+                    sessions.entry(sid).or_default().push(pid);
+                }
+            }
+            sessions
+        });
+        sessions.get(&sid).map_or(&[], Vec::as_slice)
+    }
+
     /// A terminal alone never establishes pane ownership. Only extend a rooted
     /// tree with reparented processes in the pane's own private session.
     pub(crate) fn pane(&self, root_pid: u32, tty: &str) -> Vec<&ProcessInfo> {
@@ -887,12 +982,15 @@ impl ProcessSnapshot {
         {
             let name = tty_name(tty).or_else(|| tty_name(&root.tty));
             let members: HashSet<_> = rows.iter().map(|p| p.pid).collect();
-            rows.extend(self.by_pid.values().filter(|p| {
+            let session = self
+                .session(root_pid)
+                .iter()
+                .filter_map(|&pid| self.get(pid));
+            rows.extend(session.filter(|p| {
                 !members.contains(&p.pid)
                     && (p.pgid == root_pid
                         || tty_name(&p.tty) == name
                         || tty_name(&p.tty).is_none())
-                    && in_session(p.pid, root_pid)
             }));
         }
         rows
@@ -916,12 +1014,15 @@ fn safe_tty_arg(tty: &str) -> Option<&str> {
 
 pub fn inspect_pane_processes(root_pid: u32, tty: &str) -> io::Result<Vec<ProcessInfo>> {
     #[cfg(target_os = "linux")]
-    if let Some(short) = safe_tty_arg(tty)
-        && let Ok(snapshot) = ProcessSnapshot::capture_tty(short)
-    {
-        let rows = snapshot.pane_processes(root_pid, tty);
-        if !rows.is_empty() {
-            return Ok(rows);
+    if let Some(short) = safe_tty_arg(tty) {
+        if let Some(snapshot) = ProcessSnapshot::capture_session(root_pid, short) {
+            return Ok(snapshot.pane_processes(root_pid, tty));
+        }
+        if let Ok(snapshot) = ProcessSnapshot::capture_tty(short) {
+            let rows = snapshot.pane_processes(root_pid, tty);
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
         }
     }
     Ok(ProcessSnapshot::capture()?.pane_processes(root_pid, tty))
@@ -1165,10 +1266,16 @@ pub fn fill_foreground_tty_fds(rows: &mut [ProcessInfo]) {
 }
 
 pub(crate) fn in_session(pid: u32, sid: u32) -> bool {
+    session_of(pid) == Some(sid)
+}
+
+fn session_of(pid: u32) -> Option<u32> {
+    if !(2..=i32::MAX as u32).contains(&pid) {
+        return None;
+    }
     // SAFETY: only query positive pid_t values. getsid returns -1 on error.
-    (2..=i32::MAX as u32).contains(&pid)
-        && (2..=i32::MAX as u32).contains(&sid)
-        && unsafe { libc::getsid(pid as i32) } == sid as i32
+    let sid = unsafe { libc::getsid(pid as i32) };
+    u32::try_from(sid).ok().filter(|&sid| sid >= 2)
 }
 
 /// Walk parent PIDs directly via OS process metadata (no `/bin/ps` fork),
@@ -1454,6 +1561,61 @@ mod tests {
 
         assert_eq!(rows[0].pid, pid);
         assert_eq!(rows[0].comm, "sleep");
+    }
+
+    /// A shell with jobs in the foreground and the background, a stopped one,
+    /// one that has left the session, and one that was given to another parent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pane_is_read_without_ps_and_looks_the_same() {
+        let pty = portable_pty::native_pty_system()
+            .openpty(crate::layout::size(80, 24).unwrap())
+            .unwrap();
+        let tty = pty.master.tty_name().expect("tty name");
+        let short = tty.strip_prefix("/dev").unwrap().to_str().unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/bash");
+        cmd.args([
+            "--norc",
+            "-c",
+            "set -m; sleep 41 & nice sleep 42 & (sleep 43 &); setsid sleep 44 &
+             sh -c 'kill -STOP $$; sleep 1' & exec -a 'odd  (name) x' sleep 45",
+        ]);
+        let mut child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+        let pid = child.process_id().expect("child pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        while Instant::now() < deadline {
+            let rows = |s: ProcessSnapshot| {
+                let mut rows = s.pane_processes(pid, short);
+                // What has ended has no arguments, and `ps` puts a remark there.
+                // It is here only as long as nobody has waited for it.
+                rows.retain(|r| !r.stat.starts_with('Z'));
+                rows.sort_by_key(|r| r.pid);
+                rows
+            };
+            ours = ProcessSnapshot::capture_session(pid, short).map_or(Vec::new(), rows);
+            theirs = ProcessSnapshot::capture_tty(short).map_or(Vec::new(), rows);
+            let args = |text| ours.iter().any(|r| r.args.contains(text));
+            if ours.len() == 5 && ours == theirs && args("(name)") && args("sleep 43") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        for row in &ours {
+            // SAFETY: a plain signal to a process that this test has started.
+            unsafe { libc::kill(row.pid as i32, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+        assert_eq!(ours, theirs);
+        assert_eq!(ours.len(), 5, "{ours:?}");
+        assert_eq!(ours[0].pid, pid);
+        assert!(ours[0].stat.contains('+'), "{ours:?}");
+        assert!(ours.iter().any(|r| r.stat.starts_with('T')), "{ours:?}");
+        assert!(ours.iter().any(|r| r.stat.contains('N')), "{ours:?}");
+        // It is over, so there is nothing to read.
+        assert!(ProcessSnapshot::capture_session(pid, short).is_none());
     }
 
     #[test]

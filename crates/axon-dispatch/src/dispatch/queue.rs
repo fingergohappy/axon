@@ -195,7 +195,7 @@ impl DispatchService {
     /// native workspace. Unknown attempts require explicit reconciliation.
     pub fn pending_panes(&self) -> Result<Vec<PaneKey>> {
         self.0.read(|tx| {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT DISTINCT pane_key FROM delivery_queue
                  WHERE status IN ('queued','unknown') ORDER BY pane_key",
             )?;
@@ -1028,6 +1028,7 @@ pub(super) fn sync_prompts(
                     Some(raw) => serde_json::from_str(&raw)?,
                     None => vec![],
                 },
+                waits_for: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1041,8 +1042,8 @@ pub(super) fn sync_prompts(
             // agent tells if this one did.
             if !is_command(&item.text) {
                 session.status = SessionStatus::Running;
+                session.preview = item.text;
             }
-            session.preview = item.text;
         }
     } else if queue == session.queue && paused == session.queue_paused {
         return Ok(());
@@ -1054,10 +1055,5 @@ pub(super) fn sync_prompts(
         "UPDATE sessions SET session_json=? WHERE id=?",
         params![serde_json::to_string(&session)?, session.id],
     )?;
-    crate::store::emit_session(
-        tx,
-        "session.upsert",
-        Some(&session.id),
-        json!({"session":session}),
-    )
+    crate::session::emit_upsert(tx, &session)
 }

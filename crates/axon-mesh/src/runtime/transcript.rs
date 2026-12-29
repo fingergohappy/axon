@@ -55,21 +55,33 @@ pub(crate) fn target(record: &SessionRecord) -> WatchTarget {
 }
 
 impl Mesh {
+    #[cfg(test)]
     pub(crate) async fn collect_providers(&self) -> Result<()> {
+        let (_guard, cancel) = oneshot::channel();
+        self.follow_transcripts(cancel).await?
+    }
+
+    /// Ends when the daemon stops or `cancel` does. It then still writes what it
+    /// has read, so wait for its end before the database is closed.
+    pub(crate) fn follow_transcripts(
+        &self,
+        cancel: oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
         // The frozen watcher does synchronous notify registration and metadata
         // probes even between async polls. Keep its task and timer driver off
         // the daemon's two workers, including construction and teardown.
         let mesh = self.clone();
-        let (guard, cancel) = oneshot::channel();
-        let result = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             tokio::runtime::Builder::new_current_thread()
+                // As many as panes are scanned at once. The scan never lets
+                // them be idle for long, so all that there are would stay.
+                // None of their work waits for other work on such a thread.
+                .max_blocking_threads(4)
+                .on_thread_start(crate::priority::thread_started)
                 .enable_all()
                 .build()?
                 .block_on(mesh.follow(cancel))
         })
-        .await?;
-        drop(guard);
-        result
     }
 
     async fn follow(&self, cancel: oneshot::Receiver<()>) -> Result<()> {
@@ -178,6 +190,7 @@ impl Mesh {
                     .lock()
                     .unwrap()
                     .retain(|run, _| active.iter().any(|r| &r.run_id == run));
+                m.providers.turns.retain(&active);
                 m.providers
                     .echoed_prompts
                     .lock()
@@ -271,7 +284,12 @@ impl Mesh {
         let session_id = record.session.id.clone();
         let conv_tag = conversation_tag(&record, &update.source);
         let deferred_before = record.deferred_done_at.is_some();
+        // How a turn has ended and what the agent has said, for the user. It has no part in the status.
+        let (mut has_end, mut found) = (false, None);
+        let mut said = None;
+        let run = record.clone();
         let session = &mut record.session;
+        let (was, preview) = (session.status, session.preview.clone());
         let mut completed = false;
         for entry in update.entries {
             if entry.role == axon_providers::COMMAND_DONE {
@@ -289,19 +307,34 @@ impl Mesh {
                 continue;
             }
             record.state_known = true;
+            let end = self.providers.turns.entry(&run, &entry);
+            match entry.role.as_str() {
+                "user" if starts_turn(&entry) => said = Some("已完成".to_owned()),
+                "assistant" if !entry.text.trim().is_empty() => said = Some(entry.text.clone()),
+                axon_providers::INTERRUPT => said = Some("已中断".into()),
+                _ => {}
+            }
             if entry.role == axon_providers::INTERRUPT {
                 // Only a turn that had begun to answer leaves this entry. Its
                 // prompt does not return to the input box.
                 self.courier.note_stop(&pane.instance_id, true);
                 self.settle_input(&pane.instance_id, |d| {
                     d.interrupted = false;
+                    d.stopping = None;
+                    d.supposed_end = None;
                     d.dialog = Default::default();
                     d.reported();
                     d.tracker.forget_esc();
                 })?;
                 self.dialogs.lock().unwrap().clear(&pane.instance_id);
                 // Also ends a question or an approval that was still open.
-                completed |= session.status != SessionStatus::Idle;
+                if session.status != SessionStatus::Idle {
+                    completed = true;
+                    found = end;
+                } else if let Some((_, true)) = end {
+                    found = end;
+                }
+                has_end = true;
                 session.status = SessionStatus::Idle;
                 continue;
             }
@@ -315,8 +348,12 @@ impl Mesh {
             {
                 match entry.role.as_str() {
                     "user" if starts_turn(&entry) => {
-                        let at = written(&entry).map(|t| t.timestamp());
+                        let began = written(&entry);
+                        let at = began.map(|t| t.timestamp());
                         self.settle_input(&pane.instance_id, |d| {
+                            if let Some(began) = began {
+                                d.turn_began(began);
+                            }
                             if self.courier.has_sent(&pane.instance_id, &entry.text) {
                                 return;
                             }
@@ -337,6 +374,7 @@ impl Mesh {
                         })?;
                         saw_activity_or_bg_finish = true;
                         completed = false;
+                        (has_end, found) = (false, None);
                         session.status = SessionStatus::Running;
                     }
                     "tool" | "thinking" | "tool_result" => {
@@ -349,9 +387,24 @@ impl Mesh {
                         session.status = SessionStatus::Waiting;
                     }
                     "assistant" if entry.is_final == Some(true) => {
-                        completed |= session.status == SessionStatus::Running
+                        // It had gone on after all.
+                        if session.status == SessionStatus::Idle
+                            && let Some(at) = written(&entry)
+                            && self.take_supposed_end(&pane.instance_id, at)
+                        {
+                            session.status = SessionStatus::Running;
+                        }
+                        if session.status == SessionStatus::Running
                             || (session.unread_count == 0
-                                && (!deferred_before || saw_activity_or_bg_finish));
+                                && (!deferred_before || saw_activity_or_bg_finish))
+                        {
+                            completed = true;
+                            found = end;
+                        } else if let Some((_, true)) = end {
+                            // The status cannot tell that it went on by itself.
+                            found = end;
+                        }
+                        has_end = true;
                         session.status = SessionStatus::Idle;
                     }
                     _ => {}
@@ -379,9 +432,26 @@ impl Mesh {
             super::CompletionHint::Observed,
             Utc::now().timestamp(),
         );
+        let was_put_off = completed && !has_end;
+        if was_put_off {
+            self.providers.turns.told_late(&record);
+        }
+        // Nobody works any more, so a tool or a prompt says nothing here.
+        if record.session.status == SessionStatus::Idle {
+            record.session.preview = if said.is_none() && was == SessionStatus::Idle {
+                preview
+            } else {
+                let words = self.providers.turns.preview(&record).or(said);
+                clip_line(words.as_deref().unwrap_or("已完成"), 160)
+            };
+        }
         let (rev, seq) = self.publish_session_ephemeral(&mut record, completed, &timeline)?;
-        if completed {
+        if was_put_off {
             self.enqueue(&record, crate::push::Notice::Done(rev, seq));
+        } else if let Some((id, _)) = found
+            && record.deferred_done_at.is_none()
+        {
+            self.enqueue(&record, crate::push::Notice::Found(id, seq));
         }
         Ok(())
     }
@@ -394,7 +464,7 @@ fn written(entry: &ChatEntry) -> Option<chrono::DateTime<Utc>> {
 
 /// A shell command typed into the agent (`! ls`) is a user entry, but nothing
 /// reports the end of a turn after it.
-fn starts_turn(entry: &ChatEntry) -> bool {
+pub(super) fn starts_turn(entry: &ChatEntry) -> bool {
     entry.role == "user" && !entry.text.starts_with("! ")
 }
 
@@ -888,7 +958,7 @@ mod tests {
             // Hold all DB permits while follow() starts so scan_screens queues on the FIFO
             // database semaphore, then release and trigger stop_tx (so `scan` exits before
             // `cancel`, exercising the `_ = &mut scan` arm without double-polling `scan`).
-            let permits = mesh.database.clone().acquire_owned().await.unwrap();
+            let permits = mesh.database.hold().await.unwrap();
             let (_cancel_tx, cancel_rx) = oneshot::channel::<()>();
             let follow_mesh = mesh.clone();
             let handle = tokio::spawn(async move { follow_mesh.follow(cancel_rx).await });

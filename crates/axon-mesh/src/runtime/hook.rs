@@ -280,6 +280,7 @@ impl Mesh {
                     );
                     old.run_id = fresh_id();
                     old.transcript_path.clear();
+                    old.session.preview.clear();
                     old.session.background_tasks.clear();
                     old.deferred_done_at = None;
                 }
@@ -372,7 +373,7 @@ impl Mesh {
         }
         let kind = event.event_type;
         record.state_known = true;
-        record.hook_reported = kind != Event::SessionEnd;
+        record.hook_at = (kind != Event::SessionEnd).then(|| Utc::now().timestamp_millis());
         if replaced {
             // What the last one has reported says nothing about this one.
             self.forget_agent(&instance_id)?;
@@ -384,6 +385,9 @@ impl Mesh {
             let requests = dialogs.requests(&instance_id);
             if agent_ended {
                 dialogs.agent_ended(&instance_id, &payload);
+            } else if !batch_ended {
+                let is_awaited = |id: &str| self.askers.has(&instance_id, id);
+                dialogs.goes_on(&instance_id, kind, &payload, is_awaited);
             }
             let open = if batch_ended {
                 // Otherwise it says nothing new.
@@ -419,13 +423,31 @@ impl Mesh {
             let answered = kind == Event::ToolUse && !agent_ended;
             self.dialog_closed(&instance_id, answered)?;
         }
+        let preview = record.session.preview.clone();
+        // It had gone on after all, so this is the end of its turn.
+        if matches!(kind, Event::TurnDone | Event::Error)
+            && record.session.status == SessionStatus::Idle
+            && self.take_supposed_end(&instance_id, Utc::now())
+        {
+            record.session.status = SessionStatus::Running;
+        }
         let done = apply_hook(&mut record, &event);
         // Only a subagent goes on.
         if kind == Event::ToolUse && turn_over {
             record.session.status = SessionStatus::Idle;
+            record.session.preview.clone_from(&preview);
+        }
+        let is_news = self.providers.turns.hook(&record, &event);
+        if kind == Event::TurnDone {
+            let words = self.providers.turns.preview(&record);
+            record.session.preview = clip_line(&words.unwrap_or_default(), 160);
         }
         if open && record.active {
             record.session.status = SessionStatus::Waiting;
+            // The dialog of a subagent outlives the turn.
+            if kind == Event::TurnDone {
+                record.session.preview = preview;
+            }
         }
         let prompt = request_id
             .map(|id| Self::request_input(&record, event, &payload, id, popup_snapshot))
@@ -445,8 +467,13 @@ impl Mesh {
             self.enqueue(&record, Notice::Question(&q.ask_id, seq));
         } else if kind == Event::Error {
             self.enqueue(&record, Notice::Error(seq));
-        } else if done {
-            self.enqueue(&record, Notice::Done(rev, seq));
+        } else if is_news {
+            // Without a new `rev`, a notice of this one may have been sent.
+            let notice = match done {
+                true => Notice::Done(rev, seq),
+                false => Notice::Ended(seq),
+            };
+            self.enqueue(&record, notice);
         }
         Ok(Taken {
             accepted: true,
@@ -580,14 +607,14 @@ fn apply_hook(record: &mut SessionRecord, event: &NormalizedHookEvent) -> bool {
         }
         TurnDone | Error | SessionStart => SessionStatus::Idle,
     };
-    if !event.summary.is_empty() {
+    // See `reply` for the first. Why it ended says less than what the agent has said.
+    if !matches!(event.event_type, TurnDone | SessionEnd) && !event.summary.is_empty() {
         record.session.preview = clip_line(&event.summary, 160);
     }
     let candidate_done = matches!(event.event_type, TurnDone | Error)
         && (previous != SessionStatus::Idle || record.session.unread_count == 0);
     let immediate = event.event_type == Error
-        || event.summary.eq_ignore_ascii_case("USER_CANCELED")
-        || event.summary.eq_ignore_ascii_case("USER_CANCELLED");
+        || event.event_type == TurnDone && super::reply::is_interruption(&event.summary);
     super::resolve_turn_completion(
         record,
         candidate_done,
@@ -600,17 +627,29 @@ fn apply_hook(record: &mut SessionRecord, event: &NormalizedHookEvent) -> bool {
 }
 
 fn is_agent_process(proc: &ProcessInfo) -> bool {
-    if axon_providers::is_bare_shell(&proc.comm, &[], "") {
-        return false;
+    agent_of(&proc.comm, proc.args.split_whitespace()).is_some()
+}
+
+/// The agent that this program is, or that it runs if it is an interpreter.
+pub(crate) fn agent_of<'a>(
+    comm: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> Option<ProviderId> {
+    if axon_providers::is_bare_shell(comm, &[], "") {
+        return None;
     }
     let prefix = {
-        let mut args = proc.args.split_whitespace();
+        let mut args = args.into_iter();
         let mut out = args.next().unwrap_or_default().to_owned();
-        for arg in args {
-            out.push(' ');
-            out.push_str(arg);
-            if !arg.starts_with('-') {
-                break;
+        // `rg claude` only looks for the word.
+        let program = out.rsplit('/').next().unwrap_or_default();
+        if [comm, program].into_iter().any(axon_providers::is_wrapper) {
+            for arg in args {
+                out.push(' ');
+                out.push_str(arg);
+                if !arg.starts_with('-') {
+                    break;
+                }
             }
         }
         out
@@ -623,9 +662,9 @@ fn is_agent_process(proc: &ProcessInfo) -> bool {
         ProviderId::Agy,
     ]
     .into_iter()
-    .any(|provider| {
-        let sig = axon_providers::signature(provider);
-        sig.comm.is_match(&proc.comm) || sig.args.is_match(&prefix)
+    .find(|provider| {
+        let sig = axon_providers::signature(*provider);
+        sig.comm.is_match(comm) || sig.args.is_match(&prefix)
     })
 }
 

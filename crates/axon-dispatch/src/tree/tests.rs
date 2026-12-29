@@ -440,3 +440,30 @@ fn reconcile_startup_retires_prior_boot_instances_but_keeps_same_boot_unverified
     assert_eq!(tree.snapshot()?.windows[0].summary.window_id, "w3");
     Ok(())
 }
+
+#[test]
+fn known_panes_stay_live_without_a_write() -> Result<()> {
+    let store = Store::open(":memory:", "owner")?;
+    let (tree, first) = workspace(store.clone())?;
+    let hello = handshake(&first);
+    let mut wrong = hello.clone();
+    wrong.boot_id = "another".into();
+    let writes =
+        || store.read(|tx| Ok(tx.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))?));
+    // The first handshake makes it live.
+    assert_eq!(tree.mark_all_live(&[&hello, &wrong])?, [true, false]);
+    assert_eq!(tree.instance(&first.instance_id)?.lifecycle_state, Live);
+    let (before, cursor) = (writes()?, store.cursor()?);
+    assert_eq!(tree.mark_all_live(&[&wrong, &hello])?, [false, true]);
+    assert_eq!((writes()?, store.cursor()?), (before, cursor));
+    // A shim that was attached anew says so.
+    let mut next = hello.clone();
+    next.control_gen += 1;
+    assert_eq!(tree.mark_all_live(&[&next])?, [true]);
+    let pane = tree.instance(&first.instance_id)?;
+    assert_eq!(pane.control_gen, Some(next.control_gen));
+    assert_eq!(tree.mark_all_live(&[&hello])?, [false]);
+    tree.record_exit(&exit(&first))?;
+    assert_eq!(tree.mark_all_live(&[&next])?, [false]);
+    Ok(())
+}

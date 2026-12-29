@@ -8,7 +8,7 @@ use axum::{
     response::Response,
 };
 use chrono::Utc;
-use http::{HeaderMap, Method, StatusCode};
+use http::{HeaderMap, HeaderName, Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
@@ -19,6 +19,12 @@ const MAX_NONCES: usize = 65_536;
 
 #[derive(Clone)]
 pub(super) struct Sender(pub String);
+
+/// The hash of the body, for routes with large ones: it tells who sends it
+/// before the body is read. The handler has to compare it.
+pub(crate) const BODY_HASH: HeaderName = HeaderName::from_static("x-axon-body-sha256");
+#[derive(Clone)]
+pub(crate) struct BodyHash(pub String);
 
 pub(super) async fn client(
     State(m): State<Mesh>,
@@ -147,15 +153,26 @@ pub(super) async fn peer(
         .get::<axum::extract::OriginalUri>()
         .map_or(&parts.uri, |original| &original.0);
     let path = uri.path_and_query().ok_or(denied)?.as_str();
-    // Before the signature is checked, as it covers the body.
-    let limit = match uri.path() {
-        "/peer/v1/invoke" => crate::invoke::MAX_PEER_REQUEST,
-        path if path == "/peer/v1/agent/send" || path.ends_with("/attachments") => {
-            crate::files::MAX_UPLOAD
+    let claimed = crate::files::is_text_route(uri.path())
+        .then(|| field(BODY_HASH.as_str()).map(str::to_owned))
+        .transpose()?;
+    let (body, hash) = match claimed {
+        Some(hash) => (body, hash),
+        None => {
+            // Before the signature is checked, as it covers the body.
+            let limit = match uri.path() {
+                "/peer/v1/invoke" => crate::invoke::MAX_PEER_REQUEST,
+                path if path == "/peer/v1/agent/send" || path.ends_with("/attachments") => {
+                    crate::files::MAX_UPLOAD
+                }
+                _ => MAX_BODY,
+            };
+            let now = Utc::now().timestamp();
+            let body = read_peer_body(&parts.headers, ts, sig, now, body, limit).await?;
+            let hash = sha256_hex(&body);
+            (Body::from(body), hash)
         }
-        _ => MAX_BODY,
     };
-    let body = read_peer_body(&parts.headers, ts, sig, Utc::now().timestamp(), body, limit).await?;
     let msg = canonical_peer_message(
         PEER_AUTH_VERSION,
         purpose(path),
@@ -163,7 +180,7 @@ pub(super) async fn peer(
         &m.config.node_id,
         parts.method.as_str(),
         path,
-        &sha256_hex(&body),
+        &hash,
         ts,
         nonce,
     );
@@ -178,8 +195,10 @@ pub(super) async fn peer(
     )
     .map_err(|_| denied)?;
     remember_nonce(&mut m.nonces.lock().unwrap(), node, nonce, now)?;
-    parts.extensions.insert(Sender(node.into()));
-    Ok(next.run(Request::from_parts(parts, Body::from(body))).await)
+    let sender = Sender(node.into());
+    parts.extensions.insert(sender);
+    parts.extensions.insert(BodyHash(hash));
+    Ok(next.run(Request::from_parts(parts, body)).await)
 }
 
 impl Mesh {
@@ -189,6 +208,17 @@ impl Mesh {
         method: Method,
         path: &str,
         body: &[u8],
+    ) -> Result<(String, HeaderMap)> {
+        self.signed(node, method, path, &sha256_hex(body))
+    }
+
+    /// With the hash of the body.
+    pub(crate) fn signed(
+        &self,
+        node: &str,
+        method: Method,
+        path: &str,
+        hash: &str,
     ) -> Result<(String, HeaderMap)> {
         let base = &self.peers.get(node).context("unknown peer")?.url;
         let ts = Utc::now().timestamp().to_string();
@@ -200,7 +230,7 @@ impl Mesh {
             node,
             method.as_str(),
             path,
-            &sha256_hex(body),
+            hash,
             &ts,
             &nonce,
         );

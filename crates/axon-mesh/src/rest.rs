@@ -33,6 +33,11 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/machines/{host}/doc/picture", get(handle))
         .route("/machines/{host}/doc/nvim", post(handle))
         .route("/machines/{host}/docs", get(handle))
+        .route(
+            "/machines/{host}/files",
+            get(handle).patch(handle).put(handle),
+        )
+        .route("/machines/{host}/files/list", get(handle))
         .route("/machines/{host}/tmux/{resource}", get(handle).post(handle))
         .route(
             "/machines/{host}/tmux/{resource}/{target}",
@@ -121,6 +126,8 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
         | ERR_MEDIA_NOT_FOUND
         | ERR_DOCUMENT_NOT_FOUND
         | ERR_EDITOR_NOT_FOUND
+        | ERR_FILE_NOT_FOUND
+        | ERR_FOLDER_NOT_FOUND
         | ERR_QUEUE_ITEM_NOT_FOUND => StatusCode::NOT_FOUND,
         ERR_CONFLICT
         | ERR_SCREEN_UNAVAILABLE
@@ -129,8 +136,18 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
         | ERR_MENU_OPEN
         | ERR_MENU_UNKNOWN
         | ERR_AGENT_STARTING => StatusCode::CONFLICT,
-        ERR_MACHINE_OFFLINE => StatusCode::SERVICE_UNAVAILABLE,
-        ERR_DOCUMENT_NOT_WRITABLE => StatusCode::FORBIDDEN,
+        ERR_MACHINE_OFFLINE | ERR_BUSY => StatusCode::SERVICE_UNAVAILABLE,
+        ERR_DOCUMENT_NOT_WRITABLE
+        | ERR_FILE_NOT_READABLE
+        | ERR_FILE_NOT_WRITABLE
+        | ERR_HIDDEN_PATH
+        | ERR_OUTSIDE_WORKSPACE
+        | ERR_PROTECTED_PATH
+        | ERR_SYMBOLIC_LINK => StatusCode::FORBIDDEN,
+        ERR_NOT_A_FILE | ERR_NOT_A_FOLDER | ERR_NOT_TEXT => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ERR_HASH_MISMATCH => StatusCode::UNPROCESSABLE_ENTITY,
+        ERR_PEER_TOO_OLD => StatusCode::NOT_IMPLEMENTED,
+        ERR_WRITE_UNCERTAIN => StatusCode::GATEWAY_TIMEOUT,
         ERR_DISK_FULL => StatusCode::INSUFFICIENT_STORAGE,
         ERR_PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
         ERR_PROVIDER_ERROR => StatusCode::BAD_GATEWAY,
@@ -224,6 +241,9 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
         return files::pane_upload(m, &key, req).await;
     }
     if let Some(node) = path.remove("host") {
+        if node != local && files::is_text_route(req.uri().path()) {
+            return files::forward(m, &node, req).await;
+        }
         if node != local {
             return relay(m, &node, req).await;
         }
@@ -245,7 +265,9 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
             return compat::handle(m, resource, target, op, req).await;
         }
         let action = match req.uri().path().rsplit('/').next() {
-            Some(action @ ("doc" | "docs" | "picture" | "nvim")) => action.to_owned(),
+            Some(action @ ("doc" | "docs" | "picture" | "nvim" | "files" | "list")) => {
+                action.to_owned()
+            }
             _ => "dirs".to_owned(),
         };
         return files::handle(m, None, &action, None, req).await;

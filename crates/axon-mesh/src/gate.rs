@@ -6,19 +6,22 @@ use axon_dispatch::{
     SessionRecord, SessionService, WorkspaceTreeService,
     dispatch::{WriteOutcome, effective_gate},
 };
-use axon_mux::{DispatchWriteOutcome, InterruptKind, Mux, ProcessInfo, proc::TermModes};
+use axon_mux::{DispatchWriteOutcome, Mux, ProcessInfo, proc::TermModes};
 use axon_proto::{
     address::{InstanceId, PaneBackend, PaneKey},
-    v1::SessionStatus,
+    v1::{SessionStatus, WaitsFor},
     v2::{DispatchDeliveryMode, GateObservation, GateState, PaneLifecycleState},
 };
 use axon_providers::{
-    DetectContext, DetectResult, Menus, OwnStatus, detect_best_signature, is_bare_shell,
+    DetectContext, DetectResult, Menus, OwnState, OwnStatus, detect_best_signature, is_bare_shell,
 };
 use chrono::Utc;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::Mesh;
+use crate::{
+    Mesh,
+    way_out::{Need, Purpose},
+};
 
 const PASTE_SUBMIT_DELAY: Duration = Duration::from_millis(50);
 const ADMISSION_BUSY_GRACE: Duration = Duration::from_millis(150);
@@ -150,12 +153,28 @@ pub(crate) enum Refusal {
     /// Nothing tells whether there is one.
     MaybeMenu,
     Starting,
+    /// Another program has the terminal for now.
+    NotInFront,
+    /// The agent was not seen there. It may have ended.
+    NotFound,
+    /// Keys are being pressed in the terminal.
+    InUse,
+    /// The input box holds text that nobody has sent.
+    Draft,
+    /// The agent has not reported yet whether it works.
+    Unreported,
 }
 
-/// It is not certain that the input box has the keyboard.
-pub(crate) struct Doubt {
-    /// The agent asks something that the user can answer elsewhere.
-    pub(crate) is_asked: bool,
+impl Refusal {
+    pub(crate) fn waits_for(self) -> WaitsFor {
+        match self {
+            Self::Menu | Self::MaybeMenu => WaitsFor::Menu,
+            Self::Starting | Self::Unreported => WaitsFor::Starting,
+            Self::InUse => WaitsFor::Typing,
+            Self::Draft => WaitsFor::Draft,
+            Self::NotInFront | Self::NotFound => WaitsFor::Other,
+        }
+    }
 }
 
 pub(crate) struct GateSample {
@@ -167,6 +186,23 @@ pub(crate) struct GateSample {
     /// A turn was under way for all that is known, but the agent draws nothing.
     /// That is good enough for the user alone.
     pub(crate) only_for_user: bool,
+    /// Why nothing may be written now. None if that is up to the message.
+    pub(crate) refusal: Option<Refusal>,
+}
+
+/// What `agent_state` has decided by, in the same order.
+fn refusal_of(gate: &GateObservation, busy: bool, meta: &GateMeta) -> Option<Refusal> {
+    match gate.state {
+        GateState::Idle | GateState::Done | GateState::Running => None,
+        GateState::Waiting => Some(Refusal::Menu),
+        _ if gate.run_id.is_none() && busy => Some(Refusal::NotInFront),
+        _ if gate.run_id.is_none() => Some(Refusal::NotFound),
+        // What covers the box has to be closed first, whatever is in it.
+        _ if meta.covered || meta.maybe_menu => Some(Refusal::MaybeMenu),
+        _ if meta.has_draft => Some(Refusal::Draft),
+        _ if meta.starting => Some(Refusal::Starting),
+        _ => Some(Refusal::Unreported),
+    }
 }
 
 impl Mesh {
@@ -209,7 +245,9 @@ impl Mesh {
         } else {
             None
         };
+        let refusal = refusal_of(&gate, busy.is_some(), &meta);
         GateSample {
+            refusal,
             gate,
             block_kind,
             takes_input: meta.takes_input,
@@ -242,34 +280,133 @@ impl Mesh {
         .await
     }
 
-    /// None if nothing speaks against writing to the agent, or if it is not there.
-    pub(crate) async fn doubt(&self, key: &PaneKey, instance: &InstanceId) -> Option<Doubt> {
-        let (gate, busy, meta, _) = self
-            .sample_gate(
+    /// What Esc would do for a message of the user, or why it must not be
+    /// pressed. This looks at everything anew, so ask right before pressing.
+    pub(crate) async fn needs_esc(
+        &self,
+        key: &PaneKey,
+        instance: &InstanceId,
+        purpose: Purpose,
+    ) -> std::result::Result<Need, Refusal> {
+        let mut tries = 0..20;
+        let (gate, meta) = loop {
+            // Many calls deep, and it holds a lot.
+            let sample = Box::pin(self.sample_gate(
                 key,
                 instance,
                 DraftPolicy::BlockPaste,
                 Sender::UserNow,
                 true,
-            )
-            .await;
-        gate.run_id.as_ref().or(busy.as_ref().map(|b| &b.run_id))?;
-        let in_doubt = gate.state == GateState::Waiting
-            || meta.dialog_open
-            || meta.dialog_closing
-            || meta.menu_unknown
-            || meta.maybe_running;
-        if !in_doubt || meta.starting || self.observer.is_some() {
-            return None;
+            ));
+            let (gate, busy, meta, _) = sample.await;
+            // The agent has just started a program that shares its terminal.
+            if busy.is_none() || self.observer.is_some() || tries.next().is_none() {
+                break (gate, meta);
+            }
+            tokio::time::sleep(ADMISSION_BUSY_GRACE).await;
+        };
+        let turn = match gate.state {
+            GateState::Running => Need::Turn,
+            _ => Need::Nothing,
+        };
+        if self.observer.is_some() {
+            return Ok(turn);
         }
         let id = instance.clone();
         let record = self
             .db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(id.as_str())?))
-            .await
-            .ok()??;
-        Some(Doubt {
-            is_asked: !meta.rests && self.has_request(&record).await,
+            .await;
+        let Ok(Some(record)) = record else {
+            return Err(Refusal::NotFound);
+        };
+        if gate.run_id.is_none() {
+            return Err(match self.is_alive(key, &record).await {
+                true => Refusal::NotInFront,
+                false => Refusal::NotFound,
+            });
+        }
+        if meta.starting {
+            return Err(Refusal::Starting);
+        }
+        let has_request = self.has_request(&record).await;
+        // What the user can answer elsewhere is refused only with an interrupt.
+        if has_request && purpose != Purpose::Interrupt {
+            return Err(Refusal::Menu);
+        }
+        let is_asking = has_request || meta.dialog_open || meta.dialog_closing;
+        let covered = gate.state == GateState::Waiting
+            || has_request
+            || meta.dialog_open
+            || meta.menu_unknown;
+        let rests = meta.idle && meta.state_known && !is_asking && !meta.works;
+        match purpose {
+            Purpose::Interrupt if covered || meta.dialog_closing || meta.maybe_running => {
+                Ok(Need::Menu)
+            }
+            Purpose::Interrupt => Ok(turn),
+            Purpose::OwnMenu
+                if !(meta.menu_open || meta.maybe_menu || is_asking)
+                    && gate.state != GateState::Waiting =>
+            {
+                Ok(Need::Nothing)
+            }
+            Purpose::OwnMenu if rests && meta.own_menu && !meta.has_draft => Ok(Need::Menu),
+            Purpose::SendNow if !covered => Ok(Need::Nothing),
+            // Without hooks, or if Claude itself waits, that can be a request
+            // that nobody else has heard of.
+            Purpose::SendNow
+                if rests
+                    && (meta.own_menu
+                        || meta.has_hooks && meta.own != Some(OwnStatus::Waiting)) =>
+            {
+                Ok(Need::Menu)
+            }
+            _ if meta.menu_unknown && !is_asking && gate.state != GateState::Waiting => {
+                Err(Refusal::MaybeMenu)
+            }
+            _ => Err(Refusal::Menu),
+        }
+    }
+
+    /// Whether the process of the agent runs, even if another one covers it.
+    async fn is_alive(&self, key: &PaneKey, record: &SessionRecord) -> bool {
+        let pid = record.process.split(':').next().unwrap_or_default();
+        let rows = self.mux.inspect_pane_processes(key.pane_id()).await;
+        rows.is_ok_and(|rows| {
+            let mut rows = rows.iter();
+            rows.any(|r| r.pid.to_string() == pid && !r.stat.starts_with('Z'))
         })
+    }
+
+    /// Why an ordinary message waits. None if the agent works, or if nothing is
+    /// known to be in the way.
+    pub(crate) async fn message_waits_for(
+        &self,
+        key: &PaneKey,
+        instance: &InstanceId,
+    ) -> Option<Refusal> {
+        let (gate, busy, meta, _) = self
+            .sample_gate(
+                key,
+                instance,
+                DraftPolicy::DeferToRunning,
+                Sender::User,
+                false,
+            )
+            .await;
+        let is_asking = gate.state == GateState::Waiting || meta.dialog_open;
+        let works = meta.works || meta.state_known && !meta.idle;
+        match () {
+            _ if gate.run_id.is_none() => busy.map(|_| Refusal::NotInFront),
+            _ if is_asking => Some(Refusal::Menu),
+            _ if works => None,
+            _ if meta.starting => Some(Refusal::Starting),
+            _ if meta.menu_open || meta.dialog_closing => Some(Refusal::Menu),
+            _ if meta.menu_unknown || meta.maybe_menu => Some(Refusal::MaybeMenu),
+            _ if meta.has_draft => Some(Refusal::Draft),
+            _ if !meta.state_known => Some(Refusal::Unreported),
+            _ => None,
+        }
     }
 
     /// Why the user cannot have a message sent now. None if nothing is known to
@@ -408,6 +545,15 @@ impl Mesh {
                 .await
                 .ok()?;
             let (_, last_output_changed) = self.record_pane_output(instance, output_offset);
+            #[cfg(test)]
+            if let Some(other) = self.in_front.lock().unwrap().clone() {
+                for row in &mut processes {
+                    row.stat = row.stat.replace('+', "");
+                }
+                let root = &processes[0];
+                let (ppid, tty) = (root.pid, root.tty.clone());
+                processes.push(ProcessInfo { ppid, tty, ..other });
+            }
             let (source, run_id, busy) = classify(&processes);
             // An agent that is ready for input reads single keys.
             let root = processes.first();
@@ -465,9 +611,12 @@ impl Mesh {
                     pane.pane_key == pane_key && pane.lifecycle_state == PaneLifecycleState::Live,
                     "stale instance"
                 );
-                Ok(SessionService::new(m.store.clone())
-                    .by_instance(id.as_str())?
-                    .filter(|r| r.active))
+                let sessions = SessionService::new(m.store.clone());
+                let record = sessions.by_instance(id.as_str())?.filter(|r| r.active);
+                if let Some(record) = &record {
+                    m.drop_settled(record, &id)?;
+                }
+                Ok(record)
             })
             .await;
         let evidence = match record {
@@ -551,15 +700,25 @@ impl Mesh {
                 // Right after something was sent or pressed, it can be old.
                 let own = own.filter(|_| !self.was_touched(instance, OWN_STATE_LATE));
                 meta.own = own.map(|o| o.status);
-                meta.rests = own.is_some_and(|o| {
-                    o.status == OwnStatus::Idle
-                        && o.since.elapsed().is_ok_and(|t| t >= OWN_STATE_STEADY)
+                self.look_after_refused(instance, own, cursor_tells, modes)
+                    .await;
+                // Whatever a hook has reported since, the file may not know yet.
+                let is_news = own.is_some_and(|o| {
+                    let since = o.since.duration_since(std::time::UNIX_EPOCH);
+                    let since = since.map_or(0, |t| t.as_millis() as i64);
+                    record.hook_at.is_none_or(|at| at < since)
                 });
-                if meta.rests && (meta.dialog_open || meta.dialog_closing) {
-                    // Their end was not reported, as while the daemon was away.
-                    self.dialogs.lock().unwrap().clear(instance);
-                    (meta.dialog_open, meta.dialog_closing) = (false, false);
-                }
+                meta.works = is_news && meta.own == Some(OwnStatus::Busy);
+                meta.rests = is_news
+                    && !(meta.dialog_open || meta.dialog_closing)
+                    && own.is_some_and(|o| {
+                        o.status == OwnStatus::Idle
+                            && o.since.elapsed().is_ok_and(|t| t >= OWN_STATE_STEADY)
+                    })
+                    // Only an answer or the end of the turn settles a request.
+                    && (record.session.status == SessionStatus::Idle
+                        || !self.has_request(record).await);
+                meta.idle = record.session.status == SessionStatus::Idle || meta.rests;
                 meta.unused = !record.state_known
                     && record.session.status == SessionStatus::Idle
                     && quiet_for(crate::runtime::screen::STOPPED_QUIET)
@@ -594,11 +753,18 @@ impl Mesh {
                 meta.menu_open = cursor_tells && modes.is_some_and(|m| !m.cursor_shown)
                     || meta.own == Some(OwnStatus::Waiting);
                 // Commands that were typed in the terminal, or sent from here.
-                let (typed, sent, freed) = {
+                let (typed, sent, freed, opened) = {
                     let drafts = self.drafts.lock().unwrap();
-                    drafts.get(instance).map_or((false, false, false), |d| {
-                        (d.tracker.is_covered(), d.may_be_in_a_menu(), d.was_freed())
-                    })
+                    drafts
+                        .get(instance)
+                        .map_or((false, false, false, None), |d| {
+                            (
+                                d.tracker.is_covered(),
+                                d.may_be_in_a_menu(),
+                                d.was_freed(),
+                                d.untouched_command(),
+                            )
+                        })
                 };
                 // Only hooks tell of a request for permission. A session file
                 // that says that a tool runs does not.
@@ -606,9 +772,10 @@ impl Mesh {
                 // What the keys did before the daemon started is only known as
                 // a draft, and what a turn has asked since then not at all.
                 let has_hooks = has_reported
-                    || record.hook_reported
+                    || record.hook_at.is_some()
                         && !draft.has_text
                         && record.session.status == SessionStatus::Idle;
+                meta.has_hooks = has_hooks;
                 let seen = meta.own.is_some();
                 meta.menu_unknown = !freed
                     && match menus {
@@ -624,6 +791,16 @@ impl Mesh {
                     && !freed
                     && record.session.status == SessionStatus::Running;
                 meta.maybe_menu = sent && !seen && !cursor_tells;
+                meta.covered = typed || sent && meta.menu_unknown;
+                meta.own_menu = opened.is_some_and(|at| match own {
+                    // It must be this menu that Claude waits for, and a request
+                    // would have been reported.
+                    Some(o) if o.status == OwnStatus::Waiting => {
+                        let after = chrono::DateTime::<Utc>::from(o.since) - at;
+                        has_hooks && (0..5_000).contains(&after.num_milliseconds())
+                    }
+                    _ => !typed,
+                });
                 if sent && meta.own.is_some_and(|s| s != OwnStatus::Waiting) {
                     self.no_menu(instance);
                 }
@@ -693,10 +870,86 @@ impl Mesh {
         }
     }
 
+    /// Lets no request count that is settled, however that was done.
+    /// Reports wait for the database too, so none is forgotten before it is
+    /// stored.
+    fn drop_settled(&self, record: &SessionRecord, instance: &InstanceId) -> anyhow::Result<()> {
+        let sessions = SessionService::new(self.store.clone());
+        let open = self.dialogs.lock().unwrap().requests(instance);
+        for id in open {
+            if sessions.is_settled(&record.session.id, &record.run_id, &id)? {
+                self.dialogs.lock().unwrap().doubt(instance, &id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The user has refused a request in the terminal, which no agent reports.
+    /// It is gone as soon as the agent is seen not to wait any more.
+    async fn look_after_refused(
+        &self,
+        instance: &InstanceId,
+        own: Option<OwnState>,
+        cursor_tells: bool,
+        modes: Option<TermModes>,
+    ) {
+        let Some(at) = self.dialogs.lock().unwrap().refused_at(instance) else {
+            return;
+        };
+        let since = chrono::DateTime::<Utc>::from;
+        let is_over = match own {
+            Some(own) => own.status != OwnStatus::Waiting && since(own.since) > at,
+            // It has had the time to draw something else.
+            None => {
+                let shows_box = cursor_tells && modes.is_some_and(|m| m.cursor_shown);
+                shows_box && Utc::now() - at > chrono::Duration::seconds(1)
+            }
+        };
+        if !is_over {
+            return;
+        }
+        let (id, own) = (instance.clone(), own.map(|o| o.status));
+        let work = self.db(move |m| {
+            let gone = {
+                let mut dialogs = m.dialogs.lock().unwrap();
+                // Another one may have come up and been refused since.
+                if dialogs.refused_at(&id) != Some(at) {
+                    return Ok(());
+                }
+                dialogs.drop_refused(&id)
+            };
+            let sessions = SessionService::new(m.store.clone());
+            let Some(mut record) = sessions.by_instance(id.as_str())?.filter(|r| r.active) else {
+                return Ok(());
+            };
+            for request in &gone {
+                sessions.expire_prompt(&record.session.id, &record.run_id, request)?;
+            }
+            if m.dialogs.lock().unwrap().is_open(&id) {
+                return Ok(());
+            }
+            m.dialog_closed(&id, false)?;
+            record.session.status = match own {
+                Some(OwnStatus::Idle) => SessionStatus::Idle,
+                _ => SessionStatus::Running,
+            };
+            // The box is there during a turn too.
+            record.state_known = own.is_some();
+            m.publish_session(&mut record, false, &[])?;
+            Ok(())
+        });
+        if let Err(error) = work.await {
+            tracing::warn!(%instance, %error, "cannot note what the user has refused");
+        }
+    }
+
     /// The command that was just sent has opened no menu.
     pub(crate) fn no_menu(&self, instance: &InstanceId) {
         if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
-            draft.commanded = None;
+            // Unless something was pressed after it.
+            if draft.last_key < draft.commanded {
+                draft.commanded = None;
+            }
         }
         self.store_draft(instance);
     }
@@ -715,12 +968,24 @@ impl Mesh {
 
     /// Whether this command can leave a menu open that would not be noticed.
     pub(crate) fn opens_unseen_menu(&self, instance: &InstanceId, command: &str) -> bool {
-        let record = SessionService::new(self.store.clone()).by_instance(instance.as_str());
-        let provider = record
-            .ok()
-            .flatten()
-            .and_then(|r| self.providers.registry.get(r.session.provider));
+        let provider = self.provider_of(instance);
         provider.is_none_or(|p| p.menus() != Menus::HideCursor && p.opens_menu(command))
+    }
+
+    /// Whether this command is known to show a menu that Esc closes. One that
+    /// the user has made can do anything, such as ask for a permission.
+    fn shows_menu(&self, instance: &InstanceId, command: &str) -> bool {
+        let provider = self.provider_of(instance);
+        provider.is_some_and(|p| p.shows_menu(command))
+    }
+
+    fn provider_of(
+        &self,
+        instance: &InstanceId,
+    ) -> Option<std::sync::Arc<dyn axon_providers::AgentProvider>> {
+        let record = SessionService::new(self.store.clone()).by_instance(instance.as_str());
+        let provider = record.ok().flatten()?.session.provider;
+        self.providers.registry.get(provider)
     }
 
     /// When the agent has begun the conversation that it shows, if it was seen.
@@ -765,16 +1030,6 @@ impl Mesh {
                 .unwrap()
                 .get(instance)
                 .is_none_or(|sent| *sent < first)
-    }
-
-    /// Whether the agent will report that Esc has stopped its turn.
-    fn reports_interrupt(&self, instance: &InstanceId) -> bool {
-        let claude = {
-            let reports = self.hook_reports.lock().unwrap();
-            let claude = axon_proto::v1::ProviderId::Claude;
-            reports.get(instance).is_some_and(|r| r.provider == claude)
-        };
-        claude && !self.dialogs.lock().unwrap().turn_is_over(instance)
     }
 
     async fn observe_for_inject(
@@ -877,49 +1132,10 @@ impl Mesh {
             self.mux.supports_multiline_paste(key.pane_id()),
         );
         let pointer = prepared.as_str();
+        // To end a turn is up to the user, who does that before the message is
+        // written. For others it only means that the message need not wait.
         use DispatchDeliveryMode::{CutIn, Interrupt};
         let instance = &initial.instance_id;
-        let mut interrupted = false;
-        if mode == Interrupt && initial.state == GateState::Running {
-            // Esc may go into a dialog, and only an agent that reports what
-            // became of it can say when the box is free again.
-            if self.has_dialog(instance) && !self.reports_interrupt(instance) {
-                return WriteOutcome::ZeroWritten;
-            }
-            // send_interrupt addresses a pane by name only. Fence replacement
-            // and recheck the launch under the same lock as spawn/reconnect.
-            let _guard = self.lifecycle.lock().await;
-            match self
-                .observe_for_inject(key, initial, mode, DraftPolicy::BlockPaste, sender)
-                .await
-                .0
-                .state
-            {
-                GateState::Running => {
-                    if self
-                        .mux
-                        .send_interrupt(key.pane_id(), InterruptKind::Esc)
-                        .await
-                        .is_err()
-                    {
-                        return WriteOutcome::UnknownPartialWrite;
-                    }
-                    interrupted = true;
-                    // Esc also closes a dialog. Wait for the agent to say so.
-                    for _ in 0..30 {
-                        if !self.has_dialog(instance) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    if self.has_dialog(instance) {
-                        return WriteOutcome::ZeroWritten;
-                    }
-                }
-                GateState::Unknown | GateState::Waiting => return WriteOutcome::ZeroWritten,
-                _ => {}
-            }
-        }
         let mut barrier_index = 0usize;
         let mut observe = || {
             let (grace, draft_policy) = if barrier_index == 0 {
@@ -969,9 +1185,7 @@ impl Mesh {
             .await
         {
             Ok(DispatchWriteOutcome::Delivered) => WriteOutcome::Delivered,
-            // Zero paste bytes after Esc still changed the terminal. Never
-            // repeat an interrupt on an automatic retry.
-            Ok(DispatchWriteOutcome::ZeroWritten { reason, gate }) if !interrupted => {
+            Ok(DispatchWriteOutcome::ZeroWritten { reason, gate }) => {
                 tracing::debug!(
                     pane = %key,
                     instance = %instance,
@@ -983,19 +1197,6 @@ impl Mesh {
                     "dispatch write deferred with zero bytes written"
                 );
                 WriteOutcome::ZeroWritten
-            }
-            Ok(DispatchWriteOutcome::ZeroWritten { reason, gate }) => {
-                tracing::warn!(
-                    pane = %key,
-                    instance = %instance,
-                    %reason,
-                    gate_state = ?gate.state,
-                    gate_source = %gate.source,
-                    gate_run_id = ?gate.run_id,
-                    initial_run_id = ?initial.run_id,
-                    "dispatch write zero-written after interrupt; marking unknown"
-                );
-                WriteOutcome::UnknownPartialWrite
             }
             Ok(DispatchWriteOutcome::UnknownPartialWrite { reason, gate }) => {
                 tracing::warn!(
@@ -1022,21 +1223,29 @@ impl Mesh {
             }
         };
         if outcome != WriteOutcome::ZeroWritten {
+            self.sent_after_esc(instance, begins);
             let is_command = axon_dispatch::dispatch::is_command(pointer);
             let at = if is_command { begins } else { Utc::now() };
             self.last_sent.lock().unwrap().insert(instance.clone(), at);
             if is_command {
                 let (id, command) = (instance.clone(), pointer.to_owned());
-                let opens = self
-                    .db(move |m| Ok(m.opens_unseen_menu(&id, &command)))
+                let (opens, shows_menu) = self
+                    .db(move |m| {
+                        let shows_menu = m.shows_menu(&id, &command);
+                        Ok((m.opens_unseen_menu(&id, &command), shows_menu))
+                    })
                     .await
-                    .unwrap_or(true);
-                if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance)
-                    && opens
-                {
-                    draft.commanded = Some(begins);
+                    .unwrap_or((true, false));
+                if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
+                    if opens {
+                        draft.commanded = Some(begins);
+                    }
+                    let is_known = sender != Sender::Agent && shows_menu;
+                    draft.phone_command = is_known.then_some(begins);
                 }
                 self.store_draft(instance);
+            } else if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
+                draft.phone_command = None;
             }
         }
         outcome
@@ -1178,6 +1387,8 @@ struct GateMeta {
     /// Nothing tells whether a menu has the keyboard. Only used for messages
     /// that are forced.
     menu_unknown: bool,
+    /// A command or a key has opened something over the box, as far as is known.
+    covered: bool,
     /// The stored status says so, but nobody has reported it since the daemon
     /// started.
     maybe_running: bool,
@@ -1185,8 +1396,17 @@ struct GateMeta {
     maybe_menu: bool,
     /// What the agent has noted about itself.
     own: Option<OwnStatus>,
-    /// It has noted for a while that it rests, whatever else was reported.
+    /// It has noted for a while that it rests, and nothing was reported since.
     rests: bool,
+    /// It has noted that it works, and nothing was reported since.
+    works: bool,
+    /// No turn is under way for all that is known.
+    idle: bool,
+    /// Its hooks work, so they tell of a request.
+    has_hooks: bool,
+    /// If a menu is open, then a command from the phone has opened it, and
+    /// nothing was pressed in the terminal since.
+    own_menu: bool,
     takes_input: bool,
     dialog_open: bool,
     /// It was answered, but may still be there.
@@ -1217,7 +1437,9 @@ fn agent_state(
             _ if starting && draft_policy == DraftPolicy::DeferToRunning => GateState::Running,
             _ if starting => GateState::Unknown,
             _ if meta.rests => GateState::Idle,
-            _ if !r.state_known && meta.own == Some(OwnStatus::Busy) => GateState::Running,
+            _ if meta.works || !r.state_known && meta.own == Some(OwnStatus::Busy) => {
+                GateState::Running
+            }
             // Without a report the stored status is only a guess.
             SessionStatus::Running if r.state_known => GateState::Running,
             _ => GateState::Idle,

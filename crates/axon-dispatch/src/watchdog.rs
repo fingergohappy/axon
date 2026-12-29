@@ -1,5 +1,7 @@
 //! Durable supervision of delivered v2 requests. Observations, RPCs and PTY
 //! writes belong to the caller. Alerts never enter the dispatch queue.
+use std::collections::HashMap;
+
 use axon_proto::{
     address::InstanceId,
     v2::{
@@ -85,6 +87,9 @@ CREATE INDEX active_dispatches ON dispatches(delivered_at,dispatch_id)
 
 const WAITING_TIMEOUT_SEC: u64 = 180;
 const SHELL_CONFIRM_SEC: u64 = 5;
+/// A build that waits for its turn can take most of this. A server that an agent
+/// has left running takes longer.
+const BACKGROUND_TIMEOUT_SEC: u64 = 3600;
 
 #[derive(Clone)]
 pub struct WatchdogService {
@@ -95,6 +100,9 @@ pub struct WatchdogService {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetState {
     Gate(GateState),
+    /// The turn is over, but a command or an agent that it has started goes on.
+    /// The end of that begins the next turn.
+    Background,
     Shell,
     Exited,
 }
@@ -124,13 +132,15 @@ pub enum PeerReconciliation {
     InstanceMissing,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 struct State {
     last_observed: Option<i64>,
     waiting_since: Option<i64>,
     idle_since: Option<i64>,
     shell_since: Option<i64>,
     ran: bool,
+    #[serde(default)]
+    background_since: Option<i64>,
     exited: bool,
     report_stored: bool,
     notification_delivered: bool,
@@ -202,6 +212,17 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum News {
+    /// Only the time is another, which alone is not worth a write.
+    Nothing,
+    Change,
+    /// Nothing new either, but a shell that may be there for a moment only.
+    Unconfirmed,
+    /// Somebody would be told something for the first time.
+    Alert,
+}
+
 struct Task {
     request: DispatchRequest,
     instance: InstanceId,
@@ -218,7 +239,7 @@ impl Task {
     // Only an authenticated target push may prove delivery ahead of the
     // receipt. Do not persist the transition until all identities match.
     fn load_task(tx: &Transaction<'_>, id: &str, allow_queued: bool) -> Result<(Self, bool)> {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT request_json, target_instance_id, coalesce(delivered_at,unixepoch()),
                     last_activity_at, state_json, status='queued'
              FROM dispatches LEFT JOIN watchdog_state USING(dispatch_id)
@@ -257,6 +278,10 @@ impl Task {
         let elapsed = |since: i64, timeout| now >= since && now.abs_diff(since) >= timeout;
         let mut alerts = Vec::new();
         let gate = observation.state;
+        if gate != TargetState::Background && state.background_since.take().is_some() {
+            // It was silent for a reason until now.
+            self.last_activity = now;
+        }
         if gate != TargetState::Shell {
             state.shell_since = None;
         }
@@ -277,6 +302,14 @@ impl Task {
                 // Report is already persisted; suppress Stalled, IdleWithoutReport,
                 // WaitingTimeout, BackToShell, and MaxTimeout while awaiting notification ACK.
                 return Vec::new();
+            }
+            TargetState::Background => {
+                state.ran = true;
+                let since = *state.background_since.get_or_insert(now);
+                // Each kind is told once. That it is idle can still come later.
+                if elapsed(since, BACKGROUND_TIMEOUT_SEC) {
+                    alerts.push(Kind::Stalled);
+                }
             }
             TargetState::Shell => {
                 if elapsed(*state.shell_since.get_or_insert(now), SHELL_CONFIRM_SEC) {
@@ -391,7 +424,16 @@ impl WatchdogService {
     /// Watchdog workers only need delivered tasks without a confirmed exit
     /// or both reply confirmations. Pending alerts have a separate lifecycle.
     pub fn active_dispatches(&self) -> Result<Vec<(DispatchRequest, InstanceId)>> {
-        self.store.read(|tx| dispatch::list_delivered(tx, true))
+        self.store.read(|tx| {
+            let tasks = dispatch::list_delivered(tx, true)?;
+            self.last_looks()?
+                .retain(|id, _| tasks.iter().any(|(task, _)| task.dispatch_id == *id));
+            Ok(tasks)
+        })
+    }
+
+    fn last_looks(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, i64>>> {
+        self.store.last_looks.lock().map_err(|_| Error::Poisoned)
     }
 
     /// Returns newly persisted alerts only. Drain pending work after a restart.
@@ -400,42 +442,53 @@ impl WatchdogService {
         id: &str,
         observation: &TargetObservation<'_>,
     ) -> Result<Vec<WatchdogAlert>> {
+        // This comes several times a second for every open task, and most of the
+        // time it says what the last one did.
+        let is_news = self.store.read(|tx| {
+            let news = self.news(tx, id, observation)?;
+            if matches!(news, Some(News::Nothing | News::Unconfirmed)) {
+                self.looked(id, observation)?;
+            }
+            Ok(matches!(news, Some(News::Change | News::Alert)))
+        })?;
+        match is_news {
+            true => self.record(id, observation),
+            false => Ok(Vec::new()),
+        }
+    }
+
+    /// Like `observe_target`, but for what an earlier look has found and what
+    /// is only assumed to hold still. That is never enough to alert somebody:
+    /// returns false, with nothing recorded, if it takes a new look first.
+    pub fn assume_target(&self, id: &str, observation: &TargetObservation<'_>) -> Result<bool> {
+        let news = self.store.read(|tx| {
+            let news = self.news(tx, id, observation)?;
+            if news == Some(News::Nothing) {
+                self.looked(id, observation)?;
+            }
+            Ok(news)
+        })?;
+        if news == Some(News::Change) {
+            self.record(id, observation)?;
+        }
+        Ok(!matches!(news, Some(News::Unconfirmed | News::Alert)))
+    }
+
+    /// Notes the time of an observation that is not worth a write.
+    fn looked(&self, id: &str, observation: &TargetObservation<'_>) -> Result<()> {
+        self.last_looks()?
+            .insert(id.to_owned(), observation.observed_at);
+        Ok(())
+    }
+
+    fn record(&self, id: &str, observation: &TargetObservation<'_>) -> Result<Vec<WatchdogAlert>> {
         self.store.write(|tx| {
-            let mut task = Task::load(tx, id)?;
-            task.check(observation.instance_id, observation.round)?;
-            if task.request.target.node_id() != self.store.owner() {
-                return Err(Error::Forbidden);
-            }
-            let now = observation.observed_at;
-            if task.state.completed()
-                || task.state.exited
-                || now < task.delivered_at
-                || task.state.last_observed.is_some_and(|last| last > now)
-            {
+            let Some(mut task) = self.observed_task(tx, id, observation)? else {
                 return Ok(Vec::new());
-            }
-            // The report exists, although its channel does not have it yet.
-            if matches!(
-                observation.state,
-                TargetState::Exited
-                    | TargetState::Shell
-                    | TargetState::Gate(GateState::Idle | GateState::Done)
-            ) {
-                let reply_in_flight: bool = tx.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM reply_outbox
-                        WHERE status IN ('pending_owner', 'acked')
-                          AND json_extract(report_json, '$.dispatchId') = ?1
-                    )",
-                    [id],
-                    |row| row.get(0),
-                )?;
-                if reply_in_flight {
-                    return Ok(Vec::new());
-                }
-            }
+            };
+            let now = observation.observed_at;
             let previous_activity = task.last_activity;
-            let causes = task.observe(observation);
+            let causes = causes(tx, &mut task, observation)?;
             task.state.save(tx, id)?;
             if previous_activity != task.last_activity {
                 tx.execute(
@@ -452,7 +505,9 @@ impl WatchdogService {
                 } else {
                     None
                 };
-                if task.insert(tx, &alert, seq)? {
+                if (seq.is_some() || !is_known_end(tx, id, kind)?)
+                    && task.insert(tx, &alert, seq)?
+                {
                     if let Some(seq) = seq {
                         tx.execute(
                             "INSERT INTO watchdog_sequence(node_id,instance_id,seq) VALUES(?,?,?)
@@ -465,6 +520,82 @@ impl WatchdogService {
             }
             Ok(alerts)
         })
+    }
+
+    /// The task that this observation is for. None if it needs no supervision
+    /// any more, or if the observation is late.
+    fn observed_task(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+        observation: &TargetObservation<'_>,
+    ) -> Result<Option<Task>> {
+        let task = Task::load(tx, id)?;
+        task.check(observation.instance_id, observation.round)?;
+        if task.request.target.node_id() != self.store.owner() {
+            return Err(Error::Forbidden);
+        }
+        let now = observation.observed_at;
+        if task.state.completed()
+            || task.state.exited
+            || now < task.delivered_at
+            || task.state.last_observed.is_some_and(|last| last > now)
+            || self.last_looks()?.get(id).is_some_and(|last| *last > now)
+        {
+            return Ok(None);
+        }
+        // The report exists, although its channel does not have it yet.
+        if matches!(
+            observation.state,
+            TargetState::Exited
+                | TargetState::Shell
+                | TargetState::Gate(GateState::Idle | GateState::Done)
+        ) {
+            let reply_in_flight: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM reply_outbox
+                        WHERE status IN ('pending_owner', 'acked')
+                          AND json_extract(report_json, '$.dispatchId') = ?1
+                    )",
+                )?
+                .query_row([id], |row| row.get(0))?;
+            if reply_in_flight {
+                return Ok(None);
+            }
+        }
+        Ok(Some(task))
+    }
+
+    /// What there is to record. None if the observation does not count.
+    fn news(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+        observation: &TargetObservation<'_>,
+    ) -> Result<Option<News>> {
+        let Some(mut task) = self.observed_task(tx, id, observation)? else {
+            return Ok(None);
+        };
+        let (mut before, activity) = (task.state.clone(), task.last_activity);
+        for kind in causes(tx, &mut task, observation)? {
+            if !is_known(tx, id, kind)? {
+                return Ok(Some(News::Alert));
+            }
+        }
+        // The first one says that the task is being watched.
+        let is_first = before.last_observed.is_none();
+        before.last_observed = task.state.last_observed;
+        if is_first || before != task.state || activity != task.last_activity {
+            return Ok(Some(News::Change));
+        }
+        if observation.state == TargetState::Shell
+            && !task.state.report_stored
+            && !is_known(tx, id, Kind::BackToShell)?
+        {
+            return Ok(Some(News::Unconfirmed));
+        }
+        Ok(Some(News::Nothing))
     }
 
     /// Both confirmations are sticky and scoped to this exact round.
@@ -485,8 +616,20 @@ impl WatchdogService {
                 }
             }
             task.state.save(tx, id)?;
-            if task.state.report_stored && task.request.sender_node_id == self.store.owner() {
-                task.settle_progress(tx)?;
+            // The report answers what was asked before in the same channel, too.
+            let mut answered = vec![task];
+            for id in earlier_rounds(tx, id)? {
+                let mut task = Task::load(tx, &id)?;
+                task.state.report_stored |= confirmation == ReplyConfirmation::ReportStored;
+                task.state.notification_delivered |=
+                    confirmation == ReplyConfirmation::NotificationDelivered;
+                task.state.save(tx, &id)?;
+                answered.push(task);
+            }
+            for task in answered {
+                if task.state.report_stored && task.request.sender_node_id == self.store.owner() {
+                    task.settle_progress(tx)?;
+                }
             }
             Ok(())
         })
@@ -535,7 +678,7 @@ impl WatchdogService {
                 timestamp: alert.timestamp,
                 tail_lines: redact(&alert.tail_lines),
             };
-            task.insert(tx, &clean, Some(push.seq))
+            Ok(!is_known_end(tx, id, clean.kind)? && task.insert(tx, &clean, Some(push.seq))?)
         })
     }
 
@@ -602,13 +745,91 @@ impl WatchdogService {
             state.save(tx, id)?;
             if let Some(kind) = cause {
                 let alert = task.alert(kind, now, &[])?;
-                if task.insert(tx, &alert, None)? {
+                if !is_known_end(tx, id, kind)? && task.insert(tx, &alert, None)? {
                     return Ok(Some(alert));
                 }
             }
             Ok(None)
         })
     }
+}
+
+/// What the sender is to be told. Several open tasks can be waiting for the same
+/// agent, and what it does is news only once.
+fn causes(
+    tx: &Transaction<'_>,
+    task: &mut Task,
+    observation: &TargetObservation<'_>,
+) -> Result<Vec<Kind>> {
+    let mut causes = task.observe(observation);
+    // A deadline belongs to its task, and an end closes each of them.
+    let is_shared = |kind: &Kind| is_progress(*kind) && *kind != Kind::MaxTimeout;
+    if causes.iter().any(is_shared) && !is_latest(tx, &task.request.dispatch_id)? {
+        causes.retain(|kind| !is_shared(kind));
+    }
+    Ok(causes)
+}
+
+/// Whether the sender has given the agent nothing else since that still lacks its
+/// report.
+fn is_latest(tx: &Transaction<'_>, id: &str) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT NOT EXISTS(
+                SELECT 1 FROM dispatches AS task JOIN dispatches AS later
+                    ON later.target_instance_id = task.target_instance_id
+                   AND later.sender_node_id = task.sender_node_id
+                   AND later.sender_pane_key IS task.sender_pane_key
+                LEFT JOIN watchdog_state AS state ON state.dispatch_id = later.dispatch_id
+                WHERE task.dispatch_id = ? AND later.status = 'delivered' AND later.watch_closed = 0
+                  AND NOT coalesce(json_extract(state.state_json, '$.report_stored'), 0)
+                  AND (later.delivered_at, later.rowid) > (task.delivered_at, task.rowid))",
+        )?
+        .query_row([id], |row| row.get(0))?)
+}
+
+/// Whether the sender has heard of the end of this process because of another
+/// task. The target still pushes the end for each of them, which closes it.
+fn is_known_end(tx: &Transaction<'_>, id: &str, kind: Kind) -> Result<bool> {
+    if !matches!(kind, Kind::ProcessExited | Kind::BootIdChanged) {
+        return Ok(false);
+    }
+    Ok(tx
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM dispatches AS task JOIN dispatches AS other
+                    ON other.target_instance_id = task.target_instance_id
+                   AND other.sender_node_id = task.sender_node_id
+                   AND other.sender_pane_key IS task.sender_pane_key
+                   AND other.dispatch_id <> task.dispatch_id
+                JOIN watchdog_dedup ON watchdog_dedup.dispatch_id = other.dispatch_id
+                WHERE task.dispatch_id = ? AND alert_kind = ?)",
+        )?
+        .query_row(params![id, kind_key(kind)?], |row| row.get(0))?)
+}
+
+/// Open tasks of the same sender for the same agent and channel, delivered before.
+fn earlier_rounds(tx: &Transaction<'_>, id: &str) -> Result<Vec<String>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT earlier.dispatch_id FROM dispatches AS task JOIN dispatches AS earlier
+             ON earlier.target_instance_id = task.target_instance_id
+            AND earlier.channel_id = task.channel_id
+            AND earlier.sender_node_id = task.sender_node_id
+            AND earlier.sender_pane_key IS task.sender_pane_key
+         WHERE task.dispatch_id = ? AND earlier.status = 'delivered' AND earlier.watch_closed = 0
+           AND earlier.delivered_at IS NOT NULL
+           AND (earlier.delivered_at, earlier.rowid) < (task.delivered_at, task.rowid)",
+    )?;
+    let ids = stmt.query_map([id], |row| row.get(0))?;
+    Ok(ids.collect::<std::result::Result<_, _>>()?)
+}
+
+fn is_known(tx: &Transaction<'_>, id: &str, kind: Kind) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM watchdog_dedup WHERE dispatch_id=? AND alert_kind=?)",
+        )?
+        .query_row(params![id, kind_key(kind)?], |row| row.get(0))?)
 }
 
 /// What an agent does before it has reported.

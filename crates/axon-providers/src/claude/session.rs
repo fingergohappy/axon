@@ -1,7 +1,8 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use super::field;
@@ -139,7 +140,7 @@ fn from_metadata(pid: u32, start: Option<u64>, dirs: &[PathBuf]) -> Option<Nativ
         if !valid_id(id) || !(meta["pid"].is_null() || meta["pid"] == pid) {
             continue;
         }
-        if !is_of(&meta, start) {
+        if is_of(&meta, start) == Some(false) {
             continue;
         }
         let path = by_id(std::slice::from_ref(dir), &slug(field(&meta, "cwd")), id);
@@ -192,17 +193,24 @@ fn proc_start(pid: u32, env: &EnvMap) -> Option<u64> {
 /// What Claude has noted in `sessions/<pid>.json`, about 0.1 s after the fact.
 /// The question about the folder comes before the file exists.
 pub(super) async fn own_state(pid: u32, transcript: &str, env: &EnvMap) -> Option<OwnState> {
-    let mut dirs: Vec<_> = config_for(transcript, env).into_iter().collect();
-    // On macOS that starts a program, and this is asked often.
-    #[cfg(not(target_os = "macos"))]
-    dirs.extend(process_config(pid, env).await);
-    let env = env.clone();
+    let start = proc_start(pid, env)?;
+    let its_own = config_of(pid, start, env).await;
+    let (transcript, env) = (transcript.to_owned(), env.clone());
     tokio::task::spawn_blocking(move || {
-        dirs.extend(resolve_config_dirs(&env));
-        let start = proc_start(pid, &env);
+        let dirs = match its_own {
+            Some(dir) => vec![dir],
+            None => {
+                let known = match transcript.is_empty() {
+                    true => None,
+                    false => config_for(&transcript, &env),
+                };
+                known.into_iter().chain(resolve_config_dirs(&env)).collect()
+            }
+        };
         dirs.iter().find_map(|dir| {
             let meta = super::read_json(&dir.join("sessions").join(format!("{pid}.json")));
-            if meta["pid"] != pid || !is_of(&meta, start) {
+            // One without a stamp can be left from an earlier process.
+            if meta["pid"] != pid || is_of(&meta, Some(start)) != Some(true) {
                 return None;
             }
             let status = match field(&meta, "status") {
@@ -223,14 +231,43 @@ pub(super) async fn own_state(pid: u32, transcript: &str, env: &EnvMap) -> Optio
     .ok()?
 }
 
-/// Whether the file is of the process that was started then.
-fn is_of(meta: &serde_json::Value, start: Option<u64>) -> bool {
-    let stamped = &meta["procStart"];
-    let (Some(start), false) = (start, stamped.is_null()) else {
-        return true;
-    };
-    let number = || stamped.as_str()?.trim().parse().ok();
-    stamped.as_u64().or_else(number) == Some(start)
+/// Whether the file is of the process that was started then. None if that
+/// cannot be told.
+///
+/// On Linux Claude notes the clock ticks from `/proc`. On macOS it is what
+/// `LC_ALL=C TZ=UTC ps -o lstart=` prints, while `start` is in microseconds.
+/// Read in the program of 2.1.334, and compared for 251 processes of macOS.
+fn is_of(meta: &serde_json::Value, start: Option<u64>) -> Option<bool> {
+    let (stamped, start) = (&meta["procStart"], start?);
+    if let Some(ticks) = stamped.as_u64() {
+        return Some(ticks == start);
+    }
+    let text = stamped.as_str()?.trim();
+    if let Ok(ticks) = text.parse::<u64>() {
+        return Some(ticks == start);
+    }
+    let date = chrono::NaiveDateTime::parse_from_str(text, "%a %b %e %H:%M:%S %Y").ok()?;
+    let start = i64::try_from(start / 1_000_000).ok()?;
+    Some(date.and_utc().timestamp() == start)
+}
+
+/// The directory that this process uses, which does not change while it runs.
+/// On macOS a program has to be started to find out, and this is asked often.
+async fn config_of(pid: u32, start: u64, env: &EnvMap) -> Option<PathBuf> {
+    static KNOWN: Mutex<BTreeMap<(u32, u64), PathBuf>> = Mutex::new(BTreeMap::new());
+    if cfg!(not(target_os = "macos")) {
+        return process_config(pid, env).await;
+    }
+    if let Some(dir) = KNOWN.lock().unwrap().get(&(pid, start)) {
+        return Some(dir.clone());
+    }
+    let dir = process_config(pid, env).await?;
+    let mut known = KNOWN.lock().unwrap();
+    if known.len() >= 256 {
+        known.clear();
+    }
+    known.insert((pid, start), dir.clone());
+    Some(dir)
 }
 
 async fn process_config(pid: u32, env: &EnvMap) -> Option<PathBuf> {
@@ -427,6 +464,68 @@ mod tests {
         assert!(native(5555, "", false, &env).await.is_none());
     }
 
+    #[test]
+    fn a_stamp_is_in_ticks_or_a_date() {
+        let is = |stamp, start| is_of(&serde_json::json!({"procStart": stamp}), start);
+        use serde_json::json;
+        assert_eq!(is(json!("111222"), Some(111222)), Some(true));
+        assert_eq!(is(json!(111222), Some(111223)), Some(false));
+        // 2026-12-27 15:12:05 UTC in microseconds.
+        let start = 1_798_384_325_678_901;
+        for (stamp, expected) in [
+            ("Sun Dec 27 15:12:05 2026", Some(true)),
+            ("Sun Dec 27 15:12:06 2026", Some(false)),
+            ("", None),
+            ("some day", None),
+        ] {
+            assert_eq!(is(json!(stamp), Some(start)), expected, "{stamp}");
+        }
+        assert_eq!(is(json!(null), Some(start)), None);
+        assert_eq!(
+            is(json!("Fri Jan  2 00:00:00 1970"), Some(86_400_000_000)),
+            Some(true)
+        );
+        assert_eq!(is(json!("111222"), None), None);
+    }
+
+    #[tokio::test]
+    async fn the_state_is_only_read_from_the_file_of_this_process() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let proc = root.join("proc/5555");
+        fs::create_dir_all(&proc).unwrap();
+        let env = EnvMap::from([
+            ("HOME".into(), root.display().to_string()),
+            (
+                "AXON_PROC_ROOT".into(),
+                root.join("proc").display().to_string(),
+            ),
+        ]);
+        let stat = "5555 (claude) S 1 5555 1 0 5555 0 0 0 0 0 0 0 0 0 20 0 1 0 7 0 0\n";
+        fs::write(proc.join("stat"), stat).unwrap();
+        let write = |dir: &str, stamp: &str, status: &str| {
+            let dir = root.join(dir).join("sessions");
+            fs::create_dir_all(&dir).unwrap();
+            let text =
+                format!(r#"{{"pid":5555,{stamp}"status":"{status}","statusUpdatedAt":7000}}"#);
+            fs::write(dir.join("5555.json"), text).unwrap();
+        };
+        let status = async || own_state(5555, "", &env).await.map(|s| s.status);
+        let stamp = r#""procStart":"7","#;
+        // Not known which one it uses.
+        write(".claude", stamp, "busy");
+        assert_eq!(status().await, Some(OwnStatus::Busy));
+        write(".claude", "", "busy");
+        assert_eq!(status().await, None, "it may be of an earlier process");
+        // It uses another one, and has written nothing there yet.
+        write(".claude", stamp, "busy");
+        let environ = format!("HOME={0}\0CLAUDE_CONFIG_DIR={0}/own\0", root.display());
+        fs::write(proc.join("environ"), environ).unwrap();
+        assert_eq!(status().await, None);
+        write("own", stamp, "idle");
+        assert_eq!(status().await, Some(OwnStatus::Idle));
+    }
+
     #[tokio::test]
     async fn pid_reuse_and_task_fd_fallback() {
         let home = tempfile::tempdir().unwrap();
@@ -482,6 +581,8 @@ mod tests {
             assert!(state.is_none_or(|s| s.since == since));
             set_start(1);
             assert_eq!(own_state(5555, "", &env).await, None, "another process");
+            fs::remove_file(proc.join("stat")).unwrap();
+            assert_eq!(own_state(5555, "", &env).await, None, "not known when");
             set_start(111222);
         }
         set_start(1);

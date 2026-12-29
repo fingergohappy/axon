@@ -32,9 +32,19 @@
 - **周边与运维**：
   - Git diff（`internal/gitdiff`）、切片文件预览与目录浏览（`internal/filepreview`）、媒体收发（`internal/hub/media.go`）、TLS 证书热加载（`internal/api/tls.go`）、APNs HTTP/2 + Push Relay + Bark + `DeviceTokenNotForTopic` 清理（`internal/push/`）、`systemd`/`launchd` 托管（`internal/service/`）、`siligo://pair` QR URI。
   - Markdown 文档（`files/document.rs`，供 Nekox 阅读和编辑）：`GET /v1/machines/{hostId}/doc?path=<绝对路径或 ~/…>&known=<version>` 返回 `{hostId,path,size,modifiedAt,version,content,lossy}`，`version` 是内容的 SHA-256，与 `known` 相同时不带 `content`；`GET /v1/machines/{hostId}/docs?dir=` 按修改时间列出目录下的文档（最多 500 个，跳过隐藏目录和 `node_modules` 等）。两者都经节点间签名通道转发到文件所在节点。只读 `.md` / `.markdown` 普通文件，上限 4 MiB；请求的名字和符号链接的真实目标都要是 Markdown，配置了 `allowed_workspaces` 时真实路径必须在其中，打开时逐级 `O_NOFOLLOW`，防止检查之后被替换。`axon send` 发送文档时附件带 `source: {hostId, path}`，客户端据此读原文件而不是发送时的副本。
-    - 写回：`PUT /v1/machines/{hostId}/doc?path=&version=<读到的版本>`，正文是 UTF-8 原文。路径检查与读取相同，不新建文件。磁盘上的版本不符时返回 409 `conflict`，`details.version` 是当前版本（文件已不在时为空），覆盖就是带着它再写一次；内容已经相同则直接成功，所以响应丢失后可以重发。新内容先写到同目录的 `.axon-*.tmp` 并 `fsync`，带上原文件的属主、权限位、ACL 和扩展属性，再用 `RENAME_EXCHANGE` 换上去，换下来的不是预期版本就换回去，因此任何时刻都有一份完整的文件。只读文件、有其他硬链接的文件、属主保不住时返回 403 `document_not_writable`，磁盘满返回 507 `disk_full`，不是 UTF-8 的文档不能写。
+    - 写回：`PUT /v1/machines/{hostId}/doc?path=&version=<读到的版本>`，正文是 UTF-8 原文。路径检查与读取相同，不新建文件。磁盘上的版本不符时返回 409 `conflict`，`details.version` 是当前版本（文件已不在时为空），覆盖就是带着它再写一次；内容已经相同则直接成功，所以响应丢失后可以重发。新内容先写到同目录的 `.axon-*.tmp` 并 `fsync`，带上原文件的属主、权限位、ACL 和扩展属性，再用 `RENAME_EXCHANGE` 换上去，换下来的不是预期版本就换回去（换不回去时的做法见下面「文本文件」），因此任何时刻都有一份完整的文件。只读文件、有其他硬链接的文件、属主保不住、文件系统不支持这种交换时返回 403 `document_not_writable`，磁盘满返回 507 `disk_full`，不是 UTF-8 的文档不能写。
     - 图片：`GET /v1/machines/{hostId}/doc/picture?path=<文档>&src=<文档里写的相对路径>`。这是唯一能读到非 Markdown 文件的口子，所以由服务端重新读一遍文档，只有正文（Markdown 图片语法或 `<img>`，代码块和只是提到的不算）确实显示这张图才返回；路径必须是相对的，名字、符号链接的真实目标和文件内容都要是 PNG、JPEG、GIF、WebP 或 SVG，真实路径受 `allowed_workspaces` 限制，上限 10 MiB。能写文档的客户端可以自己加一条引用，所以它防的是文档误引出别的文件，不是防持有 token 的人。
     - Neovim：`POST /v1/machines/{hostId}/doc/nvim?path=`，正文可带 `sessionId`，在新窗口里用用户自己的 shell 运行 `nvim -- <文档>`，nvim 退出窗口就关。没有 nvim 返回 404 `editor_not_found`。路径经环境变量传入，不出现在 shell 的命令行里，不会被认成 agent。
+  - 文本文件（`files/text.rs`，供 MarkPad 编辑远程文件）：不依赖会话，经节点间签名通道转发到文件所在节点。范围是 `allowed_workspaces`（没有配置时是 HOME），工作区以下任何一级是符号链接都拒绝，不跟过去。打开时只用配置里写的那个根路径，客户端的写法只用来逐级比较，所以经由别处的符号链接指进来的路径算在工作区外。读写只看内容是不是 UTF-8，不看扩展名；单个文件上限 20 MiB。hash 都是对原始字节的 SHA-256。查询串里的 `+` 就是加号，空格写 `%20`；值为空的参数等于没有。
+    - 读：`GET /v1/machines/{hostId}/files?path=&offset=&limit=&sha256=`，正文是原始字节，响应头 `X-Axon-Sha256`、`X-Axon-Size` 说的是整个文件，`X-Axon-Offset` 是本段起点。分段读时带上第一段的 hash，文件变了返回 409。隐藏文件可以读，与会话的 `file` 相同。每一段都要把整个文件读一遍、算一遍 hash，所以 20 MiB 以内一次读完更快。
+    - 补丁：`PATCH /v1/machines/{hostId}/files`，正文 `{path,baseSha256,edits:[{offset,length,text}],sha256}`，最大 41 MiB，`offset`、`length` 是原文件的字节，要递增、不重叠、不越界，`sha256` 是写完后的 hash。`baseSha256` 为空表示文件必须不存在。磁盘上的版本不符时返回 409，`details.sha256` 是当前 hash；已经是目标内容而且请求本身没有错则直接成功，响应丢失后可以重发。
+    - 覆盖：`PUT /v1/machines/{hostId}/files?path=&sha256=`，正文是整个文件，不比较旧内容，没有就新建。
+    - 不开放的：`~/.ssh`、`~/.gnupg`、Axon 的配置和数据库所在目录、配置里写的密钥文件，读、写、列都返回 403 `protected_path`；macOS 的 `~/Library` 只能读（把其中某个目录写进 `allowed_workspaces` 就能写）。按 inode 比较，换大小写、换写法都绕不过；还不存在的也按目录加名字拦住，不能新建。密钥路径与真正读取它时用同一个函数展开。有一个受保护路径查不了（不存在除外）就全部拒绝，并记一条 warn。受保护的目录自己就是工作区时，只有 `allowed_workspaces` 里写的正是这个路径才开放，经符号链接指过去的不算，没有配置工作区时的 HOME 也不算。工作区里如果有硬链接指向 `~/.ssh`、`~/.gnupg` 等目录里的文件，仍然读得到（写会被拒绝）：能建这种链接的人本来就能读那个文件。工作区以下的隐藏文件和任何一级隐藏目录里的文件不写，工作区自己在隐藏目录里则不算。
+    - 写入与文档写回共用 `files/replace.rs`。替换前再确认路径上还是同一个 inode 且没有变过，然后用 `RENAME_EXCHANGE` 换上去。换下来的不是预期的那个，说明有人刚写过：正式位置上还是我们的内容就换回去，否则原地留着，换下来的那份改名为 `<名字> (axon <8 位>).<扩展名>`，在 409 的 `details.kept` 里给出路径。不支持 `RENAME_EXCHANGE` 的文件系统上不替换，返回 403。新建用 `RENAME_NOREPLACE`，不会盖掉别人刚建的文件，也不自动建父目录。
+    - 中途停止：收到停止信号后不再开始新的替换，进行中的换完或放弃，退出前等它，最多到总期限前。每次写入先在数据库旁的 `file-writes/` 记下涉及的文件名和 inode（没有内容），新内容写完后再补一个 `ready`，它落盘之后才交换。被强杀或断电后，下次启动据此删掉半成品、换回别人的内容，或者把它留成上面那种名字并记一条 warn。只有确定没交换过的，或者 hash 与我们写的一致的，才会删；`ready` 不完整也当作交换过。目录落盘之后才删这条记录，只读、I/O 错误、目录不在时留着，下次启动再试，30 天后放弃（只删记录，不动文件）。
+    - 不拖慢打字：主线程只收发小块。读写、hash、校验在单独的低优先级线程上，读最多同时 2 个，写一个一个来。所有请求的正文合计最多占 128 MiB，先占名额再收正文；对端请求的头里有正文的 hash（`X-Axon-Body-Sha256`），先验签名再收正文。排队超过 10 秒返回 503 `busy`，60 秒没有进展的连接断开。
+    - 列目录：`GET /v1/machines/{hostId}/files/list?path=&showHidden=1`，文件夹在前，文件只列常见文本扩展名和没有扩展名但像文本的，最多 1000 项，更多或 5 秒没看完时 `truncated` 为 true。符号链接不列。
+    - 文件所在节点没有这些接口时返回 501 `peer_too_old`。转发的写入发出后没有等到结果，返回 504 `write_uncertain`：可能已经写入，先读一次再决定。
 
 ### 1.2 现有架构的三大痛点（`axon` 要根治的问题）
 
@@ -82,6 +92,10 @@
 - **心跳与 `boot_id`**：节点周期性探测（默认 15s）并缓存各 peer 的在线状态、RTT、OS `boot_id`、版本号；发现远端 `boot_id` 变化时自动对账清理对应陈旧会话缓存。
 - **Owner 事件日志与跨节点游标**：每个 Owner 节点在本地 SQLite 同事务提交状态与单调事件 `(owner_node, log_epoch, seq)`（数据库重建时递增 `log_epoch`，独立于 OS `boot_id`）。Peer 只提供本地视图快照与增量拉取（`/peer/v1/snapshot`、`/peer/v1/events?after_seq=...&epoch=...`，**禁止递归扇出**）。
   - **事件只在内存**：事件是发给在线客户端与 Peer 的队列，不是记录；对话在各 agent 自己的 JSONL 里，其余状态在各自的表里。它放在 SQLite 临时表，最多 5000 条、32 MB、24 小时，只有状态和游标落盘。
+  - **内存用完就还**（`axon-mesh/src/heap.rs`，只在 Linux glibc 上）：堆限制为 8 个（4 个时几个搜索同时跑会互相等，慢一倍）；守护进程的一个小线程每秒看一次占用，比上次归还以来的最低值（启动时从 0 算起）多出 16 MB 就归还，两次至少隔 5 秒。归还时可能正读到一半，读完释放的内存从占用上看不出来，所以之后隔 10、20、40……秒再各试一次，到 640 秒为止。
+  - **停止有上限**：收到停止信号后各步依次限时，最后不等还卡着的线程；另有一个独立线程计时，Linux 40 秒、macOS 4.6 秒一到就直接退出，连运行时自己卡住也一样。要短于 systemd（Fedora 45 秒）和 launchd（macOS 27 实测 5 秒）的强杀时间。macOS 上 `axon service install` / `restart` 需要换 plist 时先卸载再装回：最多等 60 秒，中途任何一步失败都继续试；launchd 不收新文件就换回旧文件；仍装不回去则报错并给出可直接运行的命令。
+  - **数据库只用一个线程**（`database.rs`）：调用本来就一次一个，却每秒约十次轮流叫醒 tokio 的阻塞线程，忙时开出来的线程因此一个也闲不满 10 秒，都不退出，各自扣着用过的内存。扫描 transcript 和屏幕的那个运行时同理，固定最多 4 个阻塞线程。
+  - **读历史按用途分开排队**（`runtime/pages.rs`）：打开聊天最多同时读 4 个，搜索 8 个，互不等待；同一个文件最多占 2 个名额；派单前的检查不排队。请求方走了，已经开始的读取照样占着名额直到读完。
   - **丢了就明说**：`event_log` 记住从哪个 `seq` 起是完整的，客户端（收全部事件）与 Peer（只收本节点事件）各记一个。游标落在它之前就返回 `resync.required`，由对方重读当前状态。守护进程启动时也前移一次，因为停机前后的变化可能没有事件。Peer 断档时，网关同样让自己的客户端重读。
   - **新客户端（Nekox / v2）**：使用按节点向量游标 `cursors: Map<hostId, { logEpoch, seq }>`，消除跨节点取 `max(seq)` 导致的静默漏事件。
   - **旧版 SiliGo v1（单整数 `seq`）**：每个接入网关维护本入口的连续投影序号供 `/v1/bootstrap`、`/v1/events`、`/v1/ws` 共用；客户端切换入口时必须重新执行 `GET /v1/bootstrap` 并重订阅（不承诺跨入口复用同一整数 `seq`）。
@@ -98,13 +112,15 @@
 2. **目标节点幂等投递、统一写队列与防误触门禁**：
    - **调用方预分配 `dispatchId`（UUID）与部分写入恢复表**：目标机持久化 `(dispatchId, requestHash, targetInstanceId, status)`；同 ID 同参重试直接返回缓存回执，同 ID 异参拒绝。执行前 M3 先原子落库 `queued → applying`（严禁跨 PTY 持 SQLite 事务）；M2 将 bracketed paste + 提交合为单个串行队列项——**确认零写入**才可回队或报 `blocked_waiting`，完整提交才记 `delivered`，**粘贴已写后发 `\r` 前中止**或**重启遗留 `applying`** 一律转 `unknown`（查证前严格禁止自动重投）。审批/提问同样采用 `(agentSessionId, runId, permId/askId)` 原子抢占 `pending → applying` 后再串行注键。
    - **统一单写队列 & 门禁二次复核**：同一 pane 的交互输入、v1 prompt、v2 dispatch 与审批全部进入**唯一串行写队列**。门禁观察值 `GateObservation { instanceId, runId, state, source, observedAt }` 显式包含 **`unknown`** 态（与 4 态 UI `AgentState` 分离）。自动注入在「粘贴前」与「发 `\r` 前」二次复核门禁与 `instanceId`，一旦切到 `waiting`/退回 shell/实例变更则立即中止自动提交；生成的指针文本强制剔除换行、控制字符与 `\x1b[201~`。
-   - **v1 与 v2 投递模式分离**：SiliGo v1 `prompt` 保持原 4 种模式（`auto` 默认 / `queue` / `cut_in` / `interrupt`）；axon v2 `dispatch` 默认 **`safe`**（`safe` / `auto` / `queue` / `cut_in` / `interrupt`），避免污染旧端排队语义。`safe` 与 `auto` 含义相同：前台是 agent、输入框为空、没有等待选择的弹窗时立即送达并提交，**对方正在运行也送**；只有确认过会保留运行中输入的 agent 才这样做（目前是 Claude），其余的等回合结束。不满足时排队，条件满足后自动送达。`queue` 总是等回合结束。`axon reply` 的回报、Axon 的提醒与 watchdog 告警都按 `safe` 投递，并越过排在前面、仍要等回合结束的派单。
-   - **状态来源**：agent 的运行 / 等待 / 空闲只来自它自己的 hook 与会话文件，输入框是否有未发出的字来自经过 daemon 的按键记录，**都不解析屏幕内容**。没有任何来源时为“未知”：不自动投递，并告知派单方原因。
+   - **v1 与 v2 投递模式分离**：SiliGo v1 `prompt` 保持原 4 种模式（`auto` 默认 / `queue` / `cut_in` / `interrupt`）；axon v2 `dispatch` 默认 **`safe`**（`safe` / `auto` / `queue` / `cut_in` / `interrupt`），避免污染旧端排队语义。`safe` 与 `auto` 含义相同：前台是 agent、输入框为空、没有等待选择的弹窗时立即送达并提交，**对方正在运行也送**；只有确认过会保留运行中输入的 agent 才这样做（目前是 Claude），其余的等回合结束。不满足时排队，条件满足后自动送达。`queue` 总是等回合结束。`cut_in` 与 `interrupt` 在回合中也送。派单、回报和告警都不按 `Esc`，所以派单的 `interrupt` 不打断回合，等同 `cut_in`；daemon 只在用户点「打断并发送」/「立即发送」，或从手机发来新消息而菜单确定是手机上的命令打开时才按 `Esc`（`way_out.rs`）；`queue` 消息不按，不认识的命令（如自定义命令）打开的菜单也不自动关。按完重新判断一次：这期间有新的批准、提问或按键，就什么都不清，消息转为排队。有批准或提问开着时，只有「打断」（含手机上单独的 `Esc` 键）会按：一次 `Esc` 拒绝一个并让它过期，文字仍等菜单真的没了再送。要「`Esc` 再打字」的回答，先确认没有别的未决请求，有就拒绝，问题和弹窗原样留着。用户在终端按 `Esc` / `n` 拒绝的请求，在 agent 有新动作或状态表明不再等待时过期。会话没在工作而消息排队时，应答的 `refused` 带上原因（`menu_open` / `menu_unknown` / `agent_starting` / `conflict`）。`axon reply` 的回报、Axon 的提醒与 watchdog 告警都按 `safe` 投递，并越过排在前面、仍要等回合结束的派单。
+   - **排队的原因**（`waitsFor`）：会话里 `queue` 的第一条带上它在等什么：`draft` 输入框里有没发出的字；`typing` 有字，而且 5 秒内有人按过键；`menu` 开着菜单或审批，或者拿不准；`turn` 等这一轮结束；`starting` agent 还在启动，或还没报告过状态；`other` 其他。没有这个字段表示不知道（旧版，或还没判断），不认识的值按 `other` 处理；后面的消息不写。原因就是投递时拦下它的那个判断（`gate.rs` 的 `Refusal`），不另外猜，也不读屏幕；有别的路可走、只等回合结束的写 `turn`，即使输入框里有字。它只在内存里（`waits.rs` 的临时表），变了才推给客户端，daemon 重启后重新判断。用户的消息等了 5 秒以上，日志记一条面板、原因、没有直送的理由，送出时再记一条总共等了多久，都不含消息内容。
+   - **状态来源**：agent 的运行 / 等待 / 空闲只来自它自己的 hook 与会话文件，输入框是否有未发出的字来自经过 daemon 的按键记录，**都不解析屏幕内容**。没有任何来源时为“未知”：不自动投递，并告知派单方原因。唯一靠推断的是被 `Esc` 停下的回合：agy 停下时不报告，但它干活时每秒重画约 10 次，跑工具时也一样，所以回合中按过 `Esc`、此后 3 秒什么都没画，才算停下。`Esc` 只关掉补全列表时它会接着画，这次 `Esc` 就作废；新回合开始也作废。别的 agent 干活时可能不画，只在输入框为空时这样判断。万一判断错了，之后报告的结束照样通知。
    - **hook 的安装**：`axon service install` 只放好 `axon-hook.sh`；daemon 启动时和之后每分钟检查一次，脚本与自己的数据库在同一目录才动手，给本机用过的 agent（含每个 claude 账号）补上缺少或过期的 hook。已经指向其他脚本的 hook 不碰。`axon setup --uninstall` 卸载的 agent 记在 `~/.local/state/axon/hooks-off.json`，daemon 不会再装，直到再次 `axon setup`。
+   - **skill 的安装**（`skills.rs`）：`skills/` 编译进二进制，与 hook 同时安装和维护。每个 claude 账号一份，codex、agy、pi 共用 `~/.agents/skills`，各装一份会重名。写过的文件连同摘要记在 `~/.local/state/axon/skills.json`：摘要对得上才更新或删除；没有记录的同名文件夹、软链接、改过的 skill 都算用户的，不碰；有记录但文件夹没了，说明用户删了它，daemon 不再装。
    - **不经过输入框的投递**：agent 用 `axon hook --wait` 在 `POST /internal/inbox` 上长轮询，每个 `instanceId` 只留最新的一个等待者。有等待者时，消息直接交给它，不看输入框里有没有字。
      - **确认才算送达**：等待者先 `POST /internal/inbox/confirm`，得到 `ok` 才输出消息；3 秒内没有确认就退回队列。
      - **只认前台 agent 自己的 hook**：等待者与前台 agent 之间只允许有运行该 hook 的 shell，其他进程（可能是嵌套的 agent）一律拒绝。
-     - **何时送**：状态未知、等待回答、有弹窗、正在提交审批或回答时不送。Claude 由 `SessionStart` / `Stop` 的 `asyncRewake` hook 等待，**只收回报、通知与看门狗提醒，且只在回合结束后**：它不把 hook 的内容当作用户的话，所以新任务仍走输入框。pi 由扩展等待，空闲时全部派单都可以收，干活中只收回报（中途插进来的任务它可能搁下不做）；前面有 `unknown` 时新任务仍要等。手机发来的消息是用户自己的话，始终走输入框。
+     - **何时送**：状态未知、等待回答、有弹窗、正在提交审批或回答时不送。Claude 由 `SessionStart` / `Stop` 的 `asyncRewake` hook 等待，**只收回报、通知与看门狗提醒，且只在回合结束后**：它不把 hook 的内容当作用户的话，所以新任务仍走输入框。pi 由扩展等待，空闲时全部派单都可以收，干活中只收回报（中途插进来的任务它可能搁下不做）；前面有 `unknown` 时新任务仍要等。手机发来的消息是用户自己的话：Claude 的插件或 pi 的扩展在等时直接交给它们，agy 与 codex 用自带的命令；命令（`/`、`!` 开头）、没有连上插件的 Claude，以及刚被 `Esc` 停下、用户还没再发过话的 Claude 与 codex，仍走输入框。
      - **审批也不按键**（`asker.rs`）：Claude 弹出权限框的同时运行 `PermissionRequest` hook，谁先回答就听谁的。这个 hook 报告之后在 `POST /internal/approval` 上等，手机点了允许或拒绝就由它回答 Claude，不看终端屏幕；用户在终端里答了，它自己结束。没有等待者时（其他 agent、旧配置）才核对屏幕后按键。Claude 自己拦下的命令只出现在 `PostToolBatch` 里，所以也装这个 hook，据此撤掉手机上的卡片；它不能是 `async`，否则可能晚于下一个权限框到达。同时开着几个弹窗时按 id 各自处理，一个结束只撤它自己的卡片。
      - **agy 与 codex 用自带的命令**（`courier.rs`），不需要等待者。agy：`agy agentapi send-message <会话> <消息>`，空闲时开始新回合，干活中只送回报。它需要的地址和令牌 agy 只给自己 agent 运行的命令，所以这时 `axon` 的任何子命令都会先 `POST /internal/inbox/agy` 报到。只认前台那个 agy 自己会话里运行的命令，地址必须是本机；令牌只在内存里，agy 或 daemon 重启后要重新报到。codex：在会话文件所在的 `CODEX_HOME` 下运行 `codex queue --thread <会话> --message <消息>`，只在空闲时送。
      - **不送进旧会话**：用户用 `/clear`、`/new` 离开的会话，两家仍照收不误，hook 也不会马上告诉我们。所以送之前先看那个进程此刻打开的文件（agy 的 `presence/*.lock`，codex 的会话文件和写锁），只有明确是同一个会话才送，否则走输入框。codex 会一直开着离开的会话，所以 `/new` 之后不再直送，直到它重启。
@@ -124,6 +140,7 @@
      3. **卡在权限确认框 / 提问弹窗**：停留 `waiting` 超过阈值（默认 3 分钟）→ 推送 SiliGo iOS / Nekox 提醒人工确认，并通知发起方正在等待审批。
      4. **API 假死 / 死循环无响应**：投递后起算，PTY 零字节输出且 transcript 零写入超过 `--stall-timeout`（默认 5 分钟），或超过总时长 `--timeout`（总期限不被输出续期）→ 自动唤醒并附最后 20 行现场。
      5. **远端离线 / 重启**：发起方本机 `axon` 通过 Peer 心跳超时先标 `peer_unreachable`，待重连或 `boot_id` 变化对账确认后再触发告警。
+   - **等自己的后台命令不算卡住**：回合已结束、但它启动的后台命令或子代理还在跑时，不报空闲也不报假死，命令结束后重新计时；`--timeout` 的总期限照常。连续等了 1 小时仍没结束，按假死提醒一次（可能是忘了关的服务，或漏记了结束）。同一发起方派给同一面板的几个任务，只有最新的、还没有回报的那个报空闲、假死、等待和退回 shell。回报会一并结清同一频道、同一收发双方更早的任务。
    - **防误报、去重与发起方保护**：按 `(dispatch_id, kind)` 持久化去重并单独跟踪送达 ACK（取代单一 `watchdog_notified_state`）；若发起方 pane 当时处于 `waiting` 或离线，告警先暂存发起方 inbox 待安全后投递，严禁递归派单死循环。
 
 #### 平面 C：SiliGo v1 兼容客户端平面（`/v1/*` + `/v1/ws`）
@@ -136,6 +153,8 @@
 - **多入口 failover**：客户端可配置 2–3 个在线 peer 地址作为入口；当前入口宕机时切换入口并执行重新 `bootstrap` + 重订阅。
 - **跨端状态与独立推送**：
   - `unreadDone` 由 Owner 维护单调 `done_rev` 与 `read_through` 比较派生，命名/置顶按字段版本补丁合并，防止离线重连吞掉新未读。
+  - 一轮结束的推送正文是这一轮 agent 最后说的话。claude、codex、pi 用结束 hook 自带的 `last_assistant_message`；agy 的 hook 没有正文，但 `PreInvocation` 的 `initialNumSteps` 给出这次模型调用在会话文件里的起始步号，推送最多等 5 秒，直到 watcher 读到该步号之后的回复（丢了 `PreInvocation` 就取上一轮之后的下一条）。等待不读文件，不比较时间，只拖住同一会话的推送。没有或拿不准时是「已完成」，被打断是「已中断」，不会显示上一轮的话。
+  - 每个结束 hook 就是一次结束，各推一次。只在会话文件里看到的结束是后备：最多等 5 秒，hook 来了就丢掉；后面又有文字或工具，说明 agent 还在干活，也丢掉；否则推送，下一轮已开始时立即推。hook 之后才读到的同一句不再推。拿不准是不是同一次结束时，推。这些在 `runtime/reply.rs`，只存内存，不参与会话状态的判断。会话空闲后的 `preview` 也是 agent 的话，只在有新内容时改。推送正文去掉 Markdown 标记，`preview` 保留。
   - `devices` 按字段版本化 + 撤销墓碑跨 peer 同步；设备登记的 `muted` 是设备级静音，与会话的 `muted` 互不影响，登记的返回用 `mutedHosts` 列出已确认对该设备静音的节点（旧版节点不在其中，客户端对其会话仍需逐个静音）；每个节点配置同一套 APNs `.p8` / Push Relay / Bark 凭据，仅权威状态迁移按 `(agentSessionId, eventKey, deviceId)` 去重触发推送，并同步带短 TTL 的设备前台租约避免重复打扰，自动清理 `DeviceTokenNotForTopic` 失效 token。
 
 #### 可选适配器：Nekox 本地原生 Tab 桥接（`/internal/adapter` 仅限私有 Unix Socket）
@@ -240,6 +259,7 @@ tls_key = ""
 public_url = ""                      # 可选：用于 siligo://pair 二维码
 question_answer_mode = "native"      # native | escape
 allowed_workspaces = []              # 可选：限制本地 POST /v1/channels 与文件上传的工作区根目录（默认空 = 不限目录）
+cpu_priority = true                  # 机器忙时先保证打字：面板里的命令让着终端（Linux 需由 systemd 启动；macOS 改完用 axon service restart 生效）
 ```
 
 无头 worker 的账号与并发也写在 `config.toml` 里，daemon 启动时读取，改完要重启：

@@ -167,6 +167,15 @@ fn hook_questions_permissions_errors_and_session_end() {
             event
         );
     }
+    let stop = p
+        .normalize_hook(&json!({
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "last_assistant_message": "**Done.**\n\n- one",
+        }))
+        .unwrap();
+    assert_eq!(stop.event_type, Event::TurnDone);
+    assert_eq!(stop.summary, "**Done.**\n\n- one");
     // Claude sends no Stop when the user presses Esc or denies a permission.
     for reason in ["stop", "permission_denied"] {
         let event = p

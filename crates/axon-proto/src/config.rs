@@ -183,6 +183,9 @@ pub struct NodeConfig {
     /// An empty list imposes no directory restriction.
     #[serde(default)]
     pub allowed_workspaces: Vec<String>,
+    /// Typing goes before the commands that run in panes. On Linux for a daemon
+    /// under systemd. On macOS `axon service restart` applies a change.
+    pub cpu_priority: bool,
     /// Headless turns running at once on this node. Further ones wait.
     pub max_headless_workers: usize,
     /// Named launch settings for headless workers, resolved on this node only.
@@ -239,6 +242,7 @@ impl Default for NodeConfig {
             public_url: String::new(),
             question_answer_mode: "native".into(),
             allowed_workspaces: Vec::new(),
+            cpu_priority: true,
             max_headless_workers: DEFAULT_MAX_HEADLESS_WORKERS,
             worker_profiles: BTreeMap::new(),
         }

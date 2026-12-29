@@ -171,7 +171,7 @@ pub(super) fn read((cwd, dir): (PathBuf, File), session_id: String, p: Params) -
     Ok(Json(out).into_response())
 }
 
-fn binary(bytes: &[u8], ext: &str) -> bool {
+pub(super) fn binary(bytes: &[u8], ext: &str) -> bool {
     let controls = bytes
         .iter()
         .filter(|&&b| b < 9 || (14..32).contains(&b))

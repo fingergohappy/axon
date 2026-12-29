@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use axon_providers::{
     EnvMap, HookInstallContext, HookInstallReport, ProviderId, default_registry, expand_tilde,
-    get_env, hook_fs, user_home,
+    get_env, hook_fs,
+    skills::{self, SkillReport},
+    user_home,
 };
 use clap::Args;
 use serde_json::json;
@@ -84,14 +86,15 @@ impl Setup {
         if active && !self.uninstall {
             install_script(&path).with_context(|| format!("installing {}", path.display()))?;
         }
+        let ids: Vec<_> = targets
+            .iter()
+            .map(|p| p.id())
+            .filter(|id| *id != ProviderId::OpenCode)
+            .collect();
+        let home = Path::new(user_home(&ctx.env));
         if active {
             // First: the daemon must not install again what is removed below.
-            let ids: Vec<_> = targets
-                .iter()
-                .map(|p| p.id())
-                .filter(|id| *id != ProviderId::OpenCode)
-                .collect();
-            set_off(Path::new(user_home(&ctx.env)), &ids, self.uninstall)?;
+            set_off(home, &ids, self.uninstall)?;
         }
         let mut configured = Vec::new();
         for provider in targets {
@@ -103,6 +106,11 @@ impl Setup {
             configured.extend(reports);
         }
         let finished = self.finish(active, &path, &ctx, &configured);
+        let skills = if active {
+            read_off(home).and_then(|off| skills::configure(&ctx, &ids, &off, !self.uninstall))
+        } else {
+            Ok(Vec::new())
+        };
         // Printed last: a closed stdout ends the process.
         for r in &configured {
             println!(
@@ -110,7 +118,19 @@ impl Setup {
                 json!({"provider":r.provider_id,"action":r.action,"path":r.path,"note":r.note})
             );
         }
-        finished
+        for r in skills.iter().flatten() {
+            let skill = Path::new(&r.path).file_name().unwrap_or_default();
+            println!(
+                "{}",
+                json!({"skill":skill.to_string_lossy(),"action":r.action,"path":r.path,"note":r.note})
+            );
+        }
+        finished?;
+        ensure!(
+            !skills?.iter().any(|r| r.action == "skipped"),
+            "some skills were skipped, see reports"
+        );
+        Ok(())
     }
 
     fn finish(
@@ -206,10 +226,10 @@ pub(super) fn prepare(state_dir: &Path, home: &Path) -> Result<bool> {
 
 /// Only with the script beside its own database does a daemon look after the
 /// hooks: one that runs for a test must not touch the settings of the user.
-fn maintain(state_dir: &Path, env: EnvMap) -> Result<Vec<HookInstallReport>> {
+fn maintain(state_dir: &Path, env: EnvMap) -> Result<(Vec<HookInstallReport>, Vec<SkillReport>)> {
     let script = state_dir.join(SCRIPT_NAME);
     if !managed(&script)? {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     install_script(&script)?;
     let off = read_off(Path::new(user_home(&env)))?;
@@ -222,7 +242,7 @@ fn maintain(state_dir: &Path, env: EnvMap) -> Result<Vec<HookInstallReport>> {
     };
     let reports = hook_fs::maintain(&ctx, &off);
     hook_fs::update_profiles(&ctx, &reports)?;
-    Ok(reports)
+    Ok((reports, skills::maintain(&ctx, &off)?))
 }
 
 /// A new account or a new agent can turn up at any time.
@@ -234,16 +254,22 @@ pub(super) async fn keep_installed(db_path: PathBuf) {
     loop {
         let dir = state_dir.clone();
         match tokio::task::spawn_blocking(move || maintain(&dir, environment())).await {
-            Ok(Ok(reports)) => {
-                for r in reports {
-                    match r.action.as_str() {
-                        "unchanged" => {}
+            Ok(Ok((hooks, skills))) => {
+                let hooks = hooks
+                    .into_iter()
+                    .map(|r| ("hooks", r.path, r.action, r.note));
+                let skills = skills
+                    .into_iter()
+                    .map(|r| ("skill", r.path, r.action.into(), r.note));
+                for (what, path, action, note) in hooks.chain(skills) {
+                    match action.as_str() {
+                        "unchanged" | "kept" => {}
                         "skipped" => {
-                            if warned.insert(format!("{}: {}", r.path, r.note)) {
-                                tracing::warn!(path = %r.path, note = %r.note, "agent hooks not installed");
+                            if warned.insert(format!("{path}: {note}")) {
+                                tracing::warn!(%path, %note, "agent {what} not installed");
                             }
                         }
-                        action => tracing::info!(path = %r.path, action, "agent hooks installed"),
+                        action => tracing::info!(%path, action, "agent {what} installed"),
                     }
                 }
             }
@@ -321,8 +347,8 @@ mod tests {
         }
         fn maintain(&self) -> Vec<(String, String)> {
             let env = [("HOME".into(), self.0.path().display().to_string())].into();
-            maintain(&self.state(), env)
-                .unwrap()
+            let (hooks, _) = maintain(&self.state(), env).unwrap();
+            hooks
                 .into_iter()
                 .map(|r| {
                     let path = Path::new(&r.path).strip_prefix(self.0.path()).unwrap();

@@ -7,7 +7,6 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -17,25 +16,6 @@ const HISTORY: u64 = 32 << 20;
 const PAGE_INIT_WINDOW: u64 = 2 << 20;
 const PAGE_MAX_STEP: u64 = 16 << 20;
 const MAX_TURN_LOOKBACK: u64 = 64 << 20;
-const LARGE_READ: u64 = 4 << 20;
-
-static FREED_HEAP: AtomicBool = AtomicBool::new(false);
-
-/// Give memory back to the system if a large transcript was read since the
-/// last call. glibc keeps freed blocks in the heap of every thread that read
-/// one, which adds up to hundreds of megabytes in a long-running daemon.
-/// Blocks for some milliseconds. Returns whether there was anything to do.
-pub fn release_freed_heap() -> bool {
-    if !FREED_HEAP.swap(false, Ordering::Relaxed) {
-        return false;
-    }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: malloc_trim has no preconditions and locks each heap itself.
-    unsafe {
-        libc::malloc_trim(0);
-    }
-    true
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawLine {
@@ -475,7 +455,6 @@ where
         });
     }
 
-    let read_from = active_end;
     let mut window_start = active_end;
     let mut step = PAGE_INIT_WINDOW;
     let mut window: Vec<RawLine> = Vec::new();
@@ -593,9 +572,6 @@ where
     }
 
     drop(window);
-    if read_from.saturating_sub(window_start) >= LARGE_READ {
-        FREED_HEAP.store(true, Ordering::Relaxed);
-    }
     crate::turn_diff::attach_summaries(&mut parsed_window, cwd);
     let mut filtered: Vec<crate::ChatEntry> = parsed_window
         .into_iter()
@@ -620,7 +596,8 @@ pub(crate) fn save_cursors(path: &Path, doc: &impl Serialize) -> io::Result<()> 
         .unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut tmp, doc)?;
+    // The serializer would write every number and every quote by itself.
+    io::Write::write_all(&mut tmp, &serde_json::to_vec(doc)?)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())

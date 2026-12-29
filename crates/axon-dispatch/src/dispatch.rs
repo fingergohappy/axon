@@ -32,6 +32,7 @@ pub fn is_notice_dispatch_id(id: &str) -> bool {
 }
 
 mod queue;
+pub(crate) mod waits;
 pub use queue::{
     Accepted, Claim, Delivery, Direct, PromptContext, QueueItem, WriteOutcome, is_command,
 };
@@ -1106,7 +1107,7 @@ pub(crate) fn list_delivered(
         "SELECT request_json,target_instance_id FROM dispatches
          WHERE status='delivered' ORDER BY delivered_at,dispatch_id"
     };
-    let mut stmt = tx.prepare(sql)?;
+    let mut stmt = tx.prepare_cached(sql)?;
     stmt.query([])?
         .and_then(|r| -> Result<_> {
             Ok((

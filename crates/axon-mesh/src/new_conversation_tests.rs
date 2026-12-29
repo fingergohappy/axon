@@ -331,39 +331,43 @@ async fn a_command_from_the_phone_may_have_opened_a_menu() -> Result<()> {
         f.report(SessionStatus::Idle)?;
         result
     };
+    // The user wants it sent, so the menu goes.
     send("/model").await?;
-    let refused = refusal(send("one").await).await?;
-    assert_eq!(refused.0, "menu_unknown", "{refused:?}");
+    send("one").await?;
 
     // What reaches the agent past its input box closes nothing.
+    send("/model").await?;
     let message = f.mesh.mailboxes.reader(id);
     let request = f.dispatch("reply-1", DispatchDeliveryMode::Queue)?;
     f.mesh.submit(&request).await?;
     assert!(f.mesh.deliver_pane(&f.pane.pane_key, &[]).await?);
     assert!(message.await?.is_some());
     f.report(SessionStatus::Idle)?;
-    let refused = refusal(send("two").await).await?;
-    assert_eq!(refused.0, "menu_unknown", "{refused:?}");
+    send("two").await?;
 
+    send("/model").await?;
     f.keys("\x1b").await?;
     send("three").await?;
 
     // Nor is one open once a turn has begun.
     send("/model").await?;
-    refusal(send("four").await).await?;
     f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))?;
     send("five").await?;
 
-    let received = f.received().await?;
-    for (text, arrived) in [
-        ("one", false),
-        ("two", false),
-        ("three", true),
-        ("four", false),
-        ("five", true),
-    ] {
-        assert_eq!(received.contains(text), arrived, "{text}: {received:?}");
-    }
+    let received = f.received().await?.replace("\x1b[201~\r", "");
+    let received: Vec<_> = received.split("\x1b[200~").collect();
+    let expected = [
+        "",
+        "/model\x1b",
+        "one",
+        "/model\x1b",
+        "two",
+        "/model",
+        "three",
+        "/model",
+        "five",
+    ];
+    assert_eq!(received, expected);
     f.close().await;
     Ok(())
 }

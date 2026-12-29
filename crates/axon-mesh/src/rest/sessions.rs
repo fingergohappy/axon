@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     panes::{self, Create, Destination},
-    runtime::{self, transcript},
+    runtime::{self, pages::Purpose, transcript},
     workers::gate,
 };
 use axon_dispatch::{AgentMessageService, TimelineService, read_state::PaneEdits};
@@ -324,9 +324,9 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
 
     if !r.transcript_path.is_empty() || !r.native_session_id.is_empty() {
         let target = transcript::target(&r);
-        let provider = m
-            .providers
-            .registry
+        // A page that cannot be read is an empty one, but this is a mistake.
+        let registry = &m.providers.registry;
+        registry
             .get(target.provider_id)
             .context("unknown provider")?;
         let cursor = if let Some((_, c)) = jsonl_before.as_ref() {
@@ -341,13 +341,9 @@ pub(super) async fn timeline(m: &Mesh, r: SessionRecord, uri: &http::Uri) -> Res
         };
         let dedup_slack = phone_prompts.len().min(200);
         let jsonl_limit = (limit + 1 + dedup_slack).min(1500);
-        if let Ok(history) = provider
-            .fetch_history_page(
-                &target.transcript,
-                cursor.as_ref(),
-                jsonl_limit,
-                &m.providers.env,
-            )
+        if let Ok(history) = m
+            .providers
+            .page(Purpose::Open, target, cursor, jsonl_limit)
             .await
         {
             let actual_tag = transcript::conversation_tag(&r, &history.source);
@@ -657,6 +653,37 @@ mod tests {
             "{items:?}"
         );
         assert_eq!(items[1].text, texts[1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_nobody_knows_is_an_error_and_not_an_empty_page() -> Result<()> {
+        let (tmp, mut mesh) = search_fixture()?;
+        let pane = PaneInstance {
+            pane_key: "a:p1".parse()?,
+            instance_id: "i1".parse()?,
+            window_id: "w1".into(),
+            pane_index: 0,
+            lifecycle_state: PaneLifecycleState::Live,
+            operation_id: "op".into(),
+            boot_id: None,
+            child_pid: None,
+            child_start_time: None,
+            control_gen: None,
+            exit_code: None,
+            exit_reason: None,
+            final_offset: None,
+            exited_at: None,
+        };
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Claude)?;
+        record.transcript_path = tmp.path().join("gone.jsonl").display().to_string();
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+        // A file that is not there has no entries.
+        assert!(fetch_page(&mesh, &record, "limit=1").await?.0.is_empty());
+        let inner = std::sync::Arc::get_mut(&mut mesh.0).context("shared")?;
+        inner.providers.registry = Default::default();
+        let failed = fetch_page(&mesh, &record, "limit=1").await;
+        assert_eq!(failed.unwrap_err().to_string(), "unknown provider");
         Ok(())
     }
 

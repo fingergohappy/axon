@@ -12,22 +12,27 @@ use std::{
 
 use anyhow::{Context, Result};
 use axon_dispatch::{
-    DispatchService, SessionService, WatchdogService, WorkspaceTreeService,
+    DispatchService, SessionMark, SessionService, WatchdogService, WorkspaceTreeService,
     dispatch::{Delivery, Direct, WriteOutcome},
     watchdog::{AlertDelivery, TargetObservation, TargetState},
 };
 use axon_mux::Mux;
 use axon_proto::{
     address::{InstanceId, PaneBackend, PaneKey},
-    v1::PromptDeliveryMode,
+    v1::{PromptDeliveryMode, WaitsFor},
     v2::{DispatchDeliveryMode, DispatchRequest, GateState, PaneLifecycleState},
 };
 use chrono::Utc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval};
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::{Mesh, courier::Route, mailbox::Kind};
+use crate::{
+    Mesh,
+    courier::Route,
+    mailbox::Kind,
+    way_out::{Allowed, EscKey, Need, Purpose},
+};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Destination {
@@ -35,6 +40,29 @@ enum Destination {
     // Push sequence numbers are ordered within a dispatch at the receiver.
     Push(String),
 }
+
+/// Why a pass over the queue of a pane has sent nothing.
+#[derive(Default)]
+struct Held {
+    /// None if that is for the next pass to tell, which follows at once.
+    reason: Option<WaitsFor>,
+    /// Why nothing went past the input box, for the log.
+    direct: &'static str,
+}
+
+/// A message of the user that is still in the queue.
+pub(crate) struct Waiting {
+    pane: PaneKey,
+    pub(crate) written: chrono::DateTime<Utc>,
+    /// The last reason in the log.
+    pub(crate) logged: Option<WaitsFor>,
+}
+
+/// Below that it is nothing to wonder about.
+const LONG_WAIT: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Without a key for so long, nobody types any more.
+const PAUSE: Duration = Duration::from_secs(5);
 
 /// The exit of a pane is recorded a moment after the pane has gone.
 const CLEAN_AFTER: Duration = Duration::from_secs(5);
@@ -231,6 +259,8 @@ impl Mesh {
             .lock()
             .unwrap()
             .retain(|_, pane| active_panes.contains(pane));
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.retain(|_, entry| active_panes.contains(&entry.pane));
     }
 
     async fn track_quiet_running_deferrals(
@@ -397,10 +427,12 @@ impl Mesh {
         key: &PaneKey,
         physical: &axon_proto::v2::GateObservation,
         alerts: &[AlertDelivery],
+        why_not: &mut &'static str,
     ) -> Result<bool> {
         use axon_proto::v1::{ProviderId, SessionStatus};
         let instance = physical.instance_id.clone();
         if self.has_dialog(&instance) {
+            *why_not = "a request is open";
             return Ok(false);
         }
         let mailbox = self.mailboxes.takes_prompts(&instance).await;
@@ -425,29 +457,58 @@ impl Mesh {
                     .by_instance(launch.as_str())?
                     .filter(|r| r.active && r.state_known)
                 else {
-                    return Ok(None);
+                    return Ok(Err("the agent has not reported its state"));
                 };
                 let idle = record.session.status == SessionStatus::Idle;
                 let way = way(record.session.provider, idle);
                 // To find a way is more work than this.
                 let waits = has_alert
                     || DispatchService::new(m.store.clone()).has_direct(&pane, &launch, way)?;
-                Ok(waits.then_some(record))
+                let provider = record.session.provider;
+                let later = Direct {
+                    idle: true,
+                    tasks: false,
+                    ..way
+                };
+                let service = DispatchService::new(m.store.clone());
+                Ok(match () {
+                    _ if waits => Ok(record),
+                    _ if !idle && way.prompts && service.has_direct(&pane, &launch, later)? => {
+                        Err(crate::courier::AFTER_TURN)
+                    }
+                    _ if !way.prompts => Err(match provider {
+                        ProviderId::Claude | ProviderId::Pi => "its plugin is not connected",
+                        _ => "there is no such way to this agent",
+                    }),
+                    _ => Err("a command, or the queue is held"),
+                })
             })
             .await?;
-        let Some(record) = found else {
-            return Ok(false);
+        let record = match found {
+            Ok(record) => record,
+            Err(why) => {
+                *why_not = why;
+                return Ok(false);
+            }
         };
         let provider = record.session.provider;
         let idle = match record.session.status {
             SessionStatus::Idle => true,
             SessionStatus::Running if !hook_only(provider) => false,
-            _ => return Ok(false),
+            _ => {
+                *why_not = "the agent is not idle";
+                return Ok(false);
+            }
         };
-        let route = self.route(&record, key.pane_id(), &instance, idle, mailbox);
-        let Some(route) = route.await else {
-            return Ok(false);
+        let route = self.route_or_why(&record, key.pane_id(), &instance, idle, mailbox);
+        let route = match route.await {
+            Ok(route) => route,
+            Err(why) => {
+                *why_not = why;
+                return Ok(false);
+            }
         };
+        *why_not = "there was a way, but it did not take the message";
         let gate = axon_proto::v2::GateObservation {
             state: GateState::Running,
             source: "inbox".into(),
@@ -494,6 +555,7 @@ impl Mesh {
         else {
             return Ok(false);
         };
+        let item = claim.item().id;
         let (req, text) = match &claim.item().delivery {
             Delivery::Dispatch(req) => (Some(req.clone()), dispatch_pointer(req)),
             Delivery::Prompt(prompt) => (None, Ok(prompt.text.clone())),
@@ -501,7 +563,7 @@ impl Mesh {
         let outcome = match (&text, &claim.item().delivery) {
             (Ok(text), Delivery::Prompt(prompt)) => {
                 let interrupt = prompt.delivery_mode == PromptDeliveryMode::Interrupt;
-                self.put_prompt(&record, &route, text, idle, interrupt)
+                self.put_prompt(&record, &route, text, idle, interrupt, None)
                     .await
             }
             (Ok(text), _) => self.put(&instance, &route, text, idle, Kind::News).await,
@@ -535,6 +597,9 @@ impl Mesh {
             }
             _ => outcome,
         };
+        if outcome == WriteOutcome::Delivered {
+            self.note_sent(item);
+        }
         if outcome == WriteOutcome::Delivered
             && let Some(req) = req
         {
@@ -617,7 +682,8 @@ impl Mesh {
         Ok(route.await.map(|route| (route, gate)))
     }
 
-    /// `interrupt`: the turn is to end first.
+    /// `interrupt`: the turn is to end first. Claude does that itself. For others
+    /// it takes Esc, which only the user can press.
     pub(crate) async fn put_prompt(
         &self,
         record: &axon_dispatch::SessionRecord,
@@ -625,59 +691,40 @@ impl Mesh {
         text: &str,
         is_idle: bool,
         interrupt: bool,
+        esc: Option<&EscKey>,
     ) -> WriteOutcome {
-        let (Ok(key), Ok(instance)) = (record.pane_key.parse(), record.instance_id.parse()) else {
+        let Ok(instance) = record.instance_id.parse() else {
             return WriteOutcome::ZeroWritten;
         };
-        if !interrupt || is_idle {
-            return self
-                .put(&instance, route, text, is_idle, Kind::Prompt)
-                .await;
-        }
-        if record.session.provider == axon_proto::v1::ProviderId::Claude {
-            return self
-                .put(&instance, route, text, false, Kind::Interrupt)
-                .await;
-        }
-        let Some(is_over) = self.stop_turn(&key, &instance).await else {
-            return WriteOutcome::ZeroWritten;
+        let is_claude = record.session.provider == axon_proto::v1::ProviderId::Claude;
+        let (is_idle, kind) = match esc {
+            _ if !interrupt || is_idle => (is_idle, Kind::Prompt),
+            _ if is_claude => (false, Kind::Interrupt),
+            None => (false, Kind::Prompt),
+            Some(esc) => match self.stop_turn(esc, &instance).await {
+                Some(is_over) => (is_over, Kind::Prompt),
+                None => return WriteOutcome::ZeroWritten,
+            },
         };
-        let sent = self.put(&instance, route, text, is_over, Kind::Prompt);
-        if let outcome @ (WriteOutcome::Delivered | WriteOutcome::UnknownPartialWrite) = sent.await
-        {
-            return outcome;
-        }
-        // The input box is left. Back in the queue, the message would stop
-        // another turn later.
-        let gate = self.gate(&key, &instance, Sender::UserNow).await;
-        let mode = DispatchDeliveryMode::CutIn;
-        match self
-            .inject_prompt(&key, &gate, text, mode, Sender::UserNow)
-            .await
-        {
-            WriteOutcome::ZeroWritten => WriteOutcome::UnknownPartialWrite,
-            outcome => outcome,
-        }
+        self.put(&instance, route, text, is_idle, kind).await
     }
 
-    /// Presses Esc. None if it did not. Else whether the agent said that its
+    /// Presses Esc. None if it must not. Else whether the agent said that its
     /// turn is over: not all do.
-    async fn stop_turn(&self, key: &PaneKey, instance: &InstanceId) -> Option<bool> {
-        {
-            // It goes to a pane by its name. Another launch must not get it.
-            let _guard = self.lifecycle.lock().await;
-            let is_there = self.mux.observe_gate(key.pane_id()).await;
-            if !is_there.is_ok_and(|gate| gate.instance_id == *instance)
-                || self.has_dialog(instance)
-            {
-                return None;
-            }
-            let esc = axon_mux::InterruptKind::Esc;
-            if let Err(error) = self.mux.send_interrupt(key.pane_id(), esc).await {
-                warn!(%key, %error, "cannot stop the turn");
+    async fn stop_turn(&self, esc: &EscKey, instance: &InstanceId) -> Option<bool> {
+        // What is open has to be settled, and `free_box` does that.
+        let allowed = Allowed::Turn;
+        match self.press_esc(esc, Purpose::Interrupt, allowed).await {
+            Ok(Ok((Need::Nothing, _))) => return Some(true),
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return None,
+            Err(error) => {
+                warn!(%instance, %error, "cannot stop the turn");
                 return None;
             }
         }
+        #[cfg(test)]
+        self.pause("after Esc").await;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let id = instance.clone();
@@ -710,6 +757,7 @@ impl Mesh {
             self.starting.lock().unwrap().insert(instance.clone(), now);
         }
         self.courier.note(instance, text);
+        let begins = Utc::now();
         let outcome = match route {
             Route::Mailbox if self.mailboxes.put(instance, text, kind).await => {
                 WriteOutcome::Delivered
@@ -733,6 +781,7 @@ impl Mesh {
                 starting.remove(instance);
             }
         } else {
+            self.sent_after_esc(instance, begins);
             let mut last = self.last_sent.lock().unwrap();
             last.insert(instance.clone(), Utc::now());
         }
@@ -768,28 +817,93 @@ impl Mesh {
         key: &PaneKey,
         alerts: &[AlertDelivery],
     ) -> Result<bool> {
+        let mut held = Held::default();
+        let sent = self.try_deliver(key, alerts, &mut held).await?;
+        if !sent && let Some(reason) = held.reason {
+            self.note_wait(key, reason, held.direct).await?;
+        }
+        Ok(sent)
+    }
+
+    /// Tells clients why the first message of the user waits, if that is new.
+    async fn note_wait(&self, key: &PaneKey, reason: WaitsFor, direct: &'static str) -> Result<()> {
+        let pane = key.clone();
+        let item = self
+            .db(move |m| Ok(DispatchService::new(m.store.clone()).note_wait(&pane, reason)?))
+            .await?;
+        let mut waiting = self.waiting.lock().unwrap();
+        // The user may have taken one back.
+        waiting.retain(|id, w| w.pane != *key || item.is_some_and(|(item, ..)| item == *id));
+        let Some((item, written, reason)) = item else {
+            return Ok(());
+        };
+        let entry = waiting.entry(item).or_insert_with(|| Waiting {
+            pane: key.clone(),
+            written: chrono::DateTime::from_timestamp(written, 0).unwrap_or_else(Utc::now),
+            logged: None,
+        });
+        let waited = Utc::now() - entry.written;
+        // Every key would change one into the other.
+        let kind = match reason {
+            WaitsFor::Typing => WaitsFor::Draft,
+            reason => reason,
+        };
+        if waited >= LONG_WAIT && entry.logged != Some(kind) {
+            entry.logged = Some(kind);
+            let waited = waited.num_seconds();
+            info!(pane = %key, item, ?reason, no_direct_way = direct, waited, "a message of the user waits");
+        }
+        Ok(())
+    }
+
+    /// Whether the text in the box is still being written.
+    fn is_typing(&self, instance: &InstanceId) -> bool {
+        let last = self.last_key(instance);
+        last.is_some_and(|at| Utc::now() - at < chrono::Duration::from_std(PAUSE).unwrap())
+    }
+
+    /// `item` has left the queue.
+    pub(crate) fn note_sent(&self, item: i64) {
+        if let Some(entry) = self.waiting.lock().unwrap().remove(&item)
+            && entry.logged.is_some()
+        {
+            let waited = (Utc::now() - entry.written).num_seconds();
+            info!(pane = %entry.pane, item, waited, "a message of the user was sent after a wait");
+        }
+    }
+
+    async fn try_deliver(
+        &self,
+        key: &PaneKey,
+        alerts: &[AlertDelivery],
+        held: &mut Held,
+    ) -> Result<bool> {
         if key.backend() != PaneBackend::Native || key.node_id() != self.store.owner() {
             return Ok(false);
         }
         let Ok(physical) = self.mux.observe_gate(key.pane_id()).await else {
             self.clear_defer_tracking_for_pane(key);
+            held.reason = Some(WaitsFor::Other);
             return Ok(false);
         };
         if self.is_starting(&physical.instance_id) {
+            // It has just been given another one.
+            held.reason = Some(WaitsFor::Turn);
+            held.direct = "it begins with the message before";
             return Ok(false);
         }
-        if self.deliver_direct(key, &physical, alerts).await? {
+        let direct = self.deliver_direct(key, &physical, alerts, &mut held.direct);
+        if direct.await? {
             return Ok(true);
         }
         let pane = key.clone();
         let instance = physical.instance_id.clone();
         // pending_panes also lists quarantined writes. Do not poll the
         // physical process or try to drain them until they are settled.
-        let (quarantined, given_up, has_prompt, has_any) = self
+        let (quarantined, given_up, has_prompt) = self
             .db(move |m| {
                 let given_up = m.give_up_lost(&pane, &instance)?;
                 let queued = DispatchService::new(m.store.clone()).pending(&pane)?;
-                let has_any = queued.iter().any(|item| item.instance_id == instance);
                 let has_prompt = queued.iter().any(|item| {
                     item.instance_id == instance && matches!(item.delivery, Delivery::Prompt(_))
                 });
@@ -798,28 +912,20 @@ impl Mesh {
                     .iter()
                     .any(|claim| claim.item().instance_id == instance);
                 if has_unknown_item {
-                    return Ok((true, given_up, has_prompt, has_any));
+                    return Ok((true, given_up, has_prompt));
                 }
                 let has_unknown_alert = WatchdogService::new(m.store.clone())
                     .quarantined_for_pane(&pane)?
                     .iter()
                     .any(|a| a.sender_instance.as_ref() == Some(&instance));
-                Ok((has_unknown_alert, given_up, has_prompt, has_any))
+                Ok((has_unknown_alert, given_up, has_prompt))
             })
             .await?;
         for request in given_up {
             self.notify_unknown_sender(&request).await;
         }
         if quarantined {
-            return Ok(false);
-        }
-        // The next round goes on if this has closed something.
-        if (has_any || !alerts.is_empty())
-            && self
-                .close_forgotten_menu(key, &physical.instance_id)
-                .await?
-        {
-            self.notify.notify_one();
+            held.reason = Some(WaitsFor::Other);
             return Ok(false);
         }
         let sender = if has_prompt {
@@ -833,9 +939,15 @@ impl Mesh {
             takes_input,
             last_output_changed,
             only_for_user,
+            refusal,
         } = self
             .gate_with_meta(key, &physical.instance_id, sender)
             .await;
+        held.reason = refusal.map(|refusal| match refusal {
+            gate::Refusal::Draft if held.direct == crate::courier::AFTER_TURN => WaitsFor::Turn,
+            gate::Refusal::Draft if self.is_typing(&physical.instance_id) => WaitsFor::Typing,
+            refusal => refusal.waits_for(),
+        });
         if let Some(kind @ (gate::DeferBlockKind::Draft | gate::DeferBlockKind::StateUnknown)) =
             block_kind
         {
@@ -959,6 +1071,7 @@ impl Mesh {
             })
             .await?
         {
+            let item = claim.item().id;
             let mut pointer = pointer(&claim.item().delivery);
             if let Ok((_, mode @ (DispatchDeliveryMode::Safe | DispatchDeliveryMode::Auto))) =
                 &mut pointer
@@ -1023,8 +1136,16 @@ impl Mesh {
                 }
             }
             pointer?;
+            if outcome == WriteOutcome::Delivered {
+                self.note_sent(item);
+            }
             return Ok(outcome == WriteOutcome::Delivered);
         }
+        // Nothing is in the way, but the first message does not want to go yet.
+        held.reason = Some(match gate.state {
+            GateState::Running => WaitsFor::Turn,
+            _ => WaitsFor::Other,
+        });
         if block_kind == Some(gate::DeferBlockKind::RunningQuiet)
             && let Some(last_changed) = last_output_changed
         {
@@ -1047,7 +1168,7 @@ impl Mesh {
     async fn supervise(&self) {
         let mut tick = interval(Duration::from_millis(300));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut previous = HashMap::new();
+        let mut looks = HashMap::new();
         let mut stop = self.stop.clone();
         let mut panes = HashSet::new();
         let mut clean_at = Some(Instant::now() + CLEAN_AFTER);
@@ -1076,7 +1197,7 @@ impl Mesh {
                     HashMap::new()
                 }
             };
-            if let Err(error) = self.observe_targets(&watermarks, &mut previous).await {
+            if let Err(error) = self.observe_targets(&watermarks, &mut looks).await {
                 warn!(%error, "watchdog scan failed");
             }
         }
@@ -1086,7 +1207,12 @@ impl Mesh {
     // accept only individual matching records, never infer death from absence.
     async fn reconcile_runtime(&self) -> Result<HashMap<InstanceId, u64>> {
         let _guard = self.lifecycle.lock().await;
-        let report = self.mux.reconcile_shims().await?;
+        // The amount of output only tells the watchdog, which counts in seconds,
+        // that there was some.
+        let report = self
+            .mux
+            .reconcile_shims_within(Duration::from_secs(1))
+            .await?;
         let (live, exits) = self
             .db(move |m| {
                 let tree = WorkspaceTreeService::new(m.store.clone());
@@ -1100,8 +1226,10 @@ impl Mesh {
                 {
                     *counts.entry(id).or_insert(0) += 1;
                 }
-                for hello in &report.live {
-                    if counts[&hello.instance_id] == 1 && tree.mark_live(hello).is_ok() {
+                let mut hellos: Vec<_> = report.live.iter().collect();
+                hellos.retain(|h| counts[&h.instance_id] == 1);
+                for (hello, is_live) in hellos.iter().zip(tree.mark_all_live(&hellos)?) {
+                    if is_live {
                         live.insert(hello.instance_id.clone(), hello.output_offset);
                     }
                 }
@@ -1206,80 +1334,252 @@ impl Mesh {
     async fn observe_targets(
         &self,
         live: &HashMap<InstanceId, u64>,
-        previous: &mut HashMap<InstanceId, u64>,
+        looks: &mut HashMap<InstanceId, Look>,
     ) -> Result<()> {
-        let mut targets: HashMap<InstanceId, Vec<_>> = HashMap::new();
-        for (req, instance) in self
-            .db(|m| Ok(WatchdogService::new(m.store.clone()).active_dispatches()?))
-            .await?
-        {
-            if req.target.node_id() == self.store.owner()
-                && !axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
-            {
-                targets.entry(instance).or_default().push(req);
-            }
-        }
-        previous.retain(|id, _| targets.contains_key(id));
-        let mut samples = JoinSet::new();
-        for (id, requests) in targets {
-            let activity = live.get(&id).is_some_and(|&offset| {
-                previous
-                    .insert(id.clone(), offset)
-                    .is_some_and(|last| last < offset)
-            });
-            let instance = id.clone();
-            let Ok(pane) = self
-                .db(move |m| Ok(WorkspaceTreeService::new(m.store.clone()).instance(&instance)?))
-                .await
-            else {
+        let (targets, exited, marks) = self
+            .db(|m| {
+                let mut targets: HashMap<InstanceId, Vec<_>> = HashMap::new();
+                for (req, instance) in WatchdogService::new(m.store.clone()).active_dispatches()? {
+                    if req.target.node_id() == m.store.owner()
+                        && !axon_dispatch::dispatch::is_notice_dispatch_id(&req.dispatch_id)
+                    {
+                        targets.entry(instance).or_default().push(req);
+                    }
+                }
+                let tree = WorkspaceTreeService::new(m.store.clone());
+                // Those that the tree does not know are left alone.
+                let mut exited = HashMap::new();
+                for id in targets.keys() {
+                    if let Ok(pane) = tree.instance(id) {
+                        exited.insert(
+                            id.clone(),
+                            pane.lifecycle_state == PaneLifecycleState::Exited,
+                        );
+                    }
+                }
+                let marks = match targets.is_empty() {
+                    true => HashMap::new(),
+                    false => SessionService::new(m.store.clone()).marks()?,
+                };
+                Ok((targets, exited, marks))
+            })
+            .await?;
+        looks.retain(|id, _| targets.contains_key(id));
+        let mut samples = Vec::new();
+        for (id, tasks) in targets {
+            let Some(&has_exited) = exited.get(&id) else {
                 continue;
             };
-            let mesh = self.clone();
-            let connected = live.contains_key(&id);
-            samples.spawn(async move {
-                let state = if pane.lifecycle_state == PaneLifecycleState::Exited {
-                    TargetState::Exited
-                } else if connected {
-                    let gate = mesh.gate(&pane.pane_key, &id, Sender::Agent).await;
-                    if gate.source.eq_ignore_ascii_case("shell") {
-                        TargetState::Shell
-                    } else {
-                        TargetState::Gate(gate.state)
-                    }
-                } else {
-                    TargetState::Gate(GateState::Unknown)
-                };
-                (id, state, activity, requests)
+            let is_connected = live.contains_key(&id);
+            let last = looks.get(&id);
+            let before = last.and_then(|look| look.offset);
+            // A look can know of more output than the shim has told since.
+            // Without a shim the last amount stays, to notice what comes after it.
+            let offset = live.get(&id).copied().max(before);
+            let activity = is_connected && before.is_some_and(|old| Some(old) < offset);
+            let seen = SeenTarget {
+                mark: marks.get(id.as_str()).cloned(),
+                connected: is_connected,
+            };
+            let certain = match (has_exited, is_connected) {
+                (true, _) => Some(TargetState::Exited),
+                (false, false) => Some(TargetState::Gate(GateState::Unknown)),
+                (false, true) => None,
+            };
+            let state = certain.or_else(|| last?.still_holds(&seen, offset));
+            let mut look = Look {
+                at: Instant::now(),
+                sampled_offset: offset,
+                offset,
+                seen,
+                state,
+                told: None,
+            };
+            if let (Some(_), Some(last)) = (state, last) {
+                look.told = last.told.clone();
+                if last.state == state && last.seen == look.seen {
+                    look.at = last.at;
+                    look.sampled_offset = last.sampled_offset;
+                }
+            }
+            looks.insert(id.clone(), look);
+            samples.push(Sample {
+                id,
+                state,
+                is_assumed: certain.is_none(),
+                activity,
+                tasks,
             });
         }
-        while let Some(sample) = samples.join_next().await {
-            let (id, state, activity, requests) = sample?;
-            self.db(move |m| {
-                let watchdog = WatchdogService::new(m.store.clone());
-                for task in requests {
+        let (known, mut unknown): (Vec<_>, Vec<_>) =
+            samples.into_iter().partition(|s| s.state.is_some());
+        unknown.extend(self.tell_watchdog(known, looks).await?);
+        let mut fresh = JoinSet::new();
+        for sample in unknown {
+            let mesh = self.clone();
+            fresh.spawn(async move { mesh.look_at_target(sample).await });
+        }
+        while let Some(sample) = fresh.join_next().await {
+            let (mut sample, output) = sample?;
+            if let Some(look) = looks.get_mut(&sample.id) {
+                sample.activity |= look.offset.is_some() && look.offset < output;
+                look.at = Instant::now();
+                look.offset = look.offset.max(output);
+                look.sampled_offset = look.offset;
+                look.state = sample.state;
+                look.told = None;
+            }
+            self.tell_watchdog(vec![sample], looks).await?;
+        }
+        Ok(())
+    }
+
+    /// Also returns the amount of output by now, which may be more than what
+    /// the shim said last.
+    async fn look_at_target(&self, mut sample: Sample) -> (Sample, Option<u64>) {
+        let gate = self
+            .gate(&sample.tasks[0].target, &sample.id, Sender::Agent)
+            .await;
+        let output = {
+            let activity = self.pane_output_activity.lock().unwrap();
+            activity.get(&sample.id).map(|output| output.last_offset)
+        };
+        sample.state = Some(match gate.source.eq_ignore_ascii_case("shell") {
+            true => TargetState::Shell,
+            false
+                if matches!(gate.state, GateState::Idle | GateState::Done)
+                    && self.has_background_work(&sample.id).await =>
+            {
+                TargetState::Background
+            }
+            false => TargetState::Gate(gate.state),
+        });
+        sample.is_assumed = false;
+        (sample, output)
+    }
+
+    async fn has_background_work(&self, id: &InstanceId) -> bool {
+        let id = id.to_string();
+        let session = self.db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(&id)?));
+        session.await.ok().flatten().is_some_and(|record| {
+            let mut tasks = record.session.background_tasks.iter();
+            tasks.any(|task| task.status == axon_proto::v1::BackgroundTaskStatus::Running)
+        })
+    }
+
+    /// Returns the targets that have to be looked at before anything is said.
+    async fn tell_watchdog(
+        &self,
+        mut samples: Vec<Sample>,
+        looks: &mut HashMap<InstanceId, Look>,
+    ) -> Result<Vec<Sample>> {
+        // The watchdog counts in seconds. The same once more tells it nothing.
+        let now = Utc::now().timestamp();
+        samples.retain(|sample| {
+            let (Some(look), Some(state)) = (looks.get_mut(&sample.id), sample.state) else {
+                return true;
+            };
+            let tasks = sample.tasks.iter().map(|r| r.dispatch_id.clone()).collect();
+            let told = Some((now, state, tasks));
+            let is_new = sample.activity || look.told != told;
+            look.told = told;
+            is_new
+        });
+        if samples.is_empty() {
+            return Ok(samples);
+        }
+        self.db(move |m| {
+            let watchdog = WatchdogService::new(m.store.clone());
+            let mut unsure = Vec::new();
+            for sample in samples {
+                let Some(state) = sample.state else {
+                    continue;
+                };
+                let mut is_enough = true;
+                for task in &sample.tasks {
                     let observation = TargetObservation {
-                        instance_id: &id,
+                        instance_id: &sample.id,
                         round: task.round,
                         observed_at: Utc::now().timestamp(),
                         state,
-                        activity,
+                        activity: sample.activity,
                         // No permission to export terminal history in Phase 1.
                         tail_lines: &[],
                     };
-                    match watchdog.observe_target(&task.dispatch_id, &observation) {
-                        Ok(alerts) if !alerts.is_empty() => m.notify.notify_one(),
-                        Ok(_) => {}
-                        Err(error) => warn!(%error, "cannot persist watchdog observation"),
+                    let id = &task.dispatch_id;
+                    let result = match sample.is_assumed {
+                        true => watchdog.assume_target(id, &observation).map(|enough| {
+                            is_enough &= enough;
+                        }),
+                        false => watchdog.observe_target(id, &observation).map(|alerts| {
+                            if !alerts.is_empty() {
+                                m.notify.notify_one();
+                            }
+                        }),
+                    };
+                    if let Err(error) = result {
+                        warn!(%error, "cannot persist watchdog observation");
                     }
                 }
                 if state == TargetState::Exited {
                     let _ = m.prune_dispatches_in_db();
                 }
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(())
+                if !is_enough {
+                    unsure.push(sample);
+                }
+            }
+            Ok(unsure)
+        })
+        .await
+    }
+}
+
+/// What the watchdog hears about the target of some tasks.
+struct Sample {
+    id: InstanceId,
+    /// None until somebody has looked.
+    state: Option<TargetState>,
+    /// From an earlier look, so nobody may be alerted because of it.
+    is_assumed: bool,
+    activity: bool,
+    tasks: Vec<DispatchRequest>,
+}
+
+/// What tells without a look at the processes that a target may have changed.
+#[derive(Clone, PartialEq)]
+struct SeenTarget {
+    mark: Option<SessionMark>,
+    connected: bool,
+}
+
+/// How the watchdog found the target of a task.
+///
+/// To look at the processes of a pane costs a `ps`, which reads those of the
+/// whole system. So that is done at once when the agent reports something else,
+/// and otherwise only from time to time.
+struct Look {
+    at: Instant,
+    /// The amount of output at that time, and now.
+    sampled_offset: Option<u64>,
+    offset: Option<u64>,
+    seen: SeenTarget,
+    state: Option<TargetState>,
+    /// When the watchdog heard it, for which tasks.
+    told: Option<(i64, TargetState, Vec<String>)>,
+}
+
+impl Look {
+    /// The agent may have ended, which its shell shows with a prompt.
+    const WITH_OUTPUT: Duration = Duration::from_secs(1);
+    const QUIET: Duration = Duration::from_secs(5);
+
+    fn still_holds(&self, now: &SeenTarget, offset: Option<u64>) -> Option<TargetState> {
+        let time = match self.sampled_offset == offset {
+            true => Self::QUIET,
+            false => Self::WITH_OUTPUT,
+        };
+        self.state
+            .filter(|_| self.seen == *now && self.at.elapsed() < time)
     }
 }
 
@@ -2083,7 +2383,7 @@ async fn an_answer_does_not_hide_the_next_dialog() -> Result<()> {
     f.hook(json!({"hook_event_name": "SessionStart"}))?;
     ask("one")?;
     // Hold the database, so that the next dialog comes before the answer is stored.
-    let permit = f.mesh.database.clone().acquire_owned().await?;
+    let permit = f.mesh.database.hold().await?;
     let keys = f.mesh.agent_status(id).await?;
     assert_eq!(keys, Some(Waiting));
     f.mesh.note_choice(id);
@@ -2582,6 +2882,42 @@ async fn silence_after_esc_ends_a_turn_that_nothing_reported() -> Result<()> {
     Ok(())
 }
 
+/// Who stops a turn often goes on typing at once.
+#[tokio::test]
+async fn text_in_the_box_does_not_hide_that_a_turn_was_stopped() -> Result<()> {
+    use axon_proto::v1::SessionStatus::{Idle, Running};
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    for (keys, stopped) in [
+        (&["\x1b", "next, "][..], Idle),
+        (&["half a thought", "\x1b"], Idle),
+        // The box was sent after Esc, so this silence is that of a new turn.
+        (&["\x1b", "go on", "\r"], Running),
+    ] {
+        f.report(Running)?;
+        f.draw("working\n").await?;
+        sample().await?;
+        for key in keys {
+            f.keys(key).await?;
+        }
+        sample().await?;
+        tokio::time::sleep(quiet).await;
+        sample().await?;
+        assert_eq!(f.status()?, stopped, "{keys:?}");
+        // The next turn is not stopped.
+        f.report(Idle)?;
+        sample().await?;
+        f.report(Running)?;
+        tokio::time::sleep(quiet).await;
+        sample().await?;
+        assert_eq!(f.status()?, Running, "{keys:?}");
+        f.keys("\x15").await?;
+    }
+    f.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_waiting_process_gets_messages_whatever_the_input_box_holds() -> Result<()> {
     use axon_proto::{
@@ -3041,7 +3377,7 @@ async fn what_the_user_writes_on_the_phone_does_not_need_the_input_box() -> Resu
 
     // Not while the agent asks something.
     f.report(SessionStatus::Waiting)?;
-    assert!(send("six", "").await.is_err());
+    assert_eq!(send("six", "").await?, "queued");
     assert_eq!(all().len(), 5);
 
     // The user has stopped a turn: the input box is the only way until the
@@ -3183,6 +3519,358 @@ async fn a_task_for_claude_needs_the_input_box_only_without_the_plugin() -> Resu
         assert!(*kind == Kind::News && text.starts_with(&format!("[axon] dispatch={id} ")));
     }
     assert_eq!(f.received().await?, "");
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_watchdog_looks_again_when_something_changed_or_after_a_while() -> Result<()> {
+    use axon_proto::v1::SessionStatus;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+    f.report(SessionStatus::Idle)?;
+    let service = DispatchService::new(mesh.store.clone());
+    let gate = mesh.gate(key, id, Sender::Agent).await;
+    service.submit(&f.dispatch("d-1", DispatchDeliveryMode::Auto)?, Some(&gate))?;
+    let claim = service.claim(key, &gate)?.context("nothing to deliver")?;
+    service.finish(&claim, WriteOutcome::Delivered, Utc::now().timestamp())?;
+
+    let mut looks = HashMap::new();
+    let mut live = mesh.reconcile_runtime().await?;
+    let (idle, running) = (GateState::Idle, GateState::Running);
+    mesh.observe_targets(&live, &mut looks).await?;
+    let first = looks[id].at;
+    assert_eq!(looks[id].state, Some(TargetState::Gate(idle)));
+    mesh.observe_targets(&live, &mut looks).await?;
+    assert_eq!(looks[id].at, first);
+
+    // What the agent reports counts at once.
+    for state in [running, idle, running] {
+        let before = looks[id].at;
+        f.report(match state {
+            GateState::Running => SessionStatus::Running,
+            _ => SessionStatus::Idle,
+        })?;
+        mesh.observe_targets(&live, &mut looks).await?;
+        assert_eq!(looks[id].state, Some(TargetState::Gate(state)));
+        assert!(looks[id].at > before);
+    }
+
+    // Output alone is worth a look once a second, and silence less.
+    let ago = |looks: &mut HashMap<InstanceId, Look>, seconds| {
+        let at = &mut looks.get_mut(id).unwrap().at;
+        *at = at.checked_sub(Duration::from_secs(seconds)).unwrap();
+        *at
+    };
+    let then = ago(&mut looks, 2);
+    mesh.observe_targets(&live, &mut looks).await?;
+    assert_eq!(looks[id].at, then);
+    *live.get_mut(id).unwrap() += 1;
+    mesh.observe_targets(&live, &mut looks).await?;
+    assert!(looks[id].at > then);
+    let then = ago(&mut looks, 5);
+    mesh.observe_targets(&live, &mut looks).await?;
+    assert!(looks[id].at > then);
+
+    // Nobody knows about a pane that does not answer.
+    let offset = live.remove(id).unwrap();
+    mesh.observe_targets(&live, &mut looks).await?;
+    assert_eq!(looks[id].state, Some(TargetState::Gate(GateState::Unknown)));
+    live.insert(id.clone(), offset);
+    mesh.observe_targets(&live, &mut looks).await?;
+    assert_eq!(looks[id].state, Some(TargetState::Gate(running)));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_command_of_an_idle_agent_is_seen() -> Result<()> {
+    use axon_proto::v1::SessionStatus;
+    use axon_proto::v1::{BackgroundTaskItem, BackgroundTaskKind, BackgroundTaskStatus as Status};
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+    let service = DispatchService::new(mesh.store.clone());
+    let sessions = SessionService::new(mesh.store.clone());
+    f.report(SessionStatus::Idle)?;
+    let gate = mesh.gate(key, id, Sender::Agent).await;
+    service.submit(&f.dispatch("d-1", DispatchDeliveryMode::Auto)?, Some(&gate))?;
+    let claim = service.claim(key, &gate)?.context("nothing to deliver")?;
+    service.finish(&claim, WriteOutcome::Delivered, Utc::now().timestamp())?;
+    let live = mesh.reconcile_runtime().await?;
+    let (idle, running) = (Gate(GateState::Idle), Gate(GateState::Running));
+    use TargetState::{Background, Gate};
+    for (session, task, seen) in [
+        (SessionStatus::Idle, Status::Running, Background),
+        (SessionStatus::Idle, Status::Done, idle),
+        (SessionStatus::Running, Status::Running, running),
+    ] {
+        f.report(session)?;
+        let mut record = sessions.by_instance(id.as_str())?.context("no session")?;
+        record.session.background_tasks = vec![BackgroundTaskItem {
+            id: "b1".into(),
+            kind: BackgroundTaskKind::Shell,
+            title: "cargo test".into(),
+            subtitle: None,
+            status: task,
+            started_at: None,
+            finished_at: None,
+            log_path: None,
+            detail: None,
+        }];
+        sessions.upsert(&record)?;
+        let mut looks = HashMap::new();
+        mesh.observe_targets(&live, &mut looks).await?;
+        assert_eq!(looks[id].state, Some(seen), "{session:?} {task:?}");
+    }
+    f.close().await;
+    Ok(())
+}
+
+/// The last look can be some seconds old. What it found may be over by the time
+/// that a limit is reached, and nobody must be told about it then.
+#[tokio::test]
+async fn an_alert_needs_a_look_of_its_own() -> Result<()> {
+    use GateState::{Idle, Running, Waiting};
+    use TargetState::{Gate, Shell};
+    use axon_proto::v1::SessionStatus;
+    use axon_proto::v2::WatchdogAlertKind::IdleWithoutReport;
+    for (found, limit, truth, expected) in [
+        (Shell, 5, Running, None),
+        (Gate(Idle), 30, Running, None),
+        (Gate(Waiting), 180, Running, None),
+        (Gate(Running), 600, Running, None),
+        (Gate(Idle), 30, Idle, Some(IdleWithoutReport)),
+    ] {
+        let f = crate::agent_fixture::AgentFixture::new().await?;
+        let (mesh, key, id) = (&f.mesh, &f.pane.pane_key, &f.pane.instance_id);
+        f.report(match truth {
+            Idle => SessionStatus::Idle,
+            _ => SessionStatus::Running,
+        })?;
+        let service = DispatchService::new(mesh.store.clone());
+        let mut req = f.dispatch("d-1", DispatchDeliveryMode::CutIn)?;
+        (req.idle_grace_sec, req.stall_timeout_sec) = (30, 600);
+        let gate = mesh.gate(key, id, Sender::Agent).await;
+        service.submit(&req, Some(&gate))?;
+        let claim = service.claim(key, &gate)?.context("nothing to deliver")?;
+        let now = Utc::now().timestamp();
+        service.finish(&claim, WriteOutcome::Delivered, now - 1000)?;
+
+        // It was at work until this began, exactly as long ago as the limit.
+        let watchdog = WatchdogService::new(mesh.store.clone());
+        for (state, activity) in [(Gate(Running), true), (found, false)] {
+            let seen = TargetObservation {
+                instance_id: id,
+                round: req.round,
+                observed_at: now - limit,
+                state,
+                activity,
+                tail_lines: &[],
+            };
+            assert!(watchdog.observe_target("d-1", &seen)?.is_empty());
+        }
+        let live = mesh.reconcile_runtime().await?;
+        let offset = live.get(id).copied();
+        let at = Instant::now() - Duration::from_millis(4500);
+        let look = Look {
+            at,
+            sampled_offset: offset,
+            offset,
+            seen: SeenTarget {
+                mark: SessionService::new(mesh.store.clone())
+                    .marks()?
+                    .remove(id.as_str()),
+                connected: true,
+            },
+            state: Some(found),
+            told: None,
+        };
+        let mut looks = HashMap::from([(id.clone(), look)]);
+        // The amount of output is not the newest either.
+        if found == Gate(Running) {
+            f.draw("still here").await?;
+        }
+        mesh.observe_targets(&live, &mut looks).await?;
+        let kinds =
+            || -> Result<Vec<_>> { Ok(watchdog.alerts("d-1")?.iter().map(|a| a.kind).collect()) };
+        let expected: Vec<_> = expected.into_iter().collect();
+        assert_eq!(kinds()?, expected, "{found:?}");
+        assert_eq!(looks[id].state, Some(Gate(truth)));
+        assert!(looks[id].at > at, "{found:?}");
+
+        // Whoever has been told already is not a reason to look again.
+        let at = looks[id].at;
+        looks.get_mut(id).unwrap().told = None;
+        mesh.observe_targets(&live, &mut looks).await?;
+        assert_eq!(looks[id].at, at, "{found:?}");
+        assert_eq!(kinds()?, expected);
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// Agy draws ten times a second while it works, whatever it does.
+#[tokio::test]
+async fn an_esc_that_stops_nothing_does_not_end_the_turn() -> Result<()> {
+    use axon_proto::v1::SessionStatus::{Idle, Running};
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    let draws_for = async |times: usize| -> Result<()> {
+        for n in 0..times {
+            f.draw(&format!("working {n}\n")).await?;
+            sample().await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        Ok(())
+    };
+    f.draw("working\n").await?;
+    sample().await?;
+    f.report(Running)?;
+    // It closes a list and the agent goes on. Much later it is silent for once.
+    f.keys("/mo").await?;
+    f.keys("\x1b").await?;
+    draws_for(20).await?;
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Running, "it had gone on");
+
+    // It was silent before the key, so that this silence says nothing yet.
+    f.keys("\x1b").await?;
+    sample().await?;
+    assert_eq!(f.status()?, Running, "at once");
+    // Not the key, but a character in what was pasted.
+    f.report(Idle)?;
+    sample().await?;
+    f.report(Running)?;
+    f.keys("\x15").await?;
+    f.keys("\x1b[200~a\x1b\x1b[201~").await?;
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Running, "pasted");
+    f.close().await;
+
+    // Another agent can be silent at work, and would tell that it has stopped.
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    f.draw("working\n").await?;
+    sample().await?;
+    f.report(Running)?;
+    f.keys("half a thought").await?;
+    f.keys("\x1b").await?;
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Running, "only agy");
+    f.close().await;
+    Ok(())
+}
+
+/// The phone begins another turn right after Esc.
+#[tokio::test]
+async fn an_esc_is_not_for_the_turn_after_it() -> Result<()> {
+    use axon_proto::v1::SessionStatus::{Idle, Running};
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let id = &f.pane.instance_id;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    f.draw("working\n").await?;
+    sample().await?;
+    f.report(Running)?;
+    f.keys("\x1b").await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let gate = f.mesh.gate(&f.pane.pane_key, id, Sender::UserNow).await;
+    let mode = DispatchDeliveryMode::CutIn;
+    let sent = (f.mesh).inject_prompt(&f.pane.pane_key, &gate, "go on", mode, Sender::UserNow);
+    assert_eq!(sent.await, WriteOutcome::Delivered);
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Running);
+
+    let ends = || {
+        let end = serde_json::json!({"hookEventName": "Stop", "fullyIdle": true});
+        crate::runtime::hook_from(&f.mesh, &f.pane, "agy", end)
+    };
+    // The silence was wrong, and then the agent tells the real end.
+    f.keys("\x1b").await?;
+    tokio::time::sleep(quiet).await;
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    let unread = || {
+        Ok::<_, anyhow::Error>(
+            sessions
+                .by_instance(id.as_str())?
+                .unwrap()
+                .session
+                .unread_count,
+        )
+    };
+    let mut record = sessions.by_instance(id.as_str())?.unwrap();
+    record.session.unread_count = 1;
+    sessions.upsert(&record)?;
+    sample().await?;
+    assert_eq!((f.status()?, unread()?), (Idle, 1));
+    assert!(ends()?);
+    assert_eq!(unread()?, 2, "the end is told");
+    assert!(ends()?);
+    assert_eq!(unread()?, 2, "and only once");
+    f.close().await;
+    Ok(())
+}
+
+/// What the daemon does while it looks at the screen may not lose the key.
+#[tokio::test]
+async fn a_stop_is_seen_whatever_happens_meanwhile() -> Result<()> {
+    use axon_proto::v1::{
+        SessionStatus::{Idle, Running},
+        WaitsFor,
+    };
+    let quiet = crate::runtime::screen::STOPPED_QUIET + Duration::from_millis(200);
+    let f = crate::agent_fixture::AgentFixture::of("agy").await?;
+    let id = &f.pane.instance_id;
+    let sample = || f.mesh.sample_screen(f.pane.clone());
+    let sessions = axon_dispatch::SessionService::new(f.mesh.store.clone());
+    let service = DispatchService::new(f.mesh.store.clone());
+    let now = || Ok::<_, anyhow::Error>(sessions.by_instance(id.as_str())?.unwrap());
+    f.draw("working\n").await?;
+    sample().await?;
+    f.report(Running)?;
+    sample().await?;
+    let message = crate::interaction::Message {
+        text: "from the phone".into(),
+        origin: "iphone".into(),
+        ..Default::default()
+    };
+    crate::interaction::deliver(&f.mesh, now()?, message, "queue".into()).await?;
+
+    // The reason of a waiting message changes.
+    f.keys("\x1b").await?;
+    f.keys("next").await?;
+    tokio::time::sleep(quiet).await;
+    let before = now()?;
+    service.note_wait(&f.pane.pane_key, WaitsFor::Typing)?;
+    assert!(before != now()?);
+    f.mesh.sample_with(f.pane.clone(), before).await?;
+    assert_eq!(f.status()?, Idle, "the reason is no part of it");
+
+    // The session itself has changed: the next look has to find the same.
+    f.report(Running)?;
+    f.keys("\x15").await?;
+    f.keys("\x1b").await?;
+    tokio::time::sleep(quiet).await;
+    let mut before = now()?;
+    before.session.preview = "as it was".into();
+    f.mesh.sample_with(f.pane.clone(), before).await?;
+    assert_eq!(f.status()?, Running, "that was old");
+    sample().await?;
+    assert_eq!(f.status()?, Idle);
+
+    // An old look still sees the time before this turn.
+    let before = now()?;
+    f.report(Running)?;
+    f.keys("\x1b").await?;
+    f.mesh.sample_with(f.pane.clone(), before).await?;
+    tokio::time::sleep(quiet).await;
+    sample().await?;
+    assert_eq!(f.status()?, Idle);
     f.close().await;
     Ok(())
 }

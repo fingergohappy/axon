@@ -131,7 +131,7 @@ impl WorkspaceTreeService {
 
     pub fn stale_creating(&self, older_than_ts: i64) -> Result<Vec<PaneInstance>> {
         self.store.read(|tx| {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT * FROM pane_instances
                  WHERE lifecycle_state='creating' AND created_at<=?1
                  ORDER BY created_at, pane_id",
@@ -147,7 +147,7 @@ impl WorkspaceTreeService {
 
     pub fn closing_instances(&self) -> Result<Vec<PaneInstance>> {
         self.store.read(|tx| {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT * FROM pane_instances
                  WHERE lifecycle_state='closing'
                  ORDER BY updated_at, pane_id",
@@ -673,7 +673,7 @@ fn instance_row(r: &Row<'_>) -> Result<PaneInstance> {
 }
 
 fn load_instance(tx: &Transaction<'_>, id: &InstanceId) -> Result<Option<PaneInstance>> {
-    let mut stmt = tx.prepare("SELECT * FROM pane_instances WHERE instance_id=?1")?;
+    let mut stmt = tx.prepare_cached("SELECT * FROM pane_instances WHERE instance_id=?1")?;
     let mut rows = stmt.query([id.as_str()])?;
     rows.next()?.map(instance_row).transpose()
 }

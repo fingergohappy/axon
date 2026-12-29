@@ -30,6 +30,7 @@ pub struct DraftTracker {
     /// How often the box was sent.
     submits: u32,
     exits: u32,
+    free_escs: u32,
     /// An escape sequence that continues in the next chunk.
     pending: Vec<u8>,
 }
@@ -48,6 +49,7 @@ impl Default for DraftTracker {
             in_paste: false,
             submits: 0,
             exits: 0,
+            free_escs: 0,
             pending: Vec::new(),
         }
     }
@@ -145,6 +147,11 @@ impl DraftTracker {
         self.exits
     }
 
+    /// How often Esc was pressed with nothing open that it would close.
+    pub fn free_escs(&self) -> u32 {
+        self.free_escs
+    }
+
     pub fn during_turn(&mut self, turn: bool) {
         self.turn = turn;
     }
@@ -229,10 +236,15 @@ impl DraftTracker {
         self.exits = self.exits.wrapping_add(1);
         if self.transcript {
             self.transcript = false;
-        } else if self.menu {
+            return;
+        }
+        if self.menu {
             // Text typed since then may be in the box or in the menu.
             self.menu = false;
-        } else if self.escaped && !self.turn {
+            return;
+        }
+        self.free_escs = self.free_escs.wrapping_add(1);
+        if self.escaped && !self.turn {
             // A second Esc opens the list of earlier prompts.
             self.escaped = false;
             self.menu = true;
@@ -409,12 +421,42 @@ fn keypad(code: u32) -> u32 {
     }
 }
 
+/// Whether the Esc key itself is among these keys.
+pub fn has_esc(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some(at) = rest.iter().position(|&b| b == 0x1b) {
+        rest = &rest[at..];
+        let Some((seq, len)) = escape(rest) else {
+            return false;
+        };
+        let first = |params: &[u8], n: usize| {
+            let part = params.split(|&b| b == b';').nth(n)?;
+            number(part.split(|&b| b == b':').next()?)
+        };
+        let is_esc = match seq {
+            Escape::Key => true,
+            Escape::Csi(params, b'u') => first(params, 0) == Some(27) && !released(params),
+            Escape::Csi(params, b'~') => {
+                first(params, 0) == Some(27) && first(params, 2) == Some(27)
+            }
+            _ => false,
+        };
+        if is_esc {
+            return true;
+        }
+        rest = &rest[len..];
+    }
+    false
+}
+
 /// What keys do in a dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKey {
     Enter,
     /// `1` to `9`, which take that choice at once.
     Number(u8),
+    /// `n`, which refuses a request where the agent knows that key.
+    No,
     /// Any other key that moves or answers, but writes nothing.
     Other,
 }
@@ -425,7 +467,8 @@ pub fn menu_keys(bytes: &[u8]) -> Option<Vec<MenuKey>> {
     let plain = |code: u32| match code {
         13 => Some(MenuKey::Enter),
         n @ 0x31..=0x39 => Some(MenuKey::Number(n as u8 - b'0')),
-        0x30 | 0x20 | 0x09 | 0x79 | 0x6e => Some(MenuKey::Other),
+        0x6e => Some(MenuKey::No),
+        0x30 | 0x20 | 0x09 | 0x79 => Some(MenuKey::Other),
         _ => None,
     };
     let mut keys = Vec::new();
@@ -487,6 +530,23 @@ mod tests {
             t.feed(c.as_bytes());
         }
         t.has_text()
+    }
+
+    #[test]
+    fn esc_itself_is_not_the_begin_of_another_key() {
+        for keys in ["\x1b", "a\x1b", "\x1b[A\x1b", "\x1b[27u", "\x1b[27;1:1u"] {
+            assert!(super::has_esc(keys.as_bytes()), "{keys:?}");
+        }
+        for keys in [
+            "",
+            "abc",
+            "\x1b[A",
+            "\x1b[27;1:3u",
+            "\x1b[200~x\x1b[201~",
+            "\x1bm",
+        ] {
+            assert!(!super::has_esc(keys.as_bytes()), "{keys:?}");
+        }
     }
 
     #[test]

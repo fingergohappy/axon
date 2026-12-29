@@ -71,7 +71,7 @@ impl WatchdogService {
     /// A sender outside a managed pane can inspect its inbox without injection.
     pub fn pending(&self) -> Result<Vec<AlertDelivery>> {
         self.store.read(|tx| {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT alert_json,sender_node_id,sender_pane_key,attempts,in_flight
                  FROM watchdog_dedup w JOIN dispatches USING(dispatch_id)
                  WHERE delivery_status='pending_inbox' ORDER BY w.rowid",

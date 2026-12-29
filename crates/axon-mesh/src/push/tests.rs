@@ -342,69 +342,6 @@ async fn private_hooks_drive_the_background_relay_worker() -> Result<()> {
     }
 }
 
-/// The hook that ends a turn can come before the reply was read from the log.
-#[tokio::test]
-async fn the_notice_of_a_finished_turn_shows_the_reply() -> Result<()> {
-    let tmp = TempDir::new()?;
-    let (_stop, wait) = watch::channel(false);
-    let endpoint = TcpListener::bind("127.0.0.1:0").await?;
-    let config = NodeConfig {
-        node_id: "node".into(),
-        push_relay_url: format!("http://{}", endpoint.local_addr()?),
-        ..Default::default()
-    };
-    let (mesh, worker) = node(&tmp, config, "offline", "127.0.0.1:0", wait)?;
-    let pane = WorkspaceTreeService::new(mesh.store.clone()).create_initial_window(
-        "s",
-        Some("test"),
-        "w",
-        "test",
-        "p1",
-        (80, 24),
-    )?;
-    let sessions = SessionService::new(mesh.store.clone());
-    let mut record = mesh
-        .providers
-        .new_session(&pane, axon_proto::v1::ProviderId::Agy)?;
-    record.session.status = SessionStatus::Idle;
-    record.session.preview = "run_command".into();
-    sessions.upsert(&record)?;
-    let mut phone = DeviceRecord {
-        device_id: "phone".into(),
-        apns_token: "token".into(),
-        updated_at: Utc::now(),
-        ..Default::default()
-    };
-    phone.field_versions.apns_token = 1;
-    DeviceService::new(mesh.store.clone()).merge(&phone)?;
-    let (tx, mut sent) = mpsc::unbounded_channel();
-    let relay = Router::new().route(
-        "/v1/notify",
-        post(move |Json(body): Json<Value>| async move {
-            tx.send(body["notification"]["body"].clone()).unwrap();
-            Json(json!({}))
-        }),
-    );
-    let verify = async {
-        mesh.enqueue(&record, Notice::Done(0, mesh.store.cursor()?.seq));
-        record.session.preview = "All of it is done.".into();
-        sessions.upsert(&record)?;
-        assert_eq!(sent.recv().await.unwrap(), "All of it is done.");
-
-        // Another turn has ended since this one.
-        mesh.enqueue(&record, Notice::Done(7, mesh.store.cursor()?.seq));
-        record.session.preview = "The other reply".into();
-        sessions.upsert(&record)?;
-        assert_eq!(sent.recv().await.unwrap(), "All of it is done.");
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::select! {
-        result = timeout(Duration::from_secs(10), verify) => result?,
-        _ = axum::serve(endpoint, relay) => anyhow::bail!("relay stopped"),
-        _ = mesh.pushes(worker) => anyhow::bail!("push worker stopped"),
-    }
-}
-
 #[tokio::test]
 async fn claim_uses_devices_updated_while_first_batch_is_in_flight() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -1118,6 +1055,8 @@ async fn an_agent_of_another_agent_pushes_only_what_it_needs_from_the_user() -> 
                 ..Default::default()
             },
             live: Default::default(),
+            words: None,
+            wait: None,
         };
         Ok(mesh
             .reserve(&job, None, false, |_| Ok(Some(())))

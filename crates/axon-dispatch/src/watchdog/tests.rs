@@ -302,6 +302,7 @@ fn push_validates_route_and_persists_per_dispatch_watermark() -> Result<()> {
             &store,
             &DispatchRequest {
                 dispatch_id: "d2".into(),
+                sender_pane_key: Some("origin:other".parse()?),
                 ..request()
             },
         )?;
@@ -526,6 +527,7 @@ fn unacked_push_does_not_block_another_dispatch_and_abandonment_is_terminal() ->
     let target = target()?;
     let req = DispatchRequest {
         dispatch_id: "d2".into(),
+        sender_pane_key: Some("origin:other".parse()?),
         ..request()
     };
     deliver(&target.store, &req)?;
@@ -998,5 +1000,270 @@ fn an_alert_reaches_a_busy_sender_only_if_it_takes_input() -> Result<()> {
     assert!(claim(Waiting, true)?.is_none());
     assert!(claim(Unknown, true)?.is_none());
     assert!(claim(Running, true)?.is_some());
+    Ok(())
+}
+
+/// What was found some time ago can go on without a new look, but it never
+/// alerts anybody by itself.
+#[test]
+fn an_assumption_never_becomes_an_alert() -> Result<()> {
+    let assume = |svc: &WatchdogService, t: i64, state: TargetState| {
+        svc.assume_target(
+            "d1",
+            &TargetObservation {
+                instance_id: &"targetInstance".parse()?,
+                round: Some(2),
+                observed_at: START + t,
+                state,
+                activity: false,
+                tail_lines: &[],
+            },
+        )
+    };
+    let stall = request().stall_timeout_sec as i64;
+    for (state, limit, kind) in [
+        (Gate(Idle), 30, Kind::IdleWithoutReport),
+        (Gate(Waiting), 180, Kind::WaitingTimeout),
+        (Gate(Unknown), stall, Kind::Stalled),
+    ] {
+        let svc = target()?;
+        tick(&svc, 0, Gate(Running), true)?;
+        assert!(assume(&svc, 0, state)?);
+        assert!(assume(&svc, limit - 1, state)?);
+        assert!(!assume(&svc, limit, state)?);
+        assert!(svc.alerts("d1")?.is_empty());
+        // Another look may find something else, or the same.
+        assert!(tick(&svc, limit, state, false)?.contains(&kind));
+        assert!(assume(&svc, limit + 1, state)?);
+    }
+
+    // A shell that is not confirmed yet needs a look each time.
+    let svc = target()?;
+    tick(&svc, 0, Gate(Running), true)?;
+    tick(&svc, 1, Shell, false)?;
+    for t in [1, 2, 5, 6] {
+        assert!(!assume(&svc, t, Shell)?);
+    }
+    assert!(tick(&svc, 5, Gate(Running), false)?.is_empty());
+    assert!(tick(&svc, 6, Shell, false)?.is_empty());
+    assert!(!assume(&svc, 11, Shell)?);
+    assert_eq!(tick(&svc, 11, Shell, false)?, [Kind::BackToShell]);
+    assert!(assume(&svc, 12, Shell)?);
+    assert_eq!(svc.alerts("d1")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_observation_without_news_writes_nothing_and_still_counts() -> Result<()> {
+    let svc = target()?;
+    let saved = || -> Result<Option<i64>> {
+        svc.store
+            .read(|tx| Ok(Task::load(tx, "d1")?.state.last_observed))
+    };
+    tick(&svc, 1, Gate(Running), true)?;
+    tick(&svc, 2, Gate(Idle), false)?;
+    for t in [3, 20, 31] {
+        assert!(tick(&svc, t, Gate(Idle), false)?.is_empty());
+    }
+    assert_eq!(saved()?, Some(START + 2));
+    // It is older than one that was not written down.
+    assert!(tick(&svc, 25, Gate(Running), true)?.is_empty());
+    assert_eq!(saved()?, Some(START + 2));
+    // The idle time goes on from its beginning.
+    assert_eq!(
+        tick(&svc, 32, Gate(Idle), false)?,
+        [Kind::IdleWithoutReport]
+    );
+    // An alert that is there already is no news either.
+    assert!(tick(&svc, 40, Gate(Idle), false)?.is_empty());
+    assert_eq!(saved()?, Some(START + 32));
+    assert_eq!(svc.pending()?.len(), 1);
+    // What matters is written at once.
+    tick(&svc, 41, Gate(Running), false)?;
+    assert_eq!(saved()?, Some(START + 41));
+    tick(&svc, 42, Gate(Running), true)?;
+    assert_eq!(saved()?, Some(START + 42));
+    // The times of tasks that are over are forgotten.
+    tick(&svc, 43, Gate(Running), false)?;
+    assert_eq!(svc.last_looks()?.len(), 1);
+    tick(&svc, 44, Exited, false)?;
+    assert!(svc.active_dispatches()?.is_empty());
+    assert!(svc.last_looks()?.is_empty());
+    Ok(())
+}
+
+/// Two more tasks for the same agent: one in the same channel, one in another.
+fn three_tasks(
+    store: Store,
+    deliver: fn(&Store, &DispatchRequest) -> Result<()>,
+) -> Result<WatchdogService> {
+    for (id, channel) in [
+        ("d1", "origin/task"),
+        ("d2", "origin/task"),
+        ("d3", "origin/other"),
+    ] {
+        let req = DispatchRequest {
+            dispatch_id: id.into(),
+            channel_id: Some(channel.parse()?),
+            max_timeout_sec: None,
+            ..request()
+        };
+        deliver(&store, &req)?;
+    }
+    Ok(WatchdogService::new(store))
+}
+
+fn observe(svc: &WatchdogService, id: &str, t: i64, state: TargetState) -> Result<Vec<Kind>> {
+    let seen = TargetObservation {
+        instance_id: &"targetInstance".parse()?,
+        round: Some(2),
+        observed_at: START + t,
+        state,
+        activity: false,
+        tail_lines: &[],
+    };
+    let alerts = svc.observe_target(id, &seen)?;
+    Ok(alerts.into_iter().map(|alert| alert.kind).collect())
+}
+
+#[test]
+fn an_agent_that_waits_for_its_own_command_is_not_reported() -> Result<()> {
+    let svc = target()?;
+    tick(&svc, 1, Gate(Running), true)?;
+    tick(&svc, 2, Gate(Idle), false)?;
+    // For longer than the idle time (30) and the stall time (300).
+    for t in [20, 40, 310, 590] {
+        assert!(tick(&svc, t, Background, false)?.is_empty(), "{t}");
+    }
+    // Both times begin again when the command has ended.
+    assert!(tick(&svc, 591, Gate(Running), false)?.is_empty());
+    assert!(tick(&svc, 592, Gate(Idle), false)?.is_empty());
+    // The deadline of the task still holds.
+    assert_eq!(tick(&svc, 600, Background, false)?, [Kind::MaxTimeout]);
+    assert!(tick(&svc, 601, Gate(Idle), false)?.is_empty());
+    assert_eq!(
+        tick(&svc, 631, Gate(Idle), false)?,
+        [Kind::IdleWithoutReport]
+    );
+    Ok(())
+}
+
+/// It can be a server that nobody ends, or a command whose end was missed.
+#[test]
+fn a_command_that_never_ends_hides_an_agent_only_for_some_time() -> Result<()> {
+    let store = Store::open(":memory:", "edge")?;
+    let mut req = request();
+    req.max_timeout_sec = None;
+    deliver(&store, &req)?;
+    let svc = WatchdogService::new(store);
+    tick(&svc, 1, Gate(Running), true)?;
+    assert!(tick(&svc, 10, Background, false)?.is_empty());
+    assert!(tick(&svc, 3600, Background, false)?.is_empty());
+    assert_eq!(tick(&svc, 3610, Background, false)?, [Kind::Stalled]);
+    assert!(tick(&svc, 9000, Background, false)?.is_empty(), "told once");
+    // It still has to report when that has ended.
+    assert!(tick(&svc, 9001, Gate(Idle), false)?.is_empty());
+    assert_eq!(
+        tick(&svc, 9031, Gate(Idle), false)?,
+        [Kind::IdleWithoutReport]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reported_task_does_not_hide_the_earlier_ones() -> Result<()> {
+    let svc = three_tasks(Store::open(":memory:", "edge")?, deliver)?;
+    for id in ["d1", "d2", "d3"] {
+        assert!(observe(&svc, id, 1, Gate(Running))?.is_empty());
+    }
+    // The sender has not been told yet, and cannot be reached.
+    svc.confirm_reply("d3", &"targetInstance".parse()?, Some(2), ReportStored)?;
+    for (t, state, expected) in [
+        (310, Gate(Running), Kind::Stalled),
+        (500, Gate(Waiting), Kind::WaitingTimeout),
+        (700, Gate(Idle), Kind::IdleWithoutReport),
+        (900, Shell, Kind::BackToShell),
+    ] {
+        let mut told = Vec::new();
+        for id in ["d1", "d2", "d3"] {
+            for t in [t, t + 185] {
+                told.extend(observe(&svc, id, t, state)?.into_iter().map(|k| (id, k)));
+            }
+        }
+        assert_eq!(told, [("d2", expected)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn several_open_tasks_of_an_agent_are_one_alert() -> Result<()> {
+    let svc = three_tasks(Store::open(":memory:", "edge")?, deliver)?;
+    let all = |t, state| -> Result<Vec<Vec<Kind>>> {
+        ["d1", "d2", "d3"]
+            .map(|id| observe(&svc, id, t, state))
+            .into_iter()
+            .collect()
+    };
+    all(1, Gate(Running))?;
+    assert_eq!(
+        all(301, Gate(Running))?,
+        [vec![], vec![], vec![Kind::Stalled]]
+    );
+    assert!(all(302, Gate(Running))?.concat().is_empty());
+    // The earlier ones are watched again when that has got its report.
+    let instance = "targetInstance".parse()?;
+    for what in [ReportStored, NotificationDelivered] {
+        svc.confirm_reply("d3", &instance, Some(2), what)?;
+    }
+    assert_eq!(observe(&svc, "d1", 303, Gate(Running))?, []);
+    assert_eq!(observe(&svc, "d2", 303, Gate(Running))?, [Kind::Stalled]);
+
+    // An end closes each task. A sender on another machine is told by the push.
+    let ends = all(304, Exited)?;
+    assert_eq!(
+        ends,
+        [vec![Kind::ProcessExited], vec![Kind::ProcessExited], vec![]]
+    );
+    assert!(svc.active_dispatches()?.is_empty());
+    let sender = three_tasks(Store::open(":memory:", "origin")?, register)?;
+    for (seq, id) in ["d1", "d2", "d3"].into_iter().enumerate() {
+        let push = WatchdogPushEvent {
+            alert: WatchdogAlert {
+                dispatch_id: id.into(),
+                pane_key: "edge:target".parse()?,
+                kind: Kind::ProcessExited,
+                tail_lines: vec![],
+                timestamp: Utc::now(),
+            },
+            instance_id: instance.clone(),
+            round: Some(2),
+            seq: seq as u64 + 1,
+        };
+        assert_eq!(sender.receive_push("edge", &push)?, id == "d1");
+    }
+    assert!(sender.active_dispatches()?.is_empty());
+    assert_eq!(sender.pending()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_report_closes_the_earlier_tasks_of_its_channel() -> Result<()> {
+    let instance = "targetInstance".parse()?;
+    let open = |svc: &WatchdogService| -> Result<Vec<String>> {
+        let tasks = svc.active_dispatches()?;
+        Ok(tasks
+            .into_iter()
+            .map(|(task, _)| task.dispatch_id)
+            .collect())
+    };
+    for (owner, deliver) in [("edge", deliver as fn(&_, &_) -> _), ("origin", register)] {
+        for (reported, left) in [("d2", vec!["d3"]), ("d1", vec!["d2", "d3"])] {
+            let svc = three_tasks(Store::open(":memory:", owner)?, deliver)?;
+            svc.confirm_reply(reported, &instance, Some(2), ReportStored)?;
+            assert_eq!(open(&svc)?.len(), 3);
+            svc.confirm_reply(reported, &instance, Some(2), NotificationDelivered)?;
+            assert_eq!(open(&svc)?, left, "{owner} {reported}");
+        }
+    }
     Ok(())
 }

@@ -104,6 +104,10 @@ impl AgentProvider for CodexProvider {
         Menus::HideCursor
     }
 
+    fn shows_menu(&self, command: &str) -> bool {
+        crate::commands::is_one_of(command, &["/model", "/permissions"])
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         let mut questions = Vec::new();
         let tool = field(raw, "tool_name");
@@ -128,7 +132,7 @@ impl AgentProvider for CodexProvider {
                 }
             }
             "PostToolUse" => (Event::ToolUse, tool.into()),
-            "Stop" => (Event::TurnDone, String::new()),
+            "Stop" => (Event::TurnDone, field(raw, "last_assistant_message").into()),
             "Interrupt" => (Event::TurnDone, "interrupted".into()),
             "Notification" => {
                 let permission = match field(raw, "notification_type") {
@@ -159,7 +163,7 @@ impl AgentProvider for CodexProvider {
             "" => {
                 let detail = first(raw, &["last-assistant-message", "last_assistant_message"]);
                 match field(raw, "type") {
-                    "agent-turn-complete" => (Event::TurnDone, headline(detail, "")),
+                    "agent-turn-complete" => (Event::TurnDone, detail.into()),
                     "agent-turn-failed" | "turn-failed" => {
                         (Event::Error, headline(detail, "任务执行失败"))
                     }
@@ -176,6 +180,7 @@ impl AgentProvider for CodexProvider {
             summary,
             questions,
             fully_idle: None,
+            first_step: None,
             provider_id: self.id(),
             pane_id: first(raw, &["paneId", "pane_id"]).into(),
             session_id: first(raw, &["session_id", "sessionId", "thread-id", "thread_id"]).into(),

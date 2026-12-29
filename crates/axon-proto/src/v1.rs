@@ -54,6 +54,30 @@ pub const ERR_MEDIA_NOT_FOUND: &str = "media_not_found";
 pub const ERR_DOCUMENT_NOT_FOUND: &str = "document_not_found";
 /// The file is read-only, or replacing it would lose its owner or a hard link.
 pub const ERR_DOCUMENT_NOT_WRITABLE: &str = "document_not_writable";
+// Text files, see `files/text.rs` in axon-mesh.
+pub const ERR_FILE_NOT_FOUND: &str = "file_not_found";
+pub const ERR_FOLDER_NOT_FOUND: &str = "folder_not_found";
+/// A folder, device, pipe or socket.
+pub const ERR_NOT_A_FILE: &str = "not_a_file";
+pub const ERR_NOT_A_FOLDER: &str = "not_a_folder";
+/// It is not UTF-8.
+pub const ERR_NOT_TEXT: &str = "not_text";
+pub const ERR_SYMBOLIC_LINK: &str = "symbolic_link";
+pub const ERR_OUTSIDE_WORKSPACE: &str = "outside_workspace";
+/// Hidden files, and those in hidden folders, are not written.
+pub const ERR_HIDDEN_PATH: &str = "hidden_path";
+/// Keys, and what Axon itself has. On macOS, `~/Library` is not written.
+pub const ERR_PROTECTED_PATH: &str = "protected_path";
+pub const ERR_FILE_NOT_READABLE: &str = "file_not_readable";
+pub const ERR_FILE_NOT_WRITABLE: &str = "file_not_writable";
+pub const ERR_INVALID_EDITS: &str = "invalid_edits";
+/// The result would not be what the client expects.
+pub const ERR_HASH_MISMATCH: &str = "hash_mismatch";
+/// The connection to the node with the file broke. Read the file to find out.
+pub const ERR_WRITE_UNCERTAIN: &str = "write_uncertain";
+/// The node with the file runs an Axon that does not know the request.
+pub const ERR_PEER_TOO_OLD: &str = "peer_too_old";
+pub const ERR_BUSY: &str = "busy";
 pub const ERR_DISK_FULL: &str = "disk_full";
 pub const ERR_EDITOR_NOT_FOUND: &str = "editor_not_found";
 pub const ERR_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
@@ -128,6 +152,28 @@ pub struct QueuedPrompt {
     pub message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Only for the first in the queue. None if it is not known, as from a node
+    /// with an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<WaitsFor>,
+}
+
+/// What keeps a message in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaitsFor {
+    /// The input box in the terminal holds text that nobody has sent.
+    Draft,
+    /// A menu or a request is open there, or may be.
+    Menu,
+    /// Somebody is pressing keys there.
+    Typing,
+    /// The agent works, and the message is for after its turn.
+    Turn,
+    Starting,
+    /// Also what a newer version may say.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -725,6 +771,7 @@ mod tests {
             created_at: DateTime::<Utc>::from_timestamp(0, 123_456_789).unwrap(),
             message_id: None,
             attachments: vec![],
+            waits_for: None,
         };
         assert_eq!(
             to_value(prompt).unwrap()["createdAt"],
@@ -836,9 +883,18 @@ mod tests {
                 created_at: DateTime::UNIX_EPOCH,
                 message_id: None,
                 attachments: vec![],
+                waits_for: None,
             },
             json!({"id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z"}),
         );
+        let mut waiting = json!({
+            "id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z", "waitsFor": "draft"
+        });
+        round_trip::<QueuedPrompt>(waiting.clone());
+        // From a newer node.
+        waiting["waitsFor"] = json!("moonrise");
+        let waiting: QueuedPrompt = from_value(waiting).unwrap();
+        assert_eq!(waiting.waits_for, Some(WaitsFor::Other));
         round_trip::<QueuedPrompt>(json!({
             "id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z", "messageId": "m-1",
             "attachments": [{"id": "a", "kind": "image", "name": "a.png", "mimeType": "image/png",

@@ -14,7 +14,7 @@ fn session(store: &Store) -> Result<SessionRecord> {
         deferred_done_at: None,
         state_known: false,
         process: String::new(),
-        hook_reported: false,
+        hook_at: None,
         transcript_path: "/private/transcript".into(),
         session: serde_json::from_value(json!({
             "id": "node:s", "title": "", "shortTitle": "", "taskTitle": "", "provider": "codex",

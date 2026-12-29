@@ -537,6 +537,11 @@ fn foreground(p: &ProcNode, pane_tty: &str) -> bool {
         && p.holds_tty != Some(false)
 }
 
+/// Whether this program runs others that are named in its arguments.
+pub fn is_wrapper(name: &str) -> bool {
+    WRAPPER.is_match(name)
+}
+
 pub fn is_bare_shell(fg_command: &str, tree: &[ProcNode], pane_tty: &str) -> bool {
     SHELL.is_match(fg_command.trim())
         && tree
