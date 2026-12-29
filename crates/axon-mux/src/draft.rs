@@ -10,6 +10,8 @@ const MAX_PENDING: usize = 4096;
 pub struct DraftTracker {
     /// Characters in the box, or None when it holds an unknown amount.
     typed: Option<usize>,
+    /// How many of them are white space at the start.
+    blanks: usize,
     /// Esc was the last thing that happened to an empty box. Agents may put
     /// the interrupted prompt back into it.
     escaped: bool,
@@ -39,6 +41,7 @@ impl Default for DraftTracker {
     fn default() -> Self {
         Self {
             typed: Some(0),
+            blanks: 0,
             escaped: false,
             command: false,
             menu: false,
@@ -125,7 +128,7 @@ impl DraftTracker {
 
     /// Nothing was typed, and no key or paste is incomplete.
     pub fn is_clean(&self) -> bool {
-        !self.holds_text() && !self.in_paste && self.pending.is_empty()
+        !self.holds_text() && self.is_between_keys()
     }
 
     /// Something may have been typed that was not seen here.
@@ -174,6 +177,23 @@ impl DraftTracker {
         self.transcript = false;
     }
 
+    /// The agent has got all that was in the box, so nothing covers it either.
+    pub fn emptied(&mut self) {
+        self.clear();
+        self.transcript = false;
+    }
+
+    /// Whether whatever follows belongs to a prompt, even if it looks like a
+    /// command. White space alone may not count.
+    pub fn starts_a_prompt(&self) -> bool {
+        !self.command && self.typed.is_some_and(|n| n > self.blanks)
+    }
+
+    /// No key or paste is incomplete.
+    pub fn is_between_keys(&self) -> bool {
+        !self.in_paste && self.pending.is_empty()
+    }
+
     /// Whether Esc was pressed after the last submit, with nothing typed since.
     pub fn escaped(&self) -> bool {
         self.escaped
@@ -202,7 +222,10 @@ impl DraftTracker {
         }
     }
 
-    fn add(&mut self) {
+    fn add(&mut self, is_blank: bool) {
+        if is_blank && self.typed == Some(self.blanks) {
+            self.blanks += 1;
+        }
         self.typed = self.typed.map(|n| n + 1);
         self.escaped = false;
         self.after_backslash = false;
@@ -210,6 +233,7 @@ impl DraftTracker {
 
     fn clear(&mut self) {
         self.typed = Some(0);
+        self.blanks = 0;
         self.escaped = false;
         self.command = false;
         self.menu = false;
@@ -254,7 +278,7 @@ impl DraftTracker {
     }
 
     fn new_line(&mut self) {
-        self.add();
+        self.add(true);
         self.lines = true;
     }
 
@@ -262,6 +286,7 @@ impl DraftTracker {
     fn delete_line(&mut self) {
         if self.typed.is_some() && !self.lines {
             self.typed = Some(0);
+            self.blanks = 0;
             self.command = false;
         }
         self.after_backslash = false;
@@ -269,6 +294,7 @@ impl DraftTracker {
 
     fn backspace(&mut self) {
         self.typed = self.typed.map(|n| n.saturating_sub(1));
+        self.blanks = self.blanks.min(self.typed.unwrap_or(0));
         self.command &= self.typed != Some(0);
         self.after_backslash = false;
     }
@@ -279,7 +305,7 @@ impl DraftTracker {
             if matches!(b, b'\r' | b'\n') {
                 self.new_line();
             } else if !(0x80..0xc0).contains(&b) {
-                self.add();
+                self.add(b == b' ' || b == b'\t');
             }
             return;
         }
@@ -305,7 +331,7 @@ impl DraftTracker {
             // The rest of a multi-byte character.
             0x80..=0xbf => {}
             _ => {
-                self.add();
+                self.add(b == b' ');
                 self.after_backslash = b == b'\\';
             }
         }
@@ -400,7 +426,7 @@ impl DraftTracker {
             _ if mods & !shift != 0 => {}
             _ => {
                 self.command |= code == u32::from(b'/') && self.typed == Some(0);
-                self.add();
+                self.add(code == u32::from(b' '));
                 self.after_backslash = code == u32::from(b'\\');
             }
         }
@@ -530,6 +556,30 @@ mod tests {
             t.feed(c.as_bytes());
         }
         t.has_text()
+    }
+
+    #[test]
+    fn a_command_behind_words_belongs_to_a_prompt() {
+        for (keys, is_prompt) in [
+            ("", false),
+            ("explain ", true),
+            ("  x", true),
+            ("\x1b[200~ a\x1b[201~", true),
+            ("\x1b[120u", true),
+            // White space may not count, and nobody knows what else is there.
+            ("  ", false),
+            ("\x1b[200~ \n\x1b[201~", false),
+            ("\x1b[32u", false),
+            (" x\x7f", false),
+            ("x\x7f\x7f ", false),
+            ("/clear ", false),
+            ("x\x1b[A", false),
+            ("x\r", false),
+        ] {
+            let mut t = DraftTracker::default();
+            t.feed(keys.as_bytes());
+            assert_eq!(t.starts_a_prompt(), is_prompt, "{keys:?}");
+        }
     }
 
     #[test]

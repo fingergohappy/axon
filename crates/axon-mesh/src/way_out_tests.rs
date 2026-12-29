@@ -19,13 +19,13 @@ use crate::agent_fixture::AgentFixture;
 const READY: &str = "\x1b[?2004h\x1b[?25h\nready\n";
 const MENU: &str = "\x1b[?2004h\x1b[?25l\n1. Yes\n2. No\n";
 const ESC: &str = "\x1b";
-const AGENTS: [&str; 4] = ["claude", "codex", "agy", "pi"];
+pub(super) const AGENTS: [&str; 4] = ["claude", "codex", "agy", "pi"];
 
 /// Longer than any step takes on a busy machine.
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// What never comes must fail the test, not hold it up.
-async fn soon<T>(what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn soon<T>(what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(LIMIT, work)
         .await
         .with_context(|| format!("waited {LIMIT:?} for {what}"))?
@@ -43,12 +43,12 @@ async fn esc_arrives(f: &AgentFixture, before: usize) -> Result<()> {
 }
 
 /// The daemon tries to send what waits.
-async fn deliver(f: &AgentFixture) -> Result<bool> {
+pub(super) async fn deliver(f: &AgentFixture) -> Result<bool> {
     let work = f.mesh.deliver_pane(&f.pane.pane_key, &[]);
     soon("the daemon to deliver", work).await
 }
 
-fn provider(program: &str) -> ProviderId {
+pub(super) fn provider(program: &str) -> ProviderId {
     match program {
         "claude" => ProviderId::Claude,
         "codex" => ProviderId::Codex,
@@ -81,7 +81,7 @@ fn quick(f: &AgentFixture) {
     f.mesh.unreported_quiet_ms.store(300, Relaxed);
 }
 
-fn record(f: &AgentFixture) -> Result<SessionRecord> {
+pub(super) fn record(f: &AgentFixture) -> Result<SessionRecord> {
     let sessions = SessionService::new(f.mesh.store.clone());
     let record = sessions.by_instance(f.pane.instance_id.as_str())?;
     Ok(record.expect("a session"))
@@ -94,7 +94,12 @@ fn change(f: &AgentFixture, change: impl FnOnce(&mut SessionRecord)) -> Result<(
     f.mesh.note_status(&now)
 }
 
-async fn phone(f: &AgentFixture, action: &str, item: Option<&str>, body: Value) -> Result<Value> {
+pub(super) async fn phone(
+    f: &AgentFixture,
+    action: &str,
+    item: Option<&str>,
+    body: Value,
+) -> Result<Value> {
     let item = item.map(str::to_owned);
     let work = crate::interaction::handle(&f.mesh, record(f)?, action, item, Method::POST, body);
     soon(&format!("the answer to {action}"), work).await
@@ -390,7 +395,7 @@ async fn every_message_from_the_phone_has_a_way() -> Result<()> {
 }
 
 /// The user presses this in the phone.
-async fn send(f: &AgentFixture, text: &str, delivery: &str) -> Result<Value> {
+pub(super) async fn send(f: &AgentFixture, text: &str, delivery: &str) -> Result<Value> {
     let id = format!("m-{text}").replace(['/', ' '], "-");
     let body = json!({"text": text, "messageId": id, "delivery": delivery});
     phone(f, "prompt", None, body).await
@@ -412,7 +417,7 @@ fn waits_because(sent: Result<Value>) -> Result<String> {
 }
 
 /// An agent that rests, and whose hooks work.
-async fn resting(program: &str) -> Result<AgentFixture> {
+pub(super) async fn resting(program: &str) -> Result<AgentFixture> {
     let f = agent(program).await?;
     has_reported(&f, program)?;
     change(&f, |r| {

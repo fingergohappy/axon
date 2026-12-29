@@ -6,6 +6,8 @@ mod agent_fixture;
 mod agent_messages;
 mod asker;
 mod auth;
+#[cfg(test)]
+mod box_tests;
 mod bus;
 mod compat;
 mod control;
@@ -18,6 +20,7 @@ mod focus;
 mod headless;
 pub mod heap;
 mod history;
+mod input_box;
 mod interaction;
 mod invoke;
 mod mailbox;
@@ -95,6 +98,8 @@ struct DraftState {
     last_esc: Option<chrono::DateTime<chrono::Utc>>,
     /// When the daemon last pressed Esc to close whatever is open.
     freed: Option<chrono::DateTime<chrono::Utc>>,
+    /// The last message that went through the box, until the agent reports it.
+    boxed: Option<input_box::Boxed>,
 }
 
 /// What the hooks of an agent have reported since the daemon started.
@@ -122,6 +127,7 @@ impl DraftState {
             phone_command: None,
             last_esc: None,
             freed: None,
+            boxed: None,
         }
     }
 
@@ -397,6 +403,11 @@ struct Inner {
     started: chrono::DateTime<chrono::Utc>,
     /// When the daemon last began to write a message to this agent.
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
+    /// Each with a number, and until when the terminal may take them.
+    keys_under_way: Mutex<HashMap<axon_proto::address::InstanceId, Vec<(u64, std::time::Instant)>>>,
+    takes: Mutex<HashMap<axon_proto::address::InstanceId, input_box::Takes>>,
+    #[cfg(test)]
+    looks_for_a_way: std::sync::atomic::AtomicUsize,
     /// Prompts that agents reported since the last message was sent to them.
     /// Has an entry only for launches whose hooks are known to work.
     hook_reports: Mutex<HashMap<axon_proto::address::InstanceId, HookReports>>,
@@ -704,6 +715,10 @@ impl Mesh {
             snapshots: Default::default(),
             started: chrono::Utc::now(),
             drafts: Mutex::default(),
+            keys_under_way: Mutex::default(),
+            takes: Mutex::default(),
+            #[cfg(test)]
+            looks_for_a_way: Default::default(),
             hook_reports: Mutex::default(),
             mailboxes: Default::default(),
             askers: Default::default(),
@@ -819,6 +834,7 @@ impl Mesh {
             .await?;
         let kept = |id: &axon_proto::address::InstanceId| !exited.contains(id);
         self.drafts.lock().unwrap().retain(|id, _| kept(id));
+        self.takes.lock().unwrap().retain(|id, _| kept(id));
         self.hook_reports.lock().unwrap().retain(|id, _| kept(id));
         self.dialogs.lock().unwrap().retain(kept);
         self.statuses.lock().unwrap().retain(|id, _| kept(id));
@@ -984,6 +1000,7 @@ impl Mesh {
         self.courier.forget(|id| id == instance);
         self.settle_input(instance, |d| {
             d.dialog = Default::default();
+            d.boxed = None;
             d.prompted();
             d.not_interrupted();
             (d.stopping, d.supposed_end) = (None, None);
@@ -1173,6 +1190,9 @@ impl Mesh {
                     d.prompted();
                     d.not_interrupted();
                 }
+                if kind == UserPrompt && !interrupted {
+                    d.prompt_reported(prompt);
+                }
             })?;
         }
         let mut reports = self.hook_reports.lock().unwrap();
@@ -1288,6 +1308,7 @@ impl Mesh {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
             state.last_key = Some(chrono::Utc::now());
+            state.disturb();
             let before = state.stored();
             if axon_mux::draft::has_esc(bytes) {
                 state.last_esc = state.last_key;

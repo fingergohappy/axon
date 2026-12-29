@@ -20,6 +20,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::{
     Mesh,
+    input_box::{Before, gives_back},
     way_out::{Need, Purpose},
 };
 
@@ -649,11 +650,8 @@ impl Mesh {
             };
             if let Some(record) = &record {
                 let provider = self.providers.registry.get(record.session.provider);
-                meta.has_draft = draft.has_text
-                    || draft.interrupted
-                        && provider
-                            .as_ref()
-                            .is_none_or(|p| p.returns_an_interrupted_prompt());
+                meta.has_draft =
+                    draft.has_text || draft.interrupted && gives_back(provider.as_deref());
                 // Agents without a report at the start would never get their
                 // first message.
                 // It may still be starting, or already work on a prompt from
@@ -1136,8 +1134,15 @@ impl Mesh {
         // written. For others it only means that the message need not wait.
         use DispatchDeliveryMode::{CutIn, Interrupt};
         let instance = &initial.instance_id;
+        // What was stored before the daemon started may be in the box, too.
+        let _ = self.input_draft(instance).await;
+        let mut message = None;
         let mut barrier_index = 0usize;
         let mut observe = || {
+            if barrier_index == 0 {
+                // The terminal has just begun to hold back all other input.
+                message = self.message_begins(instance, pointer);
+            }
             let (grace, draft_policy) = if barrier_index == 0 {
                 (ADMISSION_BUSY_GRACE, DraftPolicy::BlockPaste)
             } else {
@@ -1222,25 +1227,35 @@ impl Mesh {
                 WriteOutcome::UnknownPartialWrite
             }
         };
+        let before = message.map_or(Before::Nothing, |(_, before)| before);
+        if let Some((id, _)) = message {
+            let is_entered = outcome == WriteOutcome::Delivered;
+            self.message_ended(instance, id, is_entered).await;
+        }
         if outcome != WriteOutcome::ZeroWritten {
             self.sent_after_esc(instance, begins);
-            let is_command = axon_dispatch::dispatch::is_command(pointer);
+            // Behind other words it is none.
+            let is_command =
+                axon_dispatch::dispatch::is_command(pointer) && before != Before::Words;
             let at = if is_command { begins } else { Utc::now() };
             self.last_sent.lock().unwrap().insert(instance.clone(), at);
             if is_command {
                 let (id, command) = (instance.clone(), pointer.to_owned());
-                let (opens, shows_menu) = self
+                let (opens, shows_menu, gives_back) = self
                     .db(move |m| {
                         let shows_menu = m.shows_menu(&id, &command);
-                        Ok((m.opens_unseen_menu(&id, &command), shows_menu))
+                        let gives_back = gives_back(m.provider_of(&id).as_deref());
+                        Ok((m.opens_unseen_menu(&id, &command), shows_menu, gives_back))
                     })
                     .await
-                    .unwrap_or((true, false));
+                    .unwrap_or((true, false, true));
                 if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
                     if opens {
                         draft.commanded = Some(begins);
                     }
-                    let is_known = sender != Sender::Agent && shows_menu;
+                    // It may have gone behind something that was in the box.
+                    let is_alone = before == Before::Nothing && !(gives_back && draft.interrupted);
+                    let is_known = sender != Sender::Agent && shows_menu && is_alone;
                     draft.phone_command = is_known.then_some(begins);
                 }
                 self.store_draft(instance);

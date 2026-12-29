@@ -90,10 +90,13 @@ pub(crate) async fn input(
     instance: &InstanceId,
     bytes: &[u8],
 ) -> Result<()> {
+    let keys = m.keys(instance);
     m.mux
         .write_control_input(key.pane_id(), instance, bytes)
         .await
-        .map_err(|_| error(ERR_PROVIDER_ERROR, "terminal input failed"))
+        .map_err(|_| error(ERR_PROVIDER_ERROR, "terminal input failed"))?;
+    keys.written();
+    Ok(())
 }
 
 async fn keys(m: &Mesh, r: &SessionRecord, bytes: &[u8]) -> Result<()> {
@@ -106,11 +109,9 @@ async fn keys(m: &Mesh, r: &SessionRecord, bytes: &[u8]) -> Result<()> {
             return Ok(());
         }
     }
-    // Losing track of a draft must not lose the key.
-    if let Err(error) = m.note_input(&instance, bytes).await {
-        tracing::warn!(%error, "cannot track the input box");
-    }
-    input(m, &r.pane_key.parse()?, &instance, bytes).await
+    let key = r.pane_key.parse()?;
+    let write = input(m, &key, &instance, bytes);
+    m.write_keys(&instance, bytes, write).await
 }
 
 #[derive(Deserialize, Default)]

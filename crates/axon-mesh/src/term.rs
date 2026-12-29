@@ -631,11 +631,8 @@ impl Stream {
                             };
                             match payload {
                                 Payload::Input(bytes) => {
-                                    // Losing track of a draft must not lose the key.
-                                    if let Err(error) = mesh.note_input(&instance, &bytes).await {
-                                        tracing::warn!(%error, "cannot track the input box");
-                                    }
-                                    stream.input(&lease, &bytes).await?
+                                    let write = stream.input(&lease, &bytes);
+                                    mesh.write_keys(&instance, &bytes, write).await?
                                 }
                                 Payload::Resize {cols, rows} => stream.resize_with_lease(&lease, cols, rows).await?,
                                 _ => unreachable!(),

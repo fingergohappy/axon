@@ -5,23 +5,27 @@ use super::DispatchService;
 use crate::Result;
 use axon_proto::{
     address::PaneKey,
-    v1::{AgentSession, WaitsFor},
+    v1::{AgentSession, QueuedPrompt, WaitsFor},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::json;
+use serde_json::{from_value, json};
 
 pub(crate) fn prepare(conn: &Connection) -> Result<()> {
-    conn.execute_batch("CREATE TEMP TABLE waits(item INTEGER PRIMARY KEY, reason TEXT NOT NULL);")?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE waits(
+        item INTEGER PRIMARY KEY, reason TEXT NOT NULL, takes_draft INTEGER NOT NULL);",
+    )?;
     Ok(())
 }
 
-fn reason(tx: &Transaction<'_>, item: i64) -> Result<Option<WaitsFor>> {
+/// The reason, and whether the message would take along what is in the box.
+fn noted(tx: &Transaction<'_>, item: i64) -> Result<Option<(WaitsFor, bool)>> {
     let found = tx
-        .prepare_cached("SELECT reason FROM temp.waits WHERE item=?")?
-        .query_row([item], |r| r.get::<_, String>(0))
+        .prepare_cached("SELECT reason, takes_draft FROM temp.waits WHERE item=?")?
+        .query_row([item], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
         .optional()?;
     Ok(found
-        .map(|r| serde_json::from_value(json!(r)))
+        .map(|(reason, draft)| Ok::<_, serde_json::Error>((from_value(json!(reason))?, draft)))
         .transpose()?)
 }
 
@@ -29,26 +33,31 @@ fn reason(tx: &Transaction<'_>, item: i64) -> Result<Option<WaitsFor>> {
 pub(crate) fn fill(tx: &Transaction<'_>, session: &mut AgentSession) -> Result<()> {
     let mut items = session.queue.iter_mut();
     if let Some(first) = items.next() {
-        first.waits_for = match first.id.parse() {
+        let is_ours = first.id.parse();
+        let noted = is_ours.as_ref().map_or(Ok(None), |id| noted(tx, *id))?;
+        first.takes_draft = noted.is_some_and(|(_, draft)| draft);
+        first.waits_for = match session.queue_paused && is_ours.is_ok() {
             // Whatever else there is, the user holds it back.
-            Ok(_) if session.queue_paused => Some(WaitsFor::Other),
-            Ok(id) => reason(tx, id)?,
-            Err(_) => None,
+            true => Some(WaitsFor::Other),
+            false => noted.map(|(reason, _)| reason),
         };
     }
-    items.for_each(|item| item.waits_for = None);
+    items.for_each(forget);
     Ok(())
+}
+
+fn forget(item: &mut QueuedPrompt) {
+    (item.waits_for, item.takes_draft) = (None, false);
 }
 
 /// The session as the database keeps it.
 pub(crate) fn to_store(session: &AgentSession) -> Result<String> {
-    if session.queue.iter().all(|item| item.waits_for.is_none()) {
+    let is_told = |item: &QueuedPrompt| item.waits_for.is_some() || item.takes_draft;
+    if !session.queue.iter().any(is_told) {
         return Ok(serde_json::to_string(session)?);
     }
     let mut session = session.clone();
-    for item in &mut session.queue {
-        item.waits_for = None;
-    }
+    session.queue.iter_mut().for_each(forget);
     Ok(serde_json::to_string(&session)?)
 }
 
@@ -60,6 +69,7 @@ impl DispatchService {
         &self,
         target: &PaneKey,
         reason: WaitsFor,
+        takes_draft: bool,
     ) -> Result<Option<(i64, i64, WaitsFor)>> {
         let pane = target.to_string();
         let look = |tx: &Transaction<'_>| -> Result<_> {
@@ -79,8 +89,11 @@ impl DispatchService {
                 return Ok(None);
             };
             let shown = if is_paused { WaitsFor::Other } else { reason };
-            let is_known = self::reason(tx, item.0)? == Some(reason);
-            Ok(Some(((item.0, item.1, shown), is_paused, is_known)))
+            let before = noted(tx, item.0)?;
+            let is_known = before == Some((reason, takes_draft));
+            // While it is paused, clients only see the rest.
+            let is_news = !is_paused || before.is_some_and(|(_, draft)| draft) != takes_draft;
+            Ok(Some(((item.0, item.1, shown), is_news, is_known)))
         };
         match self.0.read(look)? {
             None => return Ok(None),
@@ -88,7 +101,7 @@ impl DispatchService {
             Some(_) => {}
         }
         self.0.write(|tx| {
-            let Some((item, is_paused, is_known)) = look(tx)? else {
+            let Some((item, is_news, is_known)) = look(tx)? else {
                 return Ok(None);
             };
             if is_known {
@@ -101,10 +114,10 @@ impl DispatchService {
             )?;
             let text = json!(reason);
             tx.execute(
-                "INSERT INTO temp.waits VALUES(?,?)",
-                params![item.0, text.as_str()],
+                "INSERT INTO temp.waits VALUES(?,?,?)",
+                params![item.0, text.as_str(), takes_draft],
             )?;
-            if !is_paused {
+            if is_news {
                 crate::session::tell_active(tx, &pane)?;
             }
             Ok(Some(item))
@@ -125,6 +138,8 @@ fn a_reason_is_not_stored() {
     });
     let mut session: AgentSession = serde_json::from_value(session).unwrap();
     let stored = to_store(&session).unwrap();
+    session.queue[0].takes_draft = true;
+    assert_eq!(to_store(&session).unwrap(), stored);
     session.queue[0].waits_for = Some(WaitsFor::Draft);
     assert!(
         serde_json::to_string(&session)

@@ -241,10 +241,8 @@ pub(crate) async fn handle(
                     let launch = m.live_pane(&key).await?.instance_id;
                     if operation == Some("keys") {
                         let bytes = encode_keys(&args.keys, &args.text)?;
-                        if let Err(error) = m.note_input(&launch, &bytes).await {
-                            tracing::warn!(%error, "cannot track the input box");
-                        }
-                        interaction::input(m, &key, &launch, &bytes).await?;
+                        let write = interaction::input(m, &key, &launch, &bytes);
+                        m.write_keys(&launch, &bytes, write).await?;
                         json!({"ok":true})
                     } else {
                         if args.command.trim().is_empty() {
