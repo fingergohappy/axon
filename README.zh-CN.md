@@ -74,6 +74,12 @@
 
 ## 安装方式
 
+**让 agent 来装。** 把这句话发给这台机器上的 Claude、Codex、agy 或 pi：
+
+```text
+请照着这份说明，一步步在这台机器上安装 Axon： https://raw.githubusercontent.com/fingergohappy/axon/main/docs/agent-install.md
+```
+
 ### 一键安装（macOS 与 Linux）
 
 ```bash
