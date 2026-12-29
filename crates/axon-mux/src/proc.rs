@@ -128,6 +128,14 @@ pub fn program(pid: u32) -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// The command line of this process.
+pub fn argv(pid: u32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    return linux_proc_argv(pid);
+    #[cfg(target_os = "macos")]
+    return macos_proc_argv(pid);
+}
+
 /// False once the process has exited, even while it still waits to be reaped.
 pub fn is_running(pid: u32, start_time: u64) -> bool {
     identity(pid).is_some_and(|info| info.start == start_time && !info.zombie)

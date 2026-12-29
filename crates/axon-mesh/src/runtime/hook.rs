@@ -49,6 +49,17 @@ pub(super) struct HookCaller {
     pane_processes: Option<Vec<ProcessInfo>>,
 }
 
+/// The process that Codex shares among its terminals names the pane that has
+/// started it, if any, whichever terminal its hook is for.
+fn is_from_shared_codex(ancestors: &[u32]) -> bool {
+    // The hook itself, a shell or two, then Codex.
+    let mut near = ancestors.iter().take(5);
+    near.any(|pid| {
+        axon_mux::proc::argv(*pid)
+            .is_some_and(|argv| axon_providers::codex::is_shared_process(&argv))
+    })
+}
+
 pub(crate) async fn hook(
     State(mesh): State<Mesh>,
     peer: Option<Extension<axum::extract::ConnectInfo<crate::LocalPeer>>>,
@@ -70,15 +81,20 @@ pub(crate) async fn hook(
         },
     };
     let caller = if let Some(pid) = caller_pid {
-        let ancestors = tokio::task::spawn_blocking(move || {
-            axon_mux::process_ancestors(pid)
-                .0
-                .into_iter()
+        let is_codex = request.provider == ProviderId::Codex;
+        let (ancestors, is_shared) = tokio::task::spawn_blocking(move || {
+            let ancestors: Vec<_> = (axon_mux::process_ancestors(pid).0.into_iter())
                 .map(|(p, _)| p)
-                .collect::<Vec<_>>()
+                .collect();
+            let is_shared = is_codex && is_from_shared_codex(&ancestors);
+            (ancestors, is_shared)
         })
         .await
         .unwrap_or_default();
+        if is_shared {
+            tracing::debug!(pid, "ignoring a hook from the common process of Codex");
+            return Ok(Json(json!({"ok":true,"accepted":false})));
+        }
         let pane_processes = match target_pane.as_deref() {
             Some(pane_id) => mesh.mux.inspect_pane_processes(pane_id).await.ok(),
             None => None,
@@ -824,4 +840,44 @@ fn answers_from_the_terminal_name_the_options() {
     assert_eq!(chosen("all", "Fast, Safe"), pair("o0 o2", ""));
     assert_eq!(chosen("all", "Safe, 1, 2"), pair("o2", "1, 2"));
     assert_eq!(chosen("all", ""), pair("", ""));
+}
+
+/// The common process of Codex names the pane it was started from. Its hooks are
+/// for any terminal.
+#[cfg(test)]
+#[tokio::test]
+async fn a_hook_of_the_common_process_is_not_for_the_pane_it_names() -> Result<()> {
+    use std::{io::BufRead, os::unix::process::CommandExt, process};
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    std::fs::write(f.dir().join("app-server"), "sleep 30 & echo $!; wait")?;
+    for (listens, accepted) in [("unix:///tmp/none", false), ("stdio://", true)] {
+        let mut server = process::Command::new("/bin/sh")
+            .arg0("codex")
+            .args(["app-server", "--listen", listens])
+            .current_dir(f.dir())
+            .stdout(process::Stdio::piped())
+            .spawn()?;
+        let mut pid = String::new();
+        std::io::BufReader::new(server.stdout.take().unwrap()).read_line(&mut pid)?;
+        let caller = pid.trim().parse()?;
+        let request = serde_json::from_value(json!({
+            "provider": "codex",
+            "paneId": f.pane.pane_key.pane_id(),
+            "instanceId": f.pane.instance_id.to_string(),
+            "payload": {"hook_event_name": "UserPromptSubmit", "session_id": "t-1", "prompt": "hi"},
+        }))?;
+        let peer = axum::extract::ConnectInfo(crate::LocalPeer { pid: Some(caller) });
+        // An accepted one ends in an error: nothing reads the transcripts here.
+        let _ = hook(State(f.mesh.clone()), Some(Extension(peer)), Json(request)).await;
+        process::Command::new("/bin/kill")
+            .arg(pid.trim())
+            .status()?;
+        server.wait()?;
+        let sessions = SessionService::new(f.mesh.store.clone());
+        let record = sessions.by_instance(f.pane.instance_id.as_str())?;
+        let session = record.map(|r| r.native_session_id).unwrap_or_default();
+        assert_eq!(session == "t-1", accepted, "{listens}");
+    }
+    f.close().await;
+    Ok(())
 }

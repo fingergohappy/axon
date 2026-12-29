@@ -593,3 +593,27 @@ fn a_stopped_turn_is_reported_but_not_shown() {
     );
     assert_eq!(roles(super::history::parse_indexed(&lines)), ["user"]);
 }
+
+#[test]
+fn knows_the_process_that_terminals_share() {
+    for (line, is) in [
+        (
+            "/x/bin/codex app-server --listen unix:// --managed-daemon",
+            true,
+        ),
+        ("codex app-server --listen=unix:///tmp/s", true),
+        ("codex-x86_64 app-server --analytics --listen unix://", true),
+        ("codex -c a=b app-server --listen unix:///tmp/s", true),
+        // That of an editor, the one that updates it, and a terminal.
+        ("codex app-server", false),
+        ("codex app-server --listen stdio://", false),
+        ("codex app-server daemon pid-update-loop", false),
+        ("codex", false),
+        ("codex --remote unix:///tmp/s", false),
+        ("node app-server --listen unix://", false),
+        ("", false),
+    ] {
+        let argv: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(super::is_shared_process(&argv), is, "{line}");
+    }
+}
