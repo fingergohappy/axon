@@ -1405,3 +1405,63 @@ fn panes_that_ended_with_the_daemon_are_over_and_persisted_agents_come_back() {
     }
     node.stop(false);
 }
+
+/// After a restart of the machine the session of an agent has no window.
+#[test]
+fn a_restored_agent_gets_its_own_empty_session() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    let bin = node.dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("codex"), "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    node.start_with(&[("PATH", &path)]);
+    let args = [
+        "new",
+        "--session",
+        "dev",
+        "--cmd",
+        "stty raw -echo; exec ./codex",
+    ];
+    let key: PaneKey = node.cli(None, &args).parse().unwrap();
+    node.started(&key, "codex");
+    node.cli(None, &["persist", &key.to_string()]);
+    let (_, pid, _, _) = node.pane(&key);
+    let shim = axon_mux::ProcessSnapshot::capture().unwrap();
+    let shim = shim.get(pid).unwrap().ppid;
+    node.stop(true);
+    for pid in [shim, pid] {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    let db = db_rw(&node);
+    for sql in [
+        "UPDATE persisted_agents SET native_session_id='t-1', boot_id='before'",
+        "UPDATE pane_instances SET boot_id='before'",
+    ] {
+        db.execute(sql, []).unwrap();
+    }
+    drop(db);
+    node.start_with(&[("PATH", &path)]);
+    let sessions = || -> Vec<(String, u32)> {
+        let db = node.db();
+        let sql = "SELECT s.session_id, count(DISTINCT w.window_id) FROM workspace_sessions s
+             LEFT JOIN windows w ON w.session_id=s.session_id AND EXISTS(
+                 SELECT 1 FROM pane_instances p
+                 WHERE p.window_id=w.window_id AND p.lifecycle_state='live')
+             WHERE s.name='dev' GROUP BY s.session_id";
+        let mut found = db.prepare(sql).unwrap();
+        let rows = found.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    };
+    eventually("the agent is back", || {
+        sessions() == [("dev".to_owned(), 1)]
+    });
+    let next = ["new", "--session", "dev", "--cmd", "exec sleep 60"];
+    let next = node.cli(None, &next);
+    assert_eq!(sessions(), [("dev".to_owned(), 2)]);
+    for pane in [&next, &key.to_string()] {
+        node.cli(None, &["kill", pane]);
+    }
+    node.stop(false);
+}
