@@ -575,7 +575,8 @@ async fn a_shim_listens_until_its_record_is_there() {
         assert_eq!(unsafe { libc::kill(h.child_pid as i32, libc::SIGKILL) }, 0);
         timeout(WAIT, async {
             while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-                tokio::task::yield_now().await;
+                // A Mac also refuses if too many wait to be accepted.
+                sleep(Duration::from_millis(1)).await;
             }
         })
         .await
