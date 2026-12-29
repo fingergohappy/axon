@@ -124,6 +124,7 @@ struct Request {
     message_id: String,
     queue_item_id: String,
     keys: Vec<String>,
+    takes_draft: Option<bool>,
 }
 
 pub(crate) use answers::{NobodyWaits, answer_for_lead, refuse_for_lead};
@@ -144,6 +145,7 @@ pub(crate) async fn handle(
                 text: req.text,
                 origin: req.origin,
                 attachments: vec![],
+                takes_draft: req.takes_draft,
             };
             deliver(m, record, message, req.delivery).await
         }

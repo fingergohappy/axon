@@ -1561,7 +1561,10 @@ async fn a_switch_of_the_model_does_not_deny_a_later_menu() -> Result<()> {
 /// else is checked before the message is written.
 #[tokio::test]
 async fn esc_does_not_promise_a_free_box() -> Result<()> {
-    use crate::{way_out::Purpose, workers::gate::Refusal};
+    use crate::{
+        way_out::{Purpose, Text},
+        workers::gate::Refusal,
+    };
     for asked in [false, true] {
         let f = with_a_menu("claude").await?;
         let (mesh, id) = (f.mesh.clone(), f.pane.instance_id.clone());
@@ -1571,7 +1574,7 @@ async fn esc_does_not_promise_a_free_box() -> Result<()> {
             }
         });
         let key = f.mesh.esc_key(&f.pane.pane_key, &f.pane.instance_id).await;
-        let freed = f.mesh.free_box(&key, Purpose::OwnMenu).await?;
+        let freed = f.mesh.free_box(&key, Purpose::OwnMenu, Text::MayGo).await?;
         let expected = if asked { Err(Refusal::Menu) } else { Ok(true) };
         assert_eq!(freed, expected);
         f.close().await;

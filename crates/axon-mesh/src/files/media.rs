@@ -478,6 +478,12 @@ pub(super) async fn upload(m: &Mesh, record: SessionRecord, req: Request) -> Res
     {
         return Err(bad("invalid delivery"));
     }
+    let takes_draft = match form.remove("takesDraft").as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => return Err(bad("invalid takesDraft")),
+    };
     let message_id = form.remove("messageId").unwrap_or_default();
     if inject
         && let Some(result) =
@@ -492,6 +498,7 @@ pub(super) async fn upload(m: &Mesh, record: SessionRecord, req: Request) -> Res
             text: form.remove("text").unwrap_or_default(),
             origin: form.remove("origin").unwrap_or_default(),
             attachments: atts.clone(),
+            takes_draft,
         };
         let mesh = m.clone();
         tokio::spawn(

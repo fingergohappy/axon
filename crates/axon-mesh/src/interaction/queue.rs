@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     courier::Route,
-    way_out::{EscKey, Purpose},
+    way_out::{EscKey, Purpose, Text},
     workers::gate::Refusal,
 };
 use axon_dispatch::{
@@ -32,6 +32,16 @@ pub(crate) struct Message {
     pub text: String,
     pub origin: String,
     pub attachments: Vec<Attachment>,
+    /// Whether text that nobody has sent may go along, if the message is not to
+    /// wait. True only if the client has asked the user. Older ones say nothing.
+    pub takes_draft: Option<bool>,
+}
+
+fn text(takes_draft: Option<bool>) -> Text {
+    match takes_draft {
+        Some(false) => Text::Stays,
+        _ => Text::MayGo,
+    }
 }
 
 fn mode(delivery: &str) -> Result<PromptDeliveryMode> {
@@ -95,14 +105,18 @@ pub(crate) async fn earlier_result(
 }
 
 /// The user wants it sent now, so tell why it was not.
-async fn refused(m: &Mesh, r: &SessionRecord, otherwise: &str) -> anyhow::Error {
-    let (Ok(key), Ok(instance)) = (r.pane_key.parse(), r.instance_id.parse()) else {
-        return error(ERR_CONFLICT, otherwise);
-    };
-    match m.refusal(&key, &instance).await {
-        Some(refusal) => refusal_error(refusal),
-        None => error(ERR_CONFLICT, otherwise),
+async fn refused(m: &Mesh, r: &SessionRecord, text: Text, otherwise: &str) -> anyhow::Error {
+    match refusal_now(m, r, text).await {
+        Ok(Some(refusal)) => refusal_error(refusal),
+        _ => error(ERR_CONFLICT, otherwise),
     }
+}
+
+async fn refusal_now(m: &Mesh, r: &SessionRecord, text: Text) -> Result<Option<Refusal>> {
+    let instance = r.instance_id.parse()?;
+    let refusal = m.refusal(&r.pane_key.parse()?, &instance).await;
+    let is_typed = refusal.is_none() && text == Text::Stays && m.has_unsent_keys(&instance);
+    Ok(refusal.or(is_typed.then_some(Refusal::TakesDraft)))
 }
 
 fn refusal_error(refusal: Refusal) -> anyhow::Error {
@@ -122,6 +136,7 @@ fn reason(refusal: Refusal) -> (&'static str, &'static str) {
         Refusal::NotInFront => (ERR_CONFLICT, "another program seems to have the terminal"),
         Refusal::InUse => (ERR_CONFLICT, "the terminal is in use"),
         Refusal::Draft => (ERR_CONFLICT, "the input box holds unsent text"),
+        Refusal::TakesDraft => (ERR_UNSENT_TEXT, "the input box holds unsent text"),
         // It has just begun, itself or its conversation.
         Refusal::Unreported => (
             ERR_AGENT_STARTING,
@@ -186,20 +201,29 @@ async fn make_way(
     m: &Mesh,
     r: &SessionRecord,
     key: Option<&EscKey>,
-    text: &str,
+    message: &str,
     mode: PromptDeliveryMode,
+    text: Text,
 ) -> Result<(Option<(Route, GateObservation)>, Option<Refusal>)> {
     let interrupt = mode == PromptDeliveryMode::Interrupt;
     if mode != PromptDeliveryMode::Queue
-        && let Some(way) = m.way_past_box(r, text, interrupt).await?
+        && let Some(way) = m.way_past_box(r, message, interrupt).await?
     {
         return Ok((Some(way), None));
     }
-    let refusal = match key {
-        Some(key) => m.free_box(key, purpose(mode)).await?.err(),
-        None => None,
+    let Some(key) = key else {
+        return Ok((None, None));
     };
-    Ok((None, refusal))
+    let purpose = purpose(mode);
+    if text == Text::Stays && purpose != Purpose::OwnMenu {
+        let instance = r.instance_id.parse()?;
+        if m.has_unsent_text(&instance).await? {
+            // Nothing is worth a question if it cannot be sent anyway.
+            let need = m.needs_esc(&r.pane_key.parse()?, &instance, purpose).await;
+            return Ok((None, Some(need.err().unwrap_or(Refusal::TakesDraft))));
+        }
+    }
+    Ok((None, m.free_box(key, purpose, text).await?.err()))
 }
 
 async fn submit(
@@ -215,7 +239,9 @@ async fn submit(
         text,
         origin,
         attachments,
+        takes_draft,
     } = message;
+    let on_computer = self::text(takes_draft);
     let text = text.trim().to_owned();
     ensure!(!text.is_empty() || !attachments.is_empty(), "empty prompt");
     let paste = if attachments.is_empty() {
@@ -245,7 +271,7 @@ async fn submit(
     };
     let paste = checked_paste(&paste)?;
     let key = r.pane_key.parse()?;
-    let (way, no_esc) = Box::pin(make_way(m, &r, esc, &paste, mode)).await?;
+    let (way, no_esc) = Box::pin(make_way(m, &r, esc, &paste, mode, on_computer)).await?;
     // An ordinary message may get there without Esc.
     let mut refusal = no_esc.filter(|_| purpose(mode) != Purpose::OwnMenu);
     if let Some(refusal) = refusal
@@ -352,14 +378,23 @@ async fn submit(
     if let Some(claim) = claim {
         let r = record.clone();
         let (session, item, done, no_box) = Box::pin(apply(
-            m, record, claim, &observed, route, mode, esc, force, false,
+            m,
+            record,
+            claim,
+            &observed,
+            route,
+            mode,
+            esc,
+            force,
+            takes_draft == Some(true),
+            on_computer,
         ))
         .await?;
         if force {
             if !done {
                 return Err(match no_box {
                     Some(refusal) => refusal_error(refusal),
-                    None => refused(m, &r, "delivery deferred").await,
+                    None => refused(m, &r, on_computer, "delivery deferred").await,
                 });
             }
             return Ok(json!({"ok":true,"session":session,"mode":"cut_in_text","item":item}));
@@ -372,16 +407,32 @@ async fn submit(
         let refusal = match purpose(mode) {
             _ if no_box.is_some() => no_box,
             Purpose::OwnMenu => why(m, &r, mode, no_esc).await?,
-            _ => {
-                m.refusal(&r.pane_key.parse()?, &r.instance_id.parse()?)
-                    .await
-            }
+            _ => refusal_now(m, &r, on_computer).await?,
         };
-        return Ok(queued(session, &id, refusal));
+        return waits(m, &r, session, &id, refusal).await;
     }
     m.notify.notify_one();
     let refusal = why(m, &record, mode, refusal.or(no_esc)).await?;
-    Ok(queued(record.session, &id, refusal))
+    let session = record.session.clone();
+    waits(m, &record, session, &id, refusal).await
+}
+
+/// Every client can see then that the user has to be asked.
+async fn waits(
+    m: &Mesh,
+    r: &SessionRecord,
+    session: AgentSession,
+    id: &str,
+    refusal: Option<Refusal>,
+) -> Result<Value> {
+    if refusal == Some(Refusal::TakesDraft) {
+        note_draft(m, r, id.parse()?).await?;
+    }
+    let mut response = queued(session, id, refusal);
+    if refusal == Some(Refusal::TakesDraft) && response["queuedItem"].is_object() {
+        response["queuedItem"]["takesDraft"] = true.into();
+    }
+    Ok(response)
 }
 
 /// Why a message waits, unless the user wants that or the agent works.
@@ -433,6 +484,7 @@ async fn apply(
     esc: Option<&EscKey>,
     discard_unsent: bool,
     is_told: bool,
+    on_computer: Text,
 ) -> Result<(AgentSession, TimelineItem, bool, Option<Refusal>)> {
     let Delivery::Prompt(prompt) = &claim.item().delivery else {
         unreachable!()
@@ -445,6 +497,7 @@ async fn apply(
     let (key, number) = (&claim.item().target, claim.item().id);
     // The user has chosen that it shall not wait.
     let sender = match dispatch {
+        DispatchDeliveryMode::CutIn if on_computer == Text::Stays => Sender::UserUnasked,
         DispatchDeliveryMode::CutIn => Sender::UserNow,
         _ => Sender::User,
     };
@@ -470,8 +523,14 @@ async fn apply(
             // input box in its turn.
             if outcome == WriteOutcome::ZeroWritten
                 && (discard_unsent || interrupt || is_told)
+                && on_computer == Text::Stays
+                && (has_text || m.has_unsent_keys(instance))
+            {
+                refusal = Some(Refusal::TakesDraft);
+            } else if outcome == WriteOutcome::ZeroWritten
+                && (discard_unsent || interrupt || is_told)
                 && let Some(esc) = esc
-                && let Ok(Ok(_)) = m.free_box(esc, purpose).await
+                && let Ok(Ok(_)) = m.free_box(esc, purpose, on_computer).await
             {
                 if !is_told && (has_text || m.has_typed(instance).await?) {
                     refusal = Some(Refusal::Draft);
@@ -527,6 +586,7 @@ pub(super) async fn send_now(m: &Mesh, r: SessionRecord, req: Request) -> Result
             id: req.message_id,
             text: req.text,
             origin: req.origin,
+            takes_draft: req.takes_draft,
             ..Default::default()
         };
         return Box::pin(submit(m, r, message, mode, key.as_ref(), true)).await;
@@ -537,7 +597,7 @@ pub(super) async fn send_now(m: &Mesh, r: SessionRecord, req: Request) -> Result
         Some(req.queue_item_id)
     };
     if let Some(id) = qid {
-        return send_item(m, r, id, PromptDeliveryMode::CutIn).await;
+        return send_item(m, r, id, PromptDeliveryMode::CutIn, req.takes_draft).await;
     }
     let p = provider(m, &r)?;
     let env = m.providers.env.clone();
@@ -561,12 +621,17 @@ async fn send_item(
     r: SessionRecord,
     qid: String,
     mode: PromptDeliveryMode,
+    takes_draft: Option<bool>,
 ) -> Result<Value> {
     let id = item_id(&r, &qid)?;
-    // Then the client has asked whether the text in the box may go along.
-    let is_told = r.session.queue.iter().any(|q| {
-        let has_draft = matches!(q.waits_for, Some(WaitsFor::Draft | WaitsFor::Typing));
-        q.id == qid && (q.takes_draft || has_draft)
+    let on_computer = self::text(takes_draft);
+    // Whether the client has asked if the text in the box may go along. One that
+    // does not say so was told at least that there is some.
+    let is_told = takes_draft.unwrap_or_else(|| {
+        r.session.queue.iter().any(|q| {
+            let has_draft = matches!(q.waits_for, Some(WaitsFor::Draft | WaitsFor::Typing));
+            q.id == qid && (q.takes_draft || has_draft)
+        })
     });
     let key = r.pane_key.parse()?;
     // The second of two clicks finds nothing more to send.
@@ -583,11 +648,19 @@ async fn send_item(
         .ok_or_else(missing)?;
     // Esc may put a prompt there too, but that is what the user wants.
     let has_text = m.has_text_in_box(&r).await?;
-    let (way, refusal) = Box::pin(make_way(m, &r, Some(&esc), &text, mode)).await?;
+    let way = make_way(m, &r, Some(&esc), &text, mode, on_computer);
+    let (way, refusal) = Box::pin(way).await?;
     if let Some(refusal) = refusal {
+        if refusal == Refusal::TakesDraft {
+            note_draft(m, &r, id).await?;
+        }
         return Err(refusal_error(refusal));
     }
-    if way.is_none() && !is_told && (has_text || m.has_typed(&r.instance_id.parse()?).await?) {
+    if on_computer == Text::MayGo
+        && way.is_none()
+        && !is_told
+        && (has_text || m.has_typed(&r.instance_id.parse()?).await?)
+    {
         // The client can ask then.
         note_draft(m, &r, id).await?;
         return Err(refusal_error(Refusal::Draft));
@@ -626,15 +699,20 @@ async fn send_item(
         Some(&esc),
         false,
         is_told,
+        on_computer,
     ))
     .await?;
     if !sent {
-        if no_box == Some(Refusal::Draft) {
+        let refusal = match no_box {
+            Some(refusal) => Some(refusal),
+            None => refusal_now(m, &again, on_computer).await?,
+        };
+        if let Some(Refusal::Draft | Refusal::TakesDraft) = refusal {
             note_draft(m, &again, id).await?;
         }
-        return Err(match no_box {
+        return Err(match refusal {
             Some(refusal) => refusal_error(refusal),
-            None => refused(m, &again, "delivery deferred").await,
+            None => error(ERR_CONFLICT, "delivery deferred"),
         });
     }
     Ok(
@@ -662,7 +740,9 @@ pub(super) async fn control(
         } else {
             PromptDeliveryMode::CutIn
         };
-        let sent = send_item(m, r, qid.clone(), mode).await?;
+        let takes_draft = serde_json::from_value(body["takesDraft"].clone())
+            .map_err(|_| error(ERR_BAD_REQUEST, "invalid takesDraft"))?;
+        let sent = send_item(m, r, qid.clone(), mode, takes_draft).await?;
         return Ok(json!({"session":sent["session"]}));
     }
     let action = action.to_owned();

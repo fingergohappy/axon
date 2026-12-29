@@ -50,6 +50,9 @@ pub const ERR_MENU_OPEN: &str = "menu_open";
 /// Nothing tells whether one is open.
 pub const ERR_MENU_UNKNOWN: &str = "menu_unknown";
 pub const ERR_AGENT_STARTING: &str = "agent_starting";
+/// The message would take along text that nobody has sent, and the client has
+/// said that the user was not asked.
+pub const ERR_UNSENT_TEXT: &str = "unsent_text";
 pub const ERR_MEDIA_NOT_FOUND: &str = "media_not_found";
 pub const ERR_DOCUMENT_NOT_FOUND: &str = "document_not_found";
 /// The file is read-only, or replacing it would lose its owner or a hard link.

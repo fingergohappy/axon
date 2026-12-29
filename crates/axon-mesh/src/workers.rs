@@ -31,7 +31,7 @@ use crate::{
     Mesh,
     courier::Route,
     mailbox::Kind,
-    way_out::{Allowed, EscKey, Need, Purpose},
+    way_out::{Allowed, EscKey, Need, Purpose, Text},
 };
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -718,7 +718,10 @@ impl Mesh {
     async fn stop_turn(&self, esc: &EscKey, instance: &InstanceId) -> Option<bool> {
         // What is open has to be settled, and `free_box` does that.
         let allowed = Allowed::Turn;
-        match self.press_esc(esc, Purpose::Interrupt, allowed).await {
+        match self
+            .press_esc(esc, Purpose::Interrupt, allowed, Text::MayGo)
+            .await
+        {
             Ok(Ok((Need::Nothing, _))) => return Some(true),
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return None,
@@ -3196,7 +3199,7 @@ fn from_phone(id: &str, text: &str) -> crate::interaction::Message {
         id: id.into(),
         text: text.into(),
         origin: "iphone".into(),
-        attachments: vec![],
+        ..Default::default()
     }
 }
 

@@ -52,6 +52,13 @@ pub(crate) struct Takes {
 /// The number of a message, when it was written, and why it waits.
 type Noted = Option<(i64, i64, WaitsFor)>;
 
+impl DraftState {
+    /// Text that was typed, into the box or as an answer.
+    fn has_keys(&self) -> bool {
+        self.tracker.holds_text() || self.dialog.holds_text()
+    }
+}
+
 impl Mesh {
     /// The way past the box for a message that is to be sent now. None if it has
     /// to go through the box.
@@ -227,6 +234,25 @@ impl Mesh {
     pub(crate) async fn has_text_in_box(&self, record: &SessionRecord) -> Result<bool> {
         let (id, gives_back) = (record.instance_id.parse()?, self.gives_back(record));
         self.db(move |m| m.holds_text(&id, gives_back)).await
+    }
+
+    /// Whether the terminal holds text that nobody has sent, wherever it was
+    /// typed. For a client that says that the user was not asked.
+    pub(crate) async fn has_unsent_text(&self, instance: &InstanceId) -> Result<bool> {
+        let id = instance.clone();
+        self.db(move |m| {
+            let record = SessionService::new(m.store.clone()).by_instance(id.as_str())?;
+            let gives_back = record.is_none_or(|r| m.gives_back(&r));
+            m.look_at_draft(&id, |d| d.has_keys() || gives_back && d.interrupted)
+        })
+        .await
+    }
+
+    /// The same without a prompt that Esc has put back. What was stored before
+    /// this daemon started has to be loaded already.
+    pub(crate) fn has_unsent_keys(&self, instance: &InstanceId) -> bool {
+        let drafts = self.drafts.lock().unwrap();
+        drafts.get(instance).is_some_and(DraftState::has_keys)
     }
 
     /// Whether somebody has typed text that is still in the box.

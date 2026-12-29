@@ -145,6 +145,8 @@ pub(crate) enum Sender {
     /// The user wants it sent now. Then only a menu is in the way, neither a
     /// draft nor a state that nobody has reported.
     UserNow,
+    /// The same, but the user was not asked whether a draft may go along.
+    UserUnasked,
 }
 
 /// Why something that the user wants sent now cannot be.
@@ -162,6 +164,8 @@ pub(crate) enum Refusal {
     InUse,
     /// The input box holds text that nobody has sent.
     Draft,
+    /// The same, for a client that has not asked the user about that text.
+    TakesDraft,
     /// The agent has not reported yet whether it works.
     Unreported,
 }
@@ -172,7 +176,7 @@ impl Refusal {
             Self::Menu | Self::MaybeMenu => WaitsFor::Menu,
             Self::Starting | Self::Unreported => WaitsFor::Starting,
             Self::InUse => WaitsFor::Typing,
-            Self::Draft => WaitsFor::Draft,
+            Self::Draft | Self::TakesDraft => WaitsFor::Draft,
             Self::NotInFront | Self::NotFound => WaitsFor::Other,
         }
     }
@@ -643,7 +647,11 @@ impl Mesh {
         if !observed {
             meta.has_draft = draft.has_text || draft.interrupted;
             meta.starting = starting;
-            meta.forced = sender == Sender::UserNow;
+            meta.forced = matches!(sender, Sender::UserNow | Sender::UserUnasked);
+            // Once the message is in the box, no other key gets there before Enter.
+            meta.keeps_draft = sender == Sender::UserUnasked
+                && draft_policy == DraftPolicy::BlockPaste
+                && self.has_unsent_keys(instance);
             (meta.dialog_open, meta.dialog_closing) = {
                 let dialogs = self.dialogs.lock().unwrap();
                 (dialogs.is_open(instance), dialogs.is_closing(instance))
@@ -1397,6 +1405,8 @@ struct GateMeta {
     starting: bool,
     /// The user wants the message sent now.
     forced: bool,
+    /// But somebody has typed text that must not go along.
+    keeps_draft: bool,
     /// The terminal shows that a menu has the keyboard.
     menu_open: bool,
     /// Nothing tells whether a menu has the keyboard. Only used for messages
@@ -1463,7 +1473,7 @@ fn agent_state(
     };
     if meta.forced && record.is_some() {
         return match reported {
-            _ if meta.menu_unknown => GateState::Unknown,
+            _ if meta.menu_unknown || meta.keeps_draft => GateState::Unknown,
             GateState::Unknown if !starting => GateState::Idle,
             reported => reported,
         };

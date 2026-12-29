@@ -135,7 +135,8 @@ pub(crate) fn failure(e: anyhow::Error) -> Response {
         | ERR_PROMPT_MISMATCH
         | ERR_MENU_OPEN
         | ERR_MENU_UNKNOWN
-        | ERR_AGENT_STARTING => StatusCode::CONFLICT,
+        | ERR_AGENT_STARTING
+        | ERR_UNSENT_TEXT => StatusCode::CONFLICT,
         ERR_MACHINE_OFFLINE | ERR_BUSY => StatusCode::SERVICE_UNAVAILABLE,
         ERR_DOCUMENT_NOT_WRITABLE
         | ERR_FILE_NOT_READABLE

@@ -38,6 +38,14 @@ pub(crate) enum Purpose {
     OwnMenu,
 }
 
+/// Whether text that nobody has sent may go along with the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Text {
+    MayGo,
+    /// The user was not asked. Then nothing is pressed either.
+    Stays,
+}
+
 /// What Esc may do now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Allowed {
@@ -149,10 +157,11 @@ impl Mesh {
         &self,
         key: &EscKey,
         purpose: Purpose,
+        text: Text,
     ) -> Result<std::result::Result<bool, Refusal>> {
         let mut allowed = Allowed::All;
         for pressed in 0..DEEPEST {
-            let pressed_now = self.press_esc(key, purpose, allowed).await?;
+            let pressed_now = self.press_esc(key, purpose, allowed, text).await?;
             #[cfg(test)]
             if !matches!(pressed_now, Err(_) | Ok((Need::Nothing, _))) {
                 self.pause("after Esc").await;
@@ -214,7 +223,7 @@ impl Mesh {
             return Ok(false);
         }
         match self
-            .press_esc(key, Purpose::Interrupt, Allowed::Menu)
+            .press_esc(key, Purpose::Interrupt, Allowed::Menu, Text::MayGo)
             .await?
         {
             Ok((Need::Menu, seen)) => {
@@ -236,6 +245,7 @@ impl Mesh {
         key: &EscKey,
         purpose: Purpose,
         allowed: Allowed,
+        text: Text,
     ) -> Result<std::result::Result<(Need, Seen), Refusal>> {
         let (pane, instance) = (&key.pane, &key.instance);
         for _ in 0..3 {
@@ -257,6 +267,10 @@ impl Mesh {
                 Ok(need) => need,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+            // Not after the first Esc: that may have put a prompt there itself.
+            if text == Text::Stays && self.has_unsent_keys(instance) {
+                return Ok(Err(Refusal::TakesDraft));
+            }
             #[cfg(test)]
             self.pause("after the checks").await;
             if self.what_was_done(instance).await? == seen

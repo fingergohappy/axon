@@ -7,11 +7,11 @@ use std::{
 use anyhow::Result;
 use axon_dispatch::DispatchService;
 use axon_proto::v1::{Attachment, AttachmentKind, SessionStatus, WaitsFor};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     agent_fixture::AgentFixture,
-    box_tests::{send_first, types},
+    box_tests::{first, send_first, types},
     way_out_tests::{AGENTS, deliver, has_reported, phone, record, resting, send},
 };
 
@@ -364,5 +364,189 @@ async fn the_way_is_looked_for_once_as_long_as_nothing_changes() -> Result<()> {
     held(&f).await?;
     assert_eq!(looks(), 3, "the agent need not report everything");
     f.close().await;
+    Ok(())
+}
+
+fn at(f: &AgentFixture, point: &'static str, change: impl Future<Output = ()> + Send + 'static) {
+    let mut pauses = f.mesh.pauses.lock().unwrap();
+    pauses.insert(point, Box::pin(change));
+}
+
+/// The code of an error, or of why the message was put into the queue.
+async fn code(sent: Result<Value>) -> Result<String> {
+    let error = match sent {
+        Ok(sent) => sent["refused"].clone(),
+        Err(error) => {
+            let response = crate::rest::failure(error);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+            serde_json::from_slice::<Value>(&body)?["error"].clone()
+        }
+    };
+    Ok(error["code"].as_str().unwrap_or_default().into())
+}
+
+async fn choose(f: &AgentFixture, action: &str, takes_draft: Value) -> Result<Value> {
+    let item = first(f)?;
+    let body = json!({"action": action, "takesDraft": takes_draft});
+    phone(f, "queue", Some(&item), body).await
+}
+
+/// Another phone was told of the text, or this one will be in a moment.
+#[tokio::test]
+async fn nothing_is_pressed_for_a_client_that_has_not_asked() -> Result<()> {
+    for (action, esc) in [("send_now", ""), ("cut_in", ""), ("interrupt", "\x1b")] {
+        let f = resting("codex").await?;
+        let (key, service) = (&f.pane.pane_key, DispatchService::new(f.mesh.store.clone()));
+        types(&f, "half ").await?;
+        f.report(SessionStatus::Running)?;
+        send(&f, "one", "queue").await?;
+        service.note_wait(key, WaitsFor::Typing, true)?;
+        let refused = choose(&f, action, json!(false)).await;
+        assert_eq!(code(refused).await?, "unsent_text", "{action}");
+        assert_eq!(f.received().await?, "half ", "{action}");
+        assert!(record(&f)?.session.queue[0].takes_draft, "{action}");
+        // One request is enough once the user has agreed.
+        choose(&f, action, json!(true)).await?;
+        let sent = format!("half {esc}\x1b[200~one\x1b[201~\r");
+        assert_eq!(f.received().await?, sent, "{action}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_word_of_the_client_counts_and_not_what_was_noted() -> Result<()> {
+    let f = resting("codex").await?;
+    types(&f, "half ").await?;
+    f.report(SessionStatus::Running)?;
+    send(&f, "one", "queue").await?;
+    // Nobody was told yet, but the user has seen the text.
+    choose(&f, "interrupt", json!(true)).await?;
+    assert_eq!(f.received().await?, "half \x1b\x1b[200~one\x1b[201~\r");
+    // Nothing in between counts as an older client.
+    send(&f, "two", "queue").await?;
+    let wrong = choose(&f, "interrupt", json!("no")).await;
+    assert_eq!(code(wrong).await?, "bad_request");
+    assert_eq!(record(&f)?.session.queue.len(), 1);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_message_can_say_that_too() -> Result<()> {
+    for (delivery, esc) in [("cut_in", ""), ("interrupt", "\x1b")] {
+        let f = resting("codex").await?;
+        types(&f, "half ").await?;
+        f.report(SessionStatus::Running)?;
+        let prompt = async |text: &str, takes_draft: bool| {
+            let body = json!({"text": text, "delivery": delivery, "messageId": text,
+                "takesDraft": takes_draft});
+            phone(&f, "prompt", None, body).await
+        };
+        let sent = prompt("one", false).await?;
+        assert_eq!(sent["deliveryApplied"], "queued", "{delivery}");
+        assert_eq!(sent["queuedItem"]["takesDraft"], true, "{delivery}");
+        assert_eq!(code(Ok(sent)).await?, "unsent_text", "{delivery}");
+        assert!(record(&f)?.session.queue[0].takes_draft, "{delivery}");
+        assert_eq!(f.received().await?, "half ", "{delivery}");
+        prompt("two", true).await?;
+        let sent = format!("half {esc}\x1b[200~two\x1b[201~\r");
+        assert_eq!(f.received().await?, sent, "{delivery}");
+        f.close().await;
+    }
+    // Here nothing is kept.
+    let f = resting("codex").await?;
+    types(&f, "half ").await?;
+    let now = async |takes_draft: bool| {
+        let body = json!({"text": "one", "takesDraft": takes_draft});
+        phone(&f, "send-now", None, body).await
+    };
+    assert_eq!(code(now(false).await).await?, "unsent_text");
+    assert!(record(&f)?.session.queue.is_empty());
+    assert_eq!(f.received().await?, "half ");
+    now(true).await?;
+    assert_eq!(f.received().await?, "half \x1b[200~one\x1b[201~\r");
+    f.close().await;
+    Ok(())
+}
+
+/// The box was empty when the daemon looked first.
+#[tokio::test]
+async fn text_that_is_typed_meanwhile_stays_too() -> Result<()> {
+    for (point, pressed) in [("before the lock", ""), ("after Esc", "\x1b")] {
+        let f = resting("codex").await?;
+        f.report(SessionStatus::Running)?;
+        send(&f, "one", "queue").await?;
+        let (mesh, id) = (f.mesh.clone(), f.pane.instance_id.clone());
+        at(&f, point, async move {
+            mesh.note_input(&id, b"half").await.unwrap();
+        });
+        let refused = choose(&f, "interrupt", json!(false)).await;
+        assert!(f.mesh.pauses.lock().unwrap().is_empty(), "{point}");
+        assert_eq!(code(refused).await?, "unsent_text", "{point}");
+        assert_eq!(f.received().await?, pressed, "{point}");
+        assert!(record(&f)?.session.queue[0].takes_draft, "{point}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// Nothing goes along then, so there is nothing to ask.
+#[tokio::test]
+async fn a_message_past_the_box_needs_no_question() -> Result<()> {
+    for action in ["send_now", "interrupt"] {
+        let f = resting("claude").await?;
+        let inbox = f.mesh.mailboxes.full_reader(&f.pane.instance_id);
+        types(&f, "half ").await?;
+        f.report(SessionStatus::Running)?;
+        send(&f, "one", "queue").await?;
+        choose(&f, action, json!(false)).await?;
+        assert_eq!(inbox.lock().unwrap()[0].0, "one", "{action}");
+        assert_eq!(f.received().await?, "half ", "{action}");
+        f.close().await;
+    }
+    // If that way fails, the text stays and the turn goes on.
+    let f = resting("claude").await?;
+    let reader = f.mesh.mailboxes.silent_reader(&f.pane.instance_id);
+    types(&f, "half ").await?;
+    f.report(SessionStatus::Running)?;
+    send(&f, "one", "queue").await?;
+    let refused = choose(&f, "interrupt", json!(false)).await;
+    assert!(reader.await?);
+    assert_eq!(code(refused).await?, "unsent_text");
+    assert_eq!(f.received().await?, "half ");
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_answer_that_somebody_types_is_not_thrown_away_unasked() -> Result<()> {
+    let f = resting("codex").await?;
+    send(&f, "one", "queue").await?;
+    f.report(SessionStatus::Waiting)?;
+    types(&f, "an answer").await?;
+    let refused = choose(&f, "interrupt", json!(false)).await;
+    assert_eq!(code(refused).await?, "unsent_text");
+    assert_eq!(f.received().await?, "an answer");
+    // This could not be sent in any case, so nobody is asked for nothing.
+    let refused = choose(&f, "send_now", json!(false)).await;
+    assert_eq!(code(refused).await?, "menu_open");
+    f.close().await;
+    Ok(())
+}
+
+/// A client that says there is nothing is right most of the time.
+#[tokio::test]
+async fn an_empty_box_holds_nothing_up() -> Result<()> {
+    for (action, esc) in [("send_now", ""), ("interrupt", "\x1b")] {
+        let f = resting("codex").await?;
+        types(&f, "half\x15").await?;
+        f.report(SessionStatus::Running)?;
+        send(&f, "one", "queue").await?;
+        choose(&f, action, json!(false)).await?;
+        let sent = format!("half\x15{esc}\x1b[200~one\x1b[201~\r");
+        assert_eq!(f.received().await?, sent, "{action}");
+        f.close().await;
+    }
     Ok(())
 }
