@@ -1,23 +1,18 @@
-//! What is left in the input box after a message has gone through it, and what
-//! clients are told of the text there before.
-use std::{
-    sync::atomic::Ordering::Relaxed,
-    time::{Duration, Instant},
-};
+//! What is left in the input box after a message has gone through it.
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axon_dispatch::DispatchService;
-use axon_proto::v1::{SessionStatus, WaitsFor};
+use axon_proto::v1::SessionStatus;
 use axon_providers::NormalizedHookEventType::UserPrompt;
 use serde_json::{Value, json};
 
 use crate::{
     agent_fixture::AgentFixture,
-    way_out_tests::{AGENTS, deliver, phone, provider, record, resting, send, soon},
+    way_out_tests::{AGENTS, deliver, has_reported, phone, provider, record, resting, send, soon},
 };
 
 /// Somebody types this in the terminal, where it arrives.
-async fn types(f: &AgentFixture, text: &str) -> Result<()> {
+pub(super) async fn types(f: &AgentFixture, text: &str) -> Result<()> {
     phone(f, "keys", None, json!({"text": text})).await?;
     f.mesh.db(|_| Ok(())).await
 }
@@ -38,23 +33,16 @@ fn reports(f: &AgentFixture, program: &str, prompt: &str) -> Result<()> {
         .note_prompt_report(id, provider(program), UserPrompt, &payload)
 }
 
-/// Looks at the queue once, sends nothing, and returns what clients are told.
-async fn held(f: &AgentFixture) -> Result<(Option<WaitsFor>, bool)> {
-    assert!(!deliver(f).await?);
-    let first = record(f)?.session.queue.remove(0);
-    Ok((first.waits_for, first.takes_draft))
-}
-
-fn first(f: &AgentFixture) -> Result<String> {
+pub(super) fn first(f: &AgentFixture) -> Result<String> {
     Ok(record(f)?.session.queue[0].id.clone())
 }
 
 /// The user has this one sent, whatever is in the box.
-async fn send_first(f: &AgentFixture, action: &str) -> Result<Value> {
+pub(super) async fn send_first(f: &AgentFixture, action: &str) -> Result<Value> {
     phone(f, "queue", Some(&first(f)?), json!({"action": action})).await
 }
 
-async fn send_now(f: &AgentFixture, text: &str) -> Result<Value> {
+pub(super) async fn send_now(f: &AgentFixture, text: &str) -> Result<Value> {
     phone(f, "send-now", None, json!({"text": text})).await
 }
 
@@ -65,7 +53,7 @@ async fn a_report_of_the_message_tells_that_the_box_was_sent() -> Result<()> {
         types(&f, "half a thought ").await?;
         send(&f, "one", "queue").await?;
         send(&f, "two", "queue").await?;
-        assert_eq!(held(&f).await?, (Some(WaitsFor::Typing), true), "{program}");
+        assert!(!deliver(&f).await?, "{program}");
         send_first(&f, "send_now").await?;
         let sent = "half a thought \x1b[200~one\x1b[201~\r";
         assert_eq!(f.received().await?, sent, "{program}");
@@ -90,13 +78,60 @@ async fn a_report_of_the_message_tells_that_the_box_was_sent() -> Result<()> {
 async fn another_report_does_not_empty_the_box() -> Result<()> {
     for program in ["claude", "codex"] {
         let f = resting(program).await?;
+        let id = &f.pane.instance_id;
         types(&f, "half ").await?;
-        send_now(&f, "C:\\dir\\").await?;
-        reports(&f, program, "something else")?;
-        assert!(holds_text(&f).await?, "{program}");
+        send_now(&f, "好").await?;
+        // One that was sent before can be reported late, and be the very same.
+        for other in ["你好，帮我看看日志", "好", "好 half"] {
+            reports(&f, program, other)?;
+            assert!(holds_text(&f).await?, "{program}: {other}");
+        }
         // It may still come.
-        reports(&f, program, "half C:\\dir\\")?;
+        reports(&f, program, "half 好")?;
         assert!(!holds_text(&f).await?, "{program}");
+
+        // Nothing counts from before Enter, or from long after it.
+        types(&f, "half ").await?;
+        let (number, _) = f.mesh.message_begins(id, "one").expect("a draft");
+        reports(&f, program, "half one")?;
+        f.mesh.message_ended(id, number, true);
+        assert!(holds_text(&f).await?, "{program}");
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(31));
+        {
+            let mut drafts = f.mesh.drafts.lock().unwrap();
+            let message = drafts.get_mut(id).unwrap().boxed.as_mut();
+            message.expect("the message").entered_at = long_ago;
+        }
+        reports(&f, program, "half one")?;
+        assert!(holds_text(&f).await?, "{program}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+/// The next daemon does not know what was typed, only that something was.
+#[tokio::test]
+async fn the_same_holds_after_a_restart() -> Result<()> {
+    for given_back in [false, true] {
+        let mut f = resting("claude").await?;
+        if given_back {
+            let id = &f.pane.instance_id;
+            f.mesh.settle_input(id, |d| d.interrupted = true)?;
+        } else {
+            types(&f, "half ").await?;
+        }
+        f.restart().await?;
+        // Until then, that could be a menu.
+        has_reported(&f, "claude")?;
+        f.report(SessionStatus::Idle)?;
+        assert!(holds_text(&f).await?);
+        send_now(&f, "one").await?;
+        assert!(f.received().await?.ends_with("\x1b[200~one\x1b[201~\r"));
+        reports(&f, "claude", "one")?;
+        // Any report of a prompt ends an interrupt, and always has.
+        assert_eq!(holds_text(&f).await?, !given_back);
+        reports(&f, "claude", "half one")?;
+        assert!(!holds_text(&f).await?);
         f.close().await;
     }
     Ok(())
@@ -161,7 +196,7 @@ async fn any_key_before_the_report_leaves_the_box_as_it_was() -> Result<()> {
         // That was only about this message.
         f.mesh.keys_under_way.lock().unwrap().clear();
         send_now(&f, "two").await?;
-        reports(&f, "claude", "two")?;
+        reports(&f, "claude", "half two")?;
         assert!(!holds_text(&f).await?, "{key:?}");
         f.close().await;
     }
@@ -213,7 +248,7 @@ async fn a_send_that_failed_does_not_empty_the_box_later() -> Result<()> {
         types(&f, "half ").await?;
         for is_entered in [false, true] {
             let (number, _) = f.mesh.message_begins(id, "one").expect("a draft");
-            f.mesh.message_ended(id, number, is_entered).await;
+            f.mesh.message_ended(id, number, is_entered);
             {
                 let mut drafts = f.mesh.drafts.lock().unwrap();
                 let draft = drafts.get_mut(id).unwrap();
@@ -238,9 +273,6 @@ async fn a_message_past_the_box_leaves_what_is_in_it() -> Result<()> {
     let got = f.mesh.mailboxes.full_reader(&f.pane.instance_id);
     types(&f, "half a thought").await?;
     send(&f, "one", "queue").await?;
-    // Nothing would go with it, so nobody has to be asked.
-    DispatchService::new(f.mesh.store.clone()).pause(&f.pane.pane_key)?;
-    assert_eq!(held(&f).await?, (Some(WaitsFor::Other), false));
     let now = json!({"action": "send_now"});
     phone(&f, "queue", Some(&first(&f)?), now).await?;
     f.received().await?;
@@ -263,170 +295,6 @@ async fn a_message_past_the_box_leaves_what_is_in_it() -> Result<()> {
         assert!(holds_text(&f).await?, "{program}");
         f.close().await;
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_paused_queue_tells_of_text_in_the_box() -> Result<()> {
-    let f = resting("codex").await?;
-    send(&f, "one", "queue").await?;
-    let service = DispatchService::new(f.mesh.store.clone());
-    service.pause(&f.pane.pane_key)?;
-    assert_eq!(held(&f).await?, (Some(WaitsFor::Other), false));
-    let told = |since: i64| -> Result<Vec<serde_json::Value>> {
-        let events = f.mesh.store.events_after(since, 100)?.events.into_iter();
-        let events = events.filter(|e| e.event_type == "session.upsert");
-        Ok(events
-            .map(|e| e.payload["session"]["queue"][0]["takesDraft"].clone())
-            .collect())
-    };
-    let since = f.mesh.store.cursor()?.seq;
-    types(&f, "half").await?;
-    for _ in 0..2 {
-        assert_eq!(held(&f).await?, (Some(WaitsFor::Other), true));
-    }
-    assert_eq!(told(since)?, [json!(true)], "once");
-    let since = f.mesh.store.cursor()?.seq;
-    types(&f, "\x15").await?;
-    assert_eq!(held(&f).await?, (Some(WaitsFor::Other), false));
-    assert_eq!(told(since)?, [json!(null)]);
-    // Without a pause it says the same.
-    types(&f, "half").await?;
-    service.resume(&f.pane.pane_key)?;
-    assert_eq!(held(&f).await?, (Some(WaitsFor::Typing), true));
-    f.close().await;
-    Ok(())
-}
-
-/// Esc puts the prompt back that it has stopped, and nobody has typed it.
-#[tokio::test]
-async fn a_prompt_that_was_given_back_goes_along_too() -> Result<()> {
-    for (program, takes) in [("claude", true), ("codex", true), ("agy", false)] {
-        let f = resting(program).await?;
-        send(&f, "one", "queue").await?;
-        DispatchService::new(f.mesh.store.clone()).pause(&f.pane.pane_key)?;
-        assert_eq!(held(&f).await?, (Some(WaitsFor::Other), false), "{program}");
-        let id = &f.pane.instance_id;
-        f.mesh
-            .drafts
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .unwrap()
-            .interrupted = true;
-        assert_eq!(held(&f).await?, (Some(WaitsFor::Other), takes), "{program}");
-        f.close().await;
-    }
-    Ok(())
-}
-
-/// Codex takes a message during its turn past the box, but one that ends the turn
-/// only from there.
-#[tokio::test]
-async fn one_of_two_buttons_is_enough_to_ask_first() -> Result<()> {
-    let f = resting("codex").await?;
-    let _reader = f.mesh.mailboxes.full_reader(&f.pane.instance_id);
-    types(&f, "half ").await?;
-    send(&f, "one", "queue").await?;
-    DispatchService::new(f.mesh.store.clone()).pause(&f.pane.pane_key)?;
-    assert_eq!(held(&f).await?, (Some(WaitsFor::Other), false));
-    f.report(SessionStatus::Running)?;
-    let (record, id) = (record(&f)?, &f.pane.instance_id);
-    let is_past = async |interrupt| {
-        let way = f.mesh.way_past_box(&record, "one", interrupt).await;
-        anyhow::Ok(way?.is_some())
-    };
-    assert_eq!((is_past(false).await?, is_past(true).await?), (true, false));
-    assert_eq!(held(&f).await?, (Some(WaitsFor::Other), true));
-
-    // Nothing can be sent while it asks something.
-    f.report(SessionStatus::Waiting)?;
-    assert!(!held(&f).await?.1);
-    f.report(SessionStatus::Running)?;
-    assert!(held(&f).await?.1);
-    // What is typed for a dialog is not in the box.
-    types(&f, "\x15").await?;
-    f.report(SessionStatus::Waiting)?;
-    types(&f, "an answer").await?;
-    f.report(SessionStatus::Running)?;
-    assert!(f.mesh.input_draft(id).await?.has_text);
-    assert!(!held(&f).await?.1);
-    f.close().await;
-    Ok(())
-}
-
-/// The way was there when the user was asked, or not asked.
-#[tokio::test]
-async fn a_way_that_fails_takes_no_text_along_unasked() -> Result<()> {
-    for is_asked in [false, true] {
-        let f = resting("claude").await?;
-        let (key, id) = (&f.pane.pane_key, &f.pane.instance_id);
-        // It takes the message and says nothing.
-        let reader = f.mesh.mailboxes.failing_reader(id);
-        types(&f, "half ").await?;
-        f.report(SessionStatus::Running)?;
-        send(&f, "one", "queue").await?;
-        if is_asked {
-            let service = DispatchService::new(f.mesh.store.clone());
-            service.note_wait(key, WaitsFor::Turn, true)?;
-        }
-        let sent = send_first(&f, "interrupt").await;
-        assert_eq!(reader.await?.as_deref(), Some("one"));
-        let received = f.received().await?;
-        // The turn has ended all the same.
-        assert!(received.starts_with("half \x1b"), "{received:?}");
-        if is_asked {
-            sent?;
-            assert!(received.ends_with("\x1b[200~one\x1b[201~\r"));
-        } else {
-            let error = sent.unwrap_err().to_string();
-            assert!(error.contains("unsent text"), "{error}");
-            assert_eq!(received, "half \x1b");
-            f.report(SessionStatus::Idle)?;
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let (waits_for, takes_draft) = held(&f).await?;
-            assert!(matches!(
-                waits_for,
-                Some(WaitsFor::Draft | WaitsFor::Typing)
-            ));
-            assert!(takes_draft);
-        }
-        f.close().await;
-    }
-    Ok(())
-}
-
-/// A message can wait for hours, and the queue is looked at all the time.
-#[tokio::test]
-async fn the_way_is_looked_for_once_as_long_as_nothing_changes() -> Result<()> {
-    let f = resting("codex").await?;
-    send(&f, "one", "queue").await?;
-    DispatchService::new(f.mesh.store.clone()).pause(&f.pane.pane_key)?;
-    let looks = || f.mesh.looks_for_a_way.load(Relaxed);
-    for _ in 0..3 {
-        held(&f).await?;
-    }
-    assert_eq!(looks(), 0, "nothing is in the box");
-    types(&f, "half ").await?;
-    for _ in 0..5 {
-        assert!(held(&f).await?.1);
-    }
-    types(&f, "a thought").await?;
-    assert!(held(&f).await?.1);
-    assert_eq!(looks(), 1);
-    f.report(SessionStatus::Running)?;
-    for _ in 0..5 {
-        held(&f).await?;
-    }
-    assert_eq!(looks(), 2);
-    {
-        let mut takes = f.mesh.takes.lock().unwrap();
-        let known = takes.get_mut(&f.pane.instance_id).unwrap();
-        known.at = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
-    }
-    held(&f).await?;
-    assert_eq!(looks(), 3, "the agent need not report everything");
-    f.close().await;
     Ok(())
 }
 

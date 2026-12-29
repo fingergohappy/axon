@@ -525,9 +525,7 @@ impl Mesh {
 fn same(a: Option<&SessionRecord>, b: Option<&SessionRecord>) -> bool {
     let known = |r: &SessionRecord| {
         let mut r = r.clone();
-        for item in &mut r.session.queue {
-            (item.waits_for, item.takes_draft) = (None, false);
-        }
+        r.session.queue.iter_mut().for_each(|q| q.waits_for = None);
         r
     };
     a == b || a.map(known) == b.map(known)

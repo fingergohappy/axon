@@ -1230,7 +1230,7 @@ impl Mesh {
         let before = message.map_or(Before::Nothing, |(_, before)| before);
         if let Some((id, _)) = message {
             let is_entered = outcome == WriteOutcome::Delivered;
-            self.message_ended(instance, id, is_entered).await;
+            self.message_ended(instance, id, is_entered);
         }
         if outcome != WriteOutcome::ZeroWritten {
             self.sent_after_esc(instance, begins);

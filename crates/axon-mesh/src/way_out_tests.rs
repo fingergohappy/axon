@@ -106,7 +106,7 @@ pub(super) async fn phone(
 }
 
 /// Something was reported through a hook, as far as this daemon knows.
-fn has_reported(f: &AgentFixture, program: &str) -> Result<()> {
+pub(super) fn has_reported(f: &AgentFixture, program: &str) -> Result<()> {
     let id = &f.pane.instance_id;
     f.mesh
         .note_prompt_report(id, provider(program), Event::ToolUse, &json!({}))?;

@@ -81,13 +81,6 @@ pub(crate) struct AgyRoute {
     line: Line,
 }
 
-#[derive(PartialEq)]
-pub(crate) struct Mark {
-    line: Option<u32>,
-    is_stopped: bool,
-    has_failed: bool,
-}
-
 impl Courier {
     fn line(&self, instance: &InstanceId) -> Option<Line> {
         let mut lines = self.lines.lock().unwrap();
@@ -135,20 +128,6 @@ impl Courier {
         let prompt = crate::without_space(prompt);
         sent.get(instance)
             .is_some_and(|texts| texts.iter().any(|text| crate::is_prompt(&prompt, text)))
-    }
-
-    /// What there is to notice by that `route` may find something else.
-    pub(crate) fn mark(&self, instance: &InstanceId) -> Mark {
-        let has_failed = {
-            let mut failed = self.failed.lock().unwrap();
-            failed.retain(|_, (_, at)| at.elapsed() < PAUSE);
-            failed.contains_key(instance)
-        };
-        Mark {
-            line: self.line(instance).map(|line| line.pid),
-            is_stopped: self.stopped(instance) == Some(true),
-            has_failed,
-        }
     }
 
     pub(crate) fn note_stop(&self, instance: &InstanceId, stopped: bool) {

@@ -1,14 +1,14 @@
 use super::*;
 use crate::{
     courier::Route,
-    way_out::{EscKey, Purpose},
+    way_out::{EscKey, Need, Purpose},
     workers::gate::Refusal,
 };
 use axon_dispatch::{
     DispatchService,
     dispatch::{Accepted, Claim, Decision, Delivery, Prompt, PromptContext, WriteOutcome},
 };
-use axon_proto::{v1::WaitsFor, v2::DispatchDeliveryMode};
+use axon_proto::v2::DispatchDeliveryMode;
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -190,8 +190,16 @@ async fn make_way(
     mode: PromptDeliveryMode,
 ) -> Result<(Option<(Route, GateObservation)>, Option<Refusal>)> {
     let interrupt = mode == PromptDeliveryMode::Interrupt;
+    let (pane, instance) = (r.pane_key.parse()?, r.instance_id.parse()?);
+    // If a menu may be open, that has to go first.
+    let in_doubt = interrupt
+        && !matches!(
+            m.needs_esc(&pane, &instance, Purpose::Interrupt).await,
+            Ok(Need::Turn | Need::Nothing) | Err(Refusal::NotInFront)
+        );
     if mode != PromptDeliveryMode::Queue
-        && let Some(way) = m.way_past_box(r, text, interrupt).await?
+        && !in_doubt
+        && let Some(way) = m.way_for_prompt(r, text, interrupt).await?
     {
         return Ok((Some(way), None));
     }
@@ -351,16 +359,11 @@ async fn submit(
     };
     if let Some(claim) = claim {
         let r = record.clone();
-        let (session, item, done, no_box) = Box::pin(apply(
-            m, record, claim, &observed, route, mode, esc, force, false,
-        ))
-        .await?;
+        let (session, item, done) =
+            Box::pin(apply(m, record, claim, &observed, route, mode, esc, force)).await?;
         if force {
             if !done {
-                return Err(match no_box {
-                    Some(refusal) => refusal_error(refusal),
-                    None => refused(m, &r, "delivery deferred").await,
-                });
+                return Err(refused(m, &r, "delivery deferred").await);
             }
             return Ok(json!({"ok":true,"session":session,"mode":"cut_in_text","item":item}));
         }
@@ -370,7 +373,6 @@ async fn submit(
         // There may be another way for it.
         m.notify.notify_one();
         let refusal = match purpose(mode) {
-            _ if no_box.is_some() => no_box,
             Purpose::OwnMenu => why(m, &r, mode, no_esc).await?,
             _ => {
                 m.refusal(&r.pane_key.parse()?, &r.instance_id.parse()?)
@@ -432,8 +434,7 @@ async fn apply(
     mode: PromptDeliveryMode,
     esc: Option<&EscKey>,
     discard_unsent: bool,
-    is_told: bool,
-) -> Result<(AgentSession, TimelineItem, bool, Option<Refusal>)> {
+) -> Result<(AgentSession, TimelineItem, bool)> {
     let Delivery::Prompt(prompt) = &claim.item().delivery else {
         unreachable!()
     };
@@ -449,7 +450,6 @@ async fn apply(
         _ => Sender::User,
     };
     let text = &prompt.text;
-    let mut refusal = None;
     let outcome = match route {
         None => m.inject_prompt(key, observed, text, dispatch, sender).await,
         Some(route) => {
@@ -457,8 +457,6 @@ async fn apply(
             let interrupt = mode == PromptDeliveryMode::Interrupt;
             let instance = &claim.item().instance_id;
             let before = m.last_esc(instance);
-            // Esc may put a prompt there too, but that is what the user wants.
-            let has_text = m.has_text_in_box(&r, instance);
             let sent = m.put_prompt(&r, &route, &prompt.text, idle, interrupt, esc);
             let mut outcome = sent.await;
             // One Esc is enough to end the turn.
@@ -472,12 +470,9 @@ async fn apply(
                 && (discard_unsent || interrupt)
                 && let Some(esc) = esc
                 && let Ok(Ok(_)) = m.free_box(esc, purpose).await
+                && let Ok(gate) = gate_now(m, &r).await
             {
-                if !is_told && (has_text || m.has_typed(instance)) {
-                    refusal = Some(Refusal::Draft);
-                } else if let Ok(gate) = gate_now(m, &r).await {
-                    outcome = m.inject_prompt(key, &gate, text, dispatch, sender).await;
-                }
+                outcome = m.inject_prompt(key, &gate, text, dispatch, sender).await;
             }
             outcome
         }
@@ -512,7 +507,7 @@ async fn apply(
     if outcome == WriteOutcome::Delivered {
         m.note_sent(number);
     }
-    Ok((session, item, outcome == WriteOutcome::Delivered, refusal))
+    Ok((session, item, outcome == WriteOutcome::Delivered))
 }
 
 pub(super) async fn send_now(m: &Mesh, r: SessionRecord, req: Request) -> Result<Value> {
@@ -557,11 +552,6 @@ async fn send_item(
     mode: PromptDeliveryMode,
 ) -> Result<Value> {
     let id = item_id(&r, &qid)?;
-    // Then the client has asked whether the text in the box may go along.
-    let is_told = r.session.queue.iter().any(|q| {
-        let has_draft = matches!(q.waits_for, Some(WaitsFor::Draft | WaitsFor::Typing));
-        q.id == qid && (q.takes_draft || has_draft)
-    });
     let key = r.pane_key.parse()?;
     // The second of two clicks finds nothing more to send.
     let esc = m.esc_key(&key, &r.instance_id.parse()?).await;
@@ -603,7 +593,7 @@ async fn send_item(
         })
         .await?;
     let again = r.clone();
-    let (session, item, sent, no_box) = Box::pin(apply(
+    let (session, item, sent) = Box::pin(apply(
         m,
         r,
         claim,
@@ -612,14 +602,10 @@ async fn send_item(
         mode,
         Some(&esc),
         false,
-        is_told,
     ))
     .await?;
     if !sent {
-        return Err(match no_box {
-            Some(refusal) => refusal_error(refusal),
-            None => refused(m, &again, "delivery deferred").await,
-        });
+        return Err(refused(m, &again, "delivery deferred").await);
     }
     Ok(
         json!({"ok":true,"session":session,"mode":"cut_in_queue","item":item,"consumedQueueItemId":qid}),

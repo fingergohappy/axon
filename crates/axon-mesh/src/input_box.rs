@@ -1,23 +1,10 @@
-//! What is in the input box of an agent when a message goes through it, and what
-//! is left there after that.
+//! What is left in the input box of an agent after a message has gone through it.
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use axon_dispatch::{DispatchService, SessionRecord, SessionService};
-use axon_proto::{
-    address::{InstanceId, PaneKey},
-    v1::{SessionStatus, WaitsFor},
-    v2::GateObservation,
-};
+use axon_proto::address::InstanceId;
 use axon_providers::AgentProvider;
 
-use crate::{
-    DraftState, Mesh,
-    courier::{Mark, Route},
-    way_out::{Need, Purpose},
-    without_space,
-    workers::gate::Refusal,
-};
+use crate::{DraftState, Mesh, without_space};
 
 /// No write takes so long.
 const LONGEST_WRITE: Duration = Duration::from_secs(30);
@@ -26,23 +13,20 @@ const LONGEST_WRITE: Duration = Duration::from_secs(30);
 /// a message has gone that they had to wait for.
 const AFTER_CLIENT: Duration = Duration::from_secs(10);
 
-/// An agent does not report that another program is in front, or that it shows
-/// another conversation.
-const LOOK_AGAIN: Duration = Duration::from_secs(30);
+/// A report that comes later can be about anything.
+const REPORTED_WITHIN: Duration = Duration::from_secs(30);
 
 fn next_number() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A message that goes through the box. Only a report of the agent that contains
-/// it tells that the box was sent.
+/// A message that goes through the box together with what was there before.
 pub(crate) struct Boxed {
     id: u64,
     /// Without spaces.
     text: String,
-    is_entered: bool,
-    is_reported: bool,
+    pub(crate) entered_at: Option<Instant>,
     /// Something was pressed that may have come before Enter or after it.
     is_disturbed: bool,
 }
@@ -63,59 +47,26 @@ impl DraftState {
         }
     }
 
-    fn message_begins(&mut self, text: &str, has_keys_under_way: bool) -> u64 {
-        let text = without_space(text);
-        // A late report of one with the same words could be taken for this one's.
-        let has_twin = (self.boxed.as_ref()).is_some_and(|other| other.text.contains(&text));
-        let id = next_number();
-        self.boxed = Some(Boxed {
-            id,
-            is_entered: false,
-            is_reported: false,
-            is_disturbed: has_keys_under_way
-                || has_twin
-                || text.is_empty()
-                || !self.tracker.is_between_keys(),
-            text,
-        });
-        id
-    }
-
-    fn message_ended(&mut self, id: u64, is_entered: bool) {
-        let is_same = |message: &mut Boxed| message.id == id;
-        if !is_entered {
-            self.boxed.take_if(is_same);
-        } else if let Some(message) = self.boxed.as_mut().filter(|m| m.id == id) {
-            message.is_entered = true;
-        }
-        self.empty_if_sent();
-    }
-
-    /// The agent has got this prompt, and not from elsewhere. That can be known
-    /// before it is known that Enter was written.
+    /// The agent has got this prompt, and not from elsewhere. Only that tells what
+    /// Enter has done: it may as well have made a new line, or chosen something.
     pub(crate) fn prompt_reported(&mut self, prompt: &str) {
-        if let Some(message) = &mut self.boxed {
-            message.is_reported |= without_space(prompt).contains(&message.text);
-        }
-        self.empty_if_sent();
-    }
-
-    fn empty_if_sent(&mut self) {
-        let is_sent = |message: &mut Boxed| message.is_entered && message.is_reported;
-        let Some(message) = self.boxed.take_if(is_sent) else {
+        let prompt = without_space(prompt);
+        let is_this = |message: &mut Boxed| {
+            // With what was in the box before it, it is longer. The same words
+            // alone are those of another message.
+            message.entered_at.is_some()
+                && prompt.len() > message.text.len()
+                && prompt.ends_with(&message.text)
+        };
+        let Some(message) = self.boxed.take_if(is_this) else {
             return;
         };
-        if !message.is_disturbed {
+        let is_recent = |at: Instant| at.elapsed() < REPORTED_WITHIN;
+        if !message.is_disturbed && message.entered_at.is_some_and(is_recent) {
             self.tracker.emptied();
             self.dialog = Default::default();
             self.interrupted = false;
         }
-    }
-
-    /// Whether the box itself holds text that a message would take along.
-    /// `gives_back`: the agent puts a prompt there that was stopped with Esc.
-    fn holds_text(&self, gives_back: bool) -> bool {
-        self.tracker.holds_text() || gives_back && self.interrupted
     }
 }
 
@@ -156,34 +107,6 @@ impl Drop for Keys {
         }
     }
 }
-
-/// All that changes with what the agent reports and what is pressed, by which
-/// the way of a message is chosen. To look at it takes no work.
-#[derive(PartialEq)]
-struct Stamp {
-    item: String,
-    status: SessionStatus,
-    is_certain: bool,
-    hook_at: Option<i64>,
-    conversation: String,
-    process: String,
-    run: String,
-    is_covered: bool,
-    has_command: bool,
-    is_reading: bool,
-    mark: Mark,
-}
-
-/// Whether the first message takes along what is in the box, and when that was
-/// found out.
-pub(crate) struct Takes {
-    stamp: Stamp,
-    pub(crate) at: Instant,
-    takes_draft: bool,
-}
-
-/// The number of a message, when it was written, and why it waits.
-type Noted = Option<(i64, i64, WaitsFor)>;
 
 impl Mesh {
     /// Call this before anything is written that is no message.
@@ -246,171 +169,26 @@ impl Mesh {
             tracker if tracker.is_clean() => Before::Nothing,
             _ => Before::Unsure,
         };
-        let id = draft.message_begins(text, self.has_keys_under_way(instance));
+        let id = next_number();
+        draft.boxed = Some(Boxed {
+            id,
+            text: without_space(text),
+            entered_at: None,
+            is_disturbed: self.has_keys_under_way(instance) || !draft.tracker.is_between_keys(),
+        });
         Some((id, before))
     }
 
-    pub(crate) async fn message_ended(&self, instance: &InstanceId, id: u64, is_entered: bool) {
-        let of = instance.clone();
-        let noted = self
-            .db(move |m| m.settle_input(&of, |d| d.message_ended(id, is_entered)))
-            .await;
-        if let Err(error) = noted {
-            tracing::warn!(%instance, %error, "cannot note what became of the input box");
+    /// A report that came before this is about another message.
+    pub(crate) fn message_ended(&self, instance: &InstanceId, id: u64, is_entered: bool) {
+        let mut drafts = self.drafts.lock().unwrap();
+        let Some(draft) = drafts.get_mut(instance) else {
+            return;
+        };
+        if !is_entered {
+            draft.boxed.take_if(|message| message.id == id);
+        } else if let Some(message) = draft.boxed.as_mut().filter(|m| m.id == id) {
+            message.entered_at = Some(Instant::now());
         }
-    }
-
-    /// Whether the box holds text that a message would take along.
-    pub(crate) fn has_text_in_box(&self, record: &SessionRecord, instance: &InstanceId) -> bool {
-        let provider = self.providers.registry.get(record.session.provider);
-        let gives_back = gives_back(provider.as_deref());
-        let drafts = self.drafts.lock().unwrap();
-        drafts
-            .get(instance)
-            .is_some_and(|d| d.holds_text(gives_back))
-    }
-
-    /// Whether somebody has typed text that is still in the box.
-    pub(crate) fn has_typed(&self, instance: &InstanceId) -> bool {
-        let drafts = self.drafts.lock().unwrap();
-        drafts.get(instance).is_some_and(|d| d.holds_text(false))
-    }
-
-    /// The way past the box for a message that is to be sent now. None if it has
-    /// to go through the box.
-    pub(crate) async fn way_past_box(
-        &self,
-        record: &SessionRecord,
-        text: &str,
-        interrupt: bool,
-    ) -> Result<Option<(Route, GateObservation)>> {
-        if interrupt {
-            // If a menu may be open, that has to go first.
-            let (pane, instance) = (record.pane_key.parse()?, record.instance_id.parse()?);
-            let need = self.needs_esc(&pane, &instance, Purpose::Interrupt).await;
-            if !matches!(
-                need,
-                Ok(Need::Turn | Need::Nothing) | Err(Refusal::NotInFront)
-            ) {
-                return Ok(None);
-            }
-        }
-        self.way_for_prompt(record, text, interrupt).await
-    }
-
-    /// Whether this message would take along the text in the box if the user has
-    /// it sent now, or has the turn ended for it.
-    async fn takes_draft(&self, record: &SessionRecord, text: &str) -> Result<bool> {
-        #[cfg(test)]
-        self.looks_for_a_way
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        for interrupt in [false, true] {
-            let way = Box::pin(self.way_past_box(record, text, interrupt)).await?;
-            if way.is_none() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Notes for clients why the first message of the user waits, and whether it
-    /// would take along the text in the box. This is done all the time while one
-    /// waits, so the way is only looked for again if something has changed.
-    pub(crate) async fn note_first(
-        &self,
-        key: &PaneKey,
-        reason: WaitsFor,
-        instance: Option<InstanceId>,
-    ) -> Result<Noted> {
-        let instance = instance.filter(|id| {
-            let drafts = self.drafts.lock().unwrap();
-            drafts.get(id).is_some_and(|d| d.holds_text(true))
-        });
-        let pane = key.clone();
-        let found = self
-            .db(move |m| {
-                let takes_draft = match &instance {
-                    Some(instance) => match m.known_to_take(instance)? {
-                        Ok(known) => known,
-                        Err(new) => return Ok(Err(new)),
-                    },
-                    None => false,
-                };
-                let service = DispatchService::new(m.store.clone());
-                Ok(Ok(service.note_wait(&pane, reason, takes_draft)?))
-            })
-            .await?;
-        let (record, stamp) = match found {
-            Ok(noted) => return Ok(noted),
-            Err(new) => *new,
-        };
-        let text = &record.session.queue[0].text;
-        let takes_draft = self.takes_draft(&record, text).await?;
-        let takes = Takes {
-            stamp,
-            at: Instant::now(),
-            takes_draft,
-        };
-        let instance = record.instance_id.parse()?;
-        self.takes.lock().unwrap().insert(instance, takes);
-        let pane = key.clone();
-        self.db(move |m| {
-            let service = DispatchService::new(m.store.clone());
-            Ok(service.note_wait(&pane, reason, takes_draft)?)
-        })
-        .await
-    }
-
-    /// Err with what to look at if that is not known, or not any more.
-    #[allow(clippy::type_complexity)]
-    fn known_to_take(
-        &self,
-        instance: &InstanceId,
-    ) -> Result<std::result::Result<bool, Box<(SessionRecord, Stamp)>>> {
-        let sessions = SessionService::new(self.store.clone());
-        let record = sessions.by_instance(instance.as_str())?;
-        let Some(record) = record.filter(|r| r.active) else {
-            return Ok(Ok(false));
-        };
-        let Some(item) = record.session.queue.first().map(|q| q.id.clone()) else {
-            return Ok(Ok(false));
-        };
-        // Nothing can be sent now, and what is typed is an answer.
-        if record.session.status == SessionStatus::Waiting
-            || self.has_dialog(instance)
-            || !self.has_text_in_box(&record, instance)
-        {
-            return Ok(Ok(false));
-        }
-        let (is_covered, has_command) = {
-            let drafts = self.drafts.lock().unwrap();
-            drafts.get(instance).map_or((false, false), |d| {
-                (
-                    d.tracker.is_covered() || d.may_be_in_a_menu(),
-                    d.untouched_command().is_some(),
-                )
-            })
-        };
-        let stamp = Stamp {
-            item,
-            status: record.session.status,
-            is_certain: record.state_known,
-            hook_at: record.hook_at,
-            conversation: format!("{} {}", record.native_session_id, record.transcript_path),
-            process: record.process.clone(),
-            run: record.run_id.clone(),
-            is_covered,
-            has_command,
-            is_reading: self.mailboxes.is_reading(instance),
-            mark: self.courier.mark(instance),
-        };
-        let takes = self.takes.lock().unwrap();
-        if let Some(known) = takes.get(instance)
-            && known.stamp == stamp
-            && known.at.elapsed() < LOOK_AGAIN
-        {
-            return Ok(Ok(known.takes_draft));
-        }
-        Ok(Err(Box::new((record, stamp))))
     }
 }

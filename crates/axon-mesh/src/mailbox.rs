@@ -95,18 +95,6 @@ impl Mailboxes {
         waiting.get(instance).is_some_and(|r| !r.sender.is_closed())
     }
 
-    /// The same as `takes_prompts`, for whoever cannot wait.
-    pub(crate) fn is_reading(&self, instance: &InstanceId) -> bool {
-        let reads = |r: &Reader| r.takes_prompts && !r.sender.is_closed();
-        let is_there = self
-            .waiting
-            .lock()
-            .unwrap()
-            .get(instance)
-            .is_some_and(reads);
-        is_there || self.is_back_soon(instance)
-    }
-
     /// Whether the agent gets here what the user has written.
     pub(crate) async fn takes_prompts(&self, instance: &InstanceId) -> bool {
         loop {
@@ -197,16 +185,6 @@ impl Mailboxes {
     ) -> tokio::task::JoinHandle<bool> {
         let letter = self.wait(instance, true).unwrap();
         tokio::spawn(async move { letter.await.is_ok() })
-    }
-
-    /// For tests: one that ends with the first message and does not confirm it.
-    #[cfg(test)]
-    pub(crate) fn failing_reader(
-        &self,
-        instance: &InstanceId,
-    ) -> tokio::task::JoinHandle<Option<String>> {
-        let letter = self.wait(instance, true).unwrap();
-        tokio::spawn(async move { letter.await.ok().map(|l| l.text) })
     }
 
     /// For tests: one that goes on waiting, also takes prompts, and notes all.

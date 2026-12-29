@@ -1029,7 +1029,6 @@ pub(super) fn sync_prompts(
                     None => vec![],
                 },
                 waits_for: None,
-                takes_draft: false,
             })
         })
         .collect::<Result<Vec<_>>>()?;
