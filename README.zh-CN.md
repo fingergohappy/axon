@@ -287,12 +287,17 @@ axon mac script 'tell application "Notes" to activate'
 
 ### 6. 手机通知
 
-App Store 版的 SiliGo 不用任何设置就能收到通知。通知经过一个中转（[`deploy/push-relay`](./deploy/push-relay)），它把标题和最多 160 字的预览交给 Apple，不保存。每个设备令牌每天最多 1000 次。
+SiliGo 不用任何设置就能收到通知。**默认情况下，通知的标题和正文会经过本项目运行的中转**（在 Cloudflare 上，代码见 [`deploy/push-relay`](./deploy/push-relay)），由它交给 Apple。手机登记接收通知之前，什么都不会发出去。
 
-要改的话，在 `~/.config/axon/config.toml` 里写下面其中一行，再运行 `axon service restart`：
+- **它收到什么**：手机的设备令牌；标题，里面有会话名（默认是所在目录的名字）和机器名；最多 160 字的正文；会话和请求的 ID，以及是哪种 agent。正文是 agent 最后说的话，或者它请你批准的内容，后者可能就是**它要执行的命令**。实时活动另外带有 agent 的状态、最多 80 字的正文和上下文用量。
+- **它看得到什么**：以上全部。连接是加密的，但不是端到端加密。
+- **它留下什么**：不保存标题和正文，也不写日志。为了计数，会保存设备令牌的哈希（截短）、最后一次通知的日期和次数，从那天起约一周后删除。
+- 每个设备令牌每天最多 1000 次。
+
+要改的话，在 `~/.config/axon/config.toml` 里写下面其中一行，再运行 `axon service restart`。每台机器都要改，因为各台机器只推送自己的会话：
 
 ```toml
-push_relay_url = "off"                       # 不用中转
+push_relay_url = "off"                       # 不用中转；没配 APNs 或 Bark 就不发通知
 push_relay_url = "https://push.example.com"  # 换成自己的，口令写在 push_relay_token
 ```
 

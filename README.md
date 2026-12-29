@@ -287,12 +287,17 @@ axon mac script 'tell application "Notes" to activate'
 
 ### 6. Notifications on the Phone
 
-SiliGo from the App Store gets notifications without any setup. They go through a relay ([`deploy/push-relay`](./deploy/push-relay)), which passes the title and a preview of at most 160 characters on to Apple and does not store them. Each device token gets 1000 notifications a day.
+SiliGo gets notifications without any setup. **By default, their title and text go through a relay that this project runs** on Cloudflare ([`deploy/push-relay`](./deploy/push-relay)), which hands them to Apple. Nothing is sent before a phone has registered for notifications.
 
-To change this, set one of these in `~/.config/axon/config.toml` and run `axon service restart`:
+- **What it receives**: the device token of the phone; a title with the name of the session (by default that of its folder) and of the machine; a text of at most 160 characters; the IDs of the session and the request, and which agent it is. The text is what the agent said last, or what it asks you to approve, which can be **the command it wants to run**. A Live Activity also gets the state of the agent, at most 80 characters of that text and how full its context is.
+- **What it can see**: all of this. The connections are encrypted, but not end to end.
+- **What it keeps**: no titles, no texts and no logs. To count, it keeps a shortened hash of the device token, the day of the last notification and a number, for about a week after that day.
+- Each device token gets at most 1000 notifications a day.
+
+To change this, put one of these lines into `~/.config/axon/config.toml` and run `axon service restart`. Do it on every machine, because each one sends the notifications of its own sessions:
 
 ```toml
-push_relay_url = "off"                       # no relay
+push_relay_url = "off"                       # no relay, so no notifications without APNs or Bark
 push_relay_url = "https://push.example.com"  # your own, with push_relay_token as its bearer token
 ```
 

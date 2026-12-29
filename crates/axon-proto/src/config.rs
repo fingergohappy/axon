@@ -312,8 +312,8 @@ impl NodeConfig {
     }
 
     /// The address and bearer token of the relay for phone notifications. The
-    /// default one serves nodes that have set up no other way to push, and
-    /// never gets a token: whichever is configured belongs to another relay.
+    /// default one, which gets no token, serves only nodes on which nothing
+    /// about pushing is set up, not even in part.
     pub fn push_relay(&self) -> Option<(&str, &str)> {
         match self.push_relay_url.trim() {
             "" => [
@@ -322,6 +322,7 @@ impl NodeConfig {
                 &self.apns_team_id,
                 &self.apns_bundle_id,
                 &self.bark_url,
+                &self.push_relay_token,
             ]
             .iter()
             .all(|v| v.trim().is_empty())
@@ -668,8 +669,6 @@ mod tests {
             "push_relay_url = ''",
             "push_relay_url = ' '\nbark_url = ' '",
             "apns_sandbox = true",
-            // Not for this relay, which would refuse it.
-            "push_relay_token = 'secret'",
         ] {
             assert_eq!(relay(unset), default, "{unset}");
         }
@@ -680,6 +679,8 @@ mod tests {
             // Incomplete. The daemon reports it instead of using the relay.
             "apns_key_id = 'K'",
             "bark_url = 'https://bark.example/key'",
+            // Of a relay whose address is missing.
+            "push_relay_token = 'secret'",
         ] {
             assert_eq!(relay(other), None, "{other}");
         }

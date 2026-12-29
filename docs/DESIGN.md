@@ -155,7 +155,7 @@
   - `unreadDone` 由 Owner 维护单调 `done_rev` 与 `read_through` 比较派生，命名/置顶按字段版本补丁合并，防止离线重连吞掉新未读。
   - 一轮结束的推送正文是这一轮 agent 最后说的话。claude、codex、pi 用结束 hook 自带的 `last_assistant_message`；agy 的 hook 没有正文，但 `PreInvocation` 的 `initialNumSteps` 给出这次模型调用在会话文件里的起始步号，推送最多等 5 秒，直到 watcher 读到该步号之后的回复（丢了 `PreInvocation` 就取上一轮之后的下一条）。等待不读文件，不比较时间，只拖住同一会话的推送。没有或拿不准时是「已完成」，被打断是「已中断」，不会显示上一轮的话。
   - 每个结束 hook 就是一次结束，各推一次。只在会话文件里看到的结束是后备：最多等 5 秒，hook 来了就丢掉；后面又有文字或工具，说明 agent 还在干活，也丢掉；否则推送，下一轮已开始时立即推。hook 之后才读到的同一句不再推。拿不准是不是同一次结束时，推。这些在 `runtime/reply.rs`，只存内存，不参与会话状态的判断。会话空闲后的 `preview` 也是 agent 的话，只在有新内容时改。推送正文去掉 Markdown 标记，`preview` 保留。
-  - `devices` 按字段版本化 + 撤销墓碑跨 peer 同步；设备登记的 `muted` 是设备级静音，与会话的 `muted` 互不影响，登记的返回用 `mutedHosts` 列出已确认对该设备静音的节点（旧版节点不在其中，客户端对其会话仍需逐个静音）；每个节点配置同一套 APNs `.p8` / Push Relay / Bark 凭据，仅权威状态迁移按 `(agentSessionId, eventKey, deviceId)` 去重触发推送，并同步带短 TTL 的设备前台租约避免重复打扰，自动清理 `DeviceTokenNotForTopic` 失效 token。
+  - `devices` 按字段版本化 + 撤销墓碑跨 peer 同步；设备登记的 `muted` 是设备级静音，与会话的 `muted` 互不影响，登记的返回用 `mutedHosts` 列出已确认对该设备静音的节点（旧版节点不在其中，客户端对其会话仍需逐个静音）；每个节点配置同一套 APNs `.p8` / Push Relay / Bark 凭据，什么都没配时走项目的中转（`deploy/push-relay`，不带口令，`push_relay_url = "off"` 关闭），仅权威状态迁移按 `(agentSessionId, eventKey, deviceId)` 去重触发推送，并同步带短 TTL 的设备前台租约避免重复打扰，自动清理 `DeviceTokenNotForTopic` 失效 token。
 
 #### 可选适配器：Nekox 本地原生 Tab 桥接（`/internal/adapter` 仅限私有 Unix Socket）
 - 后台 `axon daemon` 无法直接持有 `Nekox.app` 进程里 `⌘T` 纯本地临时 Tab（不经 `axon-shim`）的私有 PTY master fd。
