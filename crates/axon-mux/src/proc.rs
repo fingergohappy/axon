@@ -141,6 +141,41 @@ pub fn is_gone(pid: u32, start_time: u64) -> bool {
     is_missing || identity(pid).is_some_and(|info| info.start != start_time || info.zombie)
 }
 
+/// Whether there is a shim that may belong to one of these panes, although their
+/// programs are gone. `live` are the programs of the panes that answer.
+pub(crate) fn has_ending_shim(
+    program: &std::ffi::OsStr,
+    instances: &[String],
+    live: &[u32],
+) -> io::Result<bool> {
+    let all = ProcessSnapshot::capture()?;
+    let is_shim = |info: &ProcessInfo| {
+        let is_it = |argv: Vec<String>| {
+            argv.len() == 2
+                && argv[1] == "shim"
+                && std::path::Path::new(&argv[0]).file_name() == Some(program)
+        };
+        !info.stat.starts_with('Z') && argv(info.pid).is_some_and(is_it)
+    };
+    let is_of_another = |pid: &u32| {
+        let env = || read_process_env_keys(*pid, &["AXON_INSTANCE_ID"])?.remove("AXON_INSTANCE_ID");
+        live.contains(pid)
+            || match env() {
+                // What a program has left behind belongs to the same shim.
+                Some(instance) => !instances.contains(&instance),
+                // Not to be read, as in a container. The program of a pane leads
+                // the session of its terminal, and that one is gone here.
+                None => all.get(*pid).is_some_and(|info| {
+                    session_of(*pid) == Some(*pid) && !matches!(&*info.tty, "" | "-" | "?" | "??")
+                }),
+            }
+    };
+    Ok(all.by_pid.values().any(|info| {
+        let programs = || all.children.get(&info.pid).into_iter().flatten();
+        is_shim(info) && !programs().any(is_of_another)
+    }))
+}
+
 /// The command line of this process.
 pub fn argv(pid: u32) -> Option<Vec<String>> {
     #[cfg(target_os = "linux")]

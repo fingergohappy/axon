@@ -68,6 +68,22 @@ impl WorkspaceTreeService {
         })
     }
 
+    /// The end of a pane whose shim has not told of it. A persisted agent comes
+    /// back, as after a restart of the machine, so what waits for it stays.
+    pub fn record_lost(&self, record: &ShimExitRecord) -> Result<()> {
+        self.store.write(|tx| {
+            tx.execute(
+                "UPDATE persisted_agents SET pending_restore=1,updated_at=unixepoch()
+                 WHERE instance_id=? AND restore_failed=0 AND trim(native_session_id)<>''",
+                [record.instance_id.as_str()],
+            )?;
+            if !accept_exit(tx, record, "")? {
+                return Err(Error::Conflict("unmatched shim exit"));
+            }
+            Ok(())
+        })
+    }
+
     /// Run before delivery workers start. Contradictory evidence is quarantined
     /// per instance and cannot prevent recovery of unrelated in-flight writes.
     pub fn reconcile_startup(

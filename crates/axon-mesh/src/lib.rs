@@ -1567,35 +1567,36 @@ impl Mesh {
     async fn lost_panes(
         &self,
         unverified: Vec<axon_dispatch::tree::PaneInstance>,
+        live: &[axon_proto::v2::ShimHandshake],
         current_boot: &str,
     ) -> (
         Vec<axon_proto::v2::ShimExitRecord>,
         Vec<axon_dispatch::tree::PaneInstance>,
     ) {
-        let (mut lost, mut kept) = (Vec::new(), Vec::new());
-        for pane in unverified {
-            let id = pane.pane_key.pane_id();
-            let is_lost = match (pane.child_pid, pane.child_start_time) {
-                (Some(pid), Some(start)) if pane.boot_id.as_deref() == Some(current_boot) => {
-                    let child = (pid, start);
-                    self.mux.clear_lost(id, &pane.instance_id, child).await
-                }
-                _ => false,
-            };
-            if is_lost {
-                lost.push(axon_proto::v2::ShimExitRecord {
-                    pane_id: id.to_owned(),
-                    instance_id: pane.instance_id,
-                    exit_code: None,
-                    exit_reason: "shim_lost".into(),
-                    final_offset: 0,
-                    exited_at: chrono::Utc::now(),
-                });
-            } else {
-                kept.push(pane);
-            }
-        }
-        (lost, kept)
+        let of_this_boot = unverified
+            .iter()
+            .filter(|pane| pane.boot_id.as_deref() == Some(current_boot));
+        let asked = of_this_boot.filter_map(|pane| {
+            Some(axon_mux::Unverified {
+                id: pane.pane_key.pane_id().to_owned(),
+                instance: pane.instance_id.clone(),
+                child: (pane.child_pid?, pane.child_start_time?),
+            })
+        });
+        let lost = self.mux.clear_lost(asked.collect(), live).await;
+        let is_kept = |pane: &axon_dispatch::tree::PaneInstance| {
+            !lost.iter().any(|lost| lost.instance == pane.instance_id)
+        };
+        let kept = unverified.into_iter().filter(is_kept).collect();
+        let ended = |pane: axon_mux::Unverified| axon_proto::v2::ShimExitRecord {
+            pane_id: pane.id,
+            instance_id: pane.instance,
+            exit_code: None,
+            exit_reason: "shim_lost".into(),
+            final_offset: 0,
+            exited_at: chrono::Utc::now(),
+        };
+        (lost.into_iter().map(ended).collect(), kept)
     }
 
     async fn startup(&self) -> Result<()> {
@@ -1641,14 +1642,17 @@ impl Mesh {
         );
         let recovered_unknown_dispatches = actions.recovered_unknown_dispatches;
         let ack_exits = actions.ack_exits;
-        let (lost, unverified_panes) = self.lost_panes(actions.unverified, &current_boot).await;
+        let (lost, unverified_panes) = self
+            .lost_panes(actions.unverified, &live_handshakes, &current_boot)
+            .await;
         let any_lost = !lost.is_empty();
         match self
             .db(move |m| {
                 let tree = WorkspaceTreeService::new(m.store.clone());
                 for exit in &lost {
                     tracing::info!(pane = %exit.pane_id, "nothing is left of this pane");
-                    if let Err(error) = tree.record_exit(exit) {
+                    // What waits for an agent that comes back stays.
+                    if let Err(error) = tree.record_lost(exit) {
                         tracing::warn!(pane = %exit.pane_id, %error, "cannot end a lost pane");
                     }
                 }
@@ -1664,7 +1668,6 @@ impl Mesh {
                         .migrate_sender(old_key, old_inst, new_key, new_inst);
                 }
                 if any_lost {
-                    // What waits for an agent that comes back stays.
                     m.prune_dispatches_in_db()?;
                 }
                 Ok(report)
@@ -1685,17 +1688,7 @@ impl Mesh {
                     );
                 }
                 if persist_report.pending_restore > 0 {
-                    match self.restore_persisted_agents(false).await {
-                        Ok(res) => tracing::info!(
-                            restored = res.restored.len(),
-                            skipped = res.skipped,
-                            failed = res.failed,
-                            "auto-restored persisted agents"
-                        ),
-                        Err(error) => {
-                            tracing::warn!(%error, "auto-restore of persisted agents failed");
-                        }
-                    }
+                    persist::log_restored(&self.restore_at_start().await);
                 }
             }
             Err(error) => {

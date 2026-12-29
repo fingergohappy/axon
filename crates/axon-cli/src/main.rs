@@ -662,9 +662,15 @@ async fn run(cli: Cli) -> Result<()> {
             let is_local = client::target_host(&node, create.host.as_deref())? == node;
             let created = api.create(&node, create, cmd, None).await;
             let program = program.as_deref().unwrap_or_default();
+            if let Err(error) = &created
+                && let Some(client::NamePatchFailed(key)) = error.downcast_ref()
+            {
+                // Perhaps there is nothing left to name.
+                api.check_start(&node, key).await?;
+            }
             let key = created.map_err(|error| api.explain_start(error, program, is_local))?;
             if !program.is_empty() {
-                api.check_start(&node, &key, program).await?;
+                api.check_start(&node, &key).await?;
             }
             println!("{key}");
         }

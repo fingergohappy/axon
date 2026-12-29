@@ -1413,7 +1413,11 @@ fn a_restored_agent_gets_its_own_empty_session() {
     let mut node = Node::configure(root.path(), "a", free_tcp(), "");
     let bin = node.dir.join("bin");
     fs::create_dir(&bin).unwrap();
-    fs::write(bin.join("codex"), "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::write(
+        bin.join("codex"),
+        "#!/bin/sh\n[ \"$1\" = --help ] || exec sleep 60\n",
+    )
+    .unwrap();
     fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     node.start_with(&[("PATH", &path)]);
@@ -1511,6 +1515,49 @@ fn who_starts_a_program_hears_why_it_is_not_there() {
         text.contains("exit code 3") && text.contains("no licence"),
         "{text}"
     );
+    let text = refused(&old, &["new", "--cmd", "exit 3"]);
+    assert!(
+        text.contains("exit code 3") && text.contains("It printed nothing."),
+        "{text}"
+    );
+    // Not every 127 is a program that the PATH lacks.
+    let text = refused(&old, &["new", "--cmd", "echo no licence; exit 127"]);
+    assert!(
+        text.contains("exit code 127")
+            && text.contains("no licence")
+            && !text.contains("not found"),
+        "{text}"
+    );
+    fs::write(new.join("not-executable"), "#!/bin/sh\n").unwrap();
+    let there = [
+        "run",
+        "--cwd",
+        new.to_str().unwrap(),
+        "--",
+        "./not-executable",
+    ];
+    let text = refused(&old, &there);
+    assert!(
+        text.contains("Nothing was started") && !text.contains("not found"),
+        "{text}"
+    );
+    // The daemon may have seen the end before anybody asks.
+    let request = json!({"command": "echo no licence; exit 3"});
+    let http = |request: reqwest::blocking::RequestBuilder| -> Value {
+        let answer = request.bearer_auth(TOKEN).send().unwrap();
+        answer.error_for_status().unwrap().json().unwrap()
+    };
+    let panes = format!("http://{}/v1/panes", node.addr);
+    let pane = http(node.http.post(&panes).json(&request));
+    let key = pane["paneKey"].as_str().unwrap();
+    eventually("the end is known", || {
+        node.exists(
+            "SELECT 1 FROM pane_instances WHERE pane_key=? AND lifecycle_state='exited'",
+            key,
+        )
+    });
+    let ending = http(node.http.get(format!("{panes}/{key}/early-end")));
+    assert_eq!(ending["exitCode"], 3, "{ending}");
     let done = node.cli(None, &["new", "--cmd", "true"]);
     assert!(done.parse::<PaneKey>().is_ok(), "{done}");
     let stays = node.cli(None, &["new", "--cmd", "exec sleep 60"]);
@@ -1541,8 +1588,15 @@ fn an_agent_without_a_conversation_is_not_forgotten_without_a_word() {
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
     node.start();
-    let list = node.cli(None, &["restore", "--list"]);
-    assert!(list.contains("before its first turn"), "{list}");
+    for restores in 0..3 {
+        let list = node.cli(None, &["restore", "--list"]);
+        assert!(list.contains("before its first turn"), "{restores}: {list}");
+        let said = node.cli(None, &["restore"]);
+        assert!(
+            said.contains("failed=1") && said.contains("before its first turn"),
+            "{said}"
+        );
+    }
     node.stop(false);
 }
 
@@ -1628,58 +1682,310 @@ fn a_codex_that_axon_resumes_has_its_own_process() {
     node.stop(false);
 }
 
-/// The daemon is not ready before all agents are back.
+/// For the daemon it was there before the machine started again.
+fn persist_before_restart(node: &Node, n: u32, provider: &str) {
+    db_rw(node)
+        .execute(
+            "INSERT OR REPLACE INTO persisted_agents(
+                pane_key, instance_id, boot_id, session_id, session_name,
+                window_id, window_name, window_index, split_tree_json,
+                display_name, pinned, provider, native_session_id, cwd,
+                launch_args_json, pending_restore, updated_at
+             ) VALUES('a:p-'||?1,'i-'||?1,'an-earlier-boot','s-1','work','w-'||?1,'window '||?1,?1,
+                      '{\"root\":{\"kind\":\"leaf\",\"paneId\":\"p-'||?1||'\"},\"focusedPaneId\":\"p-'||?1||'\"}',
+                      'window '||?1,0,?3,'t-1',?2,'[]',0,unixepoch())",
+            rusqlite::params![n, node.dir.to_string_lossy(), provider],
+        )
+        .unwrap();
+}
+
+/// The live windows in their order.
+fn live_windows(node: &Node) -> Vec<String> {
+    let db = node.db();
+    let sql = "SELECT window_name FROM windows w WHERE EXISTS(SELECT 1 FROM pane_instances p
+         WHERE p.window_id=w.window_id AND p.lifecycle_state='live') ORDER BY window_index";
+    let mut found = db.prepare(sql).unwrap();
+    let rows = found.query_map([], |r| r.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
 #[test]
-fn codex_is_asked_once_for_all_agents_that_come_back() {
+fn a_codex_that_does_not_answer_holds_up_nobody_else() {
     let root = real_tempdir();
     let mut node = Node::configure(root.path(), "a", free_tcp(), "");
     let (bin, log) = (node.dir.join("bin"), node.dir.join("log"));
     fs::create_dir(&bin).unwrap();
-    // An old one, and one that hangs.
-    for help in ["exit", "exec sleep 30"] {
+    let install = |name: &str, script: String| {
+        fs::write(bin.join(name), script).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // It answers when the test lets it.
+    let (log_at, go) = (log.display(), node.dir.join("go"));
+    install(
+        "codex",
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{log_at}'\nif [ \"$*\" = --help ]; then while [ ! -e '{}' ]; do sleep 0.05; done; echo '  --no-daemon'; exit; fi\nexec sleep 60\n",
+            go.display()
+        ),
+    );
+    install("claude", "#!/bin/sh\nexec sleep 60\n".into());
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    node.start_with(&[("PATH", &path)]);
+    node.stop(false);
+    for (n, provider) in [(1, "codex"), (2, "claude"), (3, "codex"), (4, "claude")] {
+        persist_before_restart(&node, n, provider);
+    }
+    let began = Instant::now();
+    node.start_with(&[("PATH", &path)]);
+    // Its own limit is 15 seconds.
+    assert!(began.elapsed() < Duration::from_secs(10));
+    eventually("the others are back", || {
+        live_windows(&node) == ["window 2", "window 4"]
+    });
+    eventually("it is asked", || log.is_file());
+    fs::write(go, "").unwrap();
+    eventually("all are back in their order", || {
+        live_windows(&node) == ["window 1", "window 2", "window 3", "window 4"]
+    });
+    let said = || fs::read_to_string(&log).unwrap();
+    eventually("both run", || said().lines().count() == 3);
+    // Asked once for both of them.
+    let resumed = "--no-daemon resume t-1";
+    assert_eq!(
+        said().lines().collect::<Vec<_>>(),
+        ["--help", resumed, resumed]
+    );
+    for n in 1..=4 {
+        node.cli(None, &["kill", &format!("a:p-{n}")]);
+    }
+    node.stop(false);
+}
+
+/// Ends all that a pane consists of, as systemd does when a user logs out.
+fn lose(node: &mut Node, panes: &[&PaneKey]) {
+    let snapshot = axon_mux::ProcessSnapshot::capture().unwrap();
+    let pids: Vec<_> = panes
+        .iter()
+        .map(|key| node.pane(key).1)
+        .flat_map(|pid| [snapshot.get(pid).unwrap().ppid, pid])
+        .collect();
+    node.stop(true);
+    // Each shim before its program, or it would record the end of that.
+    for pid in &pids {
+        unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+    }
+    eventually("they are gone", || {
+        pids.iter()
+            .all(|pid| unsafe { libc::kill(*pid as i32, 0) } != 0)
+    });
+}
+
+/// A shim up to version 0.3.0 that writes down how its program has ended: nobody
+/// listens any more, and the record is not there yet.
+#[test]
+fn a_pane_that_ends_while_the_daemon_starts_is_not_lost() {
+    // The daemon waits for 3 seconds.
+    for writes_for in [1, 5] {
+        let root = real_tempdir();
+        let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+        let (bin, log) = (node.dir.join("bin"), node.dir.join("resumed"));
+        fs::create_dir(&bin).unwrap();
         let script = format!(
-            "#!/bin/sh\necho \"$1\" >> '{}'\nif [ \"$*\" = --help ]; then {help}; fi\nexec sleep 60\n",
+            "#!/bin/sh\n[ \"$1\" = --help ] && exit\necho \"$*\" >> '{}'\nexec sleep 60\n",
             log.display()
         );
         fs::write(bin.join("codex"), script).unwrap();
         fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let come_back = |node: &mut Node| {
-            node.start_with(&[("PATH", &path)]);
-            node.stop(false);
-            fs::remove_file(&log).ok();
-            for n in 1..=4 {
-                db_rw(node)
-                    .execute(
-                        "INSERT OR REPLACE INTO persisted_agents(
-                            pane_key, instance_id, boot_id, session_id, session_name,
-                            window_id, window_name, window_index, split_tree_json,
-                            display_name, pinned, provider, native_session_id, cwd,
-                            launch_args_json, pending_restore, updated_at
-                         ) VALUES('a:p-'||?1,'i-'||?1,'an-earlier-boot','s-1','work','w-'||?1,'x',?1,
-                                  '{\"root\":{\"kind\":\"leaf\",\"paneId\":\"p-'||?1||'\"},\"focusedPaneId\":\"p-'||?1||'\"}',
-                                  'x',0,'codex','t-1',?2,'[]',0,unixepoch())",
-                        rusqlite::params![n, root.path().to_string_lossy()],
-                    )
-                    .unwrap();
-            }
-            let began = Instant::now();
-            node.start_with(&[("PATH", &path)]);
-            let took = began.elapsed();
-            eventually("all are back", || {
-                let live = "SELECT count(*) FROM pane_instances WHERE lifecycle_state='live'";
-                node.db().query_row(live, [], |r| r.get(0)) == Ok(4)
-            });
-            for n in 1..=4 {
-                node.cli(None, &["kill", &format!("a:p-{n}")]);
-            }
-            let log = fs::read_to_string(&log).unwrap_or_default();
-            (log.lines().filter(|l| *l == "--help").count(), took)
+        node.start_with(&[("PATH", &path)]);
+        let command = ["new", "--cmd", "stty raw -echo; exec ./codex"];
+        let key: PaneKey = node.cli(None, &command).parse().unwrap();
+        node.started(&key, "codex");
+        // Another pane with its shim is no reason to wait.
+        let other: PaneKey = node
+            .cli(None, &["new", "--cmd", "exec sleep 61"])
+            .parse()
+            .unwrap();
+        node.cli(None, &["persist", &key.to_string()]);
+        db_rw(&node)
+            .execute("UPDATE persisted_agents SET native_session_id='t-1'", [])
+            .unwrap();
+        let instance = node.pane(&key).0;
+        lose(&mut node, &[&key]);
+
+        let shims = node.dir.join("shims");
+        let socket = shims.join(format!("{}.sock", key.pane_id()));
+        assert!(socket.exists());
+        let record = axon_proto::v2::ShimExitRecord {
+            pane_id: key.pane_id().into(),
+            instance_id: instance.parse().unwrap(),
+            exit_code: Some(0),
+            exit_reason: "exited".into(),
+            final_offset: 0,
+            exited_at: chrono::Utc::now(),
         };
-        let (asked, took) = come_back(&mut node);
-        assert_eq!(asked, 1, "{help}");
-        // It would be 20 if each of them waited for as long as a client does.
-        assert!(took < Duration::from_secs(10), "{help}: {took:?}");
+        let old = node.dir.join("old");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("record"), serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(old.join("record"), fs::Permissions::from_mode(0o600)).unwrap();
+        let exit = shims.join(format!("{}.{instance}.exit", key.pane_id()));
+        let script = format!(
+            "sleep {writes_for}\nmv '{}' '{}'\nrm -f '{}'\n",
+            old.join("record").display(),
+            exit.display(),
+            socket.display()
+        );
+        fs::write(old.join("shim"), script).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", old.join("axon")).unwrap();
+        let mut shim = Command::new(old.join("axon"))
+            .arg("shim")
+            .current_dir(&old)
+            // Tests at the same time must not wait for it.
+            .env("AXON_INSTANCE_ID", &instance)
+            .spawn()
+            .unwrap();
+
+        node.start_with(&[("PATH", &path)]);
+        shim.wait().unwrap();
+        eventually("the user has closed it", || {
+            node.exists(
+                "SELECT 1 FROM pane_instances WHERE instance_id=? AND exit_reason='exited'",
+                &instance,
+            )
+        });
+        let left = "SELECT count(*) FROM persisted_agents";
+        let left: u32 = node.db().query_row(left, [], |r| r.get(0)).unwrap();
+        assert!(left == 0 && !log.exists(), "it came back");
+        eventually("the record is taken", || !exit.exists());
+        node.cli(None, &["kill", &other.to_string()]);
         node.stop(false);
     }
+}
+
+#[test]
+fn what_waits_for_a_lost_agent_waits_for_it_to_come_back() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    let bin = node.dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(
+        bin.join("codex"),
+        "#!/bin/sh\n[ \"$1\" = --help ] && exit\nstty raw -echo\nprintf '› \\r\\n'\nexec ./codex\n",
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    node.start_with(&[("PATH", &path)]);
+    let sender = node.agent();
+    let (kept, dropped) = (node.agent(), node.agent());
+    let (client, addr) = (node.http.clone(), node.addr);
+    let http = |method: reqwest::Method, path: &str, body: Value| -> Value {
+        let url = format!("http://{addr}/v1/{path}");
+        let call = client.request(method, url).bearer_auth(TOKEN).json(&body);
+        call.send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let mut sent = Vec::new();
+    for (key, id) in [(&kept, "t-1"), (&dropped, "t-2")] {
+        node.hook(
+            key,
+            "codex",
+            json!({"hook_event_name":"SessionStart","session_id":id}),
+        );
+        node.hook(
+            key,
+            "codex",
+            json!({"hook_event_name":"UserPromptSubmit","session_id":id,"prompt":"go"}),
+        );
+        let boot = http(reqwest::Method::GET, "bootstrap", Value::Null);
+        let sessions = boot["sessions"].as_array().unwrap();
+        let session = sessions.iter().find(|s| s["paneId"] == key.pane_id());
+        let session = session.unwrap()["id"].as_str().unwrap().to_owned();
+        let base = format!("sessions/{session}");
+        http(
+            reqwest::Method::POST,
+            &format!("{base}/queue"),
+            json!({"action":"pause"}),
+        );
+        let prompt = json!({"delivery":"queue","text":"from the phone"});
+        http(reqwest::Method::POST, &format!("{base}/prompt"), prompt);
+        let doc = node.dir.join(format!("docs/axon-channel/{id}.md"));
+        fs::write(&doc, "## Task\n\nLater\n").unwrap();
+        let args = ["dispatch", &key.to_string(), doc.to_str().unwrap(), "later"];
+        let receipt = node.cli(Some(&sender), &args);
+        let receipt: DispatchReceipt = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt.status, DispatchStatus::Queued);
+        sent.push(receipt.dispatch_id);
+    }
+    node.cli(None, &["persist", &kept.to_string()]);
+    let waits = |node: &Node, key: &PaneKey, sent: &str| -> (u32, u32, String) {
+        let db = node.db();
+        let count = |sql: &str| db.query_row(sql, [key.to_string()], |r| r.get(0)).unwrap();
+        let status = "SELECT status FROM dispatches WHERE dispatch_id=?";
+        (
+            count("SELECT count(*) FROM delivery_queue WHERE pane_key=? AND status='queued'"),
+            count("SELECT count(*) FROM paused_queues WHERE pane_key=?"),
+            db.query_row(status, [sent], |r| r.get(0))
+                .unwrap_or_default(),
+        )
+    };
+    let before = (2, 1, "queued".to_owned());
+    assert_eq!(waits(&node, &kept, &sent[0]), before);
+    assert_eq!(waits(&node, &dropped, &sent[1]), before);
+    let instance = node.pane(&kept).0;
+
+    lose(&mut node, &[&kept, &dropped]);
+    node.start_with(&[("PATH", &path)]);
+    eventually("the agent is back", || {
+        let sql = "SELECT 1 FROM pane_instances WHERE pane_key=? AND lifecycle_state='live'";
+        node.exists(sql, &kept.to_string())
+    });
+    assert_ne!(node.pane(&kept).0, instance);
+    eventually("its messages have moved", || {
+        node.exists(
+            "SELECT 1 FROM persisted_agents WHERE pane_key=? AND pending_restore=0",
+            &kept.to_string(),
+        )
+    });
+    assert_eq!(waits(&node, &kept, &sent[0]), before);
+    // They belong to the program that runs now.
+    let (now, moved) = (
+        node.pane(&kept).0,
+        "SELECT count(*) FROM delivery_queue WHERE instance_id=?",
+    );
+    let moved: u32 = node.db().query_row(moved, [now], |r| r.get(0)).unwrap();
+    assert_eq!(moved, 2);
+    // On the phone, too, as soon as the agent reports. Then the user lets it go on.
+    node.started(&kept, "codex");
+    let session = || {
+        let boot = http(reqwest::Method::GET, "bootstrap", Value::Null);
+        let mut sessions = boot["sessions"].as_array().unwrap().iter();
+        sessions.find(|s| s["paneId"] == kept.pane_id()).cloned()
+    };
+    eventually("the phone shows them", || {
+        session()
+            .is_some_and(|s| s["queuePaused"] == true && s["queue"][0]["text"] == "from the phone")
+    });
+    let id = session().unwrap()["id"].as_str().unwrap().to_owned();
+    let go_on = json!({"action":"resume"});
+    http(
+        reqwest::Method::POST,
+        &format!("sessions/{id}/queue"),
+        go_on,
+    );
+    eventually("the message arrives", || {
+        let screen = node.cli(None, &["peek", &kept.to_string()]);
+        screen.contains("from the phone")
+    });
+    let (queued, paused, status) = waits(&node, &dropped, &sent[1]);
+    assert_eq!((queued, paused), (0, 0));
+    assert_ne!(status, "queued");
+    for key in [&kept, &sender] {
+        node.cli(None, &["kill", &key.to_string()]);
+    }
+    node.stop(false);
 }

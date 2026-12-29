@@ -218,10 +218,7 @@ fn remembered_session(
         .filter(|s| s.window_count > 0 && s.name == name);
     if let Some(session) = live.next() {
         if live.next().is_some() {
-            return Err(Error::Conflict(
-                "several sessions have the name that this template remembers",
-            )
-            .into());
+            return Err(Error::Conflict("several sessions have the name of the one to use").into());
         }
         return Ok((session.session_id.clone(), None));
     }

@@ -430,7 +430,7 @@ impl PersistService {
                         }
                     }
                     if row.native_session_id.trim().is_empty() {
-                        clear_for_pane_in_tx(tx, &row.pane_key)?;
+                        without_conversation(tx, &row.pane_key)?;
                         report.without_conversation += 1;
                         continue;
                     }
@@ -490,13 +490,7 @@ impl PersistService {
                     continue;
                 }
                 if row.native_session_id.trim().is_empty() {
-                    // Whoever has persisted it expects to find it.
-                    tx.execute(
-                        "UPDATE persisted_agents
-                         SET restore_failed=1, restore_error=?2, updated_at=unixepoch()
-                         WHERE pane_key=?1",
-                        params![row.pane_key.to_string(), NO_CONVERSATION],
-                    )?;
+                    without_conversation(tx, &row.pane_key)?;
                     report.without_conversation += 1;
                     continue;
                 }
@@ -561,6 +555,17 @@ impl PersistService {
         self.0
             .write(|tx| complete_restore_in_tx(tx, old_pane_key, new_row))
     }
+}
+
+/// It cannot come back. Whoever has persisted it expects to find it.
+fn without_conversation(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
+    tx.execute(
+        "UPDATE persisted_agents
+         SET restore_failed=1, pending_restore=0, restore_error=?2, updated_at=unixepoch()
+         WHERE pane_key=?1",
+        params![key.to_string(), NO_CONVERSATION],
+    )?;
+    Ok(())
 }
 
 fn complete_restore_in_tx(
@@ -830,7 +835,7 @@ pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Res
     Ok(())
 }
 
-const NO_CONVERSATION: &str =
+pub const NO_CONVERSATION: &str =
     "it ended before its first turn, so there is no conversation to resume";
 
 fn is_fast_restore_failure(row: &PersistedAgentRow, exit: &ShimExitRecord) -> bool {

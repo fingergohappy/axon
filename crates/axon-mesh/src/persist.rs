@@ -223,12 +223,56 @@ impl Mesh {
             .collect())
     }
 
+    /// Before the daemon serves anybody. Whether Codex takes an option can take
+    /// long to find out, so windows with a Codex come back a little later.
+    pub(crate) async fn restore_at_start(&self) -> Result<RestoreAgentsResponse> {
+        let rows = self
+            .db(|m| Ok(PersistService::new(m.store.clone()).pending_restore()?))
+            .await?;
+        let with_codex: HashSet<_> = rows
+            .iter()
+            .filter(|row| row.provider == ProviderId::Codex)
+            .map(|row| row.window_id.clone())
+            .collect();
+        let restored = self.restore(false, None, &with_codex).await?;
+        if !with_codex.is_empty() {
+            use crate::own_codex::{LIMIT_AT_START, is_possible};
+            let (mesh, mut stop) = (self.clone(), self.stop.clone());
+            tokio::spawn(async move {
+                let own_codex = tokio::select! {
+                    own = is_possible(LIMIT_AT_START) => own,
+                    _ = stop.changed() => return,
+                };
+                let result = mesh.restore(false, Some(own_codex), &HashSet::new()).await;
+                log_restored(&result);
+                let keys: Vec<_> = rows.into_iter().map(|row| row.pane_key).collect();
+                let order = move |m: &Mesh| {
+                    Ok(WorkspaceTreeService::new(m.store.clone()).keep_order(&keys)?)
+                };
+                if let Err(error) = mesh.db(order).await {
+                    tracing::warn!(%error, "cannot put the restored windows in order");
+                }
+            });
+        }
+        Ok(restored)
+    }
+
     pub(crate) async fn restore_persisted_agents(
         &self,
         include_failed: bool,
     ) -> Result<RestoreAgentsResponse> {
+        self.restore(include_failed, None, &HashSet::new()).await
+    }
+
+    /// Except the windows in `later`. Codex is asked if `own_codex` is not known.
+    async fn restore(
+        &self,
+        include_failed: bool,
+        mut own_codex: Option<bool>,
+        later: &HashSet<String>,
+    ) -> Result<RestoreAgentsResponse> {
         let _restore_guard = self.restore_lock.lock().await;
-        let pending = self
+        let mut pending = self
             .db(move |m| {
                 Ok(
                     PersistService::new(m.store.clone())
@@ -236,6 +280,7 @@ impl Mesh {
                 )
             })
             .await?;
+        pending.retain(|row| !later.contains(&row.window_id));
         if pending.is_empty() {
             return Ok(RestoreAgentsResponse::default());
         }
@@ -243,15 +288,17 @@ impl Mesh {
         let current_boot = axon_mux::boot_id();
         let mut response = RestoreAgentsResponse::default();
         let mut groups: BTreeMap<(String, u32, String), Vec<RestoreItem>> = BTreeMap::new();
-        // The daemon is not ready before this is over, so Codex is asked once.
-        let mut own_codex = None;
         for row in pending {
             if row.native_session_id.trim().is_empty() {
-                let key = row.pane_key.clone();
-                let _ = self
-                    .db(move |m| Ok(PersistService::new(m.store.clone()).delete_by_key(&key)?))
+                let reason = axon_dispatch::persist::NO_CONVERSATION;
+                let keys = vec![row.pane_key.clone()];
+                self.handle_restore_spawn_failure(keys, &current_boot, reason)
                     .await;
-                response.skipped += 1;
+                response.failed += 1;
+                response.failures.push(RestoreFailure {
+                    pane_key: row.pane_key,
+                    reason: reason.into(),
+                });
                 continue;
             }
             let spec = LaunchSpec {
@@ -263,10 +310,7 @@ impl Mesh {
                     if row.provider == ProviderId::Codex {
                         let is_possible = match own_codex {
                             Some(known) => known,
-                            None => {
-                                use crate::own_codex::{LIMIT_AT_START, is_possible};
-                                is_possible(LIMIT_AT_START).await
-                            }
+                            None => crate::own_codex::is_possible(crate::own_codex::LIMIT).await,
                         };
                         own_codex = Some(is_possible);
                         if is_possible {
@@ -590,6 +634,18 @@ impl Mesh {
         .await?;
         self.notify.notify_one();
         Ok(new_key)
+    }
+}
+
+pub(crate) fn log_restored(result: &Result<RestoreAgentsResponse>) {
+    match result {
+        Ok(res) => tracing::info!(
+            restored = res.restored.len(),
+            skipped = res.skipped,
+            failed = res.failed,
+            "auto-restored persisted agents"
+        ),
+        Err(error) => tracing::warn!(%error, "auto-restore of persisted agents failed"),
     }
 }
 

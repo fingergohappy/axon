@@ -4,7 +4,8 @@ pub use stream::{StreamFrame, StreamWriter, Subscription};
 
 use crate::{
     DispatchWriteOutcome, Ending, GateObserver, InterruptKind, Mux, MuxError, ProcessInfo,
-    ReapReport, Reconciliation, Result, ShimConfig, SpawnRequest, proc::TermModes, wire::*,
+    ReapReport, Reconciliation, Result, ShimConfig, SpawnRequest, proc::TermModes, shim::file_id,
+    wire::*,
 };
 use async_trait::async_trait;
 use axon_proto::{
@@ -45,6 +46,18 @@ pub enum ForceCloseOutcome {
     ConfirmedAbsent(ReapReport),
 }
 
+/// A pane that should live, but no shim answers for it.
+pub struct Unverified {
+    pub id: String,
+    pub instance: InstanceId,
+    /// The process ID of its program, and when that started.
+    pub child: (u32, u64),
+}
+
+/// So long the start of the daemon waits for a shim that is about to end.
+const SHIM_ENDS: Duration = Duration::from_secs(3);
+const LOOK_AGAIN: Duration = Duration::from_millis(200);
+
 pub struct NativePtyBackend {
     dir: PathBuf,
     node: String,
@@ -53,7 +66,7 @@ pub struct NativePtyBackend {
     pub ring_bytes: usize,
     controls: Mutex<HashMap<String, (Endpoint, Connection)>>,
     /// The last panes that have ended, as their records are removed.
-    endings: Mutex<VecDeque<(String, Ending)>>,
+    endings: Mutex<VecDeque<(InstanceId, Ending)>>,
 }
 
 #[derive(Clone)]
@@ -229,7 +242,7 @@ impl NativePtyBackend {
         let path = exit_path(&self.dir, pane, instance).ok()?;
         read_ending(&path).ok().or_else(|| {
             let endings = self.endings.lock().unwrap();
-            let found = endings.iter().find(|(key, _)| key == pane);
+            let found = endings.iter().find(|(key, _)| key == instance);
             found.map(|(_, ending)| ending.clone())
         })
     }
@@ -325,16 +338,52 @@ impl NativePtyBackend {
         }
     }
 
-    /// Whether this pane has certainly ended without a record of it: nobody
-    /// listens on its socket, and its program does not exist any more. Then the
-    /// socket goes, too. Only before any new pane is started.
-    pub async fn clear_lost(&self, pane: &str, instance: &InstanceId, child: (u32, u64)) -> bool {
-        let is_lost = crate::proc::is_gone(child.0, child.1)
-            && matches!(self.probe_shim_absent(pane, instance).await, Ok(true));
-        if is_lost && let Ok(path) = socket_path(&self.dir, pane) {
-            let _ = fs::remove_file(path);
+    /// Which of these panes have certainly ended without a record of it: nobody
+    /// listens on the socket, and neither the program nor the shim exists any
+    /// more. Their sockets go, too. Only before any new pane is started.
+    ///
+    /// A shim that writes its record has no program any more, and up to version
+    /// 0.3.0 it does not listen any more either.
+    pub async fn clear_lost(
+        &self,
+        panes: Vec<Unverified>,
+        live: &[ShimHandshake],
+    ) -> Vec<Unverified> {
+        let is_gone = |pane: &Unverified| crate::proc::is_gone(pane.child.0, pane.child.1);
+        let lost: Vec<_> = panes.into_iter().filter(is_gone).collect();
+        if lost.is_empty() {
+            return lost;
         }
-        is_lost
+        let ids: Vec<_> = lost.iter().map(|p| p.instance.to_string()).collect();
+        let live: Vec<_> = live.iter().map(|hello| hello.child_pid).collect();
+        let name = self.program.file_name().unwrap_or_default().to_owned();
+        let look = move || crate::proc::has_ending_shim(&name, &ids, &live);
+        let until = Instant::now() + SHIM_ENDS;
+        loop {
+            let look = look.clone();
+            match tokio::task::spawn_blocking(look).await {
+                Ok(Ok(false)) => break,
+                // Its record can still come. The next start looks again.
+                _ if Instant::now() > until => return Vec::new(),
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        // For a shim that could not be recognized.
+        tokio::time::sleep(LOOK_AGAIN).await;
+        let mut gone = Vec::new();
+        for pane in lost {
+            let path = socket_path(&self.dir, &pane.id).ok();
+            let id = path.as_deref().and_then(file_id);
+            let absent = self.probe_shim_absent(&pane.id, &pane.instance).await;
+            if !matches!(absent, Ok(true)) {
+                continue;
+            }
+            if let Some(path) = path.filter(|path| id.is_some() && file_id(path) == id) {
+                let _ = fs::remove_file(path);
+            }
+            gone.push(pane);
+        }
+        gone
     }
 
     /// Capture the screen together with the shim's live monotonic `output_offset`
@@ -524,7 +573,7 @@ impl Mux for NativePtyBackend {
         if let Ok(ending) = read_ending(&path) {
             let mut endings = self.endings.lock().unwrap();
             endings.truncate(63);
-            endings.push_front((pane.to_owned(), ending));
+            endings.push_front((id.clone(), ending));
         }
         fs::remove_file(path)?;
         self.controls

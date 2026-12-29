@@ -10,9 +10,9 @@ use std::{
 };
 
 /// So long `codex --help` may take.
-const LIMIT: Duration = Duration::from_secs(5);
-/// The same while nobody can use the daemon yet.
-pub(crate) const LIMIT_AT_START: Duration = Duration::from_secs(2);
+pub(crate) const LIMIT: Duration = Duration::from_secs(5);
+/// The same right after the machine has started. Only agents in Codex wait for it.
+pub(crate) const LIMIT_AT_START: Duration = Duration::from_secs(15);
 
 /// What a client sends to resume a conversation from the history.
 pub(crate) async fn resume_command(command: String) -> String {

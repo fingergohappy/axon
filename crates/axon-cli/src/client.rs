@@ -615,13 +615,7 @@ impl ApiClient {
 
 /// Why a program that the user has started is not there.
 impl ApiClient {
-    /// `program` is what the user has typed, or its first word.
-    pub(crate) async fn check_start(
-        &self,
-        local_node: &str,
-        key: &PaneKey,
-        program: &str,
-    ) -> Result<()> {
+    pub(crate) async fn check_start(&self, local_node: &str, key: &PaneKey) -> Result<()> {
         let path = format!("/panes/{key}/early-end");
         let asked = self.control_request(Method::GET, &path, Value::Null);
         // An older daemon does not know, and the pane is there in any case.
@@ -632,13 +626,17 @@ impl ApiClient {
         if ending.is_null() || code == Some(0) {
             return Ok(());
         }
-        let output = field(&ending, "lastOutput");
+        let output = ending["lastOutput"].as_str().unwrap_or_default();
+        // The shell names what it has not found, which can be a later command.
+        if code == Some(127)
+            && let Some(program) = missing_command(output)
+        {
+            bail!(not_found(
+                program,
+                self.is_remote() || key.node_id() != local_node
+            ));
+        }
         let how = match code {
-            // The shell names what it has not found, which can be a later command.
-            Some(127) => bail!(not_found(
-                missing_command(output).unwrap_or(program),
-                self.is_remote() || key.node_id() != local_node,
-            )),
             Some(code) => format!("with exit code {code}"),
             None => format!("by {}", field(&ending, "exitReason")),
         };
@@ -669,13 +667,19 @@ impl ApiClient {
     }
 }
 
-/// `sh: line 1: claude: command not found`, or without `command`.
+/// `sh: line 1: claude: command not found`, or without `command`, or from zsh
+/// `zsh:1: command not found: claude`. No file name: another PATH does not help.
 fn missing_command(output: &str) -> Option<&str> {
     let mut lines = output.lines().rev().map(str::trim_end);
-    let said = lines.find_map(|line| line.strip_suffix("not found"))?;
-    let said = said.trim_end().trim_end_matches("command").trim_end();
-    let name = said.strip_suffix(':')?.rsplit(": ").next()?;
-    Some(name).filter(|name| !name.is_empty())
+    let name = lines.find_map(|line| {
+        if let Some((_, name)) = line.split_once(": command not found: ") {
+            return Some(name);
+        }
+        let said = line.strip_suffix("not found")?.trim_end();
+        let said = said.trim_end_matches("command").trim_end();
+        said.strip_suffix(':')?.rsplit(": ").next()
+    })?;
+    Some(name).filter(|name| !name.is_empty() && !name.contains(['/', ' ']))
 }
 
 fn not_found(program: &str, is_remote: bool) -> String {
@@ -1239,7 +1243,9 @@ pub(crate) mod tests {
         for (said, name) in [
             ("/bin/sh: line 1: claude: command not found", Some("claude")),
             ("hi\n/bin/sh: 1: claude: not found\n", Some("claude")),
-            ("zsh: command not found: claude", None),
+            ("zsh:1: command not found: claude", Some("claude")),
+            ("/bin/sh: line 1: ./claude: No such file or directory", None),
+            ("/bin/sh: 1: ./claude: not found", None),
             ("404 not found", None),
         ] {
             assert_eq!(super::missing_command(said), name, "{said}");

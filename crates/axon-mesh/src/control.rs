@@ -641,11 +641,8 @@ async fn early_end(
     let of_key = key.clone();
     let instance = m
         .db(move |m| {
-            let snapshot = WorkspaceTreeService::new(m.store.clone()).snapshot()?;
             // It may have ended already.
-            let mut panes = snapshot.pane_instances.into_iter().rev();
-            let pane = panes.find(|pane| pane.pane_key == of_key);
-            Ok(pane.ok_or(Error::NotFound)?.instance_id)
+            Ok(WorkspaceTreeService::new(m.store.clone()).last_instance(&of_key)?)
         })
         .await?;
     let until = tokio::time::Instant::now() + Duration::from_millis(500);

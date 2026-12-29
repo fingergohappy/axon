@@ -71,11 +71,27 @@ struct Pane {
     reaped: Cell<Option<crate::ReapReport>>,
 }
 
-struct Socket(PathBuf);
+/// Of the shim itself. Another one can have the same path by the time this ends.
+struct Socket(PathBuf, Option<(u64, u64)>);
+impl Socket {
+    fn new(path: PathBuf) -> Self {
+        let id = file_id(&path);
+        Self(path, id)
+    }
+}
 impl Drop for Socket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if self.1.is_some() && file_id(&self.0) == self.1 {
+            let _ = fs::remove_file(&self.0);
+        }
     }
+}
+
+/// Tells a file from another one that takes its place.
+pub(crate) fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 /// Entry point for a dedicated, single-threaded shim process. The launcher
@@ -112,7 +128,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
     }
     // Bind before spawn. Never unlink an existing or unknown shim's socket.
     let listener = UnixListener::bind(&path)?;
-    let socket = Socket(path.clone());
+    let socket = Socket::new(path.clone());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let pty =
         portable_pty::native_pty_system().openpty(crate::layout::size(req.cols, req.rows)?)?;
@@ -220,7 +236,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
     }
     drop(null);
     let started = Instant::now();
-    let (status, exit_reason) = pane.serve(listener, &mut *child).await?;
+    let (status, exit_reason) = pane.serve(&listener, &mut *child).await?;
     // Whoever has just started it wants to know why it is not there.
     let failed_early = !status.success() && started.elapsed() < EARLY;
     let last_output = match failed_early {
@@ -229,6 +245,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
     };
     let mut ring = pane.ring.borrow_mut();
     ring.release();
+    // Until the record is there, `listener` shows that this shim is not lost.
     persist(
         dir,
         &exit,
@@ -258,7 +275,8 @@ fn why_not_started(req: &crate::SpawnRequest, error: &anyhow::Error) -> String {
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
     let is_missing = match program.contains('/') {
-        true => !Path::new(program).exists(),
+        // As for the program itself, relative to where it was to start.
+        true => !req.cwd.clone().unwrap_or_default().join(program).exists(),
         false => !std::env::split_paths(&path).any(|dir| dir.join(program).exists()),
     };
     match is_missing {
@@ -332,7 +350,7 @@ fn reap_adopted_orphans(root_pid: u32) {
 impl Pane {
     async fn serve(
         self: &Rc<Self>,
-        listener: UnixListener,
+        listener: &UnixListener,
         child: &mut dyn Child,
     ) -> Result<(ExitStatus, String)> {
         let mut tick = interval(Duration::from_millis(50));
@@ -570,4 +588,21 @@ impl Pane {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_shim_removes_only_its_own_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.sock");
+    let _own = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let socket = Socket::new(path.clone());
+    // The other one is there before the own one is gone, so the number differs.
+    let other = dir.path().join("q.sock");
+    let _other = std::os::unix::net::UnixListener::bind(&other).unwrap();
+    fs::rename(other, &path).unwrap();
+    drop(socket);
+    assert!(path.exists());
+    drop(Socket::new(path.clone()));
+    assert!(!path.exists());
 }

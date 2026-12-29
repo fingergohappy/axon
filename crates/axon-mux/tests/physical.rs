@@ -559,6 +559,31 @@ async fn no_owner_answers_queries_and_owner_is_transparent() {
     t.input(b"\x1b[0n\x1b[5n").await;
 }
 
+/// Whoever finds nobody at the socket must find the record.
+#[tokio::test]
+async fn a_shim_listens_until_its_record_is_there() {
+    for _ in 0..20 {
+        let t = Sandbox::new();
+        let b = t.backend();
+        let h = t.start(&b, "printf READY; read line").await;
+        drop(b);
+        let dir = t.path().join("s");
+        let (socket, exit) = (
+            dir.join("p.sock"),
+            dir.join(format!("p.{}.exit", h.instance_id)),
+        );
+        assert_eq!(unsafe { libc::kill(h.child_pid as i32, libc::SIGKILL) }, 0);
+        timeout(WAIT, async {
+            while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(exit.exists());
+    }
+}
+
 #[tokio::test]
 async fn durable_exit_until_matching_ack() {
     let t = Sandbox::new();

@@ -9,9 +9,10 @@ use axon_proto::{
     topology::{PaneBackend, SessionSummary, WindowSummary},
     v2::PaneLifecycleState,
 };
-use rusqlite::{Row, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{Error, Result, Store, emit};
@@ -127,6 +128,17 @@ impl WorkspaceTreeService {
     pub fn instance(&self, id: &InstanceId) -> Result<PaneInstance> {
         self.store
             .read(|tx| load_instance(tx, id)?.ok_or(Error::NotFound))
+    }
+
+    /// The one that is in this pane or was the last one there.
+    pub fn last_instance(&self, key: &PaneKey) -> Result<InstanceId> {
+        self.store.read(|tx| {
+            let sql = "SELECT instance_id FROM pane_instances WHERE pane_key=? ORDER BY rowid DESC";
+            let id: Option<String> = tx
+                .query_row(sql, [key.to_string()], |r| r.get(0))
+                .optional()?;
+            id.ok_or(Error::NotFound)?.parse().map_err(Into::into)
+        })
     }
 
     pub fn stale_creating(&self, older_than_ts: i64) -> Result<Vec<PaneInstance>> {
@@ -385,6 +397,51 @@ impl WorkspaceTreeService {
             save_window(tx, src)?;
             let window = load_window(tx, window_id, None)?;
             save_window(tx, window)
+        })
+    }
+
+    /// Gives the windows of these panes the order of the list, in the places that
+    /// they have now. Other windows stay where they are.
+    pub fn keep_order(&self, panes: &[PaneKey]) -> Result<()> {
+        self.store.write(|tx| {
+            let mut sessions: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+            for key in panes {
+                let sql = "SELECT w.session_id,w.window_id,w.window_index FROM pane_instances p
+                     JOIN windows w ON w.window_id=p.window_id AND w.closed_at IS NULL
+                     WHERE p.pane_key=? AND p.lifecycle_state IN ('creating','live')";
+                let found = tx.query_row(sql, [key.to_string()], |r| {
+                    Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))
+                });
+                if let Some((session, window)) = found.optional()? {
+                    let windows = sessions.entry(session).or_default();
+                    if !windows.contains(&window) {
+                        windows.push(window);
+                    }
+                }
+            }
+            for windows in sessions
+                .into_values()
+                .filter(|all| !all.is_sorted_by_key(|w| w.1))
+            {
+                let mut places: Vec<_> = windows.iter().map(|window| window.1).collect();
+                places.sort_unstable();
+                // No two may have the same place in between.
+                for (id, _) in &windows {
+                    tx.execute(
+                        "UPDATE windows SET window_index=window_index+1000000 WHERE window_id=?",
+                        [id],
+                    )?;
+                }
+                for ((id, _), place) in windows.iter().zip(places) {
+                    tx.execute(
+                        "UPDATE windows SET window_index=?1 WHERE window_id=?2",
+                        params![place, id],
+                    )?;
+                    let window = load_window(tx, id, None)?;
+                    save_window(tx, window)?;
+                }
+            }
+            Ok(())
         })
     }
 
