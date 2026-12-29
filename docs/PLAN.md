@@ -17,7 +17,7 @@
    cargo test
    ```
 4. **测试隔离**：`NativePtyBackend` / `axon-shim` 及所有集成测试必须使用独立临时目录与 Unix Socket 并在测试结束（含 panic）时干净清理子进程与进程组，**绝不触碰用户现有 `tmux` 或系统会话**。
-5. **契约先行**：涉及 SiliGo v1 / Nekox 的 JSON 结构体必须带序列化快照单测，严格遵守 `camelCase`、空数组为 `[]`、非可选字段不得省略；二进制帧 `/v1/ws/term` 必须带 round-trip 编解码单测。
+5. **契约先行**：涉及 Nekox v1 / v2 的 JSON 结构体必须带序列化快照单测，严格遵守 `camelCase`、空数组为 `[]`、非可选字段不得省略；二进制帧 `/v1/ws/term` 必须带 round-trip 编解码单测。
 6. **安全与隐私**：代码、测试与文档中不得硬编码真实 token、私有机名、Tailscale IP 或个人绝对路径；所有 `paneId`/`windowId`/`sessionId` 在路径拼接、命令执行或跨节点路由前必须严格正则校验。
 
 ---
@@ -45,7 +45,7 @@ Phase 1: 原生 PTY 宿主 + 去中心化 Mesh & 底层 Dispatch 总线（优先
    [M4: axon-mesh + axon-cli (编排 M2+M3 / axon shim CLI / 3 节点 E2E 故障隔离)]
                  │
                  ▼
-Phase 2: 5 家 Agent 引擎 + SiliGo v1 & Nekox 薄客户端全量接入
+Phase 2: 5 家 Agent 引擎 + Nekox v1 (iOS) & 薄客户端 (macOS) 全量接入
 
    [M5: axon-providers 底座 + 5 家进程树打分 + agy / claude + setup]
                  │
@@ -53,7 +53,7 @@ Phase 2: 5 家 Agent 引擎 + SiliGo v1 & Nekox 薄客户端全量接入
    [M6: codex / pi / opencode + usage 配额 + 后台任务 + turn diff]
                  │
                  ▼
-   [M7: SiliGo v1 全量 REST/WS + Nekox Control/Data Plane (/v1/topology,/ws/term) + attach/send]
+   [M7: Nekox v1 全量 REST/WS + Nekox Control/Data Plane (/v1/topology,/ws/term) + attach/send]
                  │
                  ▼
    [M8: TLS 热重载 + 独立 APNs/Relay/Bark + service 托管 + 跨平台发布验收]
@@ -71,7 +71,7 @@ Phase 3（可选性能加速）:
 
 ### M1 — Workspace 依赖底座、配置/Peer 解析、HMAC 与 `axon-proto`
 
-- **目标**：搭好全 Workspace 共享依赖版本、配置/Peer 解析、常量时间鉴权、统一寻址，以及 SiliGo v1 + Dispatch v2 + Nekox `Topology`/`SplitTree`/二进制终端帧协议类型。
+- **目标**：搭好全 Workspace 共享依赖版本、配置/Peer 解析、常量时间鉴权、统一寻址，以及 Nekox v1 + Dispatch v2 + Nekox `Topology`/`SplitTree`/二进制终端帧协议类型。
 - **允许修改范围**：`Cargo.toml`、`Cargo.lock`、`crates/axon-proto/**`
 - **依赖前置**：无（首个里程碑）
 - **参考路径（只读）**：
@@ -83,7 +83,7 @@ Phase 3（可选性能加速）:
      - `address`：`PaneTarget` 解析/格式化（`<id>`、`native:<id>`、`<node>:<id>`、`<node>:native:<id>`、`local:<surface_id>`、`<node>:local:<surface_id>`，以及规范 `SanitizeNodeName`）；不承担用户自有 `tmux` `%12` 接管。
      - `config`：`NodeConfig`（对齐 `DESIGN.md §4.1`：默认监听 `127.0.0.1:7420`、`unix_socket`、`db_path`、`auth_token`、`cluster_secret`、`hook_secret`、TLS 与 `question_answer_mode`，不含 `discover_tmux`）、`PeersConfig`（`peers.toml`）。
      - `auth`：常量时间 Bearer 比对、HMAC-SHA256 签名/验签（±300s 防重放）。
-     - `v1`：SiliGo v1 基础枚举与结构体（`ProviderId` 含 `opencode` 扩展、`SessionStatus`、`DeliveryMode`、`ApiError`、`MachineInfo`、`PaneInfo`），严格 `camelCase`。
+     - `v1`：Nekox v1 基础枚举与结构体（`ProviderId` 含 `opencode` 扩展、`SessionStatus`、`DeliveryMode`、`ApiError`、`MachineInfo`、`PaneInfo`），严格 `camelCase`。
      - `v2`：Dispatch & Peer 协议（`DispatchRequest` 含 `stallTimeoutSec`/`maxTimeoutSec`/`idleGraceSec`、`DispatchReceipt`、`DispatchStatus`、`WatchdogAlert`、`ChannelMeta`、`ChannelAppendRequest`、`PeerHealth`、`AdapterRegisterRequest`）。
      - `topology` & `layout`：Nekox `HostSummary`、`SessionSummary`、`WindowSummary`、`PaneSummary`（含 `backend` 枚举 `native | local`、`unreadDone`/`windowPaneCount`）、`AgentState` 优先级（`waiting(0)>running(1)>done(2)>idle(3)`）、`SplitNode<String>` / `SplitTree<String>`。
      - `term_frame`：`/v1/ws/term` 二进制信封编解码（`Subscribe`/`Unsubscribe`/`Pause`/`Resume`/`Resize`/`Input`/`HydrateSnapshot`/`Output`/`StreamState`/`Error` + flags `SYNC_FRAME|ALT_SCREEN|CURSOR_VISIBLE|ZSTD_COMPRESSED` 预留位）。
@@ -103,7 +103,7 @@ Phase 3（可选性能加速）:
   1. `address`：禁用保留节点名 `local`/`native`；`validate_id` 增 `MAX_ID_LEN = 64` 上限防 UDS `sun_path` 溢出；拆分 CLI 相对 `PaneTarget`（带 `.resolve(local_node_id) -> PaneKey`）与线协议绝对 **`PaneKey { node_id, backend, pane_id }`**；新增不可复用 **`InstanceId`** 与双段 **`ChannelId { owner_node_id, id }`**。
   2. `config`：`NodeConfig` 新增 `allowed_workspaces: Vec<String>`；`validate()` 拒绝保留 `node_id`/`PeerEntry.id`、拒绝前后带空白的 `auth_token`，且**拒绝非 loopback `listen` 时 `auth_token` 为空**。
   3. `auth`：新增 `HEADER_NONCE`（`X-Axon-Nonce`）、`PEER_AUTH_VERSION`/`PEER_AUTH_PURPOSE_*` 常量、`sha256_hex` 与 9 字段长度前缀规范化拼接 `canonical_peer_message`；`check_bearer` 与 `pairing_uri` 对 `auth_token` 一致 `.trim()`。
-  4. `v1`：拆分 SiliGo v1 `PromptDeliveryMode`（默认 `Auto`，仅 4 项 `auto|queue|cut_in|interrupt`）与 `v2::DispatchDeliveryMode`（默认 `Safe`，5 项）；补齐 `EventsResponse`（含 `resyncRequired`）与 `ResyncRequiredPayload`；时间字段统一按整秒无纳秒 RFC3339 序列化兼容 Swift `iso8601`。
+  4. `v1`：拆分 Nekox v1 `PromptDeliveryMode`（默认 `Auto`，仅 4 项 `auto|queue|cut_in|interrupt`）与 `v2::DispatchDeliveryMode`（默认 `Safe`，5 项）；补齐 `EventsResponse`（含 `resyncRequired`）与 `ResyncRequiredPayload`；时间字段统一按整秒无纳秒 RFC3339 序列化兼容 Swift `iso8601`。
   5. `v2`：线协议全部切换为绝对 `PaneKey` / `ChannelId` / `InstanceId`；`DispatchRequest` 改为调用方预分配 `dispatchId`；`DispatchStatus` 补 `PendingOwner` 与 `Unknown`；补齐 M2/M3 共享契约：`GateState`（含 `Unknown`）、`GateObservation`、`PaneLifecycleState`、`SHIM_PROTOCOL_VERSION` + `ShimHandshake`（`min/max_protocol_version`）、`ShimExitRecord`、`HostCursor`/`VectorCursor`、`ChannelAppendRequest`（带 `dispatchId`/`round`/`sectionId`）、`WatchdogPushEvent`、以及去 `callbackSocket` 的 `AdapterRegisterRequest`（带 `leaseGen` 与 `AdapterCapabilities`）。
   6. `topology`：`HostSummary` 补 `snapshotComplete`/`snapshotRev`/`logEpoch`/`latestSeq`；`TopologyResponse` 补 `cursors: VectorCursor`（无尺寸或过窄窗口允许 `paneRects: []` 降级，不拖垮全网拓扑）；`PaneSummary` 补 `instanceId`/`doneRev`/`readThrough`；`AgentProvider` 区分 `as_str()`（线协议名）与 `short()`（Nekox 短标签 `agy|cld|cdx|pi|oc|sh`）。
   7. `layout`：`SplitTree` 反序列化强制校验（拒绝重复叶、悬空焦点、超深/超叶数），新增纯函数 `compute_rects(width, height)`（按子树最小格数钳位防合法窄尺寸误报 `EmptyPane`）统一矩形派生。
@@ -174,7 +174,7 @@ Phase 3（可选性能加速）:
 
 ---
 
-## Phase 2 — 5 家 Agent 引擎 + SiliGo v1 & Nekox 薄客户端全量接入
+## Phase 2 — 5 家 Agent 引擎 + Nekox v1（iOS）& 薄客户端（macOS）全量接入
 
 ### M5 — `axon-providers` 底座 + 5 家进程树打分 + `agy` / `claude` + `setup`
 
@@ -205,9 +205,9 @@ Phase 3（可选性能加速）:
 
 ---
 
-### M7 — SiliGo v1 全量 REST/WS + Nekox Control/Data Plane + CLI 兼容
+### M7 — Nekox v1 全量 REST/WS + Nekox Control/Data Plane + CLI 兼容
 
-- **目标**：同时上线 **SiliGo Protocol v1** 全量接口与 **Nekox 薄客户端 Control/Data Plane**（`/v1/topology`、生命周期运维 RPC、`/v1/ws/term` 二进制终端流），让 macOS `Nekox.app` 与 iOS `SiliGo` 共连同一后端实例。
+- **目标**：同时上线 **Nekox Protocol v1** 全量接口与 **Nekox 薄客户端 Control/Data Plane**（`/v1/topology`、生命周期运维 RPC、`/v1/ws/term` 二进制终端流），让 macOS 与 iOS 的 `Nekox` 共连同一后端实例。
 - **允许修改范围**：`crates/axon-proto/**`、`crates/axon-dispatch/**`、`crates/axon-mesh/**`、`crates/axon-cli/**`
 - **依赖前置**：M4 + M5 + M6
 - **参考路径（只读）**：
@@ -215,7 +215,7 @@ Phase 3（可选性能加速）:
   - 设计契约：本文档同目录 `DESIGN.md` **§7.2 & §7.3**
 - **交付物清单**：
   1. 完整 SQLite 表（`sessions`/`timeline_items`/`approvals` 原子抢占/`questions`/`devices` 字段版本与墓碑/`media` 带 Owner 前缀）+ `devices` 轻量跨 peer 同步。
-  2. SiliGo v1 全部 REST 端点（含 `/v1/machines/{id}/tmux/**` 仅映射 `axon` 托管原生对象）与 `/v1/ws`（`client.state`、15s/5s ping、先订 live 再分页 `after_seq` 补发/`resync.required`、旧 JSON `terminal.*` 适配、以及 `host.status`/`topology.delta`/`pane.state`/`pane.layout`/`pane.exited`/`pane.read`/`pane.meta`）。
+  2. Nekox v1 全部 REST 端点（含 `/v1/machines/{id}/tmux/**` 仅映射 `axon` 托管原生对象）与 `/v1/ws`（`client.state`、15s/5s ping、先订 live 再分页 `after_seq` 补发/`resync.required`、旧 JSON `terminal.*` 适配、以及 `host.status`/`topology.delta`/`pane.state`/`pane.layout`/`pane.exited`/`pane.read`/`pane.meta`）。
   3. **Nekox Control Plane**：`GET /v1/topology`（含向量游标 `cursors` 与 `snapshotComplete`）、`POST /v1/panes/{key}/read`（基于 `doneRev`/`readThrough`）、`createSession`/`createWindow`、`renameSession`/`renameWindow`、`splitPane`/`closeSplitPane`/`focusPane`、`sendInterrupt`、`inspectPaneProcesses`、`killPaneTree`、`peekCapture`。
   4. **Nekox Data Plane（`/v1/ws/term` 二进制帧，支持 Unix Socket & WSS）**：`Subscribe`/`Unsubscribe`/`Pause`/`Resume`/`Resize`/`Input`/`HydrateSnapshot`/`Output`/`StreamState`（含租约 ACK）；严格执行零闪屏原子切点水合与 Owner 独占尺寸权。
   5. Owner 路由聚合网关（离线或快照不完整主机保留 Tab，切换入口重 `bootstrap`）；`POST /internal/{hook,send,session}` + `axon join|leave|send|rename`（将 `join`/`leave` 与终端交互接管 `attach` 明确区分）。
@@ -235,7 +235,7 @@ Phase 3（可选性能加速）:
   1. `rustls` TLS 监听与零停机证书热重载。
   2. 每节点独立推送：APNs HTTP/2（含 `DeviceTokenNotForTopic` 自动清理）+ Push Relay + Bark，按 `(agentSessionId, eventKey, deviceId)` 去重并同步短 TTL 前台租约。
   3. `axon service install|uninstall|start|stop|restart|status`（Linux `systemd --user` **必须配置 `KillMode=process`**，macOS `launchd`）。
-  4. `axon pair` 输出 `siligo://pair?url=...&token=...&name=...`。
+  4. `axon pair` 输出 `nekox://pair?url=...&token=...&name=...`。
   5. 跨平台构建脚本（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`aarch64-apple-darwin`）与从 `siligod` 双跑切换手册。
 - **验收标准**：TLS 热重载单测通过、推送 Mock HTTP/2 测试通过、**Linux/macOS 真实服务 `restart` 后 `axon-shim` 存活重连验收**、发布二进制 < 10 MB 且空载 daemon RSS < 10 MB（附多 pane 满环总占用基准）。
 

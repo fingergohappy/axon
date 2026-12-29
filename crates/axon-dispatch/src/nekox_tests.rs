@@ -1102,7 +1102,7 @@ fn failed_meta_event_rolls_back_session_and_window_rename() -> Result<()> {
 }
 
 #[test]
-fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
+fn pane_custom_name_syncs_bidirectionally_with_the_session() -> Result<()> {
     use crate::read_state::{Change, MetaPatch, PaneEdits};
     use axon_proto::address::PaneKey;
 
@@ -1116,7 +1116,7 @@ fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
     let key: PaneKey = "node:p".parse()?;
     let reads = ReadStateService::new(store.clone());
 
-    // macOS / Nekox sets displayName -> mirrors into SiliGo short_title & title and emits session.upsert.
+    // macOS sets displayName -> mirrors into short_title & title and emits session.upsert.
     let seq1 = store.cursor()?.seq;
     reads.patch(
         &key,
@@ -1166,7 +1166,7 @@ fn pane_custom_name_syncs_bidirectionally_with_siligo_session() -> Result<()> {
         ["pane.meta", "session.upsert"]
     );
 
-    // iOS / SiliGo rename mirrors into pane_meta without emitting a duplicate session.upsert.
+    // iOS rename mirrors into pane_meta without emitting a duplicate session.upsert.
     let seq3 = store.cursor()?.seq;
     let mut rec3 = sessions.get("node:s")?.unwrap();
     rec3.session.short_title = "Ship".into();

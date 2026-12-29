@@ -164,7 +164,7 @@ test("the entry that is deployed serves both ways", async () => {
     assert.equal((await deployed.post(alert(token(1)))).status, 200);
     assert.equal((await deployed.post(alert(token(1)), withSecret)).status, 200);
     const health = await deployed.mf.dispatchFetch("http://relay/v1/health");
-    assert.deepEqual(await health.json(), { ok: true, service: "siligo-push-relay" });
+    assert.deepEqual(await health.json(), { ok: true, service: "nekox-push-relay" });
     assert.equal((await deployed.mf.dispatchFetch("http://relay/")).status, 404);
   } finally {
     await deployed.mf.dispose();

@@ -1,4 +1,4 @@
-//! SiliGo v1. A peer request always terminates here, including on owner mismatch.
+//! Nekox v1. A peer request always terminates here, including on owner mismatch.
 //! Authorize the route before reading its body and never forward client credentials.
 mod agent;
 pub(crate) mod bootstrap;

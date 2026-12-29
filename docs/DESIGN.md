@@ -4,8 +4,8 @@
 > **参考基线**：
 > - `ffl:/home/finger/code/mycode/siligod`（Go 1.26.5，commit `23816e6`，共 **27,905 LOC** 生产代码）
 > - `mini:/Users/finger/code/mycode/macos/Nekox`（Swift 6 / AppKit / `libghostty`，commit `21c8117`，104/104 单测全绿）
-> - `mini:/Users/finger/code/mycode/ios/SiliGo/PROTOCOL.md`（SiliGo Protocol v1 契约）  
-> **定位**：用 Rust 重写并去中心化升级 `siligod`，内置专为 Coding Agent 设计的原生 PTY 宿主（`axon-shim`）与低层跨机派单总线，同时作为 **SiliGo (iOS)** 与 **Nekox (macOS)** 的统一后端底座。
+> - `mini:/Users/finger/code/mycode/ios/SiliGo/PROTOCOL.md`（Nekox Protocol v1 契约）  
+> **定位**：用 Rust 重写并去中心化升级 `siligod`，内置专为 Coding Agent 设计的原生 PTY 宿主（`axon-shim`）与低层跨机派单总线，同时作为 **Nekox（iOS 与 macOS）** 的统一后端底座。
 
 ---
 
@@ -70,7 +70,7 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│ Client Plane (SiliGo v1 /v1/* + /v1/ws + Nekox /v1/topology,/ws/term)│
+│ Client Plane (iOS: /v1/* + /v1/ws, macOS: /v1/topology,/ws/term)     │
 │  任意在线节点作为 Owner 路由聚合网关（v2 向量游标；v1 切入口重 bootstrap）│
 ├──────────────────────────────────────────────────────────────────────┤
 │ Dispatch & Channel Plane (/v1/dispatch, /v1/channels/*)              │
@@ -98,7 +98,7 @@
   - **读历史按用途分开排队**（`runtime/pages.rs`）：打开聊天最多同时读 4 个，搜索 8 个，互不等待；同一个文件最多占 2 个名额；派单前的检查不排队。请求方走了，已经开始的读取照样占着名额直到读完。
   - **丢了就明说**：`event_log` 记住从哪个 `seq` 起是完整的，客户端（收全部事件）与 Peer（只收本节点事件）各记一个。游标落在它之前就返回 `resync.required`，由对方重读当前状态。守护进程启动时也前移一次，因为停机前后的变化可能没有事件。Peer 断档时，网关同样让自己的客户端重读。
   - **新客户端（Nekox / v2）**：使用按节点向量游标 `cursors: Map<hostId, { logEpoch, seq }>`，消除跨节点取 `max(seq)` 导致的静默漏事件。
-  - **旧版 SiliGo v1（单整数 `seq`）**：每个接入网关维护本入口的连续投影序号供 `/v1/bootstrap`、`/v1/events`、`/v1/ws` 共用；客户端切换入口时必须重新执行 `GET /v1/bootstrap` 并重订阅（不承诺跨入口复用同一整数 `seq`）。
+  - **旧版 Nekox v1（单整数 `seq`）**：每个接入网关维护本入口的连续投影序号供 `/v1/bootstrap`、`/v1/events`、`/v1/ws` 共用；客户端切换入口时必须重新执行 `GET /v1/bootstrap` 并重订阅（不承诺跨入口复用同一整数 `seq`）。
 - **Owner 路由**：`GET /v1/bootstrap` 与 `GET /v1/topology` 并行聚合所有在线 peer（单节点超时快返，绝不被离线机器拖慢；聚合部分失败时保留该节点旧视图并标陈旧，绝不误发 `removedPaneKeys`）；写操作根据 `hostId` / `sessionId` / `channelId` 的 Owner 字段直接定向转发。
 - **命名与引用规范**：延续 `SanitizeNodeName` 规范（小写 `[a-z0-9_-]`，连续 `-` 折叠、截断至 24 字符后再去尾 `-`，空则回退 `"node"`）；**禁用保留节点名 `local` 与 `native`**，启动时校验本机 `node_id` 与 `peers.toml` 无别名冲突。
 
@@ -112,7 +112,7 @@
 2. **目标节点幂等投递、统一写队列与防误触门禁**：
    - **调用方预分配 `dispatchId`（UUID）与部分写入恢复表**：目标机持久化 `(dispatchId, requestHash, targetInstanceId, status)`；同 ID 同参重试直接返回缓存回执，同 ID 异参拒绝。执行前 M3 先原子落库 `queued → applying`（严禁跨 PTY 持 SQLite 事务）；M2 将 bracketed paste + 提交合为单个串行队列项——**确认零写入**才可回队或报 `blocked_waiting`，完整提交才记 `delivered`，**粘贴已写后发 `\r` 前中止**或**重启遗留 `applying`** 一律转 `unknown`（查证前严格禁止自动重投）。审批/提问同样采用 `(agentSessionId, runId, permId/askId)` 原子抢占 `pending → applying` 后再串行注键。
    - **统一单写队列 & 门禁二次复核**：同一 pane 的交互输入、v1 prompt、v2 dispatch 与审批全部进入**唯一串行写队列**。门禁观察值 `GateObservation { instanceId, runId, state, source, observedAt }` 显式包含 **`unknown`** 态（与 4 态 UI `AgentState` 分离）。自动注入在「粘贴前」与「发 `\r` 前」二次复核门禁与 `instanceId`，一旦切到 `waiting`/退回 shell/实例变更则立即中止自动提交；生成的指针文本强制剔除换行、控制字符与 `\x1b[201~`。
-   - **v1 与 v2 投递模式分离**：SiliGo v1 `prompt` 保持原 4 种模式（`auto` 默认 / `queue` / `cut_in` / `interrupt`）；axon v2 `dispatch` 默认 **`safe`**（`safe` / `auto` / `queue` / `cut_in` / `interrupt`），避免污染旧端排队语义。`safe` 与 `auto` 含义相同：前台是 agent、输入框为空、没有等待选择的弹窗时立即送达并提交，**对方正在运行也送**；只有确认过会保留运行中输入的 agent 才这样做（目前是 Claude），其余的等回合结束。不满足时排队，条件满足后自动送达。`queue` 总是等回合结束。`cut_in` 与 `interrupt` 在回合中也送。派单、回报和告警都不按 `Esc`，所以派单的 `interrupt` 不打断回合，等同 `cut_in`；daemon 只在用户点「打断并发送」/「立即发送」，或从手机发来新消息而菜单确定是手机上的命令打开时才按 `Esc`（`way_out.rs`）；`queue` 消息不按，不认识的命令（如自定义命令）打开的菜单也不自动关。按完重新判断一次：这期间有新的批准、提问或按键，就什么都不清，消息转为排队。有批准或提问开着时，只有「打断」（含手机上单独的 `Esc` 键）会按：一次 `Esc` 拒绝一个并让它过期，文字仍等菜单真的没了再送。要「`Esc` 再打字」的回答，先确认没有别的未决请求，有就拒绝，问题和弹窗原样留着。用户在终端按 `Esc` / `n` 拒绝的请求，在 agent 有新动作或状态表明不再等待时过期。会话没在工作而消息排队时，应答的 `refused` 带上原因（`menu_open` / `menu_unknown` / `agent_starting` / `conflict`）。`axon reply` 的回报、Axon 的提醒与 watchdog 告警都按 `safe` 投递，并越过排在前面、仍要等回合结束的派单。
+   - **v1 与 v2 投递模式分离**：Nekox v1 `prompt` 保持原 4 种模式（`auto` 默认 / `queue` / `cut_in` / `interrupt`）；axon v2 `dispatch` 默认 **`safe`**（`safe` / `auto` / `queue` / `cut_in` / `interrupt`），避免污染旧端排队语义。`safe` 与 `auto` 含义相同：前台是 agent、输入框为空、没有等待选择的弹窗时立即送达并提交，**对方正在运行也送**；只有确认过会保留运行中输入的 agent 才这样做（目前是 Claude），其余的等回合结束。不满足时排队，条件满足后自动送达。`queue` 总是等回合结束。`cut_in` 与 `interrupt` 在回合中也送。派单、回报和告警都不按 `Esc`，所以派单的 `interrupt` 不打断回合，等同 `cut_in`；daemon 只在用户点「打断并发送」/「立即发送」，或从手机发来新消息而菜单确定是手机上的命令打开时才按 `Esc`（`way_out.rs`）；`queue` 消息不按，不认识的命令（如自定义命令）打开的菜单也不自动关。按完重新判断一次：这期间有新的批准、提问或按键，就什么都不清，消息转为排队。有批准或提问开着时，只有「打断」（含手机上单独的 `Esc` 键）会按：一次 `Esc` 拒绝一个并让它过期，文字仍等菜单真的没了再送。要「`Esc` 再打字」的回答，先确认没有别的未决请求，有就拒绝，问题和弹窗原样留着。用户在终端按 `Esc` / `n` 拒绝的请求，在 agent 有新动作或状态表明不再等待时过期。会话没在工作而消息排队时，应答的 `refused` 带上原因（`menu_open` / `menu_unknown` / `agent_starting` / `conflict`）。`axon reply` 的回报、Axon 的提醒与 watchdog 告警都按 `safe` 投递，并越过排在前面、仍要等回合结束的派单。
    - **排队的原因**（`waitsFor`）：会话里 `queue` 的第一条带上它在等什么：`draft` 输入框里有没发出的字；`typing` 有字，而且 5 秒内有人按过键；`menu` 开着菜单或审批，或者拿不准；`turn` 等这一轮结束；`starting` agent 还在启动，或还没报告过状态；`other` 其他。没有这个字段表示不知道（旧版，或还没判断），不认识的值按 `other` 处理；后面的消息不写。原因就是投递时拦下它的那个判断（`gate.rs` 的 `Refusal`），不另外猜，也不读屏幕；有别的路可走、只等回合结束的写 `turn`，即使输入框里有字。它只在内存里（`waits.rs` 的临时表），变了才推给客户端，daemon 重启后重新判断。用户的消息等了 5 秒以上，日志记一条面板、原因、没有直送的理由，送出时再记一条总共等了多久，都不含消息内容。
    - **状态来源**：agent 的运行 / 等待 / 空闲只来自它自己的 hook 与会话文件，输入框是否有未发出的字来自经过 daemon 的按键记录，**都不解析屏幕内容**。没有任何来源时为“未知”：不自动投递，并告知派单方原因。唯一靠推断的是被 `Esc` 停下的回合：agy 停下时不报告，但它干活时每秒重画约 10 次，跑工具时也一样，所以回合中按过 `Esc`、此后 3 秒什么都没画，才算停下。`Esc` 只关掉补全列表时它会接着画，这次 `Esc` 就作废；新回合开始也作废。别的 agent 干活时可能不画，只在输入框为空时这样判断。万一判断错了，之后报告的结束照样通知。
    - **hook 的安装**：`axon service install` 只放好 `axon-hook.sh`；daemon 启动时和之后每分钟检查一次，脚本与自己的数据库在同一目录才动手，给本机用过的 agent（含每个 claude 账号）补上缺少或过期的 hook。已经指向其他脚本的 hook 不碰。`axon setup --uninstall` 卸载的 agent 记在 `~/.local/state/axon/hooks-off.json`，daemon 不会再装，直到再次 `axon setup`。
@@ -137,24 +137,25 @@
    - 发起方依然 **0 轮询、0 token 浪费**；由两端常驻 `axon` 联合监测 5 类异常并自动回敲 `BLOCKED: [watchdog] ...`（附带限长脱敏的最后 20 行现场）：
      1. **进程崩溃 / OOM / 退回裸 shell**：`axon-shim` 退出即写入退出记录，目标机通过**主动 Push Watchdog 告警 RPC** 秒报发起方（不依赖 15s 心跳轮询）；退回裸 shell 做持续复核防短时子 shell 误报。
      2. **干完忘调 `reply`**：状态由 `running` 回到 `idle`/`done` 超过宽限期（默认 `--idle-grace 30` 秒）且本轮仍无已落盘确认的 `## Report`（回报已落盘但通知仍在排队时不再误报 `IdleWithoutReport`）→ 主动 Push 唤醒发起方。
-     3. **卡在权限确认框 / 提问弹窗**：停留 `waiting` 超过阈值（默认 3 分钟）→ 推送 SiliGo iOS / Nekox 提醒人工确认，并通知发起方正在等待审批。
+     3. **卡在权限确认框 / 提问弹窗**：停留 `waiting` 超过阈值（默认 3 分钟）→ 推送到 Nekox（iOS / macOS）提醒人工确认，并通知发起方正在等待审批。
      4. **API 假死 / 死循环无响应**：投递后起算，PTY 零字节输出且 transcript 零写入超过 `--stall-timeout`（默认 5 分钟），或超过总时长 `--timeout`（总期限不被输出续期）→ 自动唤醒并附最后 20 行现场。
      5. **远端离线 / 重启**：发起方本机 `axon` 通过 Peer 心跳超时先标 `peer_unreachable`，待重连或 `boot_id` 变化对账确认后再触发告警。
    - **等自己的后台命令不算卡住**：回合已结束、但它启动的后台命令或子代理还在跑时，不报空闲也不报假死，命令结束后重新计时；`--timeout` 的总期限照常。连续等了 1 小时仍没结束，按假死提醒一次（可能是忘了关的服务，或漏记了结束）。同一发起方派给同一面板的几个任务，只有最新的、还没有回报的那个报空闲、假死、等待和退回 shell。回报会一并结清同一频道、同一收发双方更早的任务。
    - **防误报、去重与发起方保护**：按 `(dispatch_id, kind)` 持久化去重并单独跟踪送达 ACK（取代单一 `watchdog_notified_state`）；若发起方 pane 当时处于 `waiting` 或离线，告警先暂存发起方 inbox 待安全后投递，严禁递归派单死循环。
 
-#### 平面 C：SiliGo v1 兼容客户端平面（`/v1/*` + `/v1/ws`）
+#### 平面 C：Nekox v1 兼容客户端平面（`/v1/*` + `/v1/ws`）
 - 严格遵守 `SiliGo/PROTOCOL.md` v1：
   - 所有 JSON 字段严格 `camelCase`，空数组返回 `[]`（不得为 `null` 或省略），所有 Swift `Codable` 非可选字段始终显式输出。
   - `GET /v1/events?after_seq=<seq>` 返回 `{ events, latestSeq, minRetainedSeq, hasMore, resyncRequired }`；WS 补发遵循「先订 live → 启动 writer → 分页追赶至固定水位 → 去重切实时，溢出显式下发 `seq=0` 的 `resync.required`」。
   - `agentSessionId` 与 `mediaId` 均编码 Owner 节点前缀（如 `<owner>:<uuid>`），确保任意入口都能精确定位与转发；远端媒体保存失败绝不回退写网关本地路径。
   - 保留旧版 `/v1/ws` JSON 终端帧（`terminal.*`）与 `/v1/machines/{id}/tmux/**` 兼容路由，但**仅映射到 `axon` 托管的原生对象，绝不发现或接管用户自有 `tmux`**。
-  - 保留 `siligo://pair?url=...&token=...&name=...` 配对 URI。
+  - 配对 URI：`axon pair` 输出 `nekox://pair?url=...&token=...&name=...`，iOS 要 1.0.4 以上。Axon 自己不读配对 URI。推送给 Bark 的跳转仍是 `siligo://session/…`，因为 iOS 1.0.3 只登记了这个 scheme。
 - **多入口 failover**：客户端可配置 2–3 个在线 peer 地址作为入口；当前入口宕机时切换入口并执行重新 `bootstrap` + 重订阅。
 - **跨端状态与独立推送**：
   - `unreadDone` 由 Owner 维护单调 `done_rev` 与 `read_through` 比较派生，命名/置顶按字段版本补丁合并，防止离线重连吞掉新未读。
   - 一轮结束的推送正文是这一轮 agent 最后说的话。claude、codex、pi 用结束 hook 自带的 `last_assistant_message`；agy 的 hook 没有正文，但 `PreInvocation` 的 `initialNumSteps` 给出这次模型调用在会话文件里的起始步号，推送最多等 5 秒，直到 watcher 读到该步号之后的回复（丢了 `PreInvocation` 就取上一轮之后的下一条）。等待不读文件，不比较时间，只拖住同一会话的推送。没有或拿不准时是「已完成」，被打断是「已中断」，不会显示上一轮的话。
   - 每个结束 hook 就是一次结束，各推一次。只在会话文件里看到的结束是后备：最多等 5 秒，hook 来了就丢掉；后面又有文字或工具，说明 agent 还在干活，也丢掉；否则推送，下一轮已开始时立即推。hook 之后才读到的同一句不再推。拿不准是不是同一次结束时，推。这些在 `runtime/reply.rs`，只存内存，不参与会话状态的判断。会话空闲后的 `preview` 也是 agent 的话，只在有新内容时改。推送正文去掉 Markdown 标记，`preview` 保留。
+  - 只有确定没发出去的推送（DNS、TCP、TLS 或连接超时）5 秒后补发一次，条件与第一次相同，另外请求要仍未处理，会话没有进入下一轮（数的是 hook 报告的提示，不数晚读到的会话文件）。结果不明、4xx、5xx 都不重发。
   - `devices` 按字段版本化 + 撤销墓碑跨 peer 同步；设备登记的 `muted` 是设备级静音，与会话的 `muted` 互不影响，登记的返回用 `mutedHosts` 列出已确认对该设备静音的节点（旧版节点不在其中，客户端对其会话仍需逐个静音）；每个节点配置同一套 APNs `.p8` / Push Relay / Bark 凭据，什么都没配时走项目的中转（`deploy/push-relay`，不带口令，`push_relay_url = "off"` 关闭），仅权威状态迁移按 `(agentSessionId, eventKey, deviceId)` 去重触发推送，并同步带短 TTL 的设备前台租约避免重复打扰，自动清理 `DeviceTokenNotForTopic` 失效 token。
 
 #### 可选适配器：Nekox 本地原生 Tab 桥接（`/internal/adapter` 仅限私有 Unix Socket）
@@ -214,7 +215,7 @@ axon-proto
    ├── axon-providers  (5-provider 进程树打分 + transcript watcher + usage + setup)
    └── axon-dispatch   (SQLite WAL + 文档协议 + 投递队列 + unreadDone/pin/customName)
             ▲
-            └── axon-mesh  (Peer Mesh + Nekox Control/Data Plane + SiliGo v1 REST/WS + TLS + Push)
+            └── axon-mesh  (Peer Mesh + Nekox Control/Data Plane + Nekox v1 REST/WS + TLS + Push)
                      ▲
                      └── axon-cli  (唯一二进制 `axon`：含 daemon / shim / 全部子命令)
 ```
@@ -256,7 +257,7 @@ cluster_secret = "..."               # Peer Mesh HMAC 共享密钥
 # 注：axon 仅管理自身 axon-shim 原生会话，不自动发现或接管用户自有 tmux 会话
 tls_cert = ""                        # 可选：启用原生 HTTPS/WSS + 热重载
 tls_key = ""
-public_url = ""                      # 可选：用于 siligo://pair 二维码
+public_url = ""                      # 可选：用于 nekox://pair 二维码
 question_answer_mode = "native"      # native | escape
 allowed_workspaces = []              # 可选：限制本地 POST /v1/channels 与文件上传的工作区根目录（默认空 = 不限目录）
 cpu_priority = true                  # 机器忙时先保证打字：面板里的命令让着终端（Linux 需由 systemd 启动；macOS 改完用 axon service restart 生效）
@@ -371,7 +372,7 @@ url = "http://100.z.z.z:7420"
 
 ## 7. Nekox 薄客户端下沉设计（模块映射 + 协议草案）
 
-> 目标：让 `macos/Nekox` 瘦身为**纯 UI + `libghostty` Metal 渲染薄客户端**，与 `SiliGo (iOS)` 共享同一 `axon` 后端底座。对照基线：`mini:/Users/finger/code/mycode/macos/Nekox`（commit `21c8117`）。
+> 目标：让 `macos/Nekox` 瘦身为**纯 UI + `libghostty` Metal 渲染薄客户端**，与 `Nekox (iOS)` 共享同一 `axon` 后端底座。对照基线：`mini:/Users/finger/code/mycode/macos/Nekox`（commit `21c8117`）。
 
 ### 7.1 模块映射表（Nekox Swift → `axon` Rust）
 
@@ -382,17 +383,17 @@ url = "http://100.z.z.z:7420"
 | **C. 终端字节流 & 零闪屏水合** | `Sources/Engine/TmuxCCConnection.swift`<br/>`Sources/Engine/TmuxCCParser.swift`<br/>`Sources/Engine/TmuxCCSlot.swift` | `axon-mux`（`NativePtyBackend`）<br/>`axon-mesh`（`/v1/ws/term`） | 原始 PTY 字节流直喂 `libghostty` `InMemoryTerminalSession`，**原生透传 Kitty 图片与独立 `Esc(0x1B)`（彻底无需八进制解转义、DCS 解包或查询应答过滤）**；DEC 2026（`\x1b[?2026h`…`\x1b[?2026l`）原子快照（区分普通屏与备选屏 `\x1b[?1049h` + 光标 X/Y/显隐 + `vt100` 终端模式还原）；**严禁重放快照前旧输出**；仅 `isOwner=true` 触发 `TIOCSWINSZ` |
 | **D. 多屏布局树 & 尺寸同步** | `Sources/Engine/TmuxLayoutParser.swift`<br/>`Sources/Core/SplitTree.swift` | `axon-mux::layout`<br/>`axon-proto::layout` | 后端原生维护并推送结构化 `SplitTree`：`leaf(paneId)` / `split(axis: horizontal\|vertical, ratio, first, second)` + `paneRects` + `activePaneId` + `windowWidth`/`windowHeight`（不再解析 tmux layout 串）；主 pane 关闭退回单屏时明确给出唯一存活 `paneId`，方便客户端保留存活 surface |
 | **E. 生命周期 & 运维操作** | `Sources/Engine/DiscoveryScripts.swift`<br/>`Sources/Engine/DiscoveryEngine.swift`（L486–600） | `axon-mux`（执行）<br/>`axon-mesh`（REST RPC） | 覆盖 `createSession` / `createWindow`（对接 `⇧A` 预设）/ `renameSession` / `renameWindow` / `sendInterrupt` / `inspectPaneProcesses`（`⇧K` 预览）/ `killPaneTree`（严格校验 ID 防注入）/ `peekCapture`（`H` 偷看浮层）；外链元信息带 `source: localNative \| remote`，客户端仍强校验 `http`/`https`/`mailto` 白名单 |
-| **F. 传输 & 双端同步** | `Sources/Engine/ShellRunner.swift`<br/>`Sources/Features/SiliGo/*` | `axon-mesh` | 本机 Unix Domain Socket（零 TCP 开销），远端 Tailscale HTTPS/WSS 或 SSH 转发；Nekox 与 SiliGo iOS 共连同一节点，双向同步拓扑、自定义命名、置顶、`unreadDone` 与审批/队列 |
+| **F. 传输 & 双端同步** | `Sources/Engine/ShellRunner.swift`<br/>`Sources/Features/SiliGo/*` | `axon-mesh` | 本机 Unix Domain Socket（零 TCP 开销），远端 Tailscale HTTPS/WSS 或 SSH 转发；Nekox 的 macOS 与 iOS 版共连同一节点，双向同步拓扑、自定义命名、置顶、`unreadDone` 与审批/队列 |
 
-### 7.2 Control Plane 接口草案（向后兼容 `SiliGo Protocol v1`）
+### 7.2 Control Plane 接口草案（向后兼容 `Nekox Protocol v1`）
 
-在保留现有 `SiliGo Protocol v1` 全部端点不变的基础上，新增面向 Nekox 与统一后端的扩展端点（全部 `camelCase` JSON，空数组返回 `[]`）：
+在保留现有 `Nekox Protocol v1` 全部端点不变的基础上，新增面向 Nekox 与统一后端的扩展端点（全部 `camelCase` JSON，空数组返回 `[]`）：
 
 #### 拓扑、事件与跨端状态
 - `GET /v1/topology`：返回 `{ latestSeq, cursors: Map<hostId, { logEpoch, seq }>, hosts: [HostSummary], sessions: [SessionSummary], windows: [WindowSummary], panes: [PaneSummary] }`。
   - `HostSummary`: `id`, `label`, `os`, `online`, `snapshotComplete`, `snapshotRev`, `logEpoch`, `latestSeq`, `rttMs`, `error`, `bootId`, `updatedAt`
   - `PaneSummary`: `key`（绝对 `PaneKey`：`<hostId>:<paneId>` 或 `<hostId>:local:<paneId>`）, `backend`（`native | local`）, `paneId`, `instanceId?`, `session`, `windowId`, `windowIndex`, `windowName`, `paneIndex`, `windowPaneCount`, `panePid`, `paneTty`, `fgCommand`, `launchCommand?`（用户启动 Agent 时敲的命令名，由 `axon shell-init` 上报）, `startedAt?`（Agent 的启动时间，没有 Agent 时为 shell 的）, `cwd`, `title`, `provider`, `state`（`waiting|running|done|idle`）, `unreadDone`, `doneRev`, `readThrough`, `hookMsg`, `displayName`, `dirName`, `summary`, `ctxPct`, `modelId`, `modelLabel`, `quotaText`, `quotaPct`, `pinned`, `attached`
-- `GET /v1/events?after_seq=<seq>`：增量事件补拉，返回 `{ events, latestSeq, minRetainedSeq, hasMore, resyncRequired }`（严格对齐 SiliGo v1，空数组为 `[]`）。
+- `GET /v1/events?after_seq=<seq>`：增量事件补拉，返回 `{ events, latestSeq, minRetainedSeq, hasMore, resyncRequired }`（严格对齐 Nekox v1，空数组为 `[]`）。
 - `/v1/ws` 新增事件类型（兼容忽略未知类型的旧版 iOS 客户端）：
   - `host.status`（`online`, `snapshotComplete`, `rttMs`, `error`, `bootId`）
   - `topology.delta`（`upsertedPanes`, `removedPaneKeys`, `reason: "pane_closed" | "host_rebooted"`；**绝不对离线或快照不完整主机下发 `removedPaneKeys`**）
@@ -408,7 +409,7 @@ url = "http://100.z.z.z:7420"
 | :--- | :--- | :--- |
 | `POST /v1/machines/{hostId}/sessions` | `{ name, command?, cwd?, windowName? }` | 创建 `NativePtyBackend`（`axon-shim`）原生会话 |
 | `POST /v1/machines/{hostId}/sessions/{sessionId}/windows` | `{ name?, command?, cwd? }` | 对接 `⇧A` Agent 预设启动器 |
-| `PATCH /v1/machines/{hostId}/sessions/{sessionId}` | `{ name }` | 重命名 Session（同步 Nekox + SiliGo） |
+| `PATCH /v1/machines/{hostId}/sessions/{sessionId}` | `{ name }` | 重命名 Session（同步 Nekox 的 macOS 与 iOS 版） |
 | `PATCH /v1/panes/{key}` | `{ windowName?, displayName?, pinned? }` | 重命名 Window / 自定义名 / 置顶（同步双端） |
 | `POST /v1/panes/{key}/split` | `{ axis: "horizontal"\|"vertical", command?, cwd? }` | 在所属 Window 的原生 `SplitTree` 中创建新 `axon-shim` 分屏 Pane |
 | `DELETE /v1/panes/{key}/split` | — | 关闭当前分屏 pane |

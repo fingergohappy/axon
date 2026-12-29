@@ -62,7 +62,7 @@ export async function start(options: Options = {}, entry = "test/worker.ts") {
   const perMinute = options.perMinute ?? 1_000_000;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
-      name: "siligo-push-relay",
+      name: "nekox-push-relay",
       compatibilityDate: config.compatibilityDate,
       compatibilityFlags: config.compatibilityFlags,
       durableObjects: config.durableObjects,

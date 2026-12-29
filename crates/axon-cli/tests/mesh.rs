@@ -11,6 +11,8 @@ mod headless;
 mod interaction;
 #[path = "mesh/invoke.rs"]
 mod invoke;
+#[path = "mesh/nekox.rs"]
+mod nekox;
 #[cfg(target_os = "linux")]
 #[path = "mesh/priority.rs"]
 mod priority;
@@ -18,8 +20,6 @@ mod priority;
 mod retention;
 #[path = "mesh/shutdown.rs"]
 mod shutdown;
-#[path = "mesh/siligo.rs"]
-mod siligo;
 #[path = "mesh/templates.rs"]
 mod templates;
 #[path = "mesh/terminal.rs"]
@@ -1365,7 +1365,7 @@ fn three_node_mesh() {
     control::exercise(&a, &mut b);
     terminal::exercise(&a, &b);
     templates::exercise(&a, &b);
-    siligo::exercise(&a, &mut b);
+    nekox::exercise(&a, &mut b);
     interaction::run(&b, &a);
     a.stop(false);
     b.stop(false);

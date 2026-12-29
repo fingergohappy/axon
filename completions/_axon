@@ -200,10 +200,10 @@ _axon_detach_keys() {
 (( $+functions[_axon_subcommands] )) ||
 _axon_subcommands() {
   local -a commands=(
-    'join:Add a running agent to the SiliGo workbench'
+    'join:Add a running agent to the Nekox workbench'
     'leave:Leave the workbench and keep the pane running'
     'rename:Set or clear a pane display name or workbench title'
-    'send:Publish a message and optional files to the SiliGo timeline'
+    'send:Publish a message and optional files to the Nekox timeline'
     'daemon:Run the axon peer daemon in the foreground'
     'service:Manage the user service for this daemon'
     'pair:Print a credential-bearing pairing URI'
@@ -658,7 +658,7 @@ _axon() {
           _arguments -s -S \
             "${global_opts[@]}" \
             '--clear[Clear the custom pane name]' \
-            '--task=[Rename SiliGo workbench task title]:task:' \
+            '--task=[Rename Nekox workbench task title]:task:' \
             '--pane=[Native pane target (workbench mode)]:pane:_axon_panes' \
             '--json[Output raw JSON response]' \
             '1:target pane or title:_axon_panes' \

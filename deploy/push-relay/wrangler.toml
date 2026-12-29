@@ -1,4 +1,4 @@
-name = "siligo-push-relay"
+name = "nekox-push-relay"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 workers_dev = true

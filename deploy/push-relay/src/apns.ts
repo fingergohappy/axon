@@ -124,7 +124,7 @@ export async function getAPNsJWT(env: Env): Promise<string> {
 }
 
 export function buildAlertPayload(n: AlertNotification): Record<string, unknown> {
-  const siligoMeta: Record<string, unknown> = {
+  const meta: Record<string, unknown> = {
     event: n.event ?? "",
     sessionId: n.sessionId ?? "",
     machineId: n.machineId ?? "",
@@ -132,10 +132,10 @@ export function buildAlertPayload(n: AlertNotification): Record<string, unknown>
     seq: n.seq ?? 0,
   };
   if (n.permId) {
-    siligoMeta.permId = n.permId;
+    meta.permId = n.permId;
   }
   if (n.askId) {
-    siligoMeta.askId = n.askId;
+    meta.askId = n.askId;
   }
   return {
     aps: {
@@ -147,7 +147,7 @@ export function buildAlertPayload(n: AlertNotification): Record<string, unknown>
       sound: "default",
       "interruption-level": "time-sensitive",
     },
-    siligo: siligoMeta,
+    siligo: meta,
   };
 }
 

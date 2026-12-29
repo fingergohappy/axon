@@ -17,7 +17,7 @@ English | [简体中文](./README.zh-CN.md) · [Nekox for macOS](https://github.
 
 `axon` is a **zero-SPOF, single-binary (`daemon` + `CLI`)** Rust service for managing AI coding agents (`claude`, `codex`, `agy`, `pi`, `opencode`) and interactive shells across multiple machines.
 
-Every machine runs an identical, symmetric `axon` peer — there is no central hub or consensus cluster. Whichever node runs a session is its source of truth. If any machine goes offline, the remaining nodes continue to dispatch tasks, host shared Markdown channels, search terminal/session history, and serve **[Nekox (macOS)](https://github.com/fingergohappy/nekox-macos)** and **SiliGo (iOS)** clients without interruption.
+Every machine runs an identical, symmetric `axon` peer — there is no central hub or consensus cluster. Whichever node runs a session is its source of truth. If any machine goes offline, the remaining nodes continue to dispatch tasks, host shared Markdown channels, search terminal/session history, and serve **[Nekox (macOS)](https://github.com/fingergohappy/nekox-macos)** and **Nekox (iOS)** clients without interruption.
 
 ## Highlights
 
@@ -56,7 +56,7 @@ Every machine runs an identical, symmetric `axon` peer — there is no central h
           Unix Socket / WS / QUIC               │  axon-shim (per-pane PTY keepalive)
           /v1/ws/term           ▼               ▼
                        [Nekox (macOS)]   [claude / codex / agy / pi / opencode]
-                       [SiliGo (iOS)]    (isolated from user tmux sessions)
+                       [Nekox (iOS)]     (isolated from user tmux sessions)
 ```
 
 ## Platform Support
@@ -253,7 +253,11 @@ axon persist <target>
 axon restore --list
 axon restore [--host <node>]
 
-# SiliGo mobile workbench integration
+# Pair a phone: prints a nekox://pair… link with the token of this machine.
+# Needs Nekox for iOS 1.0.4 or later
+axon pair
+
+# Nekox mobile workbench integration
 axon join --name "backend" --pin
 axon send --text "Build succeeded" /abs/path/to/screenshot.png
 axon send /abs/path/to/plan.md            # opens in the document window of Nekox
@@ -287,12 +291,13 @@ axon mac script 'tell application "Notes" to activate'
 
 ### 6. Notifications on the Phone
 
-SiliGo gets notifications without any setup. **By default, their title and text go through a relay that this project runs** on Cloudflare ([`deploy/push-relay`](./deploy/push-relay)), which hands them to Apple. Nothing is sent before a phone has registered for notifications.
+Nekox for iOS gets notifications without any setup. **By default, their title and text go through a relay that this project runs** on Cloudflare ([`deploy/push-relay`](./deploy/push-relay)), which hands them to Apple. Nothing is sent before a phone has registered for notifications.
 
 - **What it receives**: the device token of the phone; a title with the name of the session (by default that of its folder) and of the machine; a text of at most 160 characters; the IDs of the session and the request, and which agent it is. The text is what the agent said last, or what it asks you to approve, which can be **the command it wants to run**. A Live Activity also gets the state of the agent, at most 80 characters of that text and how full its context is.
 - **What it can see**: all of this. The connections are encrypted, but not end to end.
-- **What it keeps**: no titles, no texts and no logs. To count, it keeps a shortened hash of the device token, the day of the last notification and a number, for about a week after that day.
+- **What it keeps**: no titles, no texts and no logs. To count, it keeps a shortened hash of the device token, the day of its last notification and a number. After more than 7 days without a notification, these are deleted when the next one passes through without a bearer token, whoever it is for.
 - Each device token gets at most 1000 notifications a day.
+- If Axon cannot connect at all, it tries once more after 5 seconds, unless the request is settled or the next turn has begun by then. Anything else is not repeated.
 
 To change this, put one of these lines into `~/.config/axon/config.toml` and run `axon service restart`. Do it on every machine, because each one sends the notifications of its own sessions:
 
@@ -307,7 +312,7 @@ With your own APNs key (`apns_*`) or Bark (`bark_url`), the relay is not used un
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`crates/axon-proto`](./crates/axon-proto) | Shared wire contracts: topology (`Host -> Session -> Window -> Pane`), `SplitTree`, `DispatchEdge`, SiliGo v1 `camelCase` models, and binary terminal frames |
+| [`crates/axon-proto`](./crates/axon-proto) | Shared wire contracts: topology (`Host -> Session -> Window -> Pane`), `SplitTree`, `DispatchEdge`, client API v1 `camelCase` models, and binary terminal frames |
 | [`crates/axon-mux`](./crates/axon-mux) | `Mux` trait and native PTY backend (`axon-shim`, `portable-pty`, bounded ring buffer, `vt100` snapshots, process-tree inspection & clean process-group reaping) |
 | [`crates/axon-providers`](./crates/axon-providers) | Provider detection (`agy` / `claude` / `codex` / `pi` / `opencode` / `shell`), JSONL transcript watchers, context/quota extraction, history search, and hook setup |
 | [`crates/axon-dispatch`](./crates/axon-dispatch) | SQLite WAL state store, channel document management, gate-aware dispatch queue, watchdog supervision, read state, and opt-in agent persistence |

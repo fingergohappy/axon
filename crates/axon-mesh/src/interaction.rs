@@ -1,4 +1,4 @@
-//! Owner-local SiliGo interaction. All handler reads are revalidated at
+//! Owner-local Nekox interaction. All handler reads are revalidated at
 //! mutation time; claims are durable before the first physical write.
 mod answers;
 mod models;

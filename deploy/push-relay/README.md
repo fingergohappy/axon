@@ -1,7 +1,7 @@
 # Push relay (Cloudflare Worker)
 
 Forwards notifications from Axon to Apple's APNs, for phones with the App Store
-build of SiliGo. The APNs key stays in the secrets of the Worker.
+build of Nekox. The APNs key stays in the secrets of the Worker.
 
 ## Who may send
 
@@ -40,8 +40,9 @@ Without the bearer token:
 ## What it keeps
 
 For each device token that APNs has accepted, the first half of its SHA-256, the
-day of its last push and a number. The first push of a day deletes those without
-a push for more than 7 days. No tokens, titles or texts, nothing about tokens
+day of its last push and a number. Those without a push for more than 7 days are
+deleted by the next push without the bearer token, so they stay as long as there
+is none. No tokens, titles or texts, nothing about tokens
 that APNs has not accepted, and nothing is logged. Hashes of addresses are only
 in memory. Keep observability off in `wrangler.toml`: traces record the URL of
 requests to APNs, which contains the device token.
@@ -113,18 +114,23 @@ Secrets, each with `npx wrangler secret put <name>`: `APNS_PRIVATE_KEY` (the
 contents of `AuthKey_<KEY_ID>.p8`), `APNS_KEY_ID`, `APNS_TEAM_ID` and
 `RELAY_AUTH_TOKEN`. A deployment keeps them.
 
+The Worker was called `siligo-push-relay` before. The name is a part of its
+address, so nodes that name the old address in `push_relay_url` need the new one.
+
 ### Back to the version before public access
 
 Usually the switch is enough: with it off, only the bearer token counts, as
 before. `wrangler rollback` cannot go back past the Durable Object class. To
 deploy the old code, run this in `deploy/push-relay` of any clone. It deletes
-the counts and keeps the logs off:
+the counts and keeps the logs off. The old configuration still has the former
+name of the Worker, so this replaces it:
 
 ```bash
 old=$(mktemp -d)
 first=$(git log --diff-filter=A --format=%H -- src/index.ts | tail -1)
 git archive "$first" . | tar -x -C "$old"
-sed -i.bak '/^compatibility_date/a\
+sed -i.bak 's/^name = .*/name = "nekox-push-relay"/
+/^compatibility_date/a\
 preview_urls = false
 ' "$old/wrangler.toml"
 cat >> "$old/wrangler.toml" <<'EOF'
@@ -151,6 +157,6 @@ the history: merge this branch without squashing.
 
 ## Endpoints
 
-- `GET /v1/health` → `200 {"ok":true,"service":"siligo-push-relay"}`
+- `GET /v1/health` → `200 {"ok":true,"service":"nekox-push-relay"}`
 - `POST /v1/notify` with `kind` `alert` or `liveactivity`. `410` with
   `"invalidToken": true` means that APNs no longer knows the device token.

@@ -50,7 +50,7 @@ fn empty_config_env_uses_default_file() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap().trim(),
-        "siligo://pair?url=https%3A%2F%2Fhost.example&token=test-secret&name=host"
+        "nekox://pair?url=https%3A%2F%2Fhost.example&token=test-secret&name=host"
     );
 }
 
@@ -59,7 +59,7 @@ fn pairing_uses_config_or_overrides_without_contacting_daemon() {
     let config = "node_id='host'\nauth_token='test-secret&+'\npublic_url='https://one.example/'";
     assert_eq!(
         pair(config, &[], true),
-        "siligo://pair?url=https%3A%2F%2Fone.example&token=test-secret%26%2B&name=host"
+        "nekox://pair?url=https%3A%2F%2Fone.example&token=test-secret%26%2B&name=host"
     );
     let json = pair(
         config,
@@ -77,7 +77,7 @@ fn pairing_uses_config_or_overrides_without_contacting_daemon() {
         serde_json::json!({
             "url": "https://two.example:7420",
             "name": "Two & me",
-            "uri": "siligo://pair?url=https%3A%2F%2Ftwo.example%3A7420&token=test-secret%26%2B&name=Two+%26+me",
+            "uri": "nekox://pair?url=https%3A%2F%2Ftwo.example%3A7420&token=test-secret%26%2B&name=Two+%26+me",
         })
     );
 }

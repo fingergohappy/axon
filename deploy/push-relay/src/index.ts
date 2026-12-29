@@ -175,7 +175,7 @@ async function respond(
   const url = new URL(request.url);
 
   if (request.method === "GET" && url.pathname === "/v1/health") {
-    return jsonResponse({ ok: true, service: "siligo-push-relay" }, 200);
+    return jsonResponse({ ok: true, service: "nekox-push-relay" }, 200);
   }
 
   if (request.method !== "POST" || url.pathname !== "/v1/notify") {

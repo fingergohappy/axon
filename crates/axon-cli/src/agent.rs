@@ -20,7 +20,7 @@ pub(super) struct Target {
 
 #[derive(Subcommand)]
 pub(super) enum Action {
-    /// Add a running agent to the SiliGo workbench.
+    /// Add a running agent to the Nekox workbench.
     Join {
         #[command(flatten)]
         target: Target,
@@ -37,7 +37,7 @@ pub(super) enum Action {
         target: Target,
     },
     /// Set or clear a pane's display name. Use rename NAME [--task TASK] [--pane PANE]
-    /// [--json] to rename the SiliGo workbench title.
+    /// [--json] to rename the Nekox workbench title.
     #[command(group(clap::ArgGroup::new("change").args(["new_name", "clear"])
         .conflicts_with_all(["task", "pane", "json"])))]
     Rename {
@@ -48,7 +48,7 @@ pub(super) enum Action {
         #[command(flatten)]
         target: Target,
     },
-    /// Publish a message and optional files to the SiliGo timeline.
+    /// Publish a message and optional files to the Nekox timeline.
     Send {
         files: Vec<PathBuf>,
         #[arg(long)]

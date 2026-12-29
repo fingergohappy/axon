@@ -75,4 +75,4 @@ pub enum Error {
 }
 
 #[cfg(test)]
-mod siligo_tests;
+mod nekox_tests;

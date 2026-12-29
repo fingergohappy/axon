@@ -909,9 +909,9 @@ fn cli_six_ergonomics_end_to_end() {
     assert!(tree_json["windows"].as_array().unwrap().len() >= 2);
     assert!(tree_json["panes"].as_array().unwrap().len() >= 2);
 
-    // Help covers both pane names and the existing SiliGo workbench command.
+    // Help covers both pane names and the existing workbench command.
     let rename_help = a.cli(&["rename", "--help"]);
-    for term in ["TARGET", "NEW_NAME", "--clear", "SiliGo"] {
+    for term in ["TARGET", "NEW_NAME", "--clear", "Nekox"] {
         assert!(rename_help.contains(term), "{rename_help}");
     }
 

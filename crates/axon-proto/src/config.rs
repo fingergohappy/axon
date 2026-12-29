@@ -21,9 +21,9 @@ use crate::{
 
 pub const DEFAULT_MAX_HEADLESS_WORKERS: usize = 4;
 
-/// Forwards to APNs for the App Store build of SiliGo. See `deploy/push-relay`.
+/// Forwards to APNs for the App Store build of Nekox. See `deploy/push-relay`.
 pub const DEFAULT_PUSH_RELAY_URL: &str =
-    "https://siligo-push-relay.finger-private-121b45be.workers.dev";
+    "https://nekox-push-relay.finger-private-121b45be.workers.dev";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -349,7 +349,7 @@ impl NodeConfig {
             .append_pair("token", token)
             .append_pair("name", &self.node_id)
             .finish();
-        format!("siligo://pair?{query}")
+        format!("nekox://pair?{query}")
     }
 }
 
@@ -550,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn answer_modes_accept_siligo_and_legacy_names() {
+    fn answer_modes_accept_current_and_legacy_names() {
         for mode in ["native", "tui", "escape", "chat"] {
             let cfg: NodeConfig = format!("question_answer_mode = '{mode}'").parse().unwrap();
             assert_eq!(cfg.question_answer_mode, mode);
@@ -636,12 +636,12 @@ mod tests {
         assert_eq!(cfg.node_id, "edge-1");
         assert_eq!(
             cfg.pairing_uri(),
-            "siligo://pair?url=https%3A%2F%2F127.0.0.1%3A7420&token=demo%2B%26+%3D&name=edge-1"
+            "nekox://pair?url=https%3A%2F%2F127.0.0.1%3A7420&token=demo%2B%26+%3D&name=edge-1"
         );
         cfg.public_url = "https://proxy.example/path/".into();
         assert_eq!(
             cfg.pairing_uri(),
-            "siligo://pair?url=https%3A%2F%2Fproxy.example%2Fpath&token=demo%2B%26+%3D&name=edge-1"
+            "nekox://pair?url=https%3A%2F%2Fproxy.example%2Fpath&token=demo%2B%26+%3D&name=edge-1"
         );
         for secret in [
             &cfg.auth_token,

@@ -134,7 +134,7 @@ pub struct SearchHit {
     pub host_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane_key: Option<PaneKey>,
-    /// SiliGo agent session ID, independent of the workspace session name.
+    /// Nekox agent session ID, independent of the workspace session name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
     pub workspace_session: String,

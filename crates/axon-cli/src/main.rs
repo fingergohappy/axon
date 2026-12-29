@@ -1167,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_preserves_siligo_syntax_and_rejects_mixed_arguments() {
+    fn rename_preserves_the_agent_syntax_and_rejects_mixed_arguments() {
         for args in [
             vec![],
             vec!["--task", "v2", "--pane", "mini:p-123", "--json"],
@@ -1175,7 +1175,7 @@ mod tests {
             let cli =
                 Cli::try_parse_from(["axon", "rename", "ship"].into_iter().chain(args)).unwrap();
             let Command::Agent(agent::Action::Rename { rename, .. }) = cli.command else {
-                panic!("expected SiliGo rename");
+                panic!("expected Nekox rename");
             };
             assert!(!rename.is_pane_rename());
             assert_eq!(rename.target, "ship");

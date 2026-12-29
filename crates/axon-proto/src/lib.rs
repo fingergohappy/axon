@@ -1,4 +1,4 @@
-//! Shared protocol models for SiliGo v1 and axon v2 peer/dispatch messages.
+//! Shared protocol models for Nekox v1 and axon v2 peer/dispatch messages.
 
 pub mod address;
 pub mod auth;

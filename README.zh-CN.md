@@ -17,7 +17,7 @@
 
 `axon` 是一个**零单点、单二进制（`daemon` + `CLI`）**的 Rust 常驻服务，用于在多台机器之间统一管理 AI 编程 Agent（`claude`、`codex`、`agy`、`pi`、`opencode`）与交互式终端会话。
 
-每台机器运行完全对等的 `axon` 实例——没有中心 `hub`，也不依赖共识集群。谁运行会话，谁就是真相源；任意一台机器离线，其余节点之间依然可以直连派单、托管共享 Markdown 通道、跨机搜索终端与历史对话，并持续为 **[Nekox (macOS)](https://github.com/fingergohappy/nekox-macos)** 与 **SiliGo (iOS)** 客户端提供服务。
+每台机器运行完全对等的 `axon` 实例——没有中心 `hub`，也不依赖共识集群。谁运行会话，谁就是真相源；任意一台机器离线，其余节点之间依然可以直连派单、托管共享 Markdown 通道、跨机搜索终端与历史对话，并持续为 **[Nekox (macOS)](https://github.com/fingergohappy/nekox-macos)** 与 **Nekox (iOS)** 客户端提供服务。
 
 ## 核心特性
 
@@ -56,7 +56,7 @@
           Unix Socket / WS / QUIC               │  axon-shim（单 Pane PTY 保活）
           /v1/ws/term           ▼               ▼
                        [Nekox (macOS)]   [claude / codex / agy / pi / opencode]
-                       [SiliGo (iOS)]    （与用户自有 tmux 会话完全隔离）
+                       [Nekox (iOS)]     （与用户自有 tmux 会话完全隔离）
 ```
 
 ## 平台支持
@@ -253,7 +253,10 @@ axon persist <target>
 axon restore --list
 axon restore [--host <node>]
 
-# 接入 SiliGo 移动端工作台与文件/截图推送
+# 配对手机：打印 nekox://pair… 链接，里面有这台机器的令牌。需要 Nekox iOS 1.0.4 以上
+axon pair
+
+# 接入 Nekox 移动端工作台与文件/截图推送
 axon join --name "backend" --pin
 axon send --text "构建已完成" /abs/path/to/screenshot.png
 axon send /abs/path/to/plan.md            # 在 Nekox 的文档窗口里阅读
@@ -287,12 +290,13 @@ axon mac script 'tell application "Notes" to activate'
 
 ### 6. 手机通知
 
-SiliGo 不用任何设置就能收到通知。**默认情况下，通知的标题和正文会经过本项目运行的中转**（在 Cloudflare 上，代码见 [`deploy/push-relay`](./deploy/push-relay)），由它交给 Apple。手机登记接收通知之前，什么都不会发出去。
+Nekox iOS 版不用任何设置就能收到通知。**默认情况下，通知的标题和正文会经过本项目运行的中转**（在 Cloudflare 上，代码见 [`deploy/push-relay`](./deploy/push-relay)），由它交给 Apple。手机登记接收通知之前，什么都不会发出去。
 
 - **它收到什么**：手机的设备令牌；标题，里面有会话名（默认是所在目录的名字）和机器名；最多 160 字的正文；会话和请求的 ID，以及是哪种 agent。正文是 agent 最后说的话，或者它请你批准的内容，后者可能就是**它要执行的命令**。实时活动另外带有 agent 的状态、最多 80 字的正文和上下文用量。
 - **它看得到什么**：以上全部。连接是加密的，但不是端到端加密。
-- **它留下什么**：不保存标题和正文，也不写日志。为了计数，会保存设备令牌的哈希（截短）、最后一次通知的日期和次数，从那天起约一周后删除。
+- **它留下什么**：不保存标题和正文，也不写日志。为了计数，会保存设备令牌的哈希（截短）、最后一次通知的日期和次数。超过 7 天没有通知的，在之后第一次有不带口令的通知经过时删除，不论那条通知发给谁。
 - 每个设备令牌每天最多 1000 次。
+- 完全连不上时，Axon 5 秒后补发一次；请求已经处理，或者下一轮已经开始，就不补了。其他失败都不重发。
 
 要改的话，在 `~/.config/axon/config.toml` 里写下面其中一行，再运行 `axon service restart`。每台机器都要改，因为各台机器只推送自己的会话：
 
@@ -307,7 +311,7 @@ push_relay_url = "https://push.example.com"  # 换成自己的，口令写在 pu
 
 | Crate | 职责 |
 | :--- | :--- |
-| [`crates/axon-proto`](./crates/axon-proto) | 共享协议模型：`Host -> Session -> Window -> Pane` 拓扑、`SplitTree`、`DispatchEdge`、SiliGo v1 `camelCase` 契约与二进制终端帧 |
+| [`crates/axon-proto`](./crates/axon-proto) | 共享协议模型：`Host -> Session -> Window -> Pane` 拓扑、`SplitTree`、`DispatchEdge`、客户端 API v1 `camelCase` 契约与二进制终端帧 |
 | [`crates/axon-mux`](./crates/axon-mux) | `Mux` 抽象与原生 PTY 后端（`axon-shim`、`portable-pty`、有界环形缓冲、`vt100` 快照、进程树检测与进程组干净回收） |
 | [`crates/axon-providers`](./crates/axon-providers) | 多家 Agent 识别（`agy` / `claude` / `codex` / `pi` / `opencode` / `shell`）、JSONL 日志监听、上下文与配额提取、历史检索及 Hook 安装 |
 | [`crates/axon-dispatch`](./crates/axon-dispatch) | SQLite WAL 状态库、通道文档协议、状态感知派单队列、Watchdog 监管、已读状态与按需重启持久化 |
