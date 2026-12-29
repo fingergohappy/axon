@@ -1210,7 +1210,15 @@ fn clean_shutdown_prior_boot_preserves_persisted_agent_queue_while_same_boot_ret
 }
 
 #[test]
-fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()> {
+fn restore_and_old_session_retirement_preserve_queue_and_pause() -> Result<()> {
+    // The agent can report before the restore is written down.
+    for reports_first in [false, true] {
+        check_what_waits_for_a_restored_agent(reports_first)?;
+    }
+    Ok(())
+}
+
+fn check_what_waits_for_a_restored_agent(reports_first: bool) -> Result<()> {
     use crate::{
         PersistService, PersistedAgentRow, SessionRecord, SessionService, WorkspaceTreeService,
     };
@@ -1313,6 +1321,18 @@ fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()
         observed_at: Utc::now(),
     };
     svc.submit(&req, Some(&old_gate))?;
+    let context = PromptContext {
+        session_id: "edge:sess-old".into(),
+        run_id: "Claude-2100".into(),
+        item: axon_proto::v1::TimelineItem {
+            id: "m-1".into(),
+            text: "from the phone".into(),
+            ..Default::default()
+        },
+    };
+    let prompt: Prompt =
+        serde_json::from_value(json!({"text":"from the phone","deliveryMode":"queue"}))?;
+    svc.submit_session_prompt(&old_pane.pane_key, &prompt, &old_gate, Some(&context))?;
 
     // Persist on boot-1, reboot to boot-2, restore onto the SAME pane_key with a new instance.
     let persist = PersistService::new(store.clone());
@@ -1361,16 +1381,32 @@ fn restore_and_old_session_retirement_preserve_paused_queue_state() -> Result<()
     restored_row.boot_id = "boot-2".into();
     restored_row.window_id = "w-2".into();
     restored_row.pending_restore = false;
-    persist.complete_restore(&old_pane.pane_key, &restored_row)?;
-
     // Upsert new active session on the restored instance — this deactivates old_rec
     // and calls retire_prompts(tx, &old.pane_key, &old.instance_id).
-    sessions.upsert(&make_session(
+    let new_session = make_session(
         "edge:sess-new",
         &new_pane.pane_key,
         &new_pane.instance_id,
         "Claude-3100",
-    ))?;
+    );
+    if reports_first {
+        sessions.upsert(&new_session)?;
+    }
+    persist.complete_restore(&old_pane.pane_key, &restored_row)?;
+    if !reports_first {
+        sessions.upsert(&new_session)?;
+    }
+
+    // The phone shows what waits, as part of the session that is there now.
+    let shown = sessions.get("edge:sess-new")?.unwrap().session;
+    let texts: Vec<_> = shown.queue.iter().map(|q| q.text.as_str()).collect();
+    assert_eq!((texts, shown.queue_paused), (vec!["from the phone"], true));
+    let waiting = svc.pending(&new_pane.pane_key)?;
+    let of = waiting.iter().find_map(|q| q.context.as_ref()).unwrap();
+    assert_eq!(
+        (&*of.session_id, &*of.run_id),
+        ("edge:sess-new", "Claude-3100")
+    );
 
     // Pause state must STILL be preserved and claim() must return None while paused!
     assert!(is_paused(&store, &new_pane.pane_key)?);

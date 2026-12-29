@@ -768,6 +768,19 @@ fn migrate_restored_pane_in_tx(
             tx.execute("DELETE FROM paused_queues WHERE pane_key=?1", [&old_key])?;
         }
     }
+
+    // 5. The agent may have reported already, and there was nothing to take over
+    // then. Otherwise its session takes the messages when it begins.
+    let session = tx
+        .query_row(
+            "SELECT id, run_id FROM sessions WHERE active=1 AND pane_key=?1 AND instance_id=?2",
+            [&new_key, new_instance_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((id, run)) = session {
+        crate::dispatch::adopt_prompts(tx, new_pane_key, new_instance_id, &id, &run)?;
+    }
     Ok(())
 }
 
