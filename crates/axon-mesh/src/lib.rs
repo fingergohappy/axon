@@ -259,12 +259,17 @@ pub fn config_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
+/// This one, that of the environment or the usual one. It need not exist.
+pub fn config_path(path: Option<&Path>) -> Result<PathBuf> {
     let explicit = path.map(PathBuf::from).or_else(config_from_env);
-    let path = match &explicit {
-        Some(p) => PathBuf::from(expand(p.to_str().context("invalid config path")?)?),
-        None => expand("~/.config/axon/config.toml")?.into(),
-    };
+    let path = explicit.as_deref();
+    let path = path.unwrap_or(Path::new("~/.config/axon/config.toml"));
+    Ok(expand(path.to_str().context("invalid config path")?)?.into())
+}
+
+pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
+    let is_explicit = path.is_some() || config_from_env().is_some();
+    let path = config_path(path)?;
     let _ = files::CONFIG.set(path.clone());
     let read = |path: &Path, required: bool| -> io::Result<String> {
         match fs::read_to_string(path) {
@@ -272,7 +277,7 @@ pub fn load_config(path: Option<&Path>) -> Result<(NodeConfig, PeersConfig)> {
             other => other,
         }
     };
-    let raw = read(&path, explicit.is_some())?;
+    let raw = read(&path, is_explicit)?;
     let table = read(&path.with_file_name("peers.toml"), false)?;
     let mut node: NodeConfig = raw.parse()?;
     let peers: PeersConfig = table.parse()?;

@@ -154,6 +154,32 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
     )
 }
 
+fn manager_of_this_system() -> Option<Manager> {
+    match env::consts::OS {
+        "linux" => Some(Manager::Systemd),
+        "macos" => Some(Manager::Launchd(0, true)),
+        _ => None,
+    }
+}
+
+/// Whether `axon service install` has been here.
+pub(super) fn is_installed() -> bool {
+    let (Some(home), Some(manager)) = (env::var_os("HOME"), manager_of_this_system()) else {
+        return false;
+    };
+    let (file, marker) = manager.file();
+    fs::read_to_string(Path::new(&home).join(file))
+        .is_ok_and(|text| text.lines().any(|line| line == marker))
+}
+
+/// The end of a sentence, for whoever has to start the daemon or start it again.
+pub(super) fn how_to_restart() -> &'static str {
+    match is_installed() {
+        true => "run: axon service restart",
+        false => "stop `axon daemon` if it runs, and start it again: axon daemon",
+    }
+}
+
 /// Between unloading and loading there is no daemon. While this lives, neither
 /// Ctrl-C nor a lost connection leaves it like that, here and for launchctl.
 struct Uninterrupted([(libc::c_int, libc::sighandler_t); 3]);

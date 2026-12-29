@@ -190,7 +190,68 @@ axon setup --uninstall          # remove them, and the daemon leaves them off
 - Codex asks once whether to trust the hooks. In an Axon pane, start it as `codex --no-daemon`. By default all Codex windows share one background server, which also runs their hooks, so Axon cannot tell which pane a hook belongs to.
 - A settings file that is a symlink is not changed. Setup reports it as `skipped` and exits with an error.
 
-### 3. Workspaces, Windows, Splits & Attach
+### 3. Pair a Phone
+
+```bash
+axon pair
+```
+
+Run it in a terminal on the machine with your agents. Out of the box Axon listens on `127.0.0.1` only, where no phone gets in. So it shows the addresses of this machine in your LAN and in Tailscale and asks for one, saves `listen` and a new `auth_token` in `~/.config/axon/config.toml`, offers to restart the service and draws a QR code. Scan it in [Nekox for iOS](https://apps.apple.com/app/id6849102298), 1.0.4 or later.
+
+- The phone has to be in the same network. With Tailscale on both, that is everywhere, and encrypted. In a LAN the connection is plain HTTP: whoever listens there can read it, the token included.
+- Axon never offers a public address. To come in from the internet, put a proxy with HTTPS in front of it and set `public_url = "https://axon.example.com"`.
+- The router may give the machine another address one day. Then run `axon pair` again.
+- The phone gets no answer? Let TCP port 7420 through the firewall: `sudo ufw allow 7420/tcp`, or `sudo firewall-cmd --permanent --add-port=7420/tcp && sudo firewall-cmd --reload`.
+- Without a terminal: `axon pair --address <IP of this machine>`, then `axon service restart`. Whatever is missing is saved, and only the link is printed.
+- Keep the link and the QR code to yourself. Whoever has them controls the terminals of this machine.
+
+### 4. Connect Several Machines
+
+Windows, search and dispatches then work across all of them. The machines have to reach each other by LAN or Tailscale. In this example they are `alpha` (192.168.1.10) and `beta` (192.168.1.11), and Axon is installed and running on both.
+
+1. **Look up the name of each machine** with `axon tree`: the first line. It is the host name unless `node_id` says something else, and has to be different on every machine. The database belongs to this name, so Axon does not start with another one. If two machines have the same name, stop one of them with `axon service stop`, set `node_id = "gamma"` in step 3 and move `~/.local/state/axon/axon.db*` away. Its history goes with it.
+
+2. **Make one shared secret**, on any of them: `openssl rand -hex 32`, or any other long random text.
+
+3. **Edit `~/.config/axon/config.toml`** on each machine. The keys go to the top of the file, and each only once.
+
+   ```toml
+   # On alpha. On beta: its own address and its own token.
+   listen = "192.168.1.10:7420"
+   auth_token = "<a random text of its own, also from openssl rand -hex 32>"
+   # The same on all machines.
+   cluster_secret = "<the shared secret>"
+   ```
+
+   If you have paired a phone there, `listen` and `auth_token` are set already. Then close the file to others: `chmod 600 ~/.config/axon/config.toml`
+
+4. **Write `~/.config/axon/peers.toml`**, the same file on all machines. The machine skips its own entry.
+
+   ```toml
+   [[peers]]
+   id = "alpha"
+   url = "http://192.168.1.10:7420"
+
+   [[peers]]
+   id = "beta"
+   url = "http://192.168.1.11:7420"
+   ```
+
+5. **Run `axon service restart`** on each machine. Your windows go on running.
+
+6. **Check it** with `axon peers`, on both sides. It can take 15 seconds:
+
+   ```text
+   beta	online	3 ms
+   ```
+
+   `axon tree` now shows both machines, and `axon new --host beta --cmd "claude"` opens a window over there.
+
+If it says `offline`: run `curl http://192.168.1.11:7420/v1/health` on alpha. Without an answer it is the firewall or `listen` over there. If it prints `"ok":true`, compare the names and `cluster_secret`, and check that the clocks are less than 5 minutes apart.
+
+With plain HTTP, others in the same network can read what goes over it, so use Tailscale addresses or TLS outside your own network. All settings: [`deploy/config.example.toml`](./deploy/config.example.toml) and [`deploy/peers.example.toml`](./deploy/peers.example.toml). TLS and faster terminals over QUIC: [`deploy/QUIC.md`](./deploy/QUIC.md).
+
+### 5. Workspaces, Windows, Splits & Attach
 
 ```bash
 # Inspect mesh peers and panes
@@ -220,7 +281,7 @@ axon interrupt <target> --kind esc
 axon kill <target>
 ```
 
-### 4. Cross-Machine Dispatch, Search, History & Persistence
+### 6. Cross-Machine Dispatch, Search, History & Persistence
 
 ```bash
 # Dispatch a Markdown task document to a local or remote agent pane
@@ -253,10 +314,6 @@ axon persist <target>
 axon restore --list
 axon restore [--host <node>]
 
-# Pair a phone: prints a nekox://pair… link with the token of this machine.
-# Needs Nekox for iOS 1.0.4 or later
-axon pair
-
 # Nekox mobile workbench integration
 axon join --name "backend" --pin
 axon send --text "Build succeeded" /abs/path/to/screenshot.png
@@ -264,7 +321,7 @@ axon send /abs/path/to/plan.md            # opens in the document window of Neko
 axon leave
 ```
 
-### 5. Desktop of a Mac, for Agents
+### 7. Desktop of a Mac, for Agents
 
 An agent in a pane can see and operate a Mac on which Nekox runs. Nekox decides what is allowed and asks the user there. Desktop control is off until the user turns it on in Nekox.
 
@@ -289,7 +346,7 @@ axon mac script 'tell application "Notes" to activate'
 - An action is never repeated by itself. If its outcome is lost, the command fails with `unknown`.
 - Axon logs the action, the caller, the time and the error code, never what was typed or seen.
 
-### 6. Notifications on the Phone
+### 8. Notifications on the Phone
 
 Nekox for iOS gets notifications without any setup. **By default, their title and text go through a relay that this project runs** on Cloudflare ([`deploy/push-relay`](./deploy/push-relay)), which hands them to Apple. Nothing is sent before a phone has registered for notifications.
 

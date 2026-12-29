@@ -190,7 +190,68 @@ axon setup --uninstall          # 卸载，之后 daemon 也不会再装
 - codex 会问一次是否信任这些 hook。在 Axon 窗口里请用 `codex --no-daemon` 启动：默认所有 codex 窗口共用一个后台服务，hook 也在那里运行，Axon 就分不清是哪个窗口。
 - 配置文件如果是软链接，不会改动它，会报告 `skipped` 并以错误退出。
 
-### 3. 工作区、窗口、分屏与接管
+### 3. 配对手机
+
+```bash
+axon pair
+```
+
+在跑 agent 的那台机器上，打开终端运行。Axon 装好后只监听 `127.0.0.1`，手机进不来。所以它会列出本机在局域网和 Tailscale 里的地址让你选一个，把 `listen` 和新生成的 `auth_token` 写进 `~/.config/axon/config.toml`，问你要不要重启服务，然后画出二维码。用 [Nekox iOS 版](https://apps.apple.com/app/id6849102298)（1.0.4 以上）扫它。
+
+- 手机要和这台机器在同一个网络。两边都装 Tailscale 的话在哪里都能连，而且加密。局域网里走的是明文 HTTP，同一网络里监听的人看得到内容，包括令牌。
+- Axon 不会给出公网地址。想从公网连进来，在前面放一个带 HTTPS 的代理，再设 `public_url = "https://axon.example.com"`。
+- 路由器哪天可能给这台机器换地址，那时重新运行 `axon pair`。
+- 手机连不上？防火墙要放行 TCP 7420：`sudo ufw allow 7420/tcp`，或 `sudo firewall-cmd --permanent --add-port=7420/tcp && sudo firewall-cmd --reload`。
+- 不在终端里时：`axon pair --address <本机 IP>`，再运行 `axon service restart`。缺的设置会写好，只打印链接。
+- 链接和二维码不要给别人看，拿到的人就能控制这台机器的终端。
+
+### 4. 多台机器互联
+
+连上之后，窗口、搜索和派单都能跨机器用。机器之间要能通过局域网或 Tailscale 互相访问。下面的例子是 `alpha`（192.168.1.10）和 `beta`（192.168.1.11），两台都已装好 Axon 并在运行。
+
+1. **查每台机器的名字**：运行 `axon tree`，看第一行。没设过 `node_id` 时就是主机名，每台必须不同。数据库归这个名字所有，换了名字 Axon 就启动不了。两台重名时，在其中一台运行 `axon service stop`，在第 3 步里加上 `node_id = "gamma"`，再把 `~/.local/state/axon/axon.db*` 移走，那台之前的记录也就不在了。
+
+2. **生成一个共用密钥**，在任意一台上：`openssl rand -hex 32`，别的够长的随机文字也行。
+
+3. **每台都编辑 `~/.config/axon/config.toml`**。这几行写在文件最上面，每个键只能出现一次。
+
+   ```toml
+   # 这是 alpha 的。beta 上写它自己的地址和自己的令牌。
+   listen = "192.168.1.10:7420"
+   auth_token = "<这台自己的随机文字，也用 openssl rand -hex 32 生成>"
+   # 所有机器相同。
+   cluster_secret = "<共用密钥>"
+   ```
+
+   在这台上配对过手机的话，`listen` 和 `auth_token` 已经有了。写完后不让别人读：`chmod 600 ~/.config/axon/config.toml`
+
+4. **写 `~/.config/axon/peers.toml`**，所有机器用同一份，本机那一条会自动跳过。
+
+   ```toml
+   [[peers]]
+   id = "alpha"
+   url = "http://192.168.1.10:7420"
+
+   [[peers]]
+   id = "beta"
+   url = "http://192.168.1.11:7420"
+   ```
+
+5. **每台都运行 `axon service restart`**，窗口不会断。
+
+6. **确认**：两边都运行 `axon peers`，最多要等 15 秒：
+
+   ```text
+   beta	online	3 ms
+   ```
+
+   这时 `axon tree` 里两台都在，`axon new --host beta --cmd "claude"` 会在那边开一个窗口。
+
+如果显示 `offline`：在 alpha 上运行 `curl http://192.168.1.11:7420/v1/health`。没有回应，就是防火墙或那边的 `listen` 不对。显示 `"ok":true`，就核对名字和 `cluster_secret`，再看两台的时钟是否相差不到 5 分钟。
+
+走明文 HTTP 时，同一网络里的人看得到内容，所以在自己的网络之外请用 Tailscale 地址或 TLS。全部设置见 [`deploy/config.example.toml`](./deploy/config.example.toml) 和 [`deploy/peers.example.toml`](./deploy/peers.example.toml)；TLS 和更快的 QUIC 终端见 [`deploy/QUIC.md`](./deploy/QUIC.md)。
+
+### 5. 工作区、窗口、分屏与接管
 
 ```bash
 # 查看集群节点与会话拓扑
@@ -220,7 +281,7 @@ axon interrupt <target> --kind esc
 axon kill <target>
 ```
 
-### 4. 跨机派单、全局搜索、历史续聊与持久化
+### 6. 跨机派单、全局搜索、历史续聊与持久化
 
 ```bash
 # 向本机或远端 Agent 派发 Markdown 任务文档并回信
@@ -253,9 +314,6 @@ axon persist <target>
 axon restore --list
 axon restore [--host <node>]
 
-# 配对手机：打印 nekox://pair… 链接，里面有这台机器的令牌。需要 Nekox iOS 1.0.4 以上
-axon pair
-
 # 接入 Nekox 移动端工作台与文件/截图推送
 axon join --name "backend" --pin
 axon send --text "构建已完成" /abs/path/to/screenshot.png
@@ -263,7 +321,7 @@ axon send /abs/path/to/plan.md            # 在 Nekox 的文档窗口里阅读
 axon leave
 ```
 
-### 5. 让 Agent 操作 Mac 桌面
+### 7. 让 Agent 操作 Mac 桌面
 
 Pane 里的 Agent 可以查看和操作一台运行着 Nekox 的 Mac。能不能做由 Nekox 决定，并在那台 Mac 上询问用户。桌面控制默认关闭，要用户在 Nekox 里打开。
 
@@ -288,7 +346,7 @@ axon mac script 'tell application "Notes" to activate'
 - 动作绝不自动重做。结果丢失时，命令以 `unknown` 失败。
 - Axon 的日志只记动作名、调用者、耗时和错误码，不记输入或看到的内容。
 
-### 6. 手机通知
+### 8. 手机通知
 
 Nekox iOS 版不用任何设置就能收到通知。**默认情况下，通知的标题和正文会经过本项目运行的中转**（在 Cloudflare 上，代码见 [`deploy/push-relay`](./deploy/push-relay)），由它交给 Apple。手机登记接收通知之前，什么都不会发出去。
 
