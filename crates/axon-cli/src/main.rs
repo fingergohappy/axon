@@ -522,9 +522,11 @@ async fn run(cli: Cli) -> Result<()> {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .init();
-        let (cfg, peers) =
-            tokio::task::spawn_blocking(move || axon_mesh::load_config(cli.config.as_deref()))
-                .await??;
+        let (cfg, peers) = tokio::task::spawn_blocking(move || {
+            service::write_default_config(cli.config.as_deref());
+            axon_mesh::load_config(cli.config.as_deref())
+        })
+        .await??;
         let stop = asked_to_stop()?;
         tokio::spawn(setup::keep_installed(cfg.db_path.clone().into()));
         return axon_mesh::serve(cfg, peers, None, async move {
@@ -610,16 +612,16 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{peers}");
             } else {
                 for p in rows(&peers) {
-                    println!(
-                        "{}\t{}\t{} ms",
-                        field(p, "id"),
-                        if p["online"] == true {
-                            "online"
-                        } else {
-                            "offline"
-                        },
-                        p["rttMs"]
-                    );
+                    let is_online = p["online"] == true;
+                    let state = if is_online { "online" } else { "offline" };
+                    let id = field(p, "id");
+                    let error = p["error"].as_str().filter(|e| !is_online && !e.is_empty());
+                    let error = error.map(|error| format!("\t{error}"));
+                    let error = error.unwrap_or_default();
+                    println!("{id}\t{state}\t{} ms{error}", p["rttMs"]);
+                }
+                for problem in api.listener_problems().await {
+                    eprintln!("warning: {problem}");
                 }
             }
         }

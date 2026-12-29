@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod windows;
+
 const LOG_DIR: &str = ".local/state/axon";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LAUNCH_AGENT: &str = "Library/LaunchAgents/com.axon.daemon.plist";
@@ -25,7 +27,11 @@ pub(super) enum Action {
     /// Install and start this executable with the selected configuration.
     Install,
     /// Stop and remove the managed service, preserving configuration and state.
-    Uninstall,
+    Uninstall {
+        /// Also end the windows and what runs in them.
+        #[arg(long)]
+        end_windows: bool,
+    },
     Start,
     Stop,
     Restart,
@@ -132,8 +138,12 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
         }
         _ => bail!("unsupported service manager"),
     };
+    if matches!(manager, Manager::Systemd) {
+        check_systemd(&home, action)?;
+    }
     let current_path = env::var("PATH").ok();
     if action == Action::Install {
+        write_default_config(config.as_deref());
         // The hooks are extra: the service must start without them, too.
         match crate::setup::prepare(&home.join(LOG_DIR), &home) {
             Ok(true) => println!(
@@ -151,7 +161,17 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
         current_path.as_deref(),
         std::thread::sleep,
         execute,
-    )
+    )?;
+    match action {
+        Action::Status => {
+            for problem in crate::client::listener_problems(config.as_deref()) {
+                eprintln!("warning: {problem}");
+            }
+            Ok(())
+        }
+        Action::Uninstall { end_windows } => windows::after_uninstall(config, end_windows),
+        _ => Ok(()),
+    }
 }
 
 fn manager_of_this_system() -> Option<Manager> {
@@ -170,6 +190,69 @@ pub(super) fn is_installed() -> bool {
     let (file, marker) = manager.file();
     fs::read_to_string(Path::new(&home).join(file))
         .is_ok_and(|text| text.lines().any(|line| line == marker))
+}
+
+/// What a new user gets to edit. It changes nothing.
+pub(super) const DEFAULT_CONFIG: &str = include_str!("../../../deploy/config.default.toml");
+
+/// Only in the usual place: a wrong `--config` must not become a new file. The
+/// daemon runs without the file, too.
+pub(super) fn write_default_config(config: Option<&Path>) {
+    if config.is_some() || axon_mesh::config_from_env().is_some() {
+        return;
+    }
+    let Ok(path) = axon_mesh::config_path(None) else {
+        return;
+    };
+    // A link that leads nowhere belongs to somebody.
+    if fs::symlink_metadata(&path).is_ok() {
+        return;
+    }
+    match atomic_write(&path, DEFAULT_CONFIG.as_bytes(), 0o600, false) {
+        Ok(()) => eprintln!("The settings are in {}", path.display()),
+        Err(error) => eprintln!("warning: cannot write {}: {error:#}", path.display()),
+    }
+}
+
+/// Without a session of systemd every command would fail with a riddle.
+fn check_systemd(home: &Path, action: Action) -> Result<()> {
+    let is_installed = home.join(Manager::Systemd.file().0).exists();
+    if action != Action::Install && !is_installed {
+        return Ok(());
+    }
+    let answer = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if answer.is_ok_and(|status| status.success()) {
+        return Ok(());
+    }
+    // As systemctl itself finds out.
+    let runs = Path::new("/run/systemd/system").exists();
+    bail!(no_systemd(runs));
+}
+
+fn no_systemd(runs: bool) -> &'static str {
+    match runs {
+        true => {
+            "this shell has no systemd session, as after su or sudo. Log in as the user itself, for example with ssh, and run this again. Or run Axon without a service, in a terminal that stays open: axon daemon"
+        }
+        false => {
+            "this system does not run systemd, so there is no service to manage. Axon is installed and works without it. Run it in a terminal that stays open, for example in tmux: axon daemon"
+        }
+    }
+}
+
+/// For whoever finds no daemon.
+pub(super) fn how_to_start() -> &'static str {
+    match is_installed() {
+        true => "To start it: axon service start. If it does not stay: axon service status",
+        false => {
+            "To start it, now and after every login: axon service install. Or only in this terminal: axon daemon"
+        }
+    }
 }
 
 /// The end of a sentence, for whoever has to start the daemon or start it again.
@@ -421,7 +504,7 @@ impl Manager {
             }
             atomic_write(&path, body.as_bytes(), 0o644, installed)?;
         } else if !installed {
-            if action == Uninstall {
+            if matches!(action, Uninstall { .. }) {
                 return Ok(());
             }
             bail!("service not installed at {}", path.display());
@@ -461,7 +544,7 @@ impl Manager {
                         ctl(&["enable", unit])?;
                         ctl(&[if installed { "restart" } else { "start" }, unit])
                     }
-                    Uninstall => {
+                    Uninstall { .. } => {
                         ctl(&["disable", "--now", unit])?;
                         fs::remove_file(path)?;
                         ctl(&["daemon-reload"])
@@ -489,9 +572,9 @@ impl Manager {
                     Ok(true)
                 };
                 match action {
-                    Stop | Uninstall => {
+                    Stop | Uninstall { .. } => {
                         ctl(&["bootout", &target], None)?;
-                        if action == Uninstall {
+                        if matches!(action, Uninstall { .. }) {
                             fs::remove_file(path)?;
                         }
                     }
@@ -582,6 +665,25 @@ mod tests {
     use Action::*;
     use clap::Parser;
     use std::{cell::RefCell, collections::HashMap, os::unix::fs::symlink};
+
+    const UNINSTALL: Action = Uninstall { end_windows: false };
+
+    #[test]
+    fn the_first_configuration_changes_nothing() {
+        use axon_proto::config::NodeConfig;
+        let first: NodeConfig = DEFAULT_CONFIG.parse().unwrap();
+        assert!(first == NodeConfig::default());
+    }
+
+    #[test]
+    fn without_systemd_the_user_hears_of_the_other_way() {
+        for runs in [true, false] {
+            assert!(no_systemd(runs).ends_with("axon daemon"));
+        }
+        let home = tempfile::tempdir().unwrap();
+        // Nothing to manage, so nothing to complain about.
+        assert!(check_systemd(home.path(), UNINSTALL).is_ok());
+    }
 
     #[test]
     fn systemd_arguments_and_shim_lifetime() {
@@ -712,7 +814,7 @@ mod tests {
                         })
                     },
                 )?;
-                assert_eq!(path.exists(), action != Uninstall);
+                assert_eq!(path.exists(), !matches!(action, Uninstall { .. }));
             }
             match manager {
                 Manager::Systemd => assert_eq!(
@@ -1139,7 +1241,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap())?;
             let user = format!("custom {}", manager.file().1);
             fs::write(&path, &user)?;
-            for action in [Install, Uninstall] {
+            for action in [Install, UNINSTALL] {
                 assert!(
                     manager
                         .apply(
@@ -1186,7 +1288,7 @@ mod tests {
             assert!(
                 manager
                     .apply(
-                        Uninstall,
+                        UNINSTALL,
                         home.path(),
                         binary,
                         None,

@@ -165,7 +165,7 @@ fn save(path: &Path, values: &[(&str, String)]) -> Result<()> {
                 (path, text, true)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                (path.to_owned(), String::new(), false)
+                (path.to_owned(), service::DEFAULT_CONFIG.to_owned(), false)
             }
             Err(e) => return Err(e.into()),
         };
@@ -434,7 +434,7 @@ fn get_running(node: &NodeConfig, is_new: bool, config: Option<PathBuf>) -> Resu
     let is_service = service::is_installed();
     if is_new && is_service {
         if agrees("Restart Axon so that it takes effect? Your windows go on running.")? {
-            service::run(service::Action::Restart, config)?;
+            service::run(service::Action::Restart, config.clone())?;
         } else {
             eprintln!("The phone gets in after: axon service restart");
             return Ok(());
@@ -445,6 +445,13 @@ fn get_running(node: &NodeConfig, is_new: bool, config: Option<PathBuf>) -> Resu
     }
     let limit = if is_new { RESTART } else { Duration::ZERO };
     if !answers(&node.listen, limit) {
+        let problems = crate::client::listener_problems(config.as_deref());
+        for problem in &problems {
+            eprintln!("warning: {problem}");
+        }
+        if !problems.is_empty() {
+            return Ok(());
+        }
         eprintln!(
             "warning: nothing answers on {}, so the phone cannot get in yet. {}",
             node.listen,
@@ -612,7 +619,8 @@ mod tests {
 
         let new = dir.path().join("new/config.toml");
         save(&new, &[("auth_token", "t".into())]).unwrap();
-        assert_eq!(fs::read_to_string(&new).unwrap(), "auth_token = \"t\"\n");
+        let text = fs::read_to_string(&new).unwrap();
+        assert!(text.contains("\nauth_token = \"t\"\n") && text.contains("# node_id"));
         assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o600);
     }
 

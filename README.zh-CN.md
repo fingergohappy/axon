@@ -84,7 +84,14 @@ curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
 
 ### 预编译安装包（GitHub Releases）
 
-前往 [GitHub Releases](https://github.com/fingergohappy/axon/releases) 下载对应平台产物，并可使用 `SHA256SUMS.txt` 校验完整性。
+前往 [GitHub Releases](https://github.com/fingergohappy/axon/releases) 下载对应平台的文件，把 `SHA256SUMS.txt` 也下载到同一目录，然后校验：
+
+```bash
+# 清单里有所有系统的文件，--ignore-missing 会跳过你没下载的
+sha256sum --ignore-missing -c SHA256SUMS.txt          # macOS：shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+```
+
+**升级**：安装包只替换程序，旧的 daemon 还在运行。每次升级后，在每台机器上用自己的账号运行 `axon service restart`，窗口不会断。
 
 #### Fedora（`.rpm`）
 
@@ -140,21 +147,34 @@ ln -sfn "$(pwd)/completions/_axon" ~/.local/share/zsh/site-functions/_axon
 rm -f ~/.zcompdump* && exec zsh
 ```
 
+### 卸载
+
+```bash
+axon service uninstall          # 会说还有几个窗口在运行，并问要不要一起结束
+axon setup --uninstall          # 从各个 agent 里移除 hook 和 skill
+```
+
+不回答 yes、也不加 `axon service uninstall --end-windows` 时，窗口里的 agent 会继续运行，但再也没有地方能看到它们。之后删除程序：`sudo dnf remove axon`、`sudo apt remove axon` 或 `rm ~/.local/bin/axon`。
+
+设置和任务记录会留下。要一起删除：`rm -r ~/.config/axon ~/.local/state/axon`
+
 ## 快速上手
 
 ### 1. 启动守护进程与开机自启
 
 ```bash
-# 前台运行（首次启动自动初始化 ~/.config/axon/config.toml）
-axon daemon
-
-# 或直接注册并启动用户级服务（Linux/Fedora 使用 systemd --user，macOS 使用 launchd）
+# 注册并启动用户级服务（Linux 用 systemd，macOS 用 launchd）
 axon service install
 axon service status
+
+# 没有服务管理器时，在一个一直开着的终端（如 tmux）里直接运行
+axon daemon
 
 # 可选：让 Agent 按你实际敲的命令命名（例如 alias `clt`），加到 ~/.zshrc
 eval "$(axon shell-init zsh)"
 ```
+
+两种方式都会在没有 `~/.config/axon/config.toml` 时写一份，里面是最常改的几项，每项都有注释。全部设置见 [`deploy/config.example.toml`](./deploy/config.example.toml)。Axon 只在启动时读这个文件，改完运行 `axon service restart`。
 
 ### 2. 安装 Agent Hook 与 Skill
 
@@ -200,7 +220,7 @@ axon pair
 
 - 手机要和这台机器在同一个网络。两边都装 Tailscale 的话在哪里都能连，而且加密。局域网里走的是明文 HTTP，同一网络里监听的人看得到内容，包括令牌。
 - Axon 不会给出公网地址。想从公网连进来，在前面放一个带 HTTPS 的代理，再设 `public_url = "https://axon.example.com"`。
-- 路由器哪天可能给这台机器换地址，那时重新运行 `axon pair`。
+- 换了网络，或者路由器重新分配了地址，这台机器可能就没有原来的地址了。Axon 会照常运行，地址回来后自动恢复监听；`axon service status` 和 `axon peers` 会说明。要换地址，重新运行 `axon pair`。
 - 手机连不上？防火墙要放行 TCP 7420：`sudo ufw allow 7420/tcp`，或 `sudo firewall-cmd --permanent --add-port=7420/tcp && sudo firewall-cmd --reload`。
 - 不在终端里时：`axon pair --address <本机 IP>`，再运行 `axon service restart`。缺的设置会写好，只打印链接。
 - 链接和二维码不要给别人看，拿到的人就能控制这台机器的终端。
@@ -247,7 +267,7 @@ axon pair
 
    这时 `axon tree` 里两台都在，`axon new --host beta --cmd "claude"` 会在那边开一个窗口。
 
-如果显示 `offline`：在 alpha 上运行 `curl http://192.168.1.11:7420/v1/health`。没有回应，就是防火墙或那边的 `listen` 不对。显示 `"ok":true`，就核对名字和 `cluster_secret`，再看两台的时钟是否相差不到 5 分钟。
+如果显示 `offline`，原因就写在旁边：连不上（地址、那边的 `listen` 或防火墙）、`cluster_secret` 不同、`peers.toml` 里名字不对，或者时钟相差超过 5 分钟。改完后，在改动的那台上运行 `axon service restart`。
 
 走明文 HTTP 时，同一网络里的人看得到内容，所以在自己的网络之外请用 Tailscale 地址或 TLS。全部设置见 [`deploy/config.example.toml`](./deploy/config.example.toml) 和 [`deploy/peers.example.toml`](./deploy/peers.example.toml)；TLS 和更快的 QUIC 终端见 [`deploy/QUIC.md`](./deploy/QUIC.md)。
 

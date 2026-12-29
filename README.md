@@ -84,7 +84,14 @@ curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
 
 ### Prebuilt Binaries (GitHub Releases)
 
-Download the latest release from [GitHub Releases](https://github.com/fingergohappy/axon/releases) and verify with `SHA256SUMS.txt`.
+Download the latest release from [GitHub Releases](https://github.com/fingergohappy/axon/releases), and `SHA256SUMS.txt` into the same folder to check it:
+
+```bash
+# The list has the files of all systems. --ignore-missing skips those that you have not downloaded.
+sha256sum --ignore-missing -c SHA256SUMS.txt          # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+```
+
+**Updating**: a package only replaces the program, and the old daemon goes on running. Run `axon service restart` as your own user after every update, on each machine. Your windows go on running.
 
 #### Fedora (`.rpm`)
 
@@ -140,21 +147,34 @@ ln -sfn "$(pwd)/completions/_axon" ~/.local/share/zsh/site-functions/_axon
 rm -f ~/.zcompdump* && exec zsh
 ```
 
+### Uninstall
+
+```bash
+axon service uninstall          # says how many windows still run, and asks whether to end them
+axon setup --uninstall          # remove the hooks and skills from your agents
+```
+
+Without `axon service uninstall --end-windows` or a yes, the agents in your windows go on running, but nothing can show them any more. Then remove the program: `sudo dnf remove axon`, `sudo apt remove axon` or `rm ~/.local/bin/axon`.
+
+Your settings and the record of your tasks stay. To delete them, too: `rm -r ~/.config/axon ~/.local/state/axon`
+
 ## Quick Start
 
 ### 1. Start the Daemon & User Service
 
 ```bash
-# Run interactively (auto-initializes ~/.config/axon/config.toml on first run)
-axon daemon
-
-# Or install and start as a user service (systemd on Linux/Fedora, launchd on macOS)
+# Install and start as a user service (systemd on Linux, launchd on macOS)
 axon service install
 axon service status
+
+# Or, without a service manager, run it in a terminal that stays open, such as tmux
+axon daemon
 
 # Optional: name agents after the command you type (e.g. an alias `clt`); add to ~/.zshrc
 eval "$(axon shell-init zsh)"
 ```
+
+Both write `~/.config/axon/config.toml` if there is none, with the settings that you are most likely to change and a comment for each. All of them are in [`deploy/config.example.toml`](./deploy/config.example.toml). Axon reads the file when it starts, so run `axon service restart` after a change.
 
 ### 2. Install the Agent Hooks and Skills
 
@@ -200,7 +220,7 @@ Run it in a terminal on the machine with your agents. Out of the box Axon listen
 
 - The phone has to be in the same network. With Tailscale on both, that is everywhere, and encrypted. In a LAN the connection is plain HTTP: whoever listens there can read it, the token included.
 - Axon never offers a public address. To come in from the internet, put a proxy with HTTPS in front of it and set `public_url = "https://axon.example.com"`.
-- The router may give the machine another address one day. Then run `axon pair` again.
+- In another network, or when the router gives out new addresses, the machine may not have its address any more. Axon goes on running and listens again when the address is back. `axon service status` and `axon peers` tell. For another address, run `axon pair` again.
 - The phone gets no answer? Let TCP port 7420 through the firewall: `sudo ufw allow 7420/tcp`, or `sudo firewall-cmd --permanent --add-port=7420/tcp && sudo firewall-cmd --reload`.
 - Without a terminal: `axon pair --address <IP of this machine>`, then `axon service restart`. Whatever is missing is saved, and only the link is printed.
 - Keep the link and the QR code to yourself. Whoever has them controls the terminals of this machine.
@@ -247,7 +267,7 @@ Windows, search and dispatches then work across all of them. The machines have t
 
    `axon tree` now shows both machines, and `axon new --host beta --cmd "claude"` opens a window over there.
 
-If it says `offline`: run `curl http://192.168.1.11:7420/v1/health` on alpha. Without an answer it is the firewall or `listen` over there. If it prints `"ok":true`, compare the names and `cluster_secret`, and check that the clocks are less than 5 minutes apart.
+If it says `offline`, the reason is next to it: no connection (the address, `listen` over there, or its firewall), another `cluster_secret`, a wrong name in `peers.toml`, or clocks more than 5 minutes apart. After a correction, run `axon service restart` where you made it.
 
 With plain HTTP, others in the same network can read what goes over it, so use Tailscale addresses or TLS outside your own network. All settings: [`deploy/config.example.toml`](./deploy/config.example.toml) and [`deploy/peers.example.toml`](./deploy/peers.example.toml). TLS and faster terminals over QUIC: [`deploy/QUIC.md`](./deploy/QUIC.md).
 

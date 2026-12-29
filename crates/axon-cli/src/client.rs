@@ -266,7 +266,7 @@ impl ApiClient {
         if !data.is_null() {
             req = req.json(&data);
         }
-        Self::response(req.send().await.map_err(sanitize_reqwest_error)?).await
+        Self::response(req.send().await.map_err(|e| self.no_answer(e))?).await
     }
 
     /// Calls a control-plane endpoint under `/v1{sub_path}` (remote) or
@@ -289,7 +289,7 @@ impl ApiClient {
                 if !data.is_null() {
                     req = req.json(&data);
                 }
-                let res = req.send().await.map_err(sanitize_reqwest_error)?;
+                let res = req.send().await.map_err(|e| self.no_answer(e))?;
                 // Old daemons have no private route (empty 404). A JSON 404
                 // is an application error, not a reason to replay a mutation.
                 if res.status() == StatusCode::NOT_FOUND {
@@ -310,7 +310,7 @@ impl ApiClient {
                     if !data.is_null() {
                         fallback = fallback.json(&data);
                     }
-                    return Self::response(fallback.send().await.map_err(sanitize_reqwest_error)?)
+                    return Self::response(fallback.send().await.map_err(|e| self.no_answer(e))?)
                         .await;
                 }
                 Self::response(res).await
@@ -336,6 +336,33 @@ impl ApiClient {
 
     pub(crate) async fn post(&self, path: &str, body: Value) -> Result<Value> {
         self.request(Method::POST, path, body).await
+    }
+
+    /// None of an older daemon, which stops if it cannot listen.
+    pub(crate) async fn listener_problems(&self) -> Vec<String> {
+        if self.is_remote() {
+            return Vec::new();
+        }
+        let asked = tokio::time::timeout(Duration::from_secs(3), self.get("/internal/listeners"));
+        let Ok(Ok(listeners)) = asked.await else {
+            return Vec::new();
+        };
+        let text = |listener: &Value| {
+            let problem = listener["problem"].as_str()?;
+            let address = listener["address"].as_str()?;
+            Some(format!("Axon is not listening on {address}: {problem}"))
+        };
+        crate::rows(&listeners).filter_map(text).collect()
+    }
+
+    fn no_answer(&self, error: reqwest::Error) -> anyhow::Error {
+        match &self.endpoint {
+            Endpoint::Local { socket, .. } if error.is_connect() => anyhow::anyhow!(
+                "Axon is not running on this machine: nothing answers on {socket}.\n{}",
+                crate::service::how_to_start()
+            ),
+            _ => sanitize_reqwest_error(error),
+        }
     }
 
     pub(crate) async fn node_id(&self) -> Result<String> {
@@ -391,7 +418,7 @@ impl ApiClient {
             .build_request(Method::POST, path, None)?
             .timeout(Duration::from_secs(60))
             .multipart(form);
-        Self::response(req.send().await.map_err(sanitize_reqwest_error)?).await
+        Self::response(req.send().await.map_err(|e| self.no_answer(e))?).await
     }
 
     /// Asks an adapter to do something. Not repeated, whatever happens.
@@ -416,7 +443,7 @@ impl ApiClient {
         };
         let response = match sent {
             Ok(response) => response,
-            Err(error) if error.is_connect() => return Err(sanitize_reqwest_error(error)),
+            Err(error) if error.is_connect() => return Err(self.no_answer(error)),
             Err(error) => return Ok(lost(error)),
         };
         let status = response.status();
@@ -630,6 +657,22 @@ fn fallback_token_for_socket(socket: &str) -> Option<String> {
         let tok = (!cfg.auth_token.is_empty()).then_some(cfg.auth_token);
         Ok((cfg.unix_socket, tok))
     })
+}
+
+/// What keeps other machines out of a running daemon, for the user.
+pub(crate) fn listener_problems(config: Option<&Path>) -> Vec<String> {
+    let ask = || -> Result<Vec<String>> {
+        let (config, _) = axon_mesh::load_config(config)?;
+        let api = ApiClient::new(Endpoint::Local {
+            socket: config.unix_socket,
+            fallback_token: None,
+        })?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(runtime.block_on(api.listener_problems()))
+    };
+    ask().unwrap_or_default()
 }
 
 fn sanitize_reqwest_error(err: reqwest::Error) -> anyhow::Error {

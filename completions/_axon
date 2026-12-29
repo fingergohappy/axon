@@ -267,6 +267,11 @@ _axon_service() {
       ;;
     args)
       case $line[1] in
+        uninstall)
+          _arguments -s -S \
+            "${global_opts[@]}" \
+            '--end-windows[Also end the windows and what runs in them]'
+          ;;
         help)
           _describe -t commands 'service action' subcmds
           ;;
