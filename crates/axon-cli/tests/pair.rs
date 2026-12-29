@@ -198,3 +198,71 @@ fn a_new_user_chooses_an_address_once() {
     assert!(out.contains(&url) && out.contains(&value("auth_token")));
     assert!(out.contains("1  ") && out.contains("axon daemon"), "{out}");
 }
+
+fn configured(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/axon");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    fs::write(&path, text).unwrap();
+    (home, path)
+}
+
+const TLS: &str = "node_id='h'\nauth_token='test-secret'\ntls_cert='c'\ntls_key='k'\n";
+
+#[test]
+fn without_a_network_the_link_of_a_certificate_stays() {
+    // TEST-NET-1, which no machine has.
+    let text = format!("{TLS}listen='192.0.2.1:7420'\npublic_url='https://h.example:7420'\n");
+    let link = "nekox://pair?url=https%3A%2F%2Fh.example%3A7420&token=test-secret&name=h";
+    assert_eq!(pair(&text, &[], true), link);
+    let (home, path) = configured(&text);
+    let (ok, out) = in_terminal(home.path(), 100, "");
+    assert!(ok && out.lines().any(|line| line == link), "{out}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn a_canceled_question_leaves_no_token_behind() {
+    let text = "listen='192.0.2.1:7420'\n";
+    let (home, path) = configured(text);
+    let (ok, out) = in_terminal(home.path(), 200, "y\n\n");
+    // Without any network there is no other address to choose.
+    if out.contains("Number (Enter to cancel)") {
+        assert!(!ok && out.contains("nothing has changed"), "{out}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[test]
+fn a_machine_with_a_certificate_gets_no_link_without_encryption() {
+    let (home, _) = configured("");
+    let (_, out) = in_terminal(home.path(), 200, "\n");
+    let line = out.lines().find_map(|line| line.strip_prefix("  1  "));
+    let Some(ip) = line.and_then(|line| line.split_whitespace().next()) else {
+        return;
+    };
+    let run = |text: &str| {
+        let (home, path) = configured(text);
+        let out = Command::new(env!("CARGO_BIN_EXE_axon"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .args(["pair", "--address", ip])
+            .output()
+            .unwrap();
+        (out.status.success(), fs::read_to_string(path).unwrap())
+    };
+    for text in [
+        TLS.to_owned(),
+        format!("{TLS}listen='0.0.0.0:7420'\n"),
+        format!("{TLS}listen='0.0.0.0:7420'\npublic_url='https://192.0.2.1:7420'\n"),
+        format!("{TLS}listen='192.0.2.1:7420'\npublic_url='https://192.0.2.1:7420'\n"),
+    ] {
+        assert_eq!(run(&text), (false, text.clone()));
+    }
+    let name = "public_url='https://h.example:7420'\n";
+    let (ok, saved) = run(&format!("{TLS}listen='192.0.2.1:7420'\n{name}"));
+    let expected = format!("{TLS}listen=\"{ip}:7420\"\n{name}");
+    assert_eq!((ok, saved), (true, expected));
+}

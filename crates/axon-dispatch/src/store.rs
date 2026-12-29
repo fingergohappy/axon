@@ -138,6 +138,18 @@ pub struct Snapshot {
 }
 
 impl Store {
+    /// The machine name that a database belongs to. None if there is no file.
+    pub fn owner_of(path: impl AsRef<Path>) -> Result<Option<String>> {
+        use rusqlite::OpenFlags;
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        Ok(conn.query_row("SELECT owner_node_id FROM meta", [], |r| r.get(0))?)
+    }
+
     pub fn open(path: impl AsRef<Path>, owner: &str) -> Result<Self> {
         validate_node_name(owner)?;
         let mut path = path.as_ref();

@@ -2,17 +2,39 @@
 //! own, which outlives the daemon, and after it nothing can show or end them.
 use anyhow::{Context, Result, ensure};
 use axon_mux::{Mux, NativePtyBackend};
+use axon_proto::config::NodeConfig;
 use std::{
     env, fs, io,
     io::{IsTerminal, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 
 const GRACE: Duration = Duration::from_secs(5);
 
-pub(super) fn after_uninstall(config: Option<PathBuf>, end: bool) -> Result<()> {
-    let (config, _) = axon_mesh::load_config(config.as_deref())?;
+/// `ends_later` if the daemon may still be about to end.
+pub(super) fn after_uninstall(
+    settings: Result<NodeConfig>,
+    end: bool,
+    ends_later: bool,
+) -> Result<()> {
+    let config = match settings {
+        Ok(config) => config,
+        Err(error) if end => {
+            return Err(error.context("the service is gone, but no window was looked for"));
+        }
+        Err(error) => {
+            eprintln!(
+                "The service is gone. Whether windows still run cannot be told: {error:#}\nTo end them, correct that and run: axon service uninstall --end-windows"
+            );
+            return Ok(());
+        }
+    };
+    // A little more than the daemon has.
+    let limit = match ends_later {
+        true => axon_mesh::END_LIMIT + Duration::from_secs(2),
+        false => Duration::ZERO,
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -20,6 +42,7 @@ pub(super) fn after_uninstall(config: Option<PathBuf>, end: bool) -> Result<()> 
         &config.node_id,
         Path::new(&config.unix_socket),
         end,
+        limit,
         || {
             if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
                 return Ok(false);
@@ -40,6 +63,7 @@ async fn finish(
     node: &str,
     socket: &Path,
     end: bool,
+    limit: Duration,
     agrees: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     let state = socket.parent().context("missing socket directory")?;
@@ -49,11 +73,6 @@ async fn finish(
     }
     // A daemon that somebody has started by hand has this lock, and its windows.
     let lock = fs::File::open(state)?;
-    // systemctl waits for the end of the one that it stops, launchctl does not.
-    let limit = match cfg!(target_os = "macos") {
-        true => axon_mesh::END_LIMIT,
-        false => Duration::ZERO,
-    };
     let start = Instant::now();
     let mut is_free = lock.try_lock().is_ok();
     while !is_free && start.elapsed() < limit {

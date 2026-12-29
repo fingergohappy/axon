@@ -660,11 +660,10 @@ fn fallback_token_for_socket(socket: &str) -> Option<String> {
 }
 
 /// What keeps other machines out of a running daemon, for the user.
-pub(crate) fn listener_problems(config: Option<&Path>) -> Vec<String> {
+pub(crate) fn listener_problems(socket: &str) -> Vec<String> {
     let ask = || -> Result<Vec<String>> {
-        let (config, _) = axon_mesh::load_config(config)?;
         let api = ApiClient::new(Endpoint::Local {
-            socket: config.unix_socket,
+            socket: socket.to_owned(),
             fallback_token: None,
         })?;
         let runtime = tokio::runtime::Builder::new_current_thread()

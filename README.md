@@ -219,7 +219,7 @@ axon pair
 Run it in a terminal on the machine with your agents. Out of the box Axon listens on `127.0.0.1` only, where no phone gets in. So it shows the addresses of this machine in your LAN and in Tailscale and asks for one, saves `listen` and a new `auth_token` in `~/.config/axon/config.toml`, offers to restart the service and draws a QR code. Scan it in [Nekox for iOS](https://apps.apple.com/app/id6849102298), 1.0.4 or later. Older versions, and Nekox for macOS up to 0.3.0, cannot read this link.
 
 - The phone has to be in the same network. With Tailscale on both, that is everywhere, and encrypted. In a LAN the connection is plain HTTP: whoever listens there can read it, the token included.
-- Axon never offers a public address. To come in from the internet, put a proxy with HTTPS in front of it and set `public_url = "https://axon.example.com"`.
+- Only addresses of a network card and of Tailscale are offered and accepted, never those of another VPN, of virtual machines or on the internet. Tailscale counts if `tailscale ip -4` names the address. If you are sure about another one, set `listen` yourself. To come in from the internet, put a proxy with HTTPS in front of it and set `public_url = "https://axon.example.com"`.
 - In another network, or when the router gives out new addresses, the machine may not have its address any more. Axon goes on running and listens again when the address is back. `axon service status` and `axon peers` tell. For another address, run `axon pair` again.
 - The phone gets no answer? Let TCP port 7420 through the firewall: `sudo ufw allow 7420/tcp`, or `sudo firewall-cmd --permanent --add-port=7420/tcp && sudo firewall-cmd --reload`.
 - Without a terminal: `axon pair --address <IP of this machine>`, then `axon service restart`. Whatever is missing is saved, and only the link is printed.
@@ -229,7 +229,7 @@ Run it in a terminal on the machine with your agents. Out of the box Axon listen
 
 Windows, search and dispatches then work across all of them. The machines have to reach each other by LAN or Tailscale. In this example they are `alpha` (192.168.1.10) and `beta` (192.168.1.11), and Axon is installed and running on both.
 
-1. **Look up the name of each machine** with `axon tree`: the first line. It is the host name unless `node_id` says something else, and has to be different on every machine. The database belongs to this name, so Axon does not start with another one. If two machines have the same name, stop one of them with `axon service stop`, set `node_id = "gamma"` in step 3 and move `~/.local/state/axon/axon.db*` away. Its history goes with it.
+1. **Look up the name of each machine** with `axon tree`: the first line. It is `node_id` in `~/.config/axon/config.toml`, at first the host name, and has to be different on every machine. The database belongs to this name, so Axon does not start with another one. If two machines have the same name, stop one of them with `axon service stop`, set `node_id = "gamma"` in step 3 and move `~/.local/state/axon/axon.db*` away. Its history goes with it.
 
 2. **Make one shared secret**, on any of them: `openssl rand -hex 32`, or any other long random text.
 

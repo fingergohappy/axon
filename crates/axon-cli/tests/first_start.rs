@@ -80,7 +80,10 @@ fn the_first_start_leaves_a_file_with_the_defaults() {
     // The usual port may be taken by the Axon of whoever runs this test.
     let daemon = Daemon::start(home.path());
     let first = fs::read_to_string(&path).unwrap();
-    assert!(first.contains("# node_id") && first.contains("\nlisten = \"127.0.0.1:7420\"\n"));
+    assert!(first.contains("\nlisten = \"127.0.0.1:7420\"\n"));
+    let name = first.lines().find_map(|l| l.strip_prefix("node_id = "));
+    let tree = text(&run(home.path(), &["tree", "--json"]).stdout);
+    assert!(tree.contains(name.unwrap()), "{name:?}: {tree}");
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -100,6 +103,18 @@ fn the_first_start_leaves_a_file_with_the_defaults() {
     );
     assert!(!out.status.success() && !wrong.exists());
     assert!(text(&out.stderr).contains("cannot read"), "{out:?}");
+}
+
+#[test]
+fn a_new_file_keeps_the_name_of_the_database() {
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), "node_id = 'older'\nlisten = '127.0.0.1:0'\n");
+    drop(Daemon::start(home.path()));
+    let path = home.path().join(".config/axon/config.toml");
+    fs::remove_file(&path).unwrap();
+    drop(Daemon::start(home.path()));
+    let new = fs::read_to_string(&path).unwrap();
+    assert!(new.contains("\nnode_id = \"older\"\n"), "{new}");
 }
 
 #[test]

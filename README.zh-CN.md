@@ -219,7 +219,7 @@ axon pair
 在跑 agent 的那台机器上，打开终端运行。Axon 装好后只监听 `127.0.0.1`，手机进不来。所以它会列出本机在局域网和 Tailscale 里的地址让你选一个，把 `listen` 和新生成的 `auth_token` 写进 `~/.config/axon/config.toml`，问你要不要重启服务，然后画出二维码。用 [Nekox iOS 版](https://apps.apple.com/app/id6849102298)（1.0.4 以上）扫它。更早的版本，以及 0.3.0 和更早的 Nekox macOS 版，读不到这个链接。
 
 - 手机要和这台机器在同一个网络。两边都装 Tailscale 的话在哪里都能连，而且加密。局域网里走的是明文 HTTP，同一网络里监听的人看得到内容，包括令牌。
-- Axon 不会给出公网地址。想从公网连进来，在前面放一个带 HTTPS 的代理，再设 `public_url = "https://axon.example.com"`。
+- 只列出、也只接受真实网卡和 Tailscale 的地址，其他 VPN、虚拟机和公网的都不行。Tailscale 的地址以 `tailscale ip -4` 的结果为准。确定要用别的地址，就自己写 `listen`。想从公网连进来，在前面放一个带 HTTPS 的代理，再设 `public_url = "https://axon.example.com"`。
 - 换了网络，或者路由器重新分配了地址，这台机器可能就没有原来的地址了。Axon 会照常运行，地址回来后自动恢复监听；`axon service status` 和 `axon peers` 会说明。要换地址，重新运行 `axon pair`。
 - 手机连不上？防火墙要放行 TCP 7420：`sudo ufw allow 7420/tcp`，或 `sudo firewall-cmd --permanent --add-port=7420/tcp && sudo firewall-cmd --reload`。
 - 不在终端里时：`axon pair --address <本机 IP>`，再运行 `axon service restart`。缺的设置会写好，只打印链接。
@@ -229,7 +229,7 @@ axon pair
 
 连上之后，窗口、搜索和派单都能跨机器用。机器之间要能通过局域网或 Tailscale 互相访问。下面的例子是 `alpha`（192.168.1.10）和 `beta`（192.168.1.11），两台都已装好 Axon 并在运行。
 
-1. **查每台机器的名字**：运行 `axon tree`，看第一行。没设过 `node_id` 时就是主机名，每台必须不同。数据库归这个名字所有，换了名字 Axon 就启动不了。两台重名时，在其中一台运行 `axon service stop`，在第 3 步里加上 `node_id = "gamma"`，再把 `~/.local/state/axon/axon.db*` 移走，那台之前的记录也就不在了。
+1. **查每台机器的名字**：运行 `axon tree`，看第一行。它就是 `~/.config/axon/config.toml` 里的 `node_id`，最初取主机名，每台必须不同。数据库归这个名字所有，换了名字 Axon 就启动不了。两台重名时，在其中一台运行 `axon service stop`，在第 3 步里加上 `node_id = "gamma"`，再把 `~/.local/state/axon/axon.db*` 移走，那台之前的记录也就不在了。
 
 2. **生成一个共用密钥**，在任意一台上：`openssl rand -hex 32`，别的够长的随机文字也行。
 
