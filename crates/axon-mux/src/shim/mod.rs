@@ -153,7 +153,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
             let _ = writeln!(
                 stdout,
                 "{}",
-                serde_json::json!({ "shimError": format!("spawn failed: {err}") })
+                serde_json::json!({ "shimError": why_not_started(req, &err) })
             );
             let _ = stdout.flush();
             return Err(err.into());
@@ -219,7 +219,14 @@ async fn run(cfg: ShimConfig) -> Result<()> {
         {}
     }
     drop(null);
+    let started = Instant::now();
     let (status, exit_reason) = pane.serve(listener, &mut *child).await?;
+    // Whoever has just started it wants to know why it is not there.
+    let failed_early = !status.success() && started.elapsed() < EARLY;
+    let last_output = match failed_early {
+        true => pane.term.borrow_mut().capture(LAST_LINES, false),
+        false => String::new(),
+    };
     let mut ring = pane.ring.borrow_mut();
     ring.release();
     persist(
@@ -236,16 +243,43 @@ async fn run(cfg: ShimConfig) -> Result<()> {
             final_offset: ring.end,
             exited_at: Utc::now(),
         },
+        &last_output,
     )
 }
 
-fn persist(dir: &Path, exit: &Path, record: ShimExitRecord) -> Result<()> {
+/// A program that fails so soon has not been of any use.
+const EARLY: Duration = Duration::from_secs(5);
+const LAST_LINES: usize = 6;
+
+fn why_not_started(req: &crate::SpawnRequest, error: &anyhow::Error) -> String {
+    let program = &req.argv[0];
+    let path = req.env.get("PATH").map(Into::into);
+    let path = path
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let is_missing = match program.contains('/') {
+        true => !Path::new(program).exists(),
+        false => !std::env::split_paths(&path).any(|dir| dir.join(program).exists()),
+    };
+    match is_missing {
+        true => format!("{program}: command not found"),
+        // It can list the whole PATH.
+        false => error.to_string().lines().next().unwrap_or_default().into(),
+    }
+}
+
+fn persist(dir: &Path, exit: &Path, record: ShimExitRecord, last_output: &str) -> Result<()> {
     let tmp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
     let mut f = File::options()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(&tmp)?;
+    let mut record = serde_json::to_value(&record)?;
+    if !last_output.is_empty() {
+        let kept: String = last_output.chars().take(2000).collect();
+        record["lastOutput"] = kept.into();
+    }
     serde_json::to_writer(&mut f, &record)?;
     f.sync_all()?;
     fs::rename(tmp, exit)?;

@@ -3,8 +3,8 @@ mod stream;
 pub use stream::{StreamFrame, StreamWriter, Subscription};
 
 use crate::{
-    DispatchWriteOutcome, GateObserver, InterruptKind, Mux, MuxError, ProcessInfo, ReapReport,
-    Reconciliation, Result, ShimConfig, SpawnRequest, proc::TermModes, wire::*,
+    DispatchWriteOutcome, Ending, GateObserver, InterruptKind, Mux, MuxError, ProcessInfo,
+    ReapReport, Reconciliation, Result, ShimConfig, SpawnRequest, proc::TermModes, wire::*,
 };
 use async_trait::async_trait;
 use axon_proto::{
@@ -16,7 +16,7 @@ use axon_proto::{
 };
 use serde::de::DeserializeOwned;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
@@ -52,6 +52,8 @@ pub struct NativePtyBackend {
     program: PathBuf,
     pub ring_bytes: usize,
     controls: Mutex<HashMap<String, (Endpoint, Connection)>>,
+    /// The last panes that have ended, as their records are removed.
+    endings: Mutex<VecDeque<(String, Ending)>>,
 }
 
 #[derive(Clone)]
@@ -138,6 +140,7 @@ impl NativePtyBackend {
             program: program.into(),
             ring_bytes: 2 * 1024 * 1024,
             controls: Mutex::default(),
+            endings: Mutex::default(),
         })
     }
     fn endpoint(&self, pane: &str) -> Result<Endpoint> {
@@ -218,6 +221,17 @@ impl NativePtyBackend {
         }
         controls.insert(pane.to_owned(), (ep, Connection(s)));
         Ok(h)
+    }
+
+    /// How this pane has ended, if it did so a moment ago.
+    pub fn ending(&self, pane: &str, instance: &InstanceId) -> Option<Ending> {
+        // It is remembered before its record is removed.
+        let path = exit_path(&self.dir, pane, instance).ok()?;
+        read_ending(&path).ok().or_else(|| {
+            let endings = self.endings.lock().unwrap();
+            let found = endings.iter().find(|(key, _)| key == pane);
+            found.map(|(_, ending)| ending.clone())
+        })
     }
 
     fn exit(&self, path: &Path) -> Result<ShimExitRecord> {
@@ -442,6 +456,10 @@ fn ends_with_paste_mode(snapshot: &[u8]) -> bool {
     last(b"\x1b[?2004h") > last(b"\x1b[?2004l")
 }
 
+fn read_ending(path: &Path) -> Result<Ending> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
 #[async_trait]
 impl Mux for NativePtyBackend {
     async fn spawn_pane(&self, request: SpawnRequest) -> Result<ShimHandshake> {
@@ -503,6 +521,11 @@ impl Mux for NativePtyBackend {
     async fn ack_exit_record(&self, pane: &str, id: &InstanceId) -> Result<()> {
         let path = exit_path(&self.dir, pane, id)?;
         self.exit(&path)?;
+        if let Ok(ending) = read_ending(&path) {
+            let mut endings = self.endings.lock().unwrap();
+            endings.truncate(63);
+            endings.push_front((pane.to_owned(), ending));
+        }
         fs::remove_file(path)?;
         self.controls
             .lock()

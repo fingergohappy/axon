@@ -510,6 +510,13 @@ impl IntoResponse for ApiError {
                 }
             };
         }
+        // Another machine knows best why it has not started a program.
+        if let Some(peer) = self.0.downcast_ref::<auth::PeerHttpError>()
+            && let Ok(body) = serde_json::from_str::<serde_json::Value>(&peer.body)
+            && body["createOutcome"] == "not_created"
+        {
+            return (peer.status, axum::Json(body)).into_response();
+        }
         let (status, msg) = classify_api_error(&self.0);
         (status, axum::Json(json!({"error": msg}))).into_response()
     }

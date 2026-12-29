@@ -428,7 +428,9 @@ impl Mesh {
             Err(e) => {
                 let pre_exec_validation = matches!(
                     e,
-                    axon_mux::MuxError::Address(_) | axon_mux::MuxError::Layout(_)
+                    axon_mux::MuxError::Address(_)
+                        | axon_mux::MuxError::Layout(_)
+                        | axon_mux::MuxError::NotStarted(_)
                 );
                 if pre_exec_validation {
                     let _ = self

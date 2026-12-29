@@ -415,6 +415,7 @@ url = "http://100.z.z.z:7420"
 | `POST /v1/panes/{key}/focus` | — | 切换窗口内聚焦 pane |
 | `POST /v1/panes/{key}/interrupt` | `{ kind: "esc"\|"ctrl_c" }` | 发送中断信号 |
 | `GET /v1/panes/{key}/processes` | — | 返回 `{ panePid, paneTty, processes: [{ pid, ppid, stat, comm, args }] }` 供 `⇧K` 预览 |
+| `GET /v1/panes/{key}/early-end` | — | 新窗口的程序在约半秒内结束时返回 `{ exitCode, exitReason, lastOutput }`，仍在运行则返回 `null`。供 `axon new` 报出原因 |
 | `DELETE /v1/panes/{key}` | `{ killTree: true }` | 严格校验 ID 格式后安全回收整个进程树并关闭 pane |
 | `GET /v1/panes/{key}/peek?lines=40&ansi=1` | — | 轻量抓屏尾部，供 `H` 偷看浮层（无需分配 `libghostty` surface） |
 

@@ -122,7 +122,7 @@ async fn startup(mut child: Child, config: &[u8]) -> Result<ShimHandshake> {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
                 && let Some(msg) = val.get("shimError").and_then(serde_json::Value::as_str)
             {
-                return reject(msg);
+                return Err(crate::MuxError::NotStarted(msg.to_owned()));
             }
             Err(err.into())
         }

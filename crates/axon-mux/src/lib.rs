@@ -46,8 +46,23 @@ pub enum MuxError {
     Timeout(#[from] tokio::time::error::Elapsed),
     #[error("{0}")]
     Rejected(String),
+    /// The program of a new pane cannot be run. Nothing of the pane is left.
+    #[error("{0}")]
+    NotStarted(String),
 }
 type Result<T> = std::result::Result<T, MuxError>;
+
+/// How the program of a pane has ended, for whoever has just started it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub exit_reason: String,
+    /// The last lines, if it has failed right after its start.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_output: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnRequest {

@@ -1465,3 +1465,57 @@ fn a_restored_agent_gets_its_own_empty_session() {
     }
     node.stop(false);
 }
+
+#[test]
+fn who_starts_a_program_hears_why_it_is_not_there() {
+    let root = real_tempdir();
+    let mut node = Node::configure(root.path(), "a", free_tcp(), "");
+    node.start();
+    let (old, new) = (node.dir.join("old"), node.dir.join("new"));
+    fs::create_dir(&new).unwrap();
+    fs::write(new.join("fresh-agent"), "#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(new.join("fresh-agent"), fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = |path: &Path, args: &[&str]| {
+        let path = format!("{}:{}", path.display(), std::env::var("PATH").unwrap());
+        let output = node
+            .command()
+            .args(args)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // The program is installed later than Axon.
+    let command = ["new", "--session", "dev", "--cmd", "fresh-agent --flag"];
+    let text = refused(&new, &command);
+    assert!(text.contains("fresh-agent: command not found"), "{text}");
+    assert!(
+        text.contains("older PATH") && text.contains("axon service install"),
+        "{text}"
+    );
+    let text = refused(&old, &command);
+    assert!(text.contains("fresh-agent: command not found"), "{text}");
+    assert!(!text.contains("older PATH"), "{text}");
+    // Without a shell between them.
+    let text = refused(&new, &["run", "--", "fresh-agent"]);
+    assert!(text.contains("fresh-agent: command not found"), "{text}");
+    assert!(
+        !text.contains("uncertain") && text.contains("older PATH"),
+        "{text}"
+    );
+    // It is found, and does not run for long.
+    let text = refused(&old, &["new", "--cmd", "echo no licence; exit 3"]);
+    assert!(
+        text.contains("exit code 3") && text.contains("no licence"),
+        "{text}"
+    );
+    let done = node.cli(None, &["new", "--cmd", "true"]);
+    assert!(done.parse::<PaneKey>().is_ok(), "{done}");
+    let stays = node.cli(None, &["new", "--cmd", "exec sleep 60"]);
+    let tree = node.cli(None, &["tree"]);
+    assert_eq!(tree.matches("shell  idle").count(), 1, "{tree}");
+    node.cli(None, &["kill", &stays]);
+    node.stop(false);
+}
