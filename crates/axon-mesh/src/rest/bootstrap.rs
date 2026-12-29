@@ -209,6 +209,30 @@ fn apply_events_to_cache(
                     }
                 }
             }
+            // The card of a request that is still open can be replaced.
+            "timeline.append" => {
+                let item = &e.payload["item"];
+                if let Ok(new) = serde_json::from_value::<PendingApproval>(item["approval"].clone())
+                {
+                    let mut open = b.pending_approvals.iter_mut();
+                    let same = |a: &&mut PendingApproval| {
+                        a.session_id == new.session_id && a.perm_id == new.perm_id
+                    };
+                    if let Some(old) = open.find(same) {
+                        *old = new;
+                    }
+                }
+                if let Ok(new) = serde_json::from_value::<PendingQuestion>(item["question"].clone())
+                {
+                    let mut open = b.pending_questions.iter_mut();
+                    let same = |q: &&mut PendingQuestion| {
+                        q.session_id == new.session_id && q.ask_id == new.ask_id
+                    };
+                    if let Some(old) = open.find(same) {
+                        *old = new;
+                    }
+                }
+            }
             "approval.requested" | "approval.applying" => {
                 if let Ok(approval) =
                     serde_json::from_value::<PendingApproval>(e.payload["approval"].clone())
@@ -691,6 +715,45 @@ mod tests {
             session_id: session_id.map(Into::into),
             payload,
         }
+    }
+
+    #[test]
+    fn a_new_card_replaces_only_one_that_is_still_open() {
+        let approval = |id: &str, summary: &str| PendingApproval {
+            perm_id: id.into(),
+            session_id: "peer:s1".into(),
+            summary: summary.into(),
+            ..Default::default()
+        };
+        let question = |title: &str| PendingQuestion {
+            ask_id: "ask-1".into(),
+            session_id: "peer:s1".into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let mut cache = HashMap::new();
+        let mut boot = seed_bootstrap("peer", 5, vec![sample_session("peer", "s1", "p1")], vec![]);
+        boot.pending_approvals = vec![approval("perm-1", "Bash")];
+        boot.pending_questions = vec![question("Which?")];
+        merge_remote_response(&mut cache, "peer", boot, 1, "boot-a".into(), 5);
+        let cards = [
+            json!({"approval": approval("perm-1", "Bash, noted")}),
+            json!({"question": question("Which? Noted")}),
+            json!({"approval": approval("perm-0", "over")}),
+        ];
+        let event = |(seq, item)| {
+            let payload = json!({"item": item});
+            envelope(seq, "timeline.append", Some("peer:s1"), payload)
+        };
+        let events: Vec<_> = (6..).zip(cards).map(event).collect();
+        let next = HostCursor {
+            log_epoch: 1,
+            seq: 8,
+        };
+        apply_events_to_cache(&mut cache, "peer", next, &events);
+        let open = &cache["peer"].response;
+        assert_eq!(open.pending_approvals, [approval("perm-1", "Bash, noted")]);
+        assert_eq!(open.pending_questions, [question("Which? Noted")]);
     }
 
     #[test]

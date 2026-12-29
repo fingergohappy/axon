@@ -470,24 +470,14 @@ impl Mesh {
     /// and its screen know nothing else.
     pub(crate) fn as_put(mut question: PendingQuestion, r: Option<&Referral>) -> PendingQuestion {
         let Some(r) = r else { return question };
-        let put = r.input["questions"].as_array().into_iter().flatten();
-        let put: Vec<&str> = put
-            .flat_map(|q| {
-                let options = q["options"].as_array().into_iter().flatten();
-                let labels = options.map(|o| o["label"].as_str().or(o.as_str()));
-                std::iter::once(q["question"].as_str()).chain(labels)
-            })
-            .flatten()
-            .map(str::trim)
-            .collect();
-        let restore = |text: &mut String| {
-            if let Some(put) = put.iter().find(|put| visible(put) == *text) {
-                *text = (*put).into();
+        // The card was made from the same, in the same order. Nothing is left of
+        // it some time after the end.
+        let put = axon_providers::parse_ask_questions(&r.input);
+        for (q, put) in question.questions.iter_mut().zip(put) {
+            q.question = put.question;
+            for (option, put) in q.options.iter_mut().zip(put.options) {
+                option.label = put.label;
             }
-        };
-        for q in &mut question.questions {
-            restore(&mut q.question);
-            q.options.iter_mut().for_each(|o| restore(&mut o.label));
         }
         question
     }

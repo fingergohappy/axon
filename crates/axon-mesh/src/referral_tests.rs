@@ -217,11 +217,12 @@ async fn a_lead_is_told_that_the_user_was_quicker_with_an_answer() -> Result<()>
 #[tokio::test]
 async fn hidden_characters_of_a_question_are_seen_and_the_agent_gets_its_own() -> Result<()> {
     let (f, lead) = agents().await?;
+    // Another option is written as the card shows this one.
     let (which, label) = ("Which\u{202e}?", "x\u{200b}y");
     let question = |id: &str| {
         json!({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
             "tool_use_id": id, "tool_input": {"questions": [{"question": which, "header": "a\u{ad}",
-                "options": [{"label": label, "description": "b\u{2066}"}, {"label": "z"}]}]}})
+                "options": [{"label": "x\\u{200b}y"}, {"label": label, "description": "b\u{2066}"}]}]}})
     };
     let id = asks(&f, question("r-1"))?;
     let answer = f.mesh.askers.wait(&f.pane.instance_id, "r-1");
@@ -233,7 +234,7 @@ async fn hidden_characters_of_a_question_are_seen_and_the_agent_gets_its_own() -
     let record = sessions.by_instance(f.pane.instance_id.as_str())?.unwrap();
     let chosen = &sessions.pending_questions()?[0].questions[0];
     let body = json!({"askId": "r-1", "answers":
-        {(chosen.id.clone()): {"selectedIds": [chosen.options[0].id]}}});
+        {(chosen.id.clone()): {"selectedIds": [chosen.options[1].id]}}});
     let method = reqwest::Method::POST;
     interaction::handle(&f.mesh, record, "answer", None, method, body).await?;
     let crate::asker::Reply::Answers(said) = answer.await? else {
@@ -251,11 +252,8 @@ async fn hidden_characters_of_a_question_are_seen_and_the_agent_gets_its_own() -
     let questions = axon_dispatch::QuestionService::new(f.mesh.store.clone());
     let answered = questions.get(&record.session.id, &record.run_id, "r-2")?;
     let answers = answered.unwrap().1.answers.expect("an answer");
-    assert!(
-        answers
-            .values()
-            .all(|a| a.selected_ids.len() == 1 && a.custom_text.is_empty())
-    );
+    let second = |a: &axon_proto::v1::QuestionAnswer| a.selected_ids == ["opt-2"];
+    assert!(answers.values().all(second), "{answers:?}");
     f.close().await;
     Ok(())
 }

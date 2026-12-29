@@ -185,10 +185,9 @@ pub(super) fn validate_initial(text: &str) -> Result<()> {
 
 fn validate_request(req: &ChannelAppendRequest) -> Result<()> {
     validate_id(&req.section_id)?;
-    check_size(req.heading.len() + req.body.len())?;
-    if let Some(status) = &req.status_line {
-        check_size(status.len())?;
-    }
+    // All of it goes into the document.
+    let status = req.status_line.as_ref().map_or(0, String::len);
+    check_size(req.heading.len() + req.body.len() + status)?;
     if let Some(id) = &req.dispatch_id {
         validate_id(id)?;
     }
@@ -283,6 +282,10 @@ mod tests {
         let document = format!("## Task\nx\n\n{text}");
         validate_initial(&document).unwrap();
         assert_eq!(sections(&document).len(), 2);
+
+        // Refused before it is queued, not when it is written.
+        let half = "x".repeat(super::super::MAX_DOCUMENT_BYTES / 2);
+        assert!(validate_report(&report(&format!("DONE: {half}"), &half)).is_err());
 
         // A worker's report has the line in its body already.
         let line = "word ".repeat(60);
