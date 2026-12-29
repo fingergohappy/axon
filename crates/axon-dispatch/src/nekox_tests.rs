@@ -483,7 +483,17 @@ fn ingesting_new_approval_expires_prior_pending_prompt_in_same_run() -> Result<(
     let state_of = |id: &str| Ok::<_, Error>(approvals.get("node:s", "run", id)?.unwrap().0);
     let open = ["b".to_owned()];
     let ingest = |record: &SessionRecord, items: &[TimelineItem]| {
-        sessions.ingest_with_options(record, &state, false, items, true, &open)
+        sessions.ingest_with_options(
+            record,
+            &state,
+            false,
+            items,
+            true,
+            Request {
+                open: &open,
+                ..Default::default()
+            },
+        )
     };
     ingest(&record, &[make_item("c", "echo c")])?;
     assert_eq!(state_of("b")?, PromptState::Pending);
@@ -822,7 +832,7 @@ fn ephemeral_ingest_emits_timeline_append_without_persisting_jsonl_rows() -> Res
         false,
         &[jsonl_item.clone(), approval_item.clone()],
         false,
-        &[],
+        Request::default(),
     )?;
     let stored = timeline.list(&record.session.id, None, 100)?;
     assert_eq!(stored.len(), 1);
@@ -1355,5 +1365,130 @@ fn timeline_reads_reflect_resolved_and_expired_prompt_states_without_dual_writes
     );
     assert!(item_q_exp.question.as_ref().unwrap().resolved_at.is_some());
 
+    Ok(())
+}
+
+fn referral(request: &str) -> Referral {
+    let key: axon_proto::address::PaneKey = "node:p".parse().unwrap();
+    Referral {
+        id: format!("of-{request}"),
+        request_id: request.into(),
+        session_id: "node:s".into(),
+        run_id: "run".into(),
+        is_question: false,
+        pane_key: key.clone(),
+        pane_name: "name".into(),
+        lead: key,
+        lead_name: "lead".into(),
+        lead_instance: None,
+        dispatch_id: "d".into(),
+        headline: "headline".into(),
+        cwd: "/w".into(),
+        tool: "Write".into(),
+        input: json!({"file_path": "/w/a", "content": "secret"}),
+        length: 6,
+        command: "/w/a".into(),
+        created_at: chrono::Utc::now().timestamp(),
+        wait_secs: 90,
+        shown: false,
+        note: String::new(),
+        why_user: String::new(),
+        outcome: None,
+        words: String::new(),
+        is_cut: false,
+    }
+}
+
+#[test]
+fn a_request_and_who_is_asked_about_it_are_stored_together() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let mut record = session(&store)?;
+    record.session.status = SessionStatus::Waiting;
+    let sessions = SessionService::new(store.clone());
+    let referrals = ReferralService::new(store.clone());
+    let state = axon_proto::topology::PaneStateEvent {
+        pane_key: "node:p".parse()?,
+        provider: axon_proto::topology::AgentProvider::Claude,
+        state: axon_proto::topology::AgentState::Waiting,
+        unread_done: false,
+        hook_msg: String::new(),
+        updated_at: chrono::Utc::now(),
+    };
+    let ask = |id: &str, referral: Option<&Referral>| {
+        let item = TimelineItem {
+            id: format!("item-{id}"),
+            item_type: TimelineItemType::Approval,
+            approval: Some(PendingApproval {
+                perm_id: id.into(),
+                session_id: "node:s".into(),
+                command: match referral {
+                    Some(_) => "file_path: /w/a\ncontent: secret".into(),
+                    None => "ls".into(),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let request = Request {
+            open: &[],
+            referral,
+        };
+        sessions.ingest_with_options(&record, &state, false, &[item], true, request)
+    };
+    let told = || Ok::<_, Error>(sessions.list_as_told()?[0].session.status);
+    ask("a", None)?;
+    assert_eq!(told()?, SessionStatus::Waiting);
+    // The request cannot be stored, so nobody is asked about it.
+    assert!(ask("a", Some(&referral("a"))).is_err());
+    assert!(referrals.list(10)?.is_empty());
+
+    ask("b", Some(&referral("b")))?;
+    assert_eq!(told()?, SessionStatus::Running);
+    assert_eq!(sessions.pending_approvals()?.len(), 1);
+    assert_eq!(referrals.unfinished()?, ["of-b"]);
+    let end = |id: &str| ApprovalService::new(store.clone()).claim("node:s", "run", id);
+    end("b")?;
+    let approvals = ApprovalService::new(store.clone());
+    approvals.resolve("node:s", "run", "b", ApprovalStatus::Approved)?;
+    let of = |id: &str| Ok::<_, Error>(referrals.get(id)?.unwrap());
+    let (state, r, open) = of("of-b")?;
+    assert!(state == ReferralState::Ended && !open);
+    assert_eq!(r.outcome, Some(Outcome::UserAllowed));
+
+    // Only this request is held back, and it is passed on once.
+    ask("c", Some(&referral("c")))?;
+    let held = |run: &str| store.read(|tx| crate::referrals::is_held(tx, ["node:s", run, "c"]));
+    assert!(held("run")? && !held("another")?);
+    assert!(referrals.to_user("of-c", Some("n"), "")?.is_some());
+    assert!(!held("run")? && told()? == SessionStatus::Waiting);
+    assert!(referrals.to_user("of-c", Some("n"), "")?.is_none());
+    // The user has answered it in the terminal.
+    sessions.expire_prompt("node:s", "run", "c")?;
+    let (state, r, _) = of("of-c")?;
+    assert_eq!(state, ReferralState::Ended);
+    assert_eq!(r.outcome, Some(Outcome::Terminal));
+
+    // What was asked is kept for 7 days after that, and the rest for 90.
+    let (now, day) = (chrono::Utc::now().timestamp(), 86_400);
+    let card = || {
+        let (_, card) = approvals.get("node:s", "run", "b").unwrap().unwrap();
+        let timeline = TimelineService::new(store.clone());
+        let all = timeline.list("node:s", None, 10).unwrap();
+        (card.command, serde_json::to_string(&all).unwrap())
+    };
+    referrals.prune(now + 6 * day)?;
+    assert!(!of("of-b")?.1.is_cut && card().0.contains("secret"));
+    assert_eq!(referrals.prune(now + 8 * day)?, 2);
+    let (_, r, _) = of("of-b")?;
+    assert!(r.is_cut && !serde_json::to_string(&r)?.contains("secret"));
+    assert_eq!((r.outcome, r.length), (Some(Outcome::UserAllowed), 6));
+    let (command, timeline) = card();
+    assert!(
+        command == "/w/a" && !timeline.contains("secret"),
+        "{timeline}"
+    );
+    assert_eq!(referrals.prune(now + 89 * day)?, 0);
+    referrals.prune(now + 91 * day)?;
+    assert!(referrals.list(10)?.is_empty());
     Ok(())
 }

@@ -57,7 +57,7 @@ impl Askers {
         self.1.lock().unwrap().retain(|((_, i), _)| i != id);
     }
 
-    fn wait(&self, instance: &InstanceId, id: &str) -> oneshot::Receiver<Reply> {
+    pub(crate) fn wait(&self, instance: &InstanceId, id: &str) -> oneshot::Receiver<Reply> {
         let (sender, receiver) = oneshot::channel();
         let key = (instance.clone(), id.to_owned());
         let mut all = self.0.lock().unwrap();

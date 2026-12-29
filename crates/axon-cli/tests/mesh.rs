@@ -13,6 +13,8 @@ mod headless;
 mod interaction;
 #[path = "mesh/invoke.rs"]
 mod invoke;
+#[path = "mesh/leads.rs"]
+mod leads;
 #[path = "mesh/nekox.rs"]
 mod nekox;
 #[cfg(target_os = "linux")]

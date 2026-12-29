@@ -1,12 +1,13 @@
-//! Requests of an agent that go to the agent that gave it the task, before the
-//! user hears of them. That one can refuse, answer a question, or pass the
-//! request on to the user with its own judgement. It can never allow anything.
+//! Requests of an agent that go to the agent that gave it the task first. That
+//! one can refuse, answer a question, or pass the request on to the user with
+//! its own judgement. It can never allow anything.
 //!
-//! The approvals and questions themselves stay where they are. This only knows
-//! who was asked first, and what came of it.
+//! The approvals and questions themselves stay where they are, and the user can
+//! see and answer them all the time. This knows who was asked first, what keeps
+//! the user from being disturbed meanwhile, and what came of it.
 use axon_proto::{
     address::{InstanceId, PaneKey},
-    v1::{PendingApproval, PendingQuestion},
+    v1::{AgentSession, PendingApproval, PendingQuestion, SessionStatus},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -19,24 +20,51 @@ use crate::{
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS referrals (
-    id TEXT PRIMARY KEY, request_id TEXT NOT NULL,
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL, run_id TEXT NOT NULL, request_id TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('asked','user','ended')),
+    ended_at INTEGER,
+    told INTEGER NOT NULL DEFAULT 0,
     data_json TEXT NOT NULL
 ) STRICT;
-CREATE INDEX IF NOT EXISTS referrals_by_request ON referrals(request_id);
+CREATE UNIQUE INDEX IF NOT EXISTS referral_of_request ON referrals(request_id,session_id,run_id);
+CREATE INDEX IF NOT EXISTS open_referrals ON referrals(session_id) WHERE state<>'ended';
 ";
 
-const RETENTION_SECS: i64 = 90 * 86_400;
+const DAY: i64 = 86_400;
+/// How long what was asked is kept once it is settled.
+const KEEP_TEXT: i64 = 7 * DAY;
+/// How long it is known that something was asked, by whom, and what came of it.
+const KEEP: i64 = 90 * DAY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferralState {
-    /// Only the lead knows of it.
+    /// The lead is to look at it. The user can, but is not told of it.
     Asked,
-    /// The user can answer it like any other.
+    /// The user was told of it like of any other.
     User,
     Ended,
+}
+
+/// Who has settled a request, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    LeadRefused,
+    LeadAnswered,
+    UserAllowed,
+    UserRefused,
+    UserAnswered,
+    /// In the terminal, or the agent has gone on or ended without an answer.
+    Terminal,
+}
+
+impl Outcome {
+    pub fn is_of_lead(self) -> bool {
+        matches!(self, Self::LeadRefused | Self::LeadAnswered)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,14 +77,11 @@ pub struct Referral {
     pub run_id: String,
     pub is_question: bool,
     pub pane_key: PaneKey,
-    #[serde(default)]
     pub pane_name: String,
     /// The agent that gave the task.
     pub lead: PaneKey,
-    #[serde(default)]
     pub lead_name: String,
-    /// Its launch, once it has the message.
-    #[serde(default)]
+    /// Its launch. None until it is known, and if the message did not get there.
     pub lead_instance: Option<InstanceId>,
     pub dispatch_id: String,
     pub headline: String,
@@ -64,31 +89,114 @@ pub struct Referral {
     pub tool: String,
     /// All of it, as the agent has written it.
     pub input: Value,
+    /// Characters in what counts of it.
+    pub length: usize,
+    /// What the card would show of it if there were no lead. Like the dialog.
+    pub command: String,
     pub created_at: i64,
     pub wait_secs: u64,
     /// The lead has looked at all of it.
-    #[serde(default)]
     pub shown: bool,
     /// The judgement of the lead, for the user.
-    #[serde(default)]
     pub note: String,
-    /// Why the user got it although the lead has not passed it on.
-    #[serde(default)]
+    /// Why the user was told although the lead has not passed it on.
     pub why_user: String,
-    /// Who has settled it, and how. Empty while it is open, and also if that
-    /// happened in the terminal.
-    #[serde(default)]
-    pub outcome: String,
+    /// None while it is open.
+    pub outcome: Option<Outcome>,
     /// What the lead gave as its reason or answer.
-    #[serde(default)]
     pub words: String,
+    /// What was asked is not kept any more.
+    pub is_cut: bool,
 }
 
-/// Whether nobody but the lead is to be told of this request yet.
-pub(crate) fn is_held(tx: &Transaction<'_>, request: &str) -> Result<bool> {
+/// `key`: of the session, its run and the request. The last one alone can come
+/// again elsewhere.
+type Key<'a> = [&'a str; 3];
+
+/// Together with the request itself, or neither of them.
+pub(crate) fn insert(tx: &Transaction<'_>, r: &Referral) -> Result<()> {
+    tx.execute(
+        "INSERT INTO referrals(id,session_id,run_id,request_id,created_at,state,data_json)
+         VALUES(?,?,?,?,?,'asked',?)",
+        params![
+            r.id,
+            r.session_id,
+            r.run_id,
+            r.request_id,
+            r.created_at,
+            serde_json::to_string(r)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Whether the user is not to be told of this request yet.
+pub(crate) fn is_held(tx: &Transaction<'_>, key: Key<'_>) -> Result<bool> {
     Ok(tx
-        .prepare_cached("SELECT 1 FROM referrals WHERE request_id=? AND state='asked'")?
-        .exists([request])?)
+        .prepare_cached(
+            "SELECT 1 FROM referrals WHERE session_id=? AND run_id=? AND request_id=? AND state='asked'",
+        )?
+        .exists(key)?)
+}
+
+/// What clients are told of a session. If it waits only for what a lead looks
+/// at, it does not wait for the user: clients ring as soon as one does.
+pub(crate) fn as_told(
+    tx: &Transaction<'_>,
+    id: &str,
+    status: SessionStatus,
+) -> Result<SessionStatus> {
+    if status != SessionStatus::Waiting {
+        return Ok(status);
+    }
+    let [held, open] = tx
+        .prepare_cached(
+            "SELECT (SELECT count(*) FROM referrals r JOIN sessions s ON s.id=r.session_id AND s.run_id=r.run_id
+                     WHERE r.session_id=?1 AND r.state='asked'),
+             EXISTS(SELECT 1 FROM approvals p JOIN sessions s ON s.id=p.session_id AND s.run_id=p.run_id
+                    WHERE p.session_id=?1 AND p.status IN ('pending','applying') AND NOT EXISTS(
+                    SELECT 1 FROM referrals r WHERE r.session_id=p.session_id AND r.run_id=p.run_id
+                    AND r.request_id=p.permission_id AND r.state='asked'))
+             OR EXISTS(SELECT 1 FROM questions p JOIN sessions s ON s.id=p.session_id AND s.run_id=p.run_id
+                    WHERE p.session_id=?1 AND p.status IN ('pending','applying') AND NOT EXISTS(
+                    SELECT 1 FROM referrals r WHERE r.session_id=p.session_id AND r.run_id=p.run_id
+                    AND r.request_id=p.ask_id AND r.state='asked'))",
+        )?
+        .query_row([id], |r| Ok([r.get::<_, i64>(0)?, r.get(1)?]))?;
+    Ok(match held > 0 && open == 0 {
+        true => SessionStatus::Running,
+        false => status,
+    })
+}
+
+pub(crate) fn tell(tx: &Transaction<'_>, session: &mut AgentSession) -> Result<()> {
+    session.status = as_told(tx, &session.id, session.status)?;
+    Ok(())
+}
+
+/// In the transaction that settles the request. `words`: of the lead, if it was that.
+pub(crate) fn settled(
+    tx: &Transaction<'_>,
+    key: Key<'_>,
+    outcome: Outcome,
+    words: &str,
+) -> Result<()> {
+    let id = tx
+        .prepare_cached(
+            "SELECT id FROM referrals WHERE session_id=? AND run_id=? AND request_id=? AND state<>'ended'",
+        )?
+        .query_row(key, |r| r.get::<_, String>(0))
+        .optional()?;
+    let Some(id) = id else { return Ok(()) };
+    let (_, mut r) = load(tx, &id)?.ok_or(Error::NotFound)?;
+    r.outcome = Some(outcome);
+    r.words = words.into();
+    store(tx, ReferralState::Ended, &r)?;
+    tx.execute(
+        "UPDATE referrals SET ended_at=unixepoch(),told=? WHERE id=?",
+        params![outcome.is_of_lead() || r.lead_instance.is_none(), id],
+    )?;
+    Ok(())
 }
 
 fn load(tx: &Transaction<'_>, id: &str) -> Result<Option<(ReferralState, Referral)>> {
@@ -118,16 +226,18 @@ fn store(tx: &Transaction<'_>, state: ReferralState, referral: &Referral) -> Res
     Ok(())
 }
 
-fn is_open(tx: &Transaction<'_>, r: &Referral) -> Result<bool> {
-    let key = [&r.session_id, &r.run_id, &r.request_id].map(String::as_str);
-    let state = match r.is_question {
+fn request_state(tx: &Transaction<'_>, r: &Referral) -> Result<Option<PromptState>> {
+    let key = r.key();
+    Ok(match r.is_question {
         true => prompts::get::<PendingQuestion>(tx, key)?.map(|(state, _)| state),
         false => prompts::get::<PendingApproval>(tx, key)?.map(|(state, _)| state),
-    };
-    Ok(matches!(
-        state,
-        Some(PromptState::Pending | PromptState::Applying)
-    ))
+    })
+}
+
+impl Referral {
+    fn key(&self) -> Key<'_> {
+        [&self.session_id, &self.run_id, &self.request_id].map(String::as_str)
+    }
 }
 
 #[derive(Clone)]
@@ -137,149 +247,163 @@ impl ReferralService {
         Self(store)
     }
 
-    /// Before the request itself is stored: nobody else is to hear of it.
-    pub fn create(&self, referral: &Referral) -> Result<()> {
-        self.0.write(|tx| {
-            tx.execute(
-                "DELETE FROM referrals WHERE created_at<?",
-                [referral.created_at - RETENTION_SECS],
-            )?;
-            tx.execute(
-                "INSERT INTO referrals(id,request_id,created_at,state,data_json) VALUES(?,?,?,'asked',?)",
-                params![
-                    referral.id,
-                    referral.request_id,
-                    referral.created_at,
-                    serde_json::to_string(referral)?
-                ],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Whether the request is still open comes with it.
+    /// Whether the request can still be decided comes with it.
     pub fn get(&self, id: &str) -> Result<Option<(ReferralState, Referral, bool)>> {
         self.0.read(|tx| {
-            let Some((state, referral)) = load(tx, id)? else {
+            let Some((state, r)) = load(tx, id)? else {
                 return Ok(None);
             };
-            let open = state != ReferralState::Ended && is_open(tx, &referral)?;
-            Ok(Some((state, referral, open)))
+            let open = request_state(tx, &r)? == Some(PromptState::Pending);
+            Ok(Some((state, r, open)))
         })
     }
 
-    /// Those that only the lead knows of. After a restart nobody waits for it.
-    pub fn asked(&self) -> Result<Vec<String>> {
+    pub fn state(&self, id: &str) -> Result<Option<ReferralState>> {
         self.0.read(|tx| {
-            let mut stmt = tx.prepare("SELECT id FROM referrals WHERE state='asked'")?;
+            let state = tx
+                .prepare_cached("SELECT state FROM referrals WHERE id=?")?
+                .query_row([id], |r| r.get::<_, String>(0))
+                .optional()?;
+            Ok(state
+                .map(|s| serde_json::from_value(s.into()))
+                .transpose()?)
+        })
+    }
+
+    /// The one about this request.
+    pub fn of(&self, session: &str, run: &str, request: &str) -> Result<Option<Referral>> {
+        self.0.read(|tx| {
+            let id = tx
+                .prepare_cached(
+                    "SELECT id FROM referrals WHERE session_id=? AND run_id=? AND request_id=?",
+                )?
+                .query_row([session, run, request], |r| r.get::<_, String>(0))
+                .optional()?;
+            let found = id.map(|id| load(tx, &id)).transpose()?.flatten();
+            Ok(found.map(|(_, r)| r))
+        })
+    }
+
+    /// Those that the lead has yet to hear the end of.
+    pub fn unfinished(&self) -> Result<Vec<String>> {
+        self.0.read(|tx| {
+            let mut stmt = tx.prepare("SELECT id FROM referrals WHERE told=0")?;
             let ids = stmt.query_map([], |r| r.get(0))?;
             Ok(ids.collect::<rusqlite::Result<_>>()?)
         })
     }
 
+    pub fn told(&self, id: &str) -> Result<()> {
+        self.0.write(|tx| {
+            tx.execute("UPDATE referrals SET told=1 WHERE id=?", [id])?;
+            Ok(())
+        })
+    }
+
     /// The newest first.
-    pub fn list(&self, limit: usize) -> Result<Vec<(ReferralState, Referral, bool)>> {
+    pub fn list(&self, limit: usize) -> Result<Vec<(ReferralState, Referral)>> {
         self.0.read(|tx| {
             let mut stmt =
                 tx.prepare("SELECT id FROM referrals ORDER BY created_at DESC,rowid DESC LIMIT ?")?;
             let ids = stmt
                 .query_map([limit as i64], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut all = Vec::new();
-            for id in ids {
-                let (state, referral) = load(tx, &id)?.ok_or(Error::NotFound)?;
-                let open = state != ReferralState::Ended && is_open(tx, &referral)?;
-                all.push((state, referral, open));
-            }
-            Ok(all)
+            ids.iter()
+                .map(|id| load(tx, id)?.ok_or(Error::NotFound))
+                .collect()
         })
     }
 
-    /// The lead has the message.
-    pub fn arrived(&self, id: &str, instance: &InstanceId, name: &str) -> Result<()> {
-        self.change(id, |referral| {
-            referral.lead_instance = Some(instance.clone());
-            referral.lead_name = name.into();
+    /// Who is asked. Before the message goes out: the answer can be quick.
+    pub fn is_asked(&self, id: &str, lead: Option<(&InstanceId, &str)>) -> Result<()> {
+        self.change(id, |r| {
+            r.lead_instance = lead.map(|(instance, _)| instance.clone());
+            if let Some((_, name)) = lead {
+                r.lead_name = name.into();
+            }
         })
     }
 
     pub fn shown(&self, id: &str) -> Result<()> {
-        self.change(id, |referral| referral.shown = true)
+        self.change(id, |r| r.shown = true)
     }
 
     fn change(&self, id: &str, change: impl FnOnce(&mut Referral)) -> Result<()> {
         self.0.write(|tx| {
-            let (state, mut referral) = load(tx, id)?.ok_or(Error::NotFound)?;
-            change(&mut referral);
-            store(tx, state, &referral)
+            let (state, mut r) = load(tx, id)?.ok_or(Error::NotFound)?;
+            change(&mut r);
+            store(tx, state, &r)
         })
     }
 
-    /// From now on the user can hear of it. `note`: the words of the lead, and
-    /// what goes on top of the request.
-    /// Returns how it was before. None if there is nothing new to tell: it is settled, or the user has it.
-    pub fn to_user(
-        &self,
-        id: &str,
-        note: Option<(&str, &str)>,
-        why: &str,
-    ) -> Result<Option<(ReferralState, Referral)>> {
+    /// The user is told of it now. `note`: the judgement of the lead.
+    /// None if the user has it already, or somebody decides or has decided.
+    pub fn to_user(&self, id: &str, note: Option<&str>, why: &str) -> Result<Option<Referral>> {
         self.0.write(|tx| {
-            let (state, mut referral) = load(tx, id)?.ok_or(Error::NotFound)?;
-            if state == ReferralState::Ended || state == ReferralState::User && note.is_none() {
+            let (state, mut r) = load(tx, id)?.ok_or(Error::NotFound)?;
+            if state != ReferralState::Asked || request_state(tx, &r)? != Some(PromptState::Pending)
+            {
                 return Ok(None);
             }
-            if !is_open(tx, &referral)? {
-                store(tx, ReferralState::Ended, &referral)?;
-                return Ok(None);
-            }
-            if let Some((note, _)) = note {
-                referral.note = note.into();
-            } else {
-                referral.why_user = why.into();
-            }
-            store(tx, ReferralState::User, &referral)?;
-            let key = [&referral.session_id, &referral.run_id, &referral.request_id];
-            let key = key.map(String::as_str);
-            let title = note.map(|(_, title)| title);
-            match referral.is_question {
-                true => prompts::announce(tx, key, |q: &mut PendingQuestion| {
-                    q.title = title.map_or(std::mem::take(&mut q.title), str::to_owned);
-                })?,
-                false => prompts::announce(tx, key, |a: &mut PendingApproval| {
-                    a.summary = title.map_or(std::mem::take(&mut a.summary), str::to_owned);
-                })?,
-            }
-            Ok(Some((state, referral)))
-        })
-    }
-
-    /// Somebody has settled the request. None if no lead was asked about it.
-    pub fn settled(
-        &self,
-        session: &str,
-        run: &str,
-        request: &str,
-        outcome: &str,
-        words: &str,
-    ) -> Result<Option<Referral>> {
-        self.0.write(|tx| {
-            let mut stmt = tx
-                .prepare_cached("SELECT id FROM referrals WHERE request_id=? AND state<>'ended'")?;
-            let ids = stmt
-                .query_map([request], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for id in ids {
-                let (_, mut referral) = load(tx, &id)?.ok_or(Error::NotFound)?;
-                if referral.session_id != session || referral.run_id != run {
-                    continue;
+            r.note = note.unwrap_or_default().into();
+            r.why_user = why.into();
+            store(tx, ReferralState::User, &r)?;
+            // It has to be plain whose words these are, and what is asked.
+            let add = |title: &mut String| {
+                if let Some(note) = note {
+                    *title = format!("{title} · 派单的「{}」转来，它的判断：{note}", r.lead_name);
                 }
-                referral.outcome = outcome.into();
-                referral.words = words.into();
-                store(tx, ReferralState::Ended, &referral)?;
-                return Ok(Some(referral));
+            };
+            match r.is_question {
+                true => {
+                    prompts::announce(tx, r.key(), |q: &mut PendingQuestion| add(&mut q.title))?
+                }
+                false => {
+                    prompts::announce(tx, r.key(), |a: &mut PendingApproval| add(&mut a.summary))?
+                }
             }
-            Ok(None)
+            Ok(Some(r))
+        })
+    }
+
+    /// Forgets what is too old. `now` in seconds. Returns how many it has changed.
+    pub fn prune(&self, now: i64) -> Result<usize> {
+        self.0.write(|tx| {
+            let old = tx.execute("DELETE FROM referrals WHERE created_at<?", [now - KEEP])?;
+            let ids = tx
+                .prepare(
+                    "SELECT id FROM referrals WHERE ended_at<? AND data_json->>'$.isCut'=0",
+                )?
+                .query_map([now - KEEP_TEXT], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in &ids {
+                let (state, mut r) = load(tx, id)?.ok_or(Error::NotFound)?;
+                if !r.is_question {
+                    // The card stays, as short as one that no lead was asked about.
+                    for sql in [
+                        "UPDATE approvals SET data_json=json_set(data_json,'$.command',?4)
+                         WHERE session_id=?1 AND run_id=?2 AND permission_id=?3",
+                        "UPDATE timeline_items SET item_json=json_set(item_json,'$.approval.command',?4)
+                         WHERE session_id=?1 AND ?2<>'' AND item_json->>'$.approval.permId'=?3",
+                    ] {
+                        tx.execute(sql, params![r.session_id, r.run_id, r.request_id, r.command])?;
+                    }
+                }
+                for text in [
+                    &mut r.pane_name,
+                    &mut r.headline,
+                    &mut r.cwd,
+                    &mut r.command,
+                    &mut r.note,
+                    &mut r.words,
+                ] {
+                    text.clear();
+                }
+                r.input = Value::Null;
+                r.is_cut = true;
+                store(tx, state, &r)?;
+            }
+            Ok(old + ids.len())
         })
     }
 }

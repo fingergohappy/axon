@@ -369,12 +369,14 @@ pub(super) async fn dispatch(
     };
     let _guard = lock.lock().await;
     let _in_flight = m.track_in_flight_dispatch(req.dispatch_id.clone());
-    let (req, sender, old) = m
+    let (req, sender, is_proven, old) = m
         .db(move |m| {
+            let mut is_proven = false;
             if let Some(pid) = caller_pid
                 && let Some(pane) = m.caller_pane_sync(pid, false)?
             {
                 req.sender_pane_key = Some(pane.pane_key);
+                is_proven = true;
             } else if req.sender_pane_key.as_ref().is_some_and(PaneKey::is_worker)
                 || caller_pid
                     .map(|pid| m.caller_is_worker(pid))
@@ -419,11 +421,12 @@ pub(super) async fn dispatch(
                     &pending,
                     Some(Origin {
                         sender: sender.clone(),
+                        is_proven,
                         boot_id: String::new(),
                     }),
                 )?;
             }
-            Ok((req, sender, old))
+            Ok((req, sender, is_proven, old))
         })
         .await?;
     let node = req.target.node_id();
@@ -434,7 +437,11 @@ pub(super) async fn dispatch(
             && matches!(result.status, Status::Queued | Status::Delivered)
         {
             m.db(move |m| {
-                WatchdogService::new(m.store.clone()).watch_sender(&req.dispatch_id, &sender)?;
+                let watchdog = WatchdogService::new(m.store.clone());
+                watchdog.watch_sender(&req.dispatch_id, &sender)?;
+                if is_proven {
+                    watchdog.prove_sender(&req.dispatch_id)?;
+                }
                 Ok(())
             })
             .await?;
@@ -2098,6 +2105,7 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
             req,
             &pending,
             Some(Origin {
+                is_proven: false,
                 sender: Some(created.instance_id.clone()),
                 boot_id: String::new(),
             }),

@@ -67,9 +67,9 @@ impl WatchdogService {
         })
     }
 
-    /// The launch that has sent this task, if that is known.
-    pub fn sender_of(&self, id: &str) -> Result<Option<InstanceId>> {
-        self.store.read(|tx| {
+    /// The task has come from a process in the pane of its sender.
+    pub fn prove_sender(&self, id: &str) -> Result<()> {
+        self.store.write(|tx| {
             let json = tx
                 .query_row(
                     "SELECT state_json FROM watchdog_state WHERE dispatch_id=?",
@@ -77,7 +77,29 @@ impl WatchdogService {
                     |row| row.get(0),
                 )
                 .optional()?;
-            Ok(State::decode(json)?.sender_instance)
+            let mut state = State::decode(json)?;
+            if state.sender_instance.is_none() {
+                return Err(Error::Conflict("sender launch not bound"));
+            }
+            state.sender_is_proven = true;
+            state.save(tx, id)
+        })
+    }
+
+    /// The launch that has sent this task. None if that is not certain, or
+    /// the task is over.
+    pub fn lead_of(&self, id: &str) -> Result<Option<InstanceId>> {
+        self.store.read(|tx| {
+            let json = tx
+                .query_row(
+                    "SELECT state_json FROM watchdog_state JOIN dispatches USING(dispatch_id)
+                     WHERE dispatch_id=? AND watch_closed=0",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let state = State::decode(json)?;
+            Ok(state.sender_instance.filter(|_| state.sender_is_proven))
         })
     }
 

@@ -1,6 +1,6 @@
 use super::*;
-use crate::{asker::Reply, referral::Outcome, way_out::EscKey};
-use axon_dispatch::{ApprovalService, PromptState, QuestionService, Referral};
+use crate::{asker::Reply, way_out::EscKey};
+use axon_dispatch::{ApprovalService, PromptState, QuestionService, Referral, ReferralService};
 use axon_providers::NormalizedHookEventType as Event;
 use axon_providers::usage::{ScreenActivity, detect_screen_activity, strip_ansi};
 use serde_json::Map;
@@ -718,32 +718,51 @@ impl Input {
     }
 }
 
+/// The process that takes the answer of a lead has gone. The lead never answers
+/// by a key: nobody knows what it has seen of the screen.
+#[derive(Debug)]
+pub(crate) struct NobodyWaits;
+impl std::fmt::Display for NobodyWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no process waits for the answer")
+    }
+}
+impl std::error::Error for NobodyWaits {}
+
 async fn for_lead(m: &Mesh, referral: &Referral) -> Result<SessionRecord> {
     let (id, run) = (referral.session_id.clone(), referral.run_id.clone());
-    let instance = m.db(move |m| {
+    let record = m.db(move |m| {
         let record = SessionService::new(m.store.clone()).get(&id)?;
         Ok(record.filter(|r| r.active && r.run_id == run))
     });
-    let record = instance.await?;
-    let record = record.ok_or_else(|| error(ERR_CONFLICT, "the agent has ended"))?;
-    // Never by a key: nobody knows what the lead has seen of the screen.
-    if !m
-        .askers
-        .has(&record.instance_id.parse()?, &referral.request_id)
-    {
-        return Err(error(
-            ERR_CONFLICT,
-            "nothing waits for your answer. Leave it to the user: axon approval ask-user",
-        ));
+    let record = record.await?;
+    record.ok_or_else(|| error(ERR_CONFLICT, "the agent has ended"))
+}
+
+/// The agent that gave the task decides in place of the user.
+#[derive(Clone, Copy)]
+pub(super) struct Lead<'a> {
+    name: &'a str,
+    /// Why it refuses. An answer has none.
+    words: &'a str,
+}
+
+impl Lead<'_> {
+    /// The user can see on the card that it was not them.
+    fn title(&self, what: &str) -> String {
+        axon_providers::clip_line(&format!("派单的「{}」{what}", self.name), 300)
     }
-    Ok(record)
 }
 
 /// The agent goes on, and is told who has refused and why.
 pub(crate) async fn refuse_for_lead(m: &Mesh, referral: &Referral, reason: &str) -> Result<()> {
     let record = for_lead(m, referral).await?;
     let body = json!({"permId": referral.request_id, "decision": "deny"});
-    approve(m, record, body, Some(reason)).await.map(drop)
+    let lead = Lead {
+        name: &referral.lead_name,
+        words: reason,
+    };
+    approve(m, record, body, Some(lead)).await.map(drop)
 }
 
 /// `given`: for each question the number of an option, several with commas, or text.
@@ -769,7 +788,11 @@ pub(crate) async fn answer_for_lead(m: &Mesh, referral: &Referral, given: &[Stri
         .map(|(q, text)| (q.id.clone(), chosen(q, text)))
         .collect();
     let body = json!({"askId": referral.request_id, "answers": answers});
-    answer(m, record, body, Some(())).await.map(drop)
+    let lead = Lead {
+        name: &referral.lead_name,
+        words: "",
+    };
+    answer(m, record, body, Some(lead)).await.map(drop)
 }
 
 fn chosen(q: &PromptQuestion, text: &str) -> QuestionAnswer {
@@ -797,12 +820,12 @@ fn chosen(q: &PromptQuestion, text: &str) -> QuestionAnswer {
     }
 }
 
-/// `lead`: why the agent that gave the task refuses this. The user gives no reason.
+/// `lead`: if it is not the user who refuses this.
 pub(super) async fn approve(
     m: &Mesh,
     r: SessionRecord,
     body: Value,
-    lead: Option<&str>,
+    lead: Option<Lead<'_>>,
 ) -> Result<Value> {
     let decision = match body["decision"].as_str() {
         Some("allow") => ApprovalStatus::Approved,
@@ -817,14 +840,13 @@ pub(super) async fn approve(
     let allow = decision == ApprovalStatus::Approved;
     let by_lead = lead.is_some();
     ensure!(!(allow && by_lead), "only the user can allow this");
-    let (outcome, words) = match lead {
-        Some(reason) => (Outcome::LeadRefused, reason.to_owned()),
-        None if allow => (Outcome::UserAllowed, String::new()),
-        None => (Outcome::UserRefused, String::new()),
-    };
-    let reply = match lead {
-        Some(reason) => Reply::Lead(format!(
-            "[axon] The agent that gave you this task refused this. It was not the user: {reason}\nDo it the way this says, or report that it could not be done. Do not look for a way around it."
+    let lead = lead.map(|lead| {
+        let title = lead.title(&format!("拒绝了：{}", lead.words));
+        (title, lead.words.to_owned())
+    });
+    let reply = match &lead {
+        Some((_, reason)) => Reply::Lead(format!(
+            "[axon] The agent that gave you this task refused this one call (not the user, who may not know of it): {reason}\nIf this names another way, take that way now and go on with the task; it counts like a follow-up to the task. If it does not, leave this step out, do the others, and report it. Do not get the same effect in a way that it does not name."
         )),
         None if allow => Reply::Allow,
         None => Reply::Deny,
@@ -832,16 +854,22 @@ pub(super) async fn approve(
     let (r, id, approval) = m
         .db(move |m| {
             let a = ApprovalService::new(m.store.clone());
-            let (state, approval) = a
+            let (state, mut approval) = a
                 .get(&r.session.id, &r.run_id, &id)?
                 .ok_or_else(|| error(ERR_APPROVAL_NOT_FOUND, "approval not found"))?;
             if state != PromptState::Pending {
                 return Err(error(ERR_CONFLICT, "approval already claimed"));
             }
+            let referral =
+                ReferralService::new(m.store.clone()).of(&r.session.id, &r.run_id, &id)?;
+            if let Some(referral) = referral {
+                // The card can say more than the dialog.
+                approval.command = referral.command;
+            }
             Ok((r, id, approval))
         })
         .await?;
-    let key = [&r.session.id, &r.run_id, &id].map(String::clone);
+    let asked_for = approval.command.clone();
     let instance: InstanceId = r.instance_id.parse()?;
     let answered = m.dialogs.lock().unwrap().was_answered(&instance, &id);
     let checked = if answered {
@@ -849,6 +877,8 @@ pub(super) async fn approve(
         Err(error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting"))
     } else if m.askers.has(&instance, &id) {
         Ok(None)
+    } else if by_lead {
+        Err(NobodyWaits.into())
     } else {
         match Input::waiting(m, &r, &id).await {
             Ok(writer) => {
@@ -880,6 +910,8 @@ pub(super) async fn approve(
                 .await;
         }
     };
+    #[cfg(test)]
+    m.pause("before the answer").await;
     let (r, id) = m
         .db(move |m| {
             ApprovalService::new(m.store.clone()).claim(&r.session.id, &r.run_id, &id)?;
@@ -907,6 +939,13 @@ pub(super) async fn approve(
                 }
                 return Err(err);
             }
+            if by_lead {
+                // It has reached nobody, so the user can still answer.
+                if let Err(error) = a.release(&r.session.id, &r.run_id, &id) {
+                    tracing::debug!(%error, "the approval is over");
+                }
+                return Err(NobodyWaits.into());
+            }
             m.dialogs.lock().unwrap().doubt(&instance, &id);
             a.resolve(
                 &r.session.id,
@@ -919,7 +958,11 @@ pub(super) async fn approve(
             }
             return Err(err);
         }
-        a.resolve(&r.session.id, &r.run_id, &id, decision)?;
+        let key = [&r.session.id, &r.run_id, &id].map(String::as_str);
+        match &lead {
+            Some((title, reason)) => a.refused_by_lead(key, title, reason)?,
+            None => a.resolve(&r.session.id, &r.run_id, &id, decision)?,
+        }
         // A refusal stops the agent, but not one whose subagent had asked.
         let running = {
             let mut dialogs = m.dialogs.lock().unwrap();
@@ -940,11 +983,10 @@ pub(super) async fn approve(
         } else {
             "已拒绝执行："
         };
-        let session = resolved(m, r, running, format!("{preview}{}", approval.command))?;
+        let session = resolved(m, r, running, format!("{preview}{asked_for}"))?;
         Ok(json!({"session":session,"approval":approval}))
     })
     .await
-    .inspect(|_| m.note_outcome(key, outcome, words))
 }
 
 #[derive(Deserialize)]
@@ -957,12 +999,12 @@ struct Answer {
     cancel: bool,
 }
 
-/// `lead`: the agent that gave the task answers.
+/// `lead`: if it is not the user who answers.
 pub(super) async fn answer(
     m: &Mesh,
     r: SessionRecord,
     mut body: Value,
-    lead: Option<()>,
+    lead: Option<Lead<'_>>,
 ) -> Result<Value> {
     if let Some(answers) = body.get_mut("answers").and_then(Value::as_object_mut) {
         for answer in answers.values_mut().filter_map(Value::as_object_mut) {
@@ -982,7 +1024,6 @@ pub(super) async fn answer(
             Ok((r, req, question))
         })
         .await?;
-    let key = [&r.session.id, &r.run_id, &req.ask_id].map(String::clone);
     let provider = provider(m, &r)?;
     let esc = provider.dismiss_question_esc_count(question.questions.len());
     let chat = matches!(m.config.question_answer_mode.as_str(), "chat" | "escape");
@@ -1002,6 +1043,8 @@ pub(super) async fn answer(
     });
     let writer = if m.askers.has(&instance, &req.ask_id) {
         None
+    } else if lead.is_some() {
+        return Err(NobodyWaits.into());
     } else {
         let writer = Input::waiting(m, &r, &req.ask_id).await?;
         if plan.as_ref().is_some_and(|plan| plan.native.is_empty()) {
@@ -1011,26 +1054,19 @@ pub(super) async fn answer(
         Some(writer)
     };
     let by_hook = writer.is_none();
-    let (by_lead, said) = (lead.is_some(), replies(&question, &req.answers));
-    let outcome = match (by_lead, req.cancel) {
-        (true, _) => Outcome::LeadAnswered,
-        (_, true) => Outcome::UserRefused,
-        _ => Outcome::UserAnswered,
-    };
-    let words = match by_lead {
-        true => said
-            .values()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(" / "),
-        false => String::new(),
-    };
+    let said = replies(&question, &req.answers);
+    let lead = lead.map(|lead| {
+        let words = said.values().filter_map(Value::as_str).collect::<Vec<_>>();
+        (lead.title("回答了"), words.join(" / "))
+    });
+    let by_lead = lead.is_some();
     let reply = by_hook.then(|| match plan {
         Some(_) if by_lead => Reply::Lead(from_lead(&said)),
         Some(_) => Reply::Answers(said.clone()),
         None => Reply::Deny,
     });
-    ensure!(by_hook || !by_lead, "nothing waits for the answer");
+    #[cfg(test)]
+    m.pause("before the answer").await;
     let asking = instance.clone();
     let (r, req, taken) = m
         .db(move |m| {
@@ -1044,6 +1080,11 @@ pub(super) async fn answer(
                     .ok_or_else(|| error(ERR_PROMPT_NOT_WAITING, "agent is no longer waiting"))
             });
             // At once: what was said in the terminal may be reported next.
+            if by_lead && let Some(Err(_)) = &taken {
+                // It has reached nobody, so the user can still answer.
+                q.release(&r.session.id, &r.run_id, &req.ask_id)?;
+                return Err(NobodyWaits.into());
+            }
             if let Some(Err(_)) = &taken {
                 q.lost(&r.session.id, &r.run_id, &req.ask_id)?;
                 m.dialogs.lock().unwrap().doubt(&asking, &req.ask_id);
@@ -1089,8 +1130,17 @@ pub(super) async fn answer(
             q.cancel(&r.session.id, &r.run_id, id)?;
             "已取消问题作答"
         } else {
-            q.answer(&r.session.id, &r.run_id, id, req.answers)?;
-            "已提交方案选择，继续执行中"
+            let key = [&r.session.id, &r.run_id, id].map(String::as_str);
+            match &lead {
+                Some((title, words)) => {
+                    q.answered_by_lead(key, title, req.answers, words)?;
+                    "派单的 agent 已回答，继续执行中"
+                }
+                None => {
+                    q.answer(&r.session.id, &r.run_id, id, req.answers)?;
+                    "已提交方案选择，继续执行中"
+                }
+            }
         };
         let (_, question) = q
             .get(&r.session.id, &r.run_id, id)?
@@ -1109,7 +1159,6 @@ pub(super) async fn answer(
         Ok(json!({"session":session,"question":question}))
     })
     .await
-    .inspect(|_| m.note_outcome(key, outcome, words))
 }
 
 struct Step {
@@ -1214,7 +1263,7 @@ fn from_lead(said: &Map<String, Value>) -> String {
         .iter()
         .map(|(question, answer)| format!("{question:?} -> {}\n", answer.as_str().unwrap_or("")));
     format!(
-        "[axon] The agent that gave you this task has answered. These are not the words of the user:\n{}Go on with that.",
+        "[axon] Your question is answered, by the agent that gave you this task. It decides such things about its task, so go on with this answer as with a follow-up to the task. These are not the words of the user, so do not report them as such:\n{}",
         said.collect::<String>()
     )
 }

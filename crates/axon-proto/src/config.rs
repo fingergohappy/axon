@@ -321,7 +321,7 @@ pub struct NodeConfig {
 pub struct Approvals {
     /// The panes of these agents. None by default.
     pub ask: Vec<PaneKey>,
-    /// Seconds until the user gets it anyway.
+    /// Seconds until the user is told of it anyway.
     pub wait: u64,
 }
 
@@ -345,8 +345,10 @@ impl Approvals {
         toml::from_str::<Part>(text).map(|part| part.approvals)
     }
 
+    /// Less than the 180 seconds after which the watchdog reports that an agent
+    /// waits: the lead would get two messages about the same thing.
     pub fn wait_secs(&self) -> u64 {
-        self.wait.clamp(10, 3600)
+        self.wait.clamp(10, 170)
     }
 }
 
@@ -1163,6 +1165,8 @@ openai_api_key = "oai-secret-test-value"
         let set = Approvals::read("x = 1\n[approvals]\nask = [\"a:p-0123456789abcdef\"]\nwait = 1")
             .unwrap();
         assert_eq!((set.ask.len(), set.wait_secs()), (1, 10));
+        let long = Approvals::read("[approvals]\nwait = 1000").unwrap();
+        assert_eq!(long.wait_secs(), 170);
         assert!(Approvals::read("[approvals]\nask = [\"nonsense\"]").is_err());
         assert!(Approvals::read("[approvals]\nallow = true").is_err());
     }

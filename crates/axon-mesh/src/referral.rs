@@ -3,22 +3,27 @@
 //! answer a question, or pass it on to the user together with its own judgement.
 //! It can allow nothing: that takes the user.
 //!
+//! Meanwhile the user can see the request in the conversation and answer it, but
+//! nothing rings and nothing counts as unread. Whoever decides first counts, and
+//! the other one can see what it was.
+//!
 //! The node of the asking agent keeps the request and the time. The node of the
 //! lead checks who the lead is and hands messages on. Whenever something does
 //! not work out, the user gets the request as if there were no lead.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axon_dispatch::{
-    DispatchService, Referral, ReferralService, ReferralState, SessionRecord, SessionService,
-    WatchdogService,
+    DispatchService, Outcome, Referral, ReferralService, ReferralState, SessionRecord,
+    SessionService, WatchdogService,
     dispatch::{WriteOutcome, is_notice_dispatch_id},
-    tree::PaneInstance,
+    tree::{PaneInstance, WorkspaceTreeService},
 };
 use axon_proto::{
     address::{InstanceId, PaneKey},
     config::Approvals,
-    v1::{ProviderId, SessionStatus},
+    v1::{PendingApproval, ProviderId, SessionStatus},
+    v2::DispatchRequest,
 };
 use axum::{
     Extension, Json,
@@ -34,7 +39,7 @@ use crate::{
     auth::{PeerHttpError, Sender},
     headless::{Caller, explain_peer},
     interaction,
-    invoke::{plain_name, refusal},
+    invoke::{is_hidden, plain_name, refusal},
     mailbox::Kind,
     push::Notice,
 };
@@ -45,17 +50,24 @@ const MAX_INPUT: usize = 64 * 1024;
 pub(crate) const MAX_NOTE: usize = 300;
 const MAX_WORDS: usize = 2000;
 const RPC: Duration = Duration::from_secs(10);
+/// Of one value on the card that the user sees. A command is never cut.
+const MAX_VALUE: usize = 2000;
+const MAX_CARD: usize = 6000;
+/// How long the process of a request may take until it waits for the answer.
+const START: Duration = Duration::from_secs(3);
+/// Claude announces a question before other hooks run, and asks after them.
+const START_QUESTION: Duration = Duration::from_secs(5);
 
-/// To the node of the lead.
-#[derive(Debug, Serialize, Deserialize)]
+/// To the node of the lead. Nothing in it but the tool is up to the asking agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Ask {
     id: String,
     dispatch_id: String,
     lead: PaneKey,
+    /// Its launch. Without it, the node only says which one it is.
+    instance: Option<InstanceId>,
     pane_key: PaneKey,
-    pane_name: String,
-    cwd: String,
     tool: String,
     is_question: bool,
     length: usize,
@@ -78,29 +90,6 @@ pub(crate) struct Decided {
     instance: InstanceId,
     pane_key: PaneKey,
     outcome: Outcome,
-}
-
-/// How a request has ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Outcome {
-    LeadRefused,
-    LeadAnswered,
-    UserAllowed,
-    UserRefused,
-    UserAnswered,
-}
-
-impl Outcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::LeadRefused => "lead_refused",
-            Self::LeadAnswered => "lead_answered",
-            Self::UserAllowed => "user_allowed",
-            Self::UserRefused => "user_refused",
-            Self::UserAnswered => "user_answered",
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -143,10 +132,17 @@ pub(crate) async fn request(
     let Some((node, id)) = request.id.split_once('/') else {
         return Err(refusal(StatusCode::BAD_REQUEST, "an ID looks like node/1a2b3c").into());
     };
-    let pane = match caller.and_then(|Extension(info)| info.0.pid) {
+    let caller_pid = caller.and_then(|Extension(info)| info.0.pid);
+    let pane = match caller_pid {
         Some(pid) => m.caller_pane(pid).await?,
         None => None,
     };
+    if let Action::Show = request.action
+        && node == m.store.owner()
+        && m.is_user(caller_pid, pane.as_ref()).await?
+    {
+        return Ok(Json(m.show(id).await?));
+    }
     let Some(pane) = pane else {
         return Err(refusal(
             StatusCode::FORBIDDEN,
@@ -191,7 +187,7 @@ pub(crate) async fn ask(
     Extension(Sender(node)): Extension<Sender>,
     Json(ask): Json<Ask>,
 ) -> Api<Asked> {
-    if ask.pane_key.node_id() != node || !ask.id.starts_with(&format!("{node}/")) {
+    if ask.pane_key.node_id() != node || !is_id_of(&node, &ask.id) {
         return Err(axon_dispatch::Error::Forbidden.into());
     }
     Ok(Json(m.hand_to_lead(&ask).await?))
@@ -202,7 +198,7 @@ pub(crate) async fn decided(
     Extension(Sender(node)): Extension<Sender>,
     Json(decided): Json<Decided>,
 ) -> Api<Value> {
-    if decided.pane_key.node_id() != node {
+    if decided.pane_key.node_id() != node || !is_id_of(&node, &decided.id) {
         return Err(axon_dispatch::Error::Forbidden.into());
     }
     m.tell_lead(&decided).await?;
@@ -214,54 +210,121 @@ pub(crate) struct Limit {
     limit: usize,
 }
 
-/// What became of the requests of the agents on this node.
+/// What became of the requests of the agents on this node. Anybody here can read
+/// it, so it says nothing of what was asked.
 pub(crate) async fn list(
     State(m): State<Mesh>,
     Query(Limit { limit }): Query<Limit>,
 ) -> Api<Value> {
-    let all = m.db(move |m| {
-        let all = ReferralService::new(m.store.clone()).list(limit.min(1000))?;
-        Ok(all
-            .into_iter()
-            .map(|(state, referral, open)| view(state, &referral, open))
-            .collect::<Vec<_>>())
+    let all = m.db(move |m| Ok(ReferralService::new(m.store.clone()).list(limit.min(1000))?));
+    let all = all.await?.into_iter().map(|(state, r)| {
+        json!({
+            "id": r.id,
+            "createdAt": r.created_at,
+            "paneKey": r.pane_key,
+            "lead": r.lead,
+            "tool": r.tool,
+            "isQuestion": r.is_question,
+            "length": r.length,
+            "state": state,
+            "outcome": r.outcome,
+            "whyUser": r.why_user,
+        })
     });
-    Ok(Json(all.await?.into()))
+    Ok(Json(all.collect::<Vec<_>>().into()))
 }
 
-fn view(state: ReferralState, referral: &Referral, open: bool) -> Value {
-    let end = referral.created_at + referral.wait_secs as i64;
+fn view(state: ReferralState, r: &Referral, open: bool) -> Value {
+    let end = r.created_at + r.wait_secs as i64;
     json!({
         "state": state,
         "open": open,
         "secondsLeft": (end - Utc::now().timestamp()).max(0),
-        "referral": referral,
+        "referral": r,
     })
 }
 
-/// One line without anything that changes how the text around it looks.
-fn one_line(text: &str) -> String {
-    let words = text.split_whitespace().map(plain).collect::<Vec<_>>();
-    words.join(" ").trim().to_owned()
+fn is_id_of(node: &str, id: &str) -> bool {
+    id.strip_prefix(node)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|id| {
+            (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
-fn plain(text: &str) -> String {
-    let shown = |c: &char| !crate::invoke::is_hidden(*c);
-    text.chars().filter(shown).collect()
+/// Nothing in it can move the cursor, or hide or turn around a part of it. What
+/// could is written out instead, so that it can be seen.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match is_hidden(c) && !matches!(c, '\n' | '\t') {
+            true => out.extend(c.escape_unicode()),
+            false => out.push(c),
+        }
+    }
+    out
+}
+
+fn one_line(text: &str) -> String {
+    visible(&text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// What somebody has to give, in one line.
 fn words(text: &str, what: &str, max: usize) -> Result<String> {
-    let text = one_line(text);
-    let length = text.chars().count();
-    if text.is_empty() {
+    if !text.chars().any(|c| !c.is_whitespace() && !is_hidden(c)) {
         return Err(refusal(StatusCode::BAD_REQUEST, format!("{what} is empty")));
     }
+    let text = one_line(text);
+    let length = text.chars().count();
     if length > max {
         let text = format!("{what} has {length} characters, and {max} are the most");
         return Err(refusal(StatusCode::BAD_REQUEST, text));
     }
     Ok(text)
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let start: String = text.chars().take(max).collect();
+    format!("{start}\n……（还有 {} 个字符没有显示）", count - max)
+}
+
+/// What the user is to see of a request before allowing it. Most tools show
+/// no more than a path otherwise.
+fn card(input: &Value) -> String {
+    let text = |value: &Value| match value {
+        Value::String(text) => visible(text),
+        other => visible(&other.to_string()),
+    };
+    let Some(input) = input.as_object() else {
+        return clip(&text(input), MAX_CARD);
+    };
+    let command = input.get("command").and_then(Value::as_str);
+    let is_path = |key: &str| matches!(key, "file_path" | "notebook_path" | "path");
+    // Beside a command these change nothing of what it does.
+    let is_known = |key: &str| {
+        command.is_some()
+            && matches!(
+                key,
+                "command" | "description" | "timeout" | "run_in_background"
+            )
+    };
+    let all = input.iter().filter(|(key, _)| !is_known(key));
+    let (paths, rest): (Vec<_>, Vec<_>) = all.partition(|(key, _)| is_path(key));
+    let lines = paths.into_iter().chain(rest).map(|(key, value)| {
+        let value = clip(&text(value), MAX_VALUE);
+        let gap = if value.contains('\n') { "\n" } else { " " };
+        format!("{}:{gap}{value}", visible(key))
+    });
+    let lines = clip(&lines.collect::<Vec<_>>().join("\n"), MAX_CARD);
+    match command {
+        Some(command) if lines.is_empty() => visible(command),
+        Some(command) => format!("{}\n\n{lines}", visible(command)),
+        None => lines,
+    }
 }
 
 fn name_of(record: &SessionRecord) -> String {
@@ -277,31 +340,40 @@ fn of_task(id: &str) -> bool {
 }
 
 impl Mesh {
-    /// As the file is now. Off if that cannot be read.
-    fn approvals(&self) -> Approvals {
-        let text = crate::files::CONFIG
-            .get()
-            .and_then(|path| std::fs::read_to_string(path).ok());
-        // Not the reason: it can have a line of the file in it.
-        Approvals::read(&text.unwrap_or_default()).unwrap_or_else(|_| {
-            tracing::warn!("cannot read [approvals] in the configuration, so the user is asked");
-            Approvals::default()
-        })
+    /// The setting, if it can matter to the agent with this launch. As the file is
+    /// now, and off if that cannot be read.
+    pub(crate) async fn approvals(&self, agent: Option<InstanceId>) -> Option<Approvals> {
+        // Without a token, every agent here could allow things in place of the user.
+        let agent = agent.filter(|_| !self.config.auth_token.is_empty())?;
+        let has_task = self.db(move |m| {
+            let pane = m.pane_of(&agent)?;
+            Ok(pane.is_some_and(|pane| matches!(m.task_of(&pane), Ok(Some(_)))))
+        });
+        if !has_task.await.unwrap_or(false) {
+            return None;
+        }
+        let read = tokio::task::spawn_blocking(|| {
+            let path = crate::files::CONFIG.get()?;
+            let text = std::fs::read_to_string(path).ok()?;
+            // Not the reason: it can have a line of the file in it.
+            let read = Approvals::read(&text).inspect_err(|_| {
+                tracing::warn!(
+                    "cannot read [approvals] in the configuration, so the user is asked"
+                );
+            });
+            read.ok()
+        });
+        read.await.ok().flatten().filter(|a| !a.ask.is_empty())
     }
 
-    /// Who is to be asked first about this request, if anybody.
-    fn referral_for(
-        &self,
-        pane: &PaneInstance,
-        record: &SessionRecord,
-        request_id: &str,
-        is_question: bool,
-        payload: &Value,
-    ) -> Result<Option<Referral>> {
-        let approvals = self.approvals();
-        if approvals.ask.is_empty() || record.session.provider != ProviderId::Claude {
-            return Ok(None);
-        }
+    fn pane_of(&self, instance: &InstanceId) -> Result<Option<PaneInstance>> {
+        let tree = WorkspaceTreeService::new(self.store.clone());
+        Ok(tree.instance(instance).ok())
+    }
+
+    /// The task that this agent works on. None also if it has several from
+    /// different agents: nobody knows whose it is about.
+    fn task_of(&self, pane: &PaneInstance) -> Result<Option<DispatchRequest>> {
         let tasks = WatchdogService::new(self.store.clone()).active_dispatches()?;
         let mut tasks = tasks.into_iter().filter(|(task, instance)| {
             task.target == pane.pane_key
@@ -312,25 +384,43 @@ impl Mesh {
             return Ok(None);
         };
         for (other, _) in tasks {
-            // Nobody knows whose task it is about.
             if other.sender_pane_key != task.sender_pane_key {
                 return Ok(None);
             }
             task = other;
         }
+        Ok(Some(task))
+    }
+
+    /// Who is to be asked first about this request, if anybody.
+    pub(crate) fn referral_for(
+        &self,
+        approvals: &Approvals,
+        pane: &PaneInstance,
+        record: &SessionRecord,
+        request_id: &str,
+        is_question: bool,
+        payload: &Value,
+    ) -> Result<Option<Referral>> {
+        let Some(task) = self.task_of(pane)? else {
+            return Ok(None);
+        };
         let Some(lead) = task.sender_pane_key else {
             return Ok(None);
         };
         let input = payload["tool_input"].clone();
+        let json = serde_json::to_string(&input)?;
         if !approvals.ask.contains(&lead)
+            || record.session.provider != ProviderId::Claude
             || lead == pane.pane_key
             || lead.is_worker()
-            || serde_json::to_vec(&input)?.len() > MAX_INPUT
+            || json.len() > MAX_INPUT
         {
             return Ok(None);
         }
-        let text = |key: &str| payload[key].as_str().unwrap_or_default().to_owned();
+        let text = |key: &str| payload[key].as_str().unwrap_or_default();
         let cwd = text("cwd");
+        let command = input["command"].as_str();
         Ok(Some(Referral {
             id: uuid::Uuid::new_v4().simple().to_string()[..12].into(),
             request_id: request_id.into(),
@@ -344,62 +434,94 @@ impl Mesh {
             lead_instance: None,
             dispatch_id: task.dispatch_id,
             headline: task.headline,
-            cwd: if cwd.is_empty() {
-                record.session.cwd.clone()
-            } else {
-                cwd
+            cwd: match cwd.is_empty() {
+                true => record.session.cwd.clone(),
+                false => cwd.to_owned(),
             },
-            tool: text("tool_name"),
+            tool: plain_name(text("tool_name")),
+            length: command.unwrap_or(&json).chars().count(),
+            command: String::new(),
             input,
             created_at: Utc::now().timestamp(),
             wait_secs: approvals.wait_secs(),
             shown: false,
             note: String::new(),
             why_user: String::new(),
-            outcome: String::new(),
+            outcome: None,
             words: String::new(),
+            is_cut: false,
         }))
     }
 
-    /// The ID of the referral. From now on only the lead is to hear of the request.
-    pub(crate) fn refer_first(
-        &self,
-        pane: &PaneInstance,
-        record: &SessionRecord,
-        request_id: &str,
-        is_question: bool,
-        payload: &Value,
-    ) -> Option<String> {
-        let found = self
-            .referral_for(pane, record, request_id, is_question, payload)
-            .and_then(|found| {
-                if let Some(referral) = &found {
-                    ReferralService::new(self.store.clone()).create(referral)?;
-                }
-                Ok(found.map(|referral| referral.id))
-            });
-        found.unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot ask the lead, so the user is asked");
-            None
-        })
+    /// Puts all that matters on the card of a request that a lead is asked about.
+    pub(crate) fn complete(r: &mut Referral, approval: &mut PendingApproval) {
+        r.command = std::mem::replace(&mut approval.command, card(&r.input));
+        // The rest of it is on the card, and the words of the lead can follow.
+        approval.summary = match r.tool.is_empty() {
+            true => one_line(&approval.summary),
+            false => r.tool.clone(),
+        };
+        approval.description = visible(&approval.description);
     }
 
-    /// Asks the lead, and the user if that takes too long.
-    pub(crate) async fn refer(&self, id: String) {
-        let asked = tokio::time::timeout(2 * RPC, self.ask_lead(&id)).await;
-        let why = match asked {
-            Ok(Ok(left)) => {
-                let mut stop = self.stop.clone();
-                tokio::select! {
-                    // The next start takes care of it.
-                    _ = stop.wait_for(|stop| *stop) => return,
-                    _ = tokio::time::sleep(left) => "no answer in time".into(),
-                }
+    /// Asks the lead, tells the user if that takes too long, and tells the lead
+    /// how it has ended. `agent`: the launch that asks.
+    pub(crate) async fn refer(&self, id: String, agent: InstanceId) {
+        let why = match self.ask_lead(&id, &agent).await {
+            Ok(()) => "no answer in time".to_owned(),
+            Err(error) => {
+                let why = one_line(&error.to_string());
+                self.leave_to_user(&id, &why).await;
+                why
             }
-            Ok(Err(error)) => one_line(&error.to_string()),
-            Err(_) => "the message did not arrive in time".into(),
         };
-        self.leave_to_user(&id, &why).await;
+        self.see_it_through(id, &why).await;
+    }
+
+    /// `why` the user gets it when the time is over.
+    async fn see_it_through(&self, id: String, why: &str) {
+        let wanted = id.clone();
+        let found = self.db(move |m| Ok(ReferralService::new(m.store.clone()).get(&wanted)?));
+        let Ok(Some((_, r, _))) = found.await else {
+            return;
+        };
+        let end = r.created_at + r.wait_secs as i64;
+        let mut stop = self.stop.clone();
+        loop {
+            let wanted = id.clone();
+            let state = self.db(move |m| Ok(ReferralService::new(m.store.clone()).state(&wanted)?));
+            let pause = match state.await {
+                Ok(Some(ReferralState::Ended)) => break,
+                Ok(None) => return,
+                Ok(Some(ReferralState::Asked)) => {
+                    if Utc::now().timestamp() >= end {
+                        self.leave_to_user(&id, why).await;
+                    }
+                    1
+                }
+                Ok(Some(ReferralState::User)) | Err(_) => 2,
+            };
+            tokio::select! {
+                // The next start goes on with it.
+                _ = stop.wait_for(|stop| *stop) => return,
+                _ = tokio::time::sleep(Duration::from_secs(pause)) => {}
+            }
+        }
+        for _ in 0..5 {
+            match self.tell_of_outcome(&id).await {
+                Ok(()) => break,
+                // It can still look with `axon approval show`.
+                Err(error) => tracing::debug!(%error, "the lead was not told of the decision"),
+            }
+            tokio::select! {
+                _ = stop.wait_for(|stop| *stop) => return,
+                _ = tokio::time::sleep(RPC) => {}
+            }
+        }
+        let told = self.db(move |m| Ok(ReferralService::new(m.store.clone()).told(&id)?));
+        if let Err(error) = told.await {
+            tracing::warn!(%error, "cannot close a request");
+        }
     }
 
     pub(crate) async fn leave_to_user(&self, id: &str, why: &str) {
@@ -410,60 +532,97 @@ impl Mesh {
         }
     }
 
-    /// Nobody waits for the lead any more after a restart.
-    pub(crate) async fn leave_old_to_user(&self) {
-        let asked = self.db(|m| Ok(ReferralService::new(m.store.clone()).asked()?));
-        for id in asked.await.unwrap_or_default() {
-            self.leave_to_user(&id, "the Axon daemon was restarted")
-                .await;
+    /// After a restart nobody counts the time any more.
+    pub(crate) async fn resume_referrals(&self) {
+        let all = self.db(|m| Ok(ReferralService::new(m.store.clone()).unfinished()?));
+        for id in all.await.unwrap_or_default() {
+            let why = "the Axon daemon was restarted";
+            self.leave_to_user(&id, why).await;
+            let m = self.clone();
+            tokio::spawn(async move { m.see_it_through(id, why).await });
         }
     }
 
-    /// Returns how long the lead has left.
-    async fn ask_lead(&self, id: &str) -> Result<Duration> {
+    /// Whether the process of this request takes an answer.
+    async fn takes_answer(&self, agent: &InstanceId, r: &Referral) -> bool {
+        let limit = if r.is_question { START_QUESTION } else { START };
+        let start = Instant::now();
+        while !self.askers.has(agent, &r.request_id) {
+            if start.elapsed() > limit {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
+    /// An error says why the user is to get it at once.
+    async fn ask_lead(&self, id: &str, agent: &InstanceId) -> Result<()> {
         let wanted = id.to_owned();
         let found = self.db(move |m| Ok(ReferralService::new(m.store.clone()).get(&wanted)?));
         let (_, r, _) = found.await?.ok_or(axon_dispatch::Error::NotFound)?;
-        let ask = Ask {
+        // What a lead decides reaches the agent in no other way.
+        if !self.takes_answer(agent, &r).await {
+            anyhow::bail!("no process waits for the answer");
+        }
+        let mut ask = Ask {
             id: format!("{}/{}", self.store.owner(), r.id),
             dispatch_id: r.dispatch_id.clone(),
             lead: r.lead.clone(),
+            instance: None,
             pane_key: r.pane_key.clone(),
-            pane_name: r.pane_name.clone(),
-            cwd: r.cwd.clone(),
             tool: r.tool.clone(),
             is_question: r.is_question,
-            length: r.input["command"].as_str().map_or_else(
-                || r.input.to_string().chars().count(),
-                |c| c.chars().count(),
-            ),
+            length: r.length,
             wait_secs: r.wait_secs,
         };
-        let node = r.lead.node_id();
-        let asked = if node == self.store.owner() {
-            self.hand_to_lead(&ask).await?
-        } else {
-            let sent = self.post_with_timeout(node, "/peer/v1/referral/ask", &ask, RPC);
-            sent.await.map_err(|error| {
-                let is_old = error
-                    .downcast_ref::<PeerHttpError>()
-                    .is_some_and(|e| e.status == StatusCode::NOT_FOUND && e.body.is_empty());
-                match is_old {
-                    true => anyhow::anyhow!("the Axon on {node} is too old for this"),
-                    false => explain_peer(node, "approvals by agents", error),
-                }
-            })?
-        };
-        let id = id.to_owned();
-        self.db(move |m| {
+        let asked = self.reach(&ask).await.map_err(|(error, _)| error)?;
+        ask.instance = Some(asked.instance.clone());
+        // The lead can be quicker than the answer to this message.
+        let wanted = id.to_owned();
+        let open = self.db(move |m| {
             let service = ReferralService::new(m.store.clone());
-            Ok(service.arrived(&id, &asked.instance, &plain_name(&asked.name))?)
+            let name = plain_name(&asked.name);
+            service.is_asked(&wanted, Some((&asked.instance, &name)))?;
+            let found = service.get(&wanted)?;
+            Ok(found.is_some_and(|(state, _, open)| open && state == ReferralState::Asked))
+        });
+        if !open.await? {
+            // The user was quicker.
+            return Ok(());
+        }
+        let Err((error, is_certain)) = self.reach(&ask).await else {
+            return Ok(());
+        };
+        if is_certain {
+            let id = id.to_owned();
+            self.db(move |m| Ok(ReferralService::new(m.store.clone()).is_asked(&id, None)?))
+                .await?;
+        }
+        Err(error)
+    }
+
+    /// An error comes with whether it is certain that the lead has no message.
+    async fn reach(&self, ask: &Ask) -> Result<Asked, (anyhow::Error, bool)> {
+        let node = ask.lead.node_id();
+        if node == self.store.owner() {
+            return match tokio::time::timeout(RPC, self.hand_to_lead(ask)).await {
+                Ok(asked) => asked.map_err(|error| (error, true)),
+                Err(_) => Err((anyhow::anyhow!("the lead did not answer in time"), false)),
+            };
+        }
+        let sent = self.post_with_timeout(node, "/peer/v1/referral/ask", ask, RPC);
+        sent.await.map_err(|error| {
+            let http = error.downcast_ref::<PeerHttpError>();
+            let is_certain = http.is_some_and(|e| e.status.is_client_error());
+            let is_old =
+                http.is_some_and(|e| e.status == StatusCode::NOT_FOUND && e.body.is_empty());
+            let error = match is_old {
+                true => anyhow::anyhow!("the Axon on {node} is too old for this"),
+                false => explain_peer(node, "approvals by agents", error),
+            };
+            (error, is_certain)
         })
-        .await?;
-        let end = r.created_at + r.wait_secs as i64;
-        Ok(Duration::from_secs(
-            (end - Utc::now().timestamp()).max(0) as u64
-        ))
     }
 
     /// On the node of the lead. An error says why it cannot be asked.
@@ -476,6 +635,9 @@ impl Mesh {
         let (instance, record) = self
             .db(move |m| {
                 let no = |text: &str| refusal(StatusCode::CONFLICT, text);
+                if m.config.auth_token.is_empty() {
+                    return Err(no("the Axon of the lead has no auth_token"));
+                }
                 let (task, _) = DispatchService::new(m.store.clone()).lookup(&dispatch)?;
                 if task.sender_pane_key.as_ref() != Some(&lead) || task.target != target {
                     return Err(axon_dispatch::Error::Forbidden.into());
@@ -485,8 +647,14 @@ impl Mesh {
                     Err(_) => return Err(no("the window of the lead is gone")),
                 };
                 let watchdog = WatchdogService::new(m.store.clone());
-                if watchdog.sender_of(&dispatch)?.as_ref() != Some(&instance) {
-                    return Err(no("the window of the lead was started anew since"));
+                match watchdog.lead_of(&dispatch)? {
+                    Some(sender) if sender == instance => {}
+                    Some(_) => return Err(no("the window of the lead was started anew since")),
+                    None => {
+                        return Err(no(
+                            "the task is over, or did not come from the lead's own pane",
+                        ));
+                    }
                 }
                 let works = watchdog
                     .active_dispatches()?
@@ -505,6 +673,20 @@ impl Mesh {
                 }
             })
             .await?;
+        let asked = Asked {
+            instance: instance.clone(),
+            name: name_of(&record),
+        };
+        match &ask.instance {
+            None => return Ok(asked),
+            Some(wanted) if *wanted == instance => {}
+            Some(_) => {
+                return Err(refusal(
+                    StatusCode::CONFLICT,
+                    "the window of the lead was started anew since",
+                ));
+            }
+        }
         let what = match ask.is_question {
             true => "has a question".to_owned(),
             false => format!(
@@ -513,20 +695,16 @@ impl Mesh {
                 ask.length
             ),
         };
-        // Nothing of the request itself: that is for `show`, which marks it.
+        // Nothing that the agent could write to its lead this way. All of that
+        // is for `show`, which marks it.
         let text = format!(
-            "[axon] approval={id} from={from} | The agent \"{name}\" that works on your task {what}, in {cwd} | axon approval show {id} | The user gets it in {wait} s unless you decide before",
-            id = one_line(&ask.id),
+            "[axon] approval={id} from={from} | The agent that works on your task {what} | axon approval show {id} | The user can see it, and is told in {wait} s unless you decide before",
+            id = ask.id,
             from = ask.pane_key,
-            name = plain_name(&ask.pane_name),
-            cwd = one_line(&ask.cwd),
             wait = ask.wait_secs,
         );
         self.say(&record, &ask.lead, &instance, &text).await?;
-        Ok(Asked {
-            instance,
-            name: name_of(&record),
-        })
+        Ok(asked)
     }
 
     /// Past the input box, or not at all.
@@ -574,6 +752,9 @@ impl Mesh {
             Outcome::UserAllowed => "The user allowed it",
             Outcome::UserRefused => "The user refused it, which stops that agent",
             Outcome::UserAnswered => "The user answered",
+            Outcome::Terminal => {
+                "It was settled in the terminal of that agent, or the agent went on without it"
+            }
             Outcome::LeadRefused | Outcome::LeadAnswered => return Ok(()),
         };
         let text = format!(
@@ -584,9 +765,43 @@ impl Mesh {
             .await
     }
 
+    /// Whether the user has typed this command: not in the pane of an agent, and
+    /// not under one that works without a pane.
+    async fn is_user(&self, caller: Option<u32>, pane: Option<&PaneInstance>) -> Result<bool> {
+        let Some(pid) = caller else {
+            return Ok(false);
+        };
+        let instance = pane.map(|pane| pane.instance_id.clone());
+        self.db(move |m| {
+            if m.caller_is_worker(pid)? {
+                return Ok(false);
+            }
+            let Some(instance) = instance else {
+                return Ok(true);
+            };
+            let sessions = SessionService::new(m.store.clone());
+            let agent = sessions.by_instance(instance.as_str())?;
+            Ok(!agent.is_some_and(|r| r.active))
+        })
+        .await
+    }
+
+    async fn show(&self, id: &str) -> Result<Value> {
+        let id = id.to_owned();
+        self.db(move |m| {
+            let found = ReferralService::new(m.store.clone()).get(&id)?;
+            let (state, r, open) =
+                found.ok_or_else(|| refusal(StatusCode::NOT_FOUND, format!("no request {id}")))?;
+            let mut view = view(state, &r, open);
+            view["isUser"] = true.into();
+            Ok(view)
+        })
+        .await
+    }
+
     /// On the node of the asking agent.
     async fn act(&self, act: Act) -> Result<Value> {
-        let (state, r, open) = self
+        let (action, state, r, open) = self
             .db(move |m| {
                 let service = ReferralService::new(m.store.clone());
                 let found = service.get(&act.id)?;
@@ -602,28 +817,27 @@ impl Mesh {
                 if matches!(act.action, Action::Show) {
                     service.shown(&act.id)?;
                 }
-                Ok(((state, act.action), r, open))
+                Ok((act.action, state, r, open))
             })
             .await?;
-        let (state, action) = state;
         if matches!(action, Action::Show) {
             return Ok(view(state, &r, open));
         }
         let no = |text: &str| Err(refusal(StatusCode::CONFLICT, text));
         if !open {
-            return no("this request is over");
+            return no("this request is over, or the user decides right now: axon approval show");
         }
         if !r.shown {
             return no("look at all of it first: axon approval show");
         }
-        match action {
-            Action::Show => {}
+        let done = match action {
+            Action::Show => Ok(()),
             Action::Deny { .. } if r.is_question => {
                 return no("this is a question: answer it, or pass it on to the user");
             }
             Action::Deny { reason } => {
                 let reason = words(&reason, "the reason", MAX_WORDS)?;
-                interaction::refuse_for_lead(self, &r, &reason).await?;
+                interaction::refuse_for_lead(self, &r, &reason).await
             }
             Action::Answer { .. } if !r.is_question => {
                 return no("this is no question. Only the user can allow it");
@@ -633,75 +847,71 @@ impl Mesh {
                     .iter()
                     .map(|a| words(a, "an answer", MAX_WORDS))
                     .collect::<Result<Vec<_>>>()?;
-                interaction::answer_for_lead(self, &r, &answers).await?;
+                interaction::answer_for_lead(self, &r, &answers).await
+            }
+            Action::AskUser { .. } if state != ReferralState::Asked => {
+                return no("the user has it already");
             }
             Action::AskUser { note } => {
                 let note = words(&note, "the note", MAX_NOTE)?;
                 let id = r.id.clone();
                 let passed = self.db(move |m| m.pass_to_user(&id, Some(&note), ""));
                 if !passed.await? {
-                    return no("this request is over");
+                    return no("somebody else was quicker: axon approval show");
                 }
+                Ok(())
             }
+        };
+        if let Err(error) = done {
+            if error.downcast_ref::<interaction::NobodyWaits>().is_some() {
+                self.leave_to_user(&r.id, "no process waits for the answer any more")
+                    .await;
+                return no(
+                    "nothing waits for your answer any more. The user is told of it now, and can answer in the terminal",
+                );
+            }
+            return Err(error);
         }
         Ok(json!({ "ok": true }))
     }
 
-    /// False if it is over, or the user has it already.
+    /// False if the user has it already, or somebody decides or has decided.
     fn pass_to_user(&self, id: &str, note: Option<&str>, why: &str) -> Result<bool> {
         let service = ReferralService::new(self.store.clone());
-        let Some((_, r, _)) = service.get(id)? else {
+        let Some(r) = service.to_user(id, note, why)? else {
             return Ok(false);
         };
-        // It has to be plain that these are not the words of Axon.
-        let title = note.map(|note| format!("派单的「{}」转来，它的判断：{note}", r.lead_name));
-        let note = note.zip(title.as_deref());
-        let Some((before, r)) = service.to_user(id, note, why)? else {
-            return Ok(false);
-        };
+        let seq = self.store.cursor()?.seq;
         self.notify.notify_one();
-        if before == ReferralState::Asked {
-            let session = SessionService::new(self.store.clone()).get(&r.session_id)?;
-            if let Some(record) = session.filter(|s| s.run_id == r.run_id) {
-                let seq = self.store.cursor()?.seq;
-                let notice = match r.is_question {
-                    true => Notice::Question(&r.request_id, seq),
-                    false => Notice::Approval(&r.request_id, seq),
-                };
-                let from = (!r.note.is_empty()).then_some((r.lead_name.as_str(), r.note.as_str()));
-                self.enqueue_from(&record, notice, from);
+        let session = SessionService::new(self.store.clone()).get(&r.session_id)?;
+        if let Some(mut record) = session.filter(|s| s.active && s.run_id == r.run_id) {
+            if record.session.status == SessionStatus::Waiting {
+                // Until now clients were told that it goes on.
+                record.session.unread_count += 1;
+                self.publish_session(&mut record, false, &[])?;
             }
+            let notice = match r.is_question {
+                true => Notice::Question(&r.request_id, seq),
+                false => Notice::Approval(&r.request_id, seq),
+            };
+            let from = (!r.note.is_empty()).then_some((r.lead_name.as_str(), r.note.as_str()));
+            self.enqueue_from(&record, notice, from);
         }
         Ok(true)
     }
 
-    /// Somebody has settled a request. If the lead had passed it on, it hears of it.
-    /// `key`: of the session, its run and the request.
-    pub(crate) fn note_outcome(&self, key: [String; 3], outcome: Outcome, words: String) {
-        let m = self.clone();
-        tokio::spawn(async move {
-            let settled = m.db(move |m| {
-                let [session, run, request] = &key;
-                let service = ReferralService::new(m.store.clone());
-                Ok(service.settled(session, run, request, outcome.as_str(), &words)?)
-            });
-            let told = match settled.await {
-                Ok(Some(r)) => m.tell_of_outcome(r, outcome).await,
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = told {
-                // It can still look with `axon approval show`.
-                tracing::debug!(%error, "the lead was not told of the decision");
-            }
-        });
-    }
-
-    async fn tell_of_outcome(&self, r: Referral, outcome: Outcome) -> Result<()> {
-        let is_lead = matches!(outcome, Outcome::LeadRefused | Outcome::LeadAnswered);
-        let Some(instance) = r.lead_instance.filter(|_| !is_lead && !r.note.is_empty()) else {
+    async fn tell_of_outcome(&self, id: &str) -> Result<()> {
+        let wanted = id.to_owned();
+        let found = self.db(move |m| Ok(ReferralService::new(m.store.clone()).get(&wanted)?));
+        let Some((_, r, _)) = found.await? else {
             return Ok(());
         };
+        let Some((outcome, instance)) = r.outcome.zip(r.lead_instance) else {
+            return Ok(());
+        };
+        if outcome.is_of_lead() {
+            return Ok(());
+        }
         let decided = Decided {
             id: format!("{}/{}", self.store.owner(), r.id),
             dispatch_id: r.dispatch_id,
@@ -721,12 +931,27 @@ impl Mesh {
 }
 
 #[cfg(test)]
+#[path = "referral_tests.rs"]
+mod flow;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn a_card_leaves_out_nothing_that_matters() {
+        let bash = json!({"command": "ls", "description": "harmless", "timeout": 5});
+        assert_eq!(card(&bash), "ls");
+        let other = json!({"command": "run", "host": "prod", "path": "/w"});
+        assert_eq!(card(&other), "run\n\npath: /w\nhost: prod");
+    }
+
+    #[test]
     fn what_a_lead_gives_is_one_short_plain_line() {
-        assert_eq!(words(" a\n\tb\u{202e}c ", "it", 10).unwrap(), "a bc");
+        assert_eq!(
+            words(" a\n\tb\u{202e}c\u{ad} ", "it", 30).unwrap(),
+            "a b\\u{202e}c\\u{ad}"
+        );
         assert_eq!(
             words(&"判".repeat(300), "it", MAX_NOTE)
                 .unwrap()

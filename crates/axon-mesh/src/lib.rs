@@ -51,6 +51,7 @@ mod way_out;
 mod way_out_tests;
 mod workers;
 
+pub use referral::visible;
 pub use term::link::WsTermStream;
 pub use tls::http_client_builder;
 pub use workers::Observer;
@@ -58,7 +59,8 @@ pub use workers::Observer;
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
     AXON_TIMELINE_RETENTION_SECS, ChannelService, DispatchService, DraftService,
-    EVENT_RETENTION_SECS, InputDraft, SessionService, Store, TimelineService, WorkspaceTreeService,
+    EVENT_RETENTION_SECS, InputDraft, ReferralService, SessionService, Store, TimelineService,
+    WorkspaceTreeService,
 };
 
 #[derive(Default)]
@@ -1638,6 +1640,7 @@ impl Mesh {
                 let pruned_dispatches = m.prune_dispatches_in_db()?;
                 let pruned_timeline = TimelineService::new(m.store.clone())
                     .prune_jsonl_and_closed(now - AXON_TIMELINE_RETENTION_SECS)?;
+                ReferralService::new(m.store.clone()).prune(now)?;
                 Ok((pruned_events, pruned_dispatches, pruned_timeline))
             })
             .await?;
@@ -1747,6 +1750,7 @@ impl Mesh {
                     let pruned_timeline = TimelineService::new(m.store.clone())
                         .prune_jsonl_and_closed(now - AXON_TIMELINE_RETENTION_SECS)?;
                     DraftService::new(m.store.clone()).prune()?;
+                    ReferralService::new(m.store.clone()).prune(now)?;
                     if pruned_events > 0
                         || retired > 0
                         || pruned_dispatches > 0
@@ -1940,7 +1944,7 @@ pub async fn serve(
     let mut stopped = None;
     let result = async {
         mesh.startup().await?;
-        mesh.leave_old_to_user().await;
+        mesh.resume_referrals().await;
         let transcripts = transcripts.insert(mesh.follow_transcripts(cancel));
         let wait_for_stop = move || {
             let mut rx = wait.clone();

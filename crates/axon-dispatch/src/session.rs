@@ -2,7 +2,7 @@
 //! into session.upsert. Native IDs and transcript paths stay owner-local.
 use axon_proto::{
     address::PaneKey,
-    topology::PaneStateEvent,
+    topology::{AgentState, PaneStateEvent},
     v1::{AgentSession, SessionStatus, TimelineItem},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::{
-    Error, Result, Store,
+    Error, Referral, Result, Store,
     dispatch::waits,
-    prompts,
+    prompts, referrals,
     store::{cursor, emit_session},
 };
 
@@ -99,6 +99,15 @@ pub const AXON_TIMELINE_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct SessionService(Store);
+
+/// What else there is to say about a new prompt.
+#[derive(Clone, Copy, Default)]
+pub struct Request<'a> {
+    /// Can still be answered beside it.
+    pub open: &'a [String],
+    /// The agent that is asked about it before the user.
+    pub referral: Option<&'a Referral>,
+}
 
 const MAX_ROWS: usize = 5000;
 const ACTIVE_SESSIONS: &str =
@@ -211,6 +220,7 @@ pub(crate) fn emit_upsert(tx: &Transaction<'_>, session: &AgentSession) -> Resul
     // Whoever changed it may have read it a while ago.
     let mut session = session.clone();
     waits::fill(tx, &mut session)?;
+    referrals::tell(tx, &mut session)?;
     emit_session(
         tx,
         "session.upsert",
@@ -324,6 +334,22 @@ impl SessionService {
         self.0.read(|tx| records(tx, "active=1", [], -1))
     }
 
+    /// The same as clients are told of it, see `referrals::as_told`.
+    pub fn list_as_told(&self) -> Result<Vec<SessionRecord>> {
+        self.0.read(|tx| {
+            let mut all = records(tx, "active=1", [], -1)?;
+            for record in &mut all {
+                referrals::tell(tx, &mut record.session)?;
+            }
+            Ok(all)
+        })
+    }
+
+    pub fn as_told(&self, mut session: AgentSession) -> Result<AgentSession> {
+        self.0.read(|tx| referrals::tell(tx, &mut session))?;
+        Ok(session)
+    }
+
     /// What there is of `list` to notice a change by, without the rest.
     pub fn marks(&self) -> Result<HashMap<String, SessionMark>> {
         self.0.read(|tx| {
@@ -378,14 +404,12 @@ impl SessionService {
         self.pending()
     }
 
-    /// For the user. What another agent is to look at first is not in it.
+    /// Also what another agent is to look at first: the user can be quicker.
     fn pending<P: prompts::Prompt>(&self) -> Result<Vec<P>> {
         self.0.read(|tx| {
             let mut stmt = tx.prepare(&format!(
                 "SELECT p.data_json FROM {} p JOIN sessions s ON s.id=p.session_id AND s.run_id=p.run_id
-                 WHERE s.active=1 AND p.status IN ('pending','applying')
-                 AND NOT EXISTS(SELECT 1 FROM referrals r WHERE r.request_id=p.{} AND r.state='asked')
-                 ORDER BY p.rowid", P::TABLE, P::KEY))?;
+                 WHERE s.active=1 AND p.status IN ('pending','applying') ORDER BY p.rowid", P::TABLE))?;
             stmt.query([])?.and_then(|row| Ok(serde_json::from_str(&row.get::<_, String>(0)?)?)).collect()
         })
     }
@@ -505,7 +529,7 @@ impl SessionService {
         done: bool,
         items: &[TimelineItem],
     ) -> Result<i64> {
-        self.ingest_with_options(record, state, done, items, true, &[])
+        self.ingest_with_options(record, state, done, items, true, Request::default())
     }
 
     pub fn ingest_with_options(
@@ -515,8 +539,7 @@ impl SessionService {
         done: bool,
         items: &[TimelineItem],
         persist_items: bool,
-        // Can still be answered beside a new prompt.
-        open: &[String],
+        Request { open, referral }: Request<'_>,
     ) -> Result<i64> {
         let id = &record.session.id;
         let run = &record.run_id;
@@ -524,6 +547,21 @@ impl SessionService {
             return Err(Error::Invalid("observation pane"));
         }
         self.0.write(|tx| {
+            if let Some(referral) = referral {
+                if referral.session_id != *id
+                    || referral.run_id != *run
+                    || !items.iter().any(|i| {
+                        let question = i.question.as_ref().map(|q| &q.ask_id);
+                        let approval = i.approval.as_ref().map(|a| &a.perm_id);
+                        approval.or(question) == Some(&referral.request_id)
+                    })
+                {
+                    return Err(Error::Invalid("referral"));
+                }
+                // First of all: what is told of the session depends on both.
+                prompts::expire_pending(tx, id, run, open)?;
+                referrals::insert(tx, referral)?;
+            }
             self.save(tx, record, false)?;
             if record.active {
                 crate::persist::sync_session_info_in_tx(
@@ -568,6 +606,12 @@ impl SessionService {
                 } else {
                     TimelineService::emit_only(tx, id, item)?;
                 }
+            }
+            let mut state = state.clone();
+            if state.state == AgentState::Waiting
+                && referrals::as_told(tx, id, SessionStatus::Waiting)? != SessionStatus::Waiting
+            {
+                state.state = AgentState::Running;
             }
             emit_session(tx, "pane.state", Some(id), serde_json::to_value(state)?)?;
             Ok(seq)

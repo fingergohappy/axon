@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
-    ApprovalService, QuestionService, SessionRecord, SessionService, WorkspaceTreeService,
+    ApprovalService, QuestionService, ReferralService, SessionRecord, SessionService,
+    WorkspaceTreeService,
 };
 use axon_mux::{Mux, ProcessInfo};
 use axon_proto::{
     address::{InstanceId, validate_id},
+    config::Approvals,
     v1::{
         PendingApproval, PendingQuestion, PromptQuestion, ProviderId, QuestionAnswer,
         QuestionAnswers, SessionStatus, TimelineItem, TimelineItemType,
@@ -41,8 +43,9 @@ pub(super) struct Taken {
     pub(super) accepted: bool,
     /// The approval or question that the process of this hook can wait for.
     ask: Option<String>,
-    /// The agent that gave the task is asked first.
-    referral: Option<String>,
+    /// The agent that gave the task is asked first. With the launch that asks,
+    /// and whether the request is new.
+    pub(super) referral: Option<(String, InstanceId, bool)>,
 }
 
 pub(super) struct HookCaller {
@@ -118,16 +121,31 @@ pub(crate) async fn hook(
     } else {
         None
     };
+    let approvals = match asks_for(&request) {
+        true => {
+            let named = request.instance_id.as_deref().map(str::parse);
+            let agent = match (named, caller_pid) {
+                (Some(named), _) => named.ok(),
+                (None, Some(pid)) => {
+                    let pane = mesh.db(move |m| m.caller_pane_sync(pid, true)).await?;
+                    pane.map(|pane| pane.instance_id)
+                }
+                (None, None) => None,
+            };
+            mesh.approvals(agent).await
+        }
+        false => None,
+    };
     let Taken {
         accepted,
         ask,
         referral,
     } = mesh
-        .db(move |m| m.ingest_hook(request, caller, popup_snapshot))
+        .db(move |m| m.ingest_hook(request, caller, popup_snapshot, approvals))
         .await?;
-    if let Some(id) = referral.clone() {
+    if let Some((id, instance, true)) = referral.clone() {
         let m = mesh.clone();
-        tokio::spawn(async move { m.refer(id).await });
+        tokio::spawn(async move { m.refer(id, instance).await });
     }
     if let Some(id) = ask {
         // The phone shows it already, so its process must soon be ready.
@@ -140,7 +158,7 @@ pub(crate) async fn hook(
         let ask = mesh.asker(caller_pid, id.clone()).await?;
         if ask.is_none() {
             mesh.askers.forget(&id);
-            if let Some(id) = referral {
+            if let Some((id, ..)) = referral {
                 // Only keys can answer it.
                 mesh.leave_to_user(&id, "no process waits for the answer")
                     .await;
@@ -152,6 +170,19 @@ pub(crate) async fn hook(
         mesh.sync_targets(true).await?;
     }
     Ok(Json(json!({"ok":true,"accepted":accepted})))
+}
+
+/// Whether Claude wants a permission or an answer with this hook.
+fn asks_for(request: &Hook) -> bool {
+    let fields = &request.fields;
+    let payload = fields.get("payload").and_then(Value::as_object);
+    let of = |key: &str| payload.unwrap_or(fields).get(key).and_then(Value::as_str);
+    request.provider == ProviderId::Claude
+        && match of("hook_event_name") {
+            Some("PermissionRequest") => true,
+            Some("PreToolUse") => of("tool_name") == Some("AskUserQuestion"),
+            _ => false,
+        }
 }
 
 impl Mesh {
@@ -177,6 +208,8 @@ impl Mesh {
         mut req: Hook,
         caller: Option<HookCaller>,
         popup_snapshot: Option<String>,
+        // If a lead may be asked before the user.
+        approvals: Option<Approvals>,
     ) -> Result<Taken> {
         let caller_pid = caller.as_ref().map(|c| c.pid);
         // The CLI envelopes the provider payload. Also accept Nekox's flat
@@ -335,11 +368,13 @@ impl Mesh {
                 }
             };
             if waits && let Some((id, is_open)) = announced {
+                let service = ReferralService::new(self.store.clone());
+                let referral = service.of(&record.session.id, &record.run_id, &id)?;
                 // It can have been answered before this hook got here.
                 return Ok(Taken {
                     accepted: true,
                     ask: is_open.then_some(id),
-                    ..Taken::default()
+                    referral: referral.map(|r| (r.id, instance_id, false)),
                 });
             }
             let explicit_id = prompt_id(&payload);
@@ -440,6 +475,7 @@ impl Mesh {
             self.dialog_closed(&instance_id, answered)?;
         }
         let preview = record.session.preview.clone();
+        let unread = record.session.unread_count;
         // It had gone on after all, so this is the end of its turn.
         if matches!(kind, Event::TurnDone | Event::Error)
             && record.session.status == SessionStatus::Idle
@@ -465,7 +501,7 @@ impl Mesh {
                 record.session.preview = preview;
             }
         }
-        let prompt = request_id
+        let mut prompt = request_id
             .map(|id| Self::request_input(&record, event, &payload, id, popup_snapshot))
             .transpose()?;
         let request = prompt.as_ref().and_then(|item| {
@@ -473,11 +509,27 @@ impl Mesh {
             let approval = item.approval.as_ref().map(|a| (&a.perm_id, false));
             approval.filter(|_| ask.is_some()).or(question)
         });
-        let referral = request.and_then(|(id, is_question)| {
-            // Whatever is wrong with it, the user can still answer.
-            self.refer_first(&pane, &record, id, is_question, &payload)
+        let referral = approvals
+            .zip(request)
+            .and_then(|(approvals, (id, is_question))| {
+                let found =
+                    self.referral_for(&approvals, &pane, &record, id, is_question, &payload);
+                // Whatever is wrong with it, the user can still answer.
+                found.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot ask the lead, so the user is asked");
+                    None
+                })
+            });
+        let referral = referral.map(|mut referral| {
+            if let Some(approval) = prompt.as_mut().and_then(|i| i.approval.as_mut()) {
+                Self::complete(&mut referral, approval);
+            }
+            // The user is not told of it yet.
+            record.session.unread_count = unread;
+            referral
         });
-        let (rev, seq) = self.publish_session(&mut record, done, prompt.as_slice())?;
+        let (rev, seq) =
+            self.publish_request(&mut record, done, prompt.as_slice(), referral.as_ref())?;
         if kind == Event::UserPrompt {
             self.confirm_late(&pane.pane_key, &instance_id)?;
             if let Some(text) = payload["prompt"].as_str() {
@@ -487,7 +539,7 @@ impl Mesh {
         }
         use crate::push::Notice;
         if referral.is_some() {
-            // The user hears of it from the lead, or if that does not answer.
+            // The user is told when the lead passes it on, or does not answer.
         } else if let Some(a) = prompt.as_ref().and_then(|i| i.approval.as_ref()) {
             self.enqueue(&record, Notice::Approval(&a.perm_id, seq));
         } else if let Some(q) = prompt.as_ref().and_then(|i| i.question.as_ref()) {
@@ -505,7 +557,7 @@ impl Mesh {
         Ok(Taken {
             accepted: true,
             ask,
-            referral,
+            referral: referral.map(|r| (r.id, instance_id, true)),
         })
     }
 
