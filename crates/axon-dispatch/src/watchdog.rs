@@ -90,8 +90,8 @@ const SHELL_CONFIRM_SEC: u64 = 5;
 /// A build that waits for its turn can take most of this. A server that an agent
 /// has left running takes longer.
 const BACKGROUND_TIMEOUT_SEC: u64 = 3600;
-/// An agent that was idle without a report can go on with its task. After this
-/// time, whatever it does is taken for something else.
+/// An agent that is idle without a report may wait for agents of its own. After
+/// this time, whatever it does is taken for something else.
 const RESUMES_WITHIN_SEC: i64 = 3600;
 /// Without any sign of its end, a task counts as the present work for so long.
 const PRESENT_WORK_SEC: i64 = 24 * 3600;
@@ -442,7 +442,8 @@ impl WatchdogService {
     }
 
     /// What this launch works on now, as far as that can be told. Some tasks stay
-    /// open for ever: their report named another one, or none, or never came.
+    /// open for ever: their report named another one, or never came. The watchdog
+    /// goes on with them, for their senders may never have heard of the end.
     pub fn present_work(
         &self,
         target: &PaneKey,
@@ -450,16 +451,36 @@ impl WatchdogService {
         now: i64,
     ) -> Result<Vec<DispatchRequest>> {
         self.store.read(|tx| {
-            let mut work = Vec::new();
-            for (task, launch) in dispatch::list_delivered(tx, true)? {
-                if task.target == *target
-                    && launch == *instance
-                    && !seems_over(tx, &task.dispatch_id, now)?
-                {
-                    work.push(task);
-                }
-            }
-            Ok(work)
+            // The reports are large, so what is over anyway goes first. One that
+            // names no task does not tell which pane it is from.
+            let mut query = tx.prepare_cached(
+                "SELECT request_json FROM dispatches AS task
+                 WHERE status = 'delivered' AND target_pane_key = ?1
+                   AND target_instance_id = ?2 AND watch_closed = 0 AND delivered_at > ?3
+                   AND NOT EXISTS(
+                       SELECT 1 FROM watchdog_dedup
+                       WHERE dispatch_id = task.dispatch_id AND alert_kind IN (?4, ?5)
+                         AND created_at <= ?6)
+                   AND NOT EXISTS(
+                       SELECT 1 FROM dispatches AS named JOIN reply_outbox AS reply
+                         ON json_extract(reply.report_json,'$.dispatchId') = named.dispatch_id
+                        AND reply.status IN ('pending_owner','acked')
+                       WHERE named.target_pane_key = ?1 AND named.channel_id = task.channel_id
+                         AND reply.channel_id = task.channel_id
+                         AND reply.created_at > task.delivered_at
+                         AND json_extract(reply.report_json,'$.kind') = 'report')
+                 ORDER BY delivered_at, dispatch_id",
+            )?;
+            let work = query.query(params![
+                target.to_string(),
+                instance.as_str(),
+                now - PRESENT_WORK_SEC,
+                kind_key(Kind::IdleWithoutReport)?,
+                kind_key(Kind::BackToShell)?,
+                now - RESUMES_WITHIN_SEC,
+            ])?;
+            work.and_then(|row| Ok(serde_json::from_str(&row.get::<_, String>(0)?)?))
+                .collect()
         })
     }
 
@@ -853,43 +874,6 @@ fn earlier_rounds(tx: &Transaction<'_>, id: &str) -> Result<Vec<String>> {
     )?;
     let ids = stmt.query_map([id], |row| row.get(0))?;
     Ok(ids.collect::<std::result::Result<_, _>>()?)
-}
-
-/// Whether an open task is most likely no work any more. The watchdog goes on
-/// with it all the same, for its sender may never have heard of the end.
-fn seems_over(tx: &Transaction<'_>, id: &str, now: i64) -> Result<bool> {
-    // A report without an ID can only be from an agent on this node, too.
-    let has_later_report: bool = tx
-        .prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1 FROM dispatches AS task JOIN reply_outbox AS reply USING(channel_id)
-                    LEFT JOIN dispatches AS named
-                        ON named.dispatch_id = json_extract(reply.report_json, '$.dispatchId')
-                WHERE task.dispatch_id = ?1 AND reply.created_at >= task.delivered_at
-                  AND json_extract(reply.report_json, '$.kind') = 'report'
-                  AND coalesce(named.target_pane_key, task.target_pane_key) = task.target_pane_key)",
-        )?
-        .query_row([id], |row| row.get(0))?;
-    if has_later_report {
-        return Ok(true);
-    }
-    let (delivered_at, last_activity, told_at): (i64, i64, Option<i64>) = tx
-        .prepare_cached(
-            "SELECT delivered_at, coalesce(last_activity_at, delivered_at),
-                    (SELECT min(created_at) FROM watchdog_dedup
-                     WHERE dispatch_id = ?1 AND alert_kind IN (?2, ?3))
-             FROM dispatches WHERE dispatch_id = ?1",
-        )?
-        .query_row(
-            params![
-                id,
-                kind_key(Kind::IdleWithoutReport)?,
-                kind_key(Kind::BackToShell)?
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-    let has_ended = told_at.is_some_and(|at| last_activity <= at || now - at >= RESUMES_WITHIN_SEC);
-    Ok(has_ended || now - delivered_at >= PRESENT_WORK_SEC)
 }
 
 fn is_known(tx: &Transaction<'_>, id: &str, kind: Kind) -> Result<bool> {

@@ -374,30 +374,11 @@ impl Mesh {
     /// The task that this agent works on. None also if it has several from
     /// different agents: nobody knows whose it is about.
     fn task_of(&self, pane: &PaneInstance) -> Result<Option<DispatchRequest>> {
-        let watchdog = WatchdogService::new(self.store.clone());
-        let mut tasks: Vec<_> = watchdog
-            .active_dispatches()?
-            .into_iter()
-            .filter(|(task, instance)| {
-                task.target == pane.pane_key
-                    && *instance == pane.instance_id
-                    && of_task(&task.dispatch_id)
-            })
-            .map(|(task, _)| task)
-            .collect();
-        let is_of_one = |tasks: &[DispatchRequest]| {
-            tasks
-                .windows(2)
-                .all(|two| two[0].sender_pane_key == two[1].sender_pane_key)
-        };
-        if !is_of_one(&tasks) {
-            // An old one that nobody has closed does not count beside others.
-            tasks = self.present_work(&pane.pane_key, &pane.instance_id)?;
-            if !is_of_one(&tasks) {
-                return Ok(None);
-            }
-        }
-        Ok(tasks.pop())
+        let mut tasks = self.present_work(&pane.pane_key, &pane.instance_id)?;
+        let is_of_one = tasks
+            .windows(2)
+            .all(|two| two[0].sender_pane_key == two[1].sender_pane_key);
+        Ok(tasks.pop().filter(|_| is_of_one))
     }
 
     fn present_work(&self, pane: &PaneKey, instance: &InstanceId) -> Result<Vec<DispatchRequest>> {

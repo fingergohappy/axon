@@ -1305,12 +1305,21 @@ fn a_task_with_a_later_report_in_its_channel_is_no_present_work() -> Result<()> 
     deliver(&svc.store, &other)?;
     reports(&svc.store, Some("o1"), "origin/task", 2)?;
     assert_eq!(present(&svc, 3)?, ["d1", "d2", "d3"]);
+    // In the second in which they arrived, it is from before.
+    reports(&svc.store, Some("d1"), "origin/task", 0)?;
+    // This one never reached anybody.
+    reports(&svc.store, Some("d1"), "origin/task", 3)?;
+    svc.store.write(|tx| {
+        let failed = "UPDATE reply_outbox SET status='failed' WHERE section_id='s3'";
+        Ok(tx.execute(failed, [])?)
+    })?;
+    // These do not tell who has written them.
+    reports(&svc.store, None, "origin/other", 4)?;
+    reports(&svc.store, Some("pruned"), "origin/other", 5)?;
+    assert_eq!(present(&svc, 6)?, ["d1", "d2", "d3"]);
     // It names the earlier one, which closes only that.
-    reports(&svc.store, Some("d1"), "origin/task", 4)?;
-    assert_eq!(present(&svc, 5)?, ["d3"]);
-    // It names none.
-    reports(&svc.store, None, "origin/other", 6)?;
-    assert!(present(&svc, 7)?.is_empty());
+    reports(&svc.store, Some("d1"), "origin/task", 7)?;
+    assert_eq!(present(&svc, 8)?, ["d3"]);
     // Their senders may not know of it, so the watchdog goes on.
     assert_eq!(svc.active_dispatches()?.len(), 4);
     Ok(())
@@ -1326,15 +1335,22 @@ fn a_task_that_was_left_does_not_count_for_ever() -> Result<()> {
         tick(&svc, 32, Gate(Idle), false)?,
         [Kind::IdleWithoutReport]
     );
-    assert!(present(&svc, 33)?.is_empty(), "nothing has happened since");
-    // It goes on, perhaps with this.
-    tick(&svc, 100, Gate(Running), true)?;
-    assert_eq!(present(&svc, 101)?, ["d1"]);
-    // After an hour, that can be anything.
-    tick(&svc, 3631, Gate(Running), true)?;
+    // It may wait for an agent of its own.
     assert_eq!(present(&svc, 3631)?, ["d1"]);
-    tick(&svc, 3632, Gate(Running), true)?;
     assert!(present(&svc, 3632)?.is_empty());
+    // Whatever it does then can be anything.
+    tick(&svc, 3633, Gate(Running), true)?;
+    assert!(present(&svc, 3634)?.is_empty());
+
+    // The user goes on in the shell.
+    let svc = target()?;
+    tick(&svc, 1, Gate(Running), true)?;
+    tick(&svc, 10, Shell, false)?;
+    let told = tick(&svc, 15, Shell, false)?;
+    assert_eq!(told, [Kind::BackToShell]);
+    tick(&svc, 3000, Shell, true)?;
+    assert_eq!(present(&svc, 3614)?, ["d1"]);
+    assert!(present(&svc, 3615)?.is_empty());
 
     // One that has never been idle.
     let svc = target()?;

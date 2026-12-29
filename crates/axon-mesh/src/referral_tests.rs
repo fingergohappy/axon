@@ -387,3 +387,24 @@ async fn an_old_task_of_somebody_else_does_not_hide_whose_this_one_is() -> Resul
     f.close().await;
     Ok(())
 }
+
+/// It is most likely over, and what the agent does now is for somebody else.
+#[tokio::test]
+async fn an_old_task_alone_does_not_make_its_sender_a_lead() -> Result<()> {
+    let (f, _lead) = agents().await?;
+    DispatchService::new(f.mesh.store.clone()).close_watch("task")?;
+    let agent = (&f.pane.pane_key, &f.pane.instance_id);
+    let boss = "boss:p-boss".parse()?;
+    has_task(&f, agent, "old", DAYS)?;
+    let id = crate::runtime::ask_lead(&f.mesh, &f.pane, &boss, permission())?;
+    assert_eq!(id, None);
+    // The user is asked, as if there were no task.
+    let sessions = SessionService::new(f.mesh.store.clone());
+    assert_eq!(sessions.pending_approvals()?.len(), 1);
+    has_task(&f, agent, "new", 60)?;
+    let mut second = permission();
+    second["permId"] = "r-2".into();
+    assert!(crate::runtime::ask_lead(&f.mesh, &f.pane, &boss, second)?.is_some());
+    f.close().await;
+    Ok(())
+}
