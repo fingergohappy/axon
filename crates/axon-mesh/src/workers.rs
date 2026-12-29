@@ -739,7 +739,7 @@ impl Mesh {
         Some(false)
     }
 
-    async fn put(
+    pub(crate) async fn put(
         &self,
         instance: &InstanceId,
         route: &Route,

@@ -31,6 +31,8 @@ type Key = (InstanceId, String);
 pub(crate) enum Reply {
     Allow,
     Deny,
+    /// From the agent that gave the task. The one that asks goes on with it.
+    Lead(String),
     /// By the text of each question, as Claude wants them.
     Answers(Map<String, Value>),
 }
@@ -151,6 +153,7 @@ fn decision(reply: Reply) -> Value {
     match reply {
         Reply::Allow => json!({"decision": "allow"}),
         Reply::Deny => json!({"decision": "deny"}),
+        Reply::Lead(words) => json!({"decision": "deny", "lead": words}),
         Reply::Answers(answers) => json!({"decision": "allow", "answers": answers}),
     }
 }

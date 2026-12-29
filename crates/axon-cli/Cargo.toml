@@ -19,6 +19,7 @@ axon-dispatch = { path = "../axon-dispatch" }
 axon-mesh = { path = "../axon-mesh" }
 anyhow.workspace = true
 base64.workspace = true
+chrono.workspace = true
 clap.workspace = true
 if-addrs = "0.16"
 libc.workspace = true
@@ -34,7 +35,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 portable-pty.workspace = true
 rcgen = "0.14"
 reqwest = { workspace = true, features = ["blocking"] }

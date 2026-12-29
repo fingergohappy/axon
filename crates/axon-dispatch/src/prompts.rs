@@ -123,12 +123,23 @@ pub(crate) fn insert<P: Prompt>(tx: &Transaction<'_>, run: &str, item: &P) -> Re
             params![item.session(), run, item.id(), serde_json::to_string(item)?],
         )?;
     if changed > 0 {
-        item.emit(tx, run, "requested")?;
+        request(tx, run, item)?;
     }
     Ok(changed > 0)
 }
 
-fn get<P: Prompt>(tx: &Transaction<'_>, key: [&str; 3]) -> Result<Option<(PromptState, P)>> {
+/// Asks the user, unless another agent is to look at it first.
+fn request<P: Prompt>(tx: &Transaction<'_>, run: &str, item: &P) -> Result<()> {
+    if crate::referrals::is_held(tx, item.id())? {
+        return Ok(());
+    }
+    item.emit(tx, run, "requested")
+}
+
+pub(crate) fn get<P: Prompt>(
+    tx: &Transaction<'_>,
+    key: [&str; 3],
+) -> Result<Option<(PromptState, P)>> {
     let row = tx
         .query_row(
             &format!(
@@ -206,6 +217,25 @@ fn claim<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<P> {
     })
 }
 
+/// Tells about a request that was held back until now, or has changed.
+pub(crate) fn announce<P: Prompt>(
+    tx: &Transaction<'_>,
+    key: [&str; 3],
+    change: impl FnOnce(&mut P),
+) -> Result<()> {
+    let (_, mut item) = get::<P>(tx, key)?.ok_or(Error::NotFound)?;
+    change(&mut item);
+    tx.execute(
+        &format!(
+            "UPDATE {} SET data_json=? WHERE session_id=? AND run_id=? AND {}=?",
+            P::TABLE,
+            P::KEY
+        ),
+        params![serde_json::to_string(&item)?, key[0], key[1], key[2]],
+    )?;
+    item.emit(tx, key[1], "requested")
+}
+
 /// Nothing was done about it after all, so it can be answered again.
 fn release<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<()> {
     store.write(|tx| {
@@ -221,7 +251,7 @@ fn release<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<()> {
             return Err(Error::Conflict("prompt not applying"));
         }
         let (_, item) = get::<P>(tx, key)?.ok_or(Error::NotFound)?;
-        item.emit(tx, key[1], "requested")
+        request(tx, key[1], &item)
     })
 }
 

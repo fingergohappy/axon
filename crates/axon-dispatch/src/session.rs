@@ -378,11 +378,14 @@ impl SessionService {
         self.pending()
     }
 
+    /// For the user. What another agent is to look at first is not in it.
     fn pending<P: prompts::Prompt>(&self) -> Result<Vec<P>> {
         self.0.read(|tx| {
             let mut stmt = tx.prepare(&format!(
                 "SELECT p.data_json FROM {} p JOIN sessions s ON s.id=p.session_id AND s.run_id=p.run_id
-                 WHERE s.active=1 AND p.status IN ('pending','applying') ORDER BY p.rowid", P::TABLE))?;
+                 WHERE s.active=1 AND p.status IN ('pending','applying')
+                 AND NOT EXISTS(SELECT 1 FROM referrals r WHERE r.request_id=p.{} AND r.state='asked')
+                 ORDER BY p.rowid", P::TABLE, P::KEY))?;
             stmt.query([])?.and_then(|row| Ok(serde_json::from_str(&row.get::<_, String>(0)?)?)).collect()
         })
     }

@@ -41,6 +41,8 @@ pub(super) struct Taken {
     pub(super) accepted: bool,
     /// The approval or question that the process of this hook can wait for.
     ask: Option<String>,
+    /// The agent that gave the task is asked first.
+    referral: Option<String>,
 }
 
 pub(super) struct HookCaller {
@@ -116,9 +118,17 @@ pub(crate) async fn hook(
     } else {
         None
     };
-    let Taken { accepted, ask } = mesh
+    let Taken {
+        accepted,
+        ask,
+        referral,
+    } = mesh
         .db(move |m| m.ingest_hook(request, caller, popup_snapshot))
         .await?;
+    if let Some(id) = referral.clone() {
+        let m = mesh.clone();
+        tokio::spawn(async move { m.refer(id).await });
+    }
     if let Some(id) = ask {
         // The phone shows it already, so its process must soon be ready.
         let m = mesh.clone();
@@ -130,6 +140,11 @@ pub(crate) async fn hook(
         let ask = mesh.asker(caller_pid, id.clone()).await?;
         if ask.is_none() {
             mesh.askers.forget(&id);
+            if let Some(id) = referral {
+                // Only keys can answer it.
+                mesh.leave_to_user(&id, "no process waits for the answer")
+                    .await;
+            }
         }
         return Ok(Json(json!({"ok":true,"accepted":true,"ask":ask})));
     }
@@ -324,6 +339,7 @@ impl Mesh {
                 return Ok(Taken {
                     accepted: true,
                     ask: is_open.then_some(id),
+                    ..Taken::default()
                 });
             }
             let explicit_id = prompt_id(&payload);
@@ -452,6 +468,15 @@ impl Mesh {
         let prompt = request_id
             .map(|id| Self::request_input(&record, event, &payload, id, popup_snapshot))
             .transpose()?;
+        let request = prompt.as_ref().and_then(|item| {
+            let question = item.question.as_ref().map(|q| (&q.ask_id, true));
+            let approval = item.approval.as_ref().map(|a| (&a.perm_id, false));
+            approval.filter(|_| ask.is_some()).or(question)
+        });
+        let referral = request.and_then(|(id, is_question)| {
+            // Whatever is wrong with it, the user can still answer.
+            self.refer_first(&pane, &record, id, is_question, &payload)
+        });
         let (rev, seq) = self.publish_session(&mut record, done, prompt.as_slice())?;
         if kind == Event::UserPrompt {
             self.confirm_late(&pane.pane_key, &instance_id)?;
@@ -461,7 +486,9 @@ impl Mesh {
             }
         }
         use crate::push::Notice;
-        if let Some(a) = prompt.as_ref().and_then(|i| i.approval.as_ref()) {
+        if referral.is_some() {
+            // The user hears of it from the lead, or if that does not answer.
+        } else if let Some(a) = prompt.as_ref().and_then(|i| i.approval.as_ref()) {
             self.enqueue(&record, Notice::Approval(&a.perm_id, seq));
         } else if let Some(q) = prompt.as_ref().and_then(|i| i.question.as_ref()) {
             self.enqueue(&record, Notice::Question(&q.ask_id, seq));
@@ -478,6 +505,7 @@ impl Mesh {
         Ok(Taken {
             accepted: true,
             ask,
+            referral,
         })
     }
 

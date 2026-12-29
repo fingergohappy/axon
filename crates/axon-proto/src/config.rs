@@ -14,7 +14,8 @@ use url::{Url, form_urlencoded};
 
 use crate::{
     address::{
-        AddressError, normalized_node_name, sanitize_node_name, validate_id, validate_node_name,
+        AddressError, PaneKey, normalized_node_name, sanitize_node_name, validate_id,
+        validate_node_name,
     },
     v1::ProviderId,
 };
@@ -307,6 +308,46 @@ pub struct NodeConfig {
     /// Named launch settings for headless workers, resolved on this node only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worker_profiles: BTreeMap<String, WorkerProfile>,
+    /// Read again for every request, so a change needs no restart.
+    #[serde(default)]
+    pub approvals: Approvals,
+}
+
+/// Which agents are asked before the user, when an agent that they gave a task
+/// wants permission or has a question. They can refuse, answer a question, or
+/// pass it on to the user. They cannot allow anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Approvals {
+    /// The panes of these agents. None by default.
+    pub ask: Vec<PaneKey>,
+    /// Seconds until the user gets it anyway.
+    pub wait: u64,
+}
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Self {
+            ask: Vec::new(),
+            wait: 90,
+        }
+    }
+}
+
+impl Approvals {
+    /// From the text of the whole configuration, whatever else is in it.
+    pub fn read(text: &str) -> Result<Self, toml::de::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Part {
+            approvals: Approvals,
+        }
+        toml::from_str::<Part>(text).map(|part| part.approvals)
+    }
+
+    pub fn wait_secs(&self) -> u64 {
+        self.wait.clamp(10, 3600)
+    }
 }
 
 /// One account for headless workers. The daemon checks `env` against the
@@ -361,6 +402,7 @@ impl Default for NodeConfig {
             cpu_priority: true,
             max_headless_workers: DEFAULT_MAX_HEADLESS_WORKERS,
             worker_profiles: BTreeMap::new(),
+            approvals: Approvals::default(),
         }
     }
 }
@@ -1109,5 +1151,19 @@ openai_api_key = "oai-secret-test-value"
         assert_eq!(error.line(peers), Some(5));
         let error = "[[peers]]\nid = 'a'".parse::<PeersConfig>().unwrap_err();
         assert!(error.to_string().contains("`url` is missing"), "{error}");
+    }
+
+    #[test]
+    fn approvals_are_off_unless_somebody_is_named() {
+        assert_eq!(
+            Approvals::read("node_id = \"a\"").unwrap(),
+            Approvals::default()
+        );
+        assert!(Approvals::default().ask.is_empty());
+        let set = Approvals::read("x = 1\n[approvals]\nask = [\"a:p-0123456789abcdef\"]\nwait = 1")
+            .unwrap();
+        assert_eq!((set.ask.len(), set.wait_secs()), (1, 10));
+        assert!(Approvals::read("[approvals]\nask = [\"nonsense\"]").is_err());
+        assert!(Approvals::read("[approvals]\nallow = true").is_err());
     }
 }

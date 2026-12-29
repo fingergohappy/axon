@@ -32,6 +32,8 @@ Every machine runs an identical, symmetric `axon` peer — there is no central h
   - Direct bracketed-paste PTY injection (`axon dispatch`, `axon reply`, `axon channel`) with gate protection that refuses to trample interactive approval prompts (`waiting` state).
   - Durable **Dispatch Watchdog** detects process exit, idle-without-report, waiting timeouts, stalls, and peer offline/reboot events — deduplicated by `dispatchId`.
   - Built-in **parent/child lineage (`parentPaneKey`)** via `$AXON_PANE_KEY` auto-inheritance (`--parent` / `--standalone`) and real-time `GET /v1/dispatches` + `dispatch.status` events for dispatch-graph UIs.
+- **Agents Ask Their Dispatcher First (`axon approval`, off by default)**
+  - A Claude that works on a dispatched task asks the agent that gave it before it asks you. That agent can refuse with a reason, answer a question, or pass the request on to you with its judgement. It can never allow anything. Turn it on with `[approvals]`, see [`deploy/config.example.toml`](./deploy/config.example.toml).
 - **Headless Workers (`axon worker spawn`)**
   - Runs the unmodified `claude`, `codex`, `agy` or `pi` CLI in its JSON stream mode, one process per turn, without a pane. Axon writes the final answer into the task document and notifies the lead. A follow-up resumes the same conversation.
   - Named account profiles per host, no default account, a limit on parallel workers, and turns that survive a daemon restart.

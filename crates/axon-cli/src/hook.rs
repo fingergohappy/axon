@@ -117,6 +117,11 @@ async fn decision(config: Option<PathBuf>, mut ask: Value) -> Option<Value> {
             Ok(answer) if answer["decision"] == "allow" => {
                 return Some(permission(json!({"behavior": "allow"})));
             }
+            Ok(answer) if answer["lead"].is_string() => {
+                // As an answer, Claude would call it one of the user.
+                let message = answer["lead"].clone();
+                return Some(permission(json!({"behavior": "deny", "message": message})));
+            }
             Ok(answer) if answer["decision"] == "deny" => {
                 let message = "The user refused this.";
                 // Like Esc in the dialog. A subagent goes on.

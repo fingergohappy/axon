@@ -32,3 +32,14 @@ apns_endpoint = ""
 push_relay_url = ""
 push_relay_token = ""
 bark_url = ""
+
+# When a Claude that works on a dispatched task wants permission or has a
+# question, ask the agent that gave the task before the user. That one can
+# refuse, answer a question, or pass it on to the user with its judgement. It can
+# allow nothing. Only the agents in these panes are asked; `axon tree` shows the
+# keys. Belongs into the file of the machine where the working agent runs, and
+# needs no restart. Has to stay at the end, below all other settings.
+# [approvals]
+# ask = ["ffl:p-0123456789abcdef"]
+# Seconds until the user gets it anyway, 10 to 3600.
+# wait = 90

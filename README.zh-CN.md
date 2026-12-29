@@ -32,6 +32,8 @@
   - 通过 PTY 直接注入 bracketed paste 字节流（`axon dispatch` / `axon reply` / `axon channel`），内置门禁机制防止误触 `waiting` 审批确认弹窗。
   - 持久化 **Dispatch Watchdog** 自动监测进程退出、完成后忘回信、审批等待超时、任务卡死与远端离线/重启 5 类异常，并按 `dispatchId` 去重唤醒发起方。
   - 原生支持**父子 Agent 血缘标记（`parentPaneKey`）**（在 Axon Pane 内自动继承 `$AXON_PANE_KEY`，支持 `--parent` / `--standalone`）及 `GET /v1/dispatches` + 富 `dispatch.status` 实时事件，供客户端渲染子 Agent 折叠与派单关系图。
+- **派出去的 agent 先问派单方（`axon approval`，默认关）**
+  - 被派了任务的 Claude 要权限或有问题时，先问派单的 agent，再问你。派单方可以带理由拒绝、回答提问，或附上自己的判断转给你，但不能替你允许。用 `[approvals]` 打开，见 [`deploy/config.example.toml`](./deploy/config.example.toml)。
 - **无头 Worker（`axon worker spawn`）**
   - 直接运行官方原版 `claude` / `codex` / `agy` / `pi` 的 JSON 流模式，一轮一个进程，不占 Pane。最终输出由 Axon 写进任务文档并通知派单方；追问时恢复同一个会话。
   - 每台机器自己配置多账号 profile，从不猜默认账号；限制并发数；daemon 重启不打断正在跑的一轮。

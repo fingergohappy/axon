@@ -75,9 +75,14 @@ const MIGRATIONS: &[&[&str]] = &[
     &[crate::session::PROCESS_MIGRATION],
 ];
 
-/// Not a migration: an index changes nothing for an older version, which could
-/// not open the database any more after a migration.
-const INDEXES: &[&str] = &[outbox::BY_DISPATCH, crate::session::BY_PANE];
+/// Not a migration: an index, or a table that nothing else needs, changes nothing
+/// for an older version, which could not open the database any more after a
+/// migration.
+const INDEXES: &[&str] = &[
+    outbox::BY_DISPATCH,
+    crate::session::BY_PANE,
+    crate::referrals::SCHEMA,
+];
 
 /// The events are a queue to the clients and peers that are connected, not a
 /// record: what agents say is in their own files, the state of everything else

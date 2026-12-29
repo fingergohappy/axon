@@ -103,16 +103,17 @@ fn check_timeout(ms: u64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
 /// The user reads the name where they allow the action. Nothing in it may
 /// change how the rest looks.
-fn plain_name(name: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
+pub(crate) fn plain_name(name: &str) -> String {
     name.chars()
-        .filter(|&c| !hidden(c))
+        .filter(|&c| !is_hidden(c))
         .take(MAX_NAME)
         .collect()
 }

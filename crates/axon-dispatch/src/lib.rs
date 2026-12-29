@@ -12,6 +12,7 @@ mod projection;
 mod prompts;
 mod push_dedup;
 pub mod read_state;
+mod referrals;
 mod registry;
 mod session;
 mod store;
@@ -29,6 +30,7 @@ pub use persist::{PersistService, PersistedAgentRow, ReconcilePersistReport};
 pub use prompts::{ApprovalService, PromptState, QuestionService};
 pub use push_dedup::PushDedupService;
 pub use read_state::ReadStateService;
+pub use referrals::{Referral, ReferralService, ReferralState};
 pub use registry::{DeviceService, MediaService};
 pub use session::{
     AXON_TIMELINE_RETENTION_SECS, SessionMark, SessionRecord, SessionService, TimelineService,

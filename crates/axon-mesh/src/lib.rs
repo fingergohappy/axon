@@ -36,6 +36,7 @@ mod projection;
 mod push;
 #[cfg(feature = "quic")]
 pub mod quic;
+mod referral;
 mod refusal;
 mod rest;
 mod runtime;
@@ -1460,6 +1461,8 @@ impl Mesh {
                 .route("/internal/listeners", get(listen::list))
                 .route("/internal/hook", post(runtime::hook))
                 .route("/internal/approval", post(asker::wait))
+                .route("/internal/referral", post(referral::request))
+                .route("/internal/referrals", get(referral::list))
                 .route("/internal/inbox", post(mailbox::wait))
                 .route("/internal/inbox/confirm", post(mailbox::confirm))
                 .route("/internal/inbox/agy", post(courier::introduce))
@@ -1497,6 +1500,9 @@ impl Mesh {
             .route("/peer/v1/channels/{owner}/{id}/append", post(bus::append))
             .route("/peer/v1/channels/{owner}/{id}/accept", post(bus::accept))
             .route("/peer/v1/watchdog/alert", post(bus::push))
+            .route("/peer/v1/referral/ask", post(referral::ask))
+            .route("/peer/v1/referral/act", post(referral::act))
+            .route("/peer/v1/referral/decided", post(referral::decided))
             .route(
                 "/peer/v1/invoke",
                 post(invoke::receive).layer(DefaultBodyLimit::max(invoke::MAX_PEER_REQUEST)),
@@ -1934,6 +1940,7 @@ pub async fn serve(
     let mut stopped = None;
     let result = async {
         mesh.startup().await?;
+        mesh.leave_old_to_user().await;
         let transcripts = transcripts.insert(mesh.follow_transcripts(cancel));
         let wait_for_stop = move || {
             let mut rx = wait.clone();

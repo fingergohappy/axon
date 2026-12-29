@@ -67,6 +67,20 @@ impl WatchdogService {
         })
     }
 
+    /// The launch that has sent this task, if that is known.
+    pub fn sender_of(&self, id: &str) -> Result<Option<InstanceId>> {
+        self.store.read(|tx| {
+            let json = tx
+                .query_row(
+                    "SELECT state_json FROM watchdog_state WHERE dispatch_id=?",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(State::decode(json)?.sender_instance)
+        })
+    }
+
     /// Remote destinations use begin_push. Local destinations use claim_inbox.
     /// A sender outside a managed pane can inspect its inbox without injection.
     pub fn pending(&self) -> Result<Vec<AlertDelivery>> {
