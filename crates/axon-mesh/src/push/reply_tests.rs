@@ -1065,7 +1065,7 @@ async fn the_second_try_leaves_out_what_is_out_of_date() -> Result<()> {
 /// Each way in which a turn can end and the next one begin.
 #[tokio::test]
 async fn the_second_try_knows_every_kind_of_turn() -> Result<()> {
-    // Only the session file tells the first end, and the next prompt comes before its hook.
+    // Only the session file tells the ends, and the next prompt comes before a hook could.
     without_relay(
         |_, agent| async move {
             agent.write(agent.user("Fix it"));
@@ -1073,7 +1073,9 @@ async fn the_second_try_knows_every_kind_of_turn() -> Result<()> {
             sleep(TRY).await;
             agent.prompted().await?;
             sleep(TRY).await;
-            agent.stopped(Some("Two.")).await
+            agent.write(agent.user("Fix it"));
+            agent.write(agent.reply("Two."));
+            Ok(())
         },
         |phone| gets_only(phone, "Two."),
     )

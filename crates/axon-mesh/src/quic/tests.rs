@@ -963,7 +963,8 @@ async fn exercise() -> Result<()> {
 
 async fn rejected_events(conn: &Connection, request: Value, code: &str) -> Result<()> {
     let (mut tx, mut rx) = conn.open_bi().await?;
-    write_frame(&mut tx, &request, MAX_CONTROL).await?;
+    // The refusal can come after the first byte, and then the rest is not taken.
+    let _ = write_frame(&mut tx, &request, MAX_CONTROL).await;
     let error: Value = read_json(&mut rx).await?;
     assert_eq!(error["type"], "events.error");
     assert_eq!(error["code"], code);
