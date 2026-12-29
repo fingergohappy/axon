@@ -18,14 +18,26 @@ fn is_report(line: &str) -> bool {
     heading(line, "## Report") || heading(line, "## 回报")
 }
 
-fn headline(status: &str) -> Result<String> {
-    let value: String = status
-        .split(|c: char| c.is_control() || c.is_whitespace())
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_control() || c.is_whitespace())
         .filter(|word| !word.is_empty())
-        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
-        .skip(1)
-        .take(160)
-        .collect();
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// All of a status that is too long for the headline, unless the body has it.
+fn rest_of(status: &str, headline: &str, body: &str) -> Option<String> {
+    let line = one_line(status);
+    let said = line.split_once(':').map_or("", |(_, said)| said.trim());
+    if line == headline || one_line(body).contains(said) {
+        return None;
+    }
+    let is_hidden = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    Some(embed(&status.trim().replace(is_hidden, " ")))
+}
+
+fn headline(status: &str) -> Result<String> {
+    let value: String = one_line(status).chars().take(160).collect();
     if !["DONE:", "BLOCKED:", "QUESTION:"].iter().any(|tag| {
         value
             .strip_prefix(tag)
@@ -211,6 +223,10 @@ pub(super) fn section(req: &ChannelAppendRequest) -> Result<String> {
     if let Some(status) = status {
         section.push_str(&status);
         section.push('\n');
+        let all = req.status_line.as_deref().unwrap_or_default();
+        if let Some(all) = rest_of(all, &status, &req.body) {
+            section.push_str(&format!("\n{all}\n"));
+        }
     }
     section.push_str(&req.body);
     if !section.ends_with('\n') {
@@ -234,6 +250,44 @@ mod tests {
             "### Summary\nok\n  ### Indented\n```md\n## kept\n```\n###\n### fine\n#hash\n~~~sh\n## open\n~~~\n"
         );
         assert_eq!(prose_lines("a\n```\nDONE: x\n```\nb"), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_long_status_is_kept_in_full() {
+        let report = |status: &str, body: &str| ChannelAppendRequest {
+            dispatch_id: None,
+            round: None,
+            section_id: "s".into(),
+            kind: ChannelAppendKind::Report,
+            heading: "## Report".into(),
+            body: body.into(),
+            status_line: Some(status.into()),
+        };
+        let write = |status: &str, body: &str| section(&report(status, body)).unwrap();
+        let short = "DONE: 好";
+        assert_eq!(write(short, "why"), "## Report\n\nDONE: 好\nwhy\n");
+
+        // An agent has put its whole report there.
+        let long = format!(
+            "DONE: all steps\n\n## Step 1\n{}\x1b[2J\n```\nlast words",
+            "测".repeat(200)
+        );
+        let cut = validate_report(&report(&long, "")).unwrap();
+        assert_eq!(cut.chars().count(), 160);
+        let text = write(&long, "evidence");
+        assert!(text.starts_with(&format!(
+            "## Report\n\n{cut}\n\nDONE: all steps\n\n### Step 1\n"
+        )));
+        assert!(text.contains(&"测".repeat(200)) && text.contains("last words"));
+        assert!(!text.contains('\x1b'));
+        let document = format!("## Task\nx\n\n{text}");
+        validate_initial(&document).unwrap();
+        assert_eq!(sections(&document).len(), 2);
+
+        // A worker's report has the line in its body already.
+        let line = "word ".repeat(60);
+        let text = write(&format!("DONE: {line}"), &format!("**DONE:** {line}\nmore"));
+        assert_eq!(text.matches(line.trim()).count(), 1, "{text}");
     }
 
     #[test]

@@ -141,7 +141,7 @@ The commands are complete; copy them verbatim, including `-` as the target. The 
    )"
    ```
 
-- **Status**: opens with `DONE:`, `BLOCKED:` or `QUESTION:`, one line, cut at 160 characters. It is all the dispatcher sees at first.
+- **Status**: opens with `DONE:`, `BLOCKED:` or `QUESTION:`, one line of at most 160 characters. It is all the dispatcher sees at first: of a longer one only the start is pushed, and all of it is in the document.
 - **Body**: absolute paths of every file you touched; the command you ran and what it actually printed, not "tests pass"; what you did not do and why (skipped scope, guesses, workarounds). Anything you leave out becomes the dispatcher's bug. For `BLOCKED` / `QUESTION`: the specific decision you need and what you already tried. No `## ` headings in it, and never passwords, login codes, 2FA codes or tokens.
 - Never write into the document yourself; `axon reply` does it.
 
