@@ -189,8 +189,10 @@ pub(super) fn wait(config: Option<PathBuf>, provider: String, json: bool) -> i32
     else {
         return 0;
     };
-    let body =
-        json!({"provider": provider, "paneId": pane, "instanceId": instance, "prompts": json});
+    // Not a flag: the plugin can be newer than this program, which would refuse one.
+    let notes = json && env::var_os("AXON_INBOX_NOTES").is_some();
+    let body = json!({"provider": provider, "paneId": pane, "instanceId": instance,
+        "prompts": json, "notes": notes});
     let Some(message) = rt.block_on(next(config, &body)) else {
         return 0;
     };
@@ -255,8 +257,8 @@ pub(super) async fn introduce(config: Option<PathBuf>) {
         .await;
 }
 
-/// The message with its `text`, whether the `user` has written it, and whether
-/// it is to `interrupt` a turn.
+/// The message with its `text`, whether the `user` has written it, whether it is
+/// to `interrupt` a turn, and `after` which result it is to be read, if any.
 async fn next(config: Option<PathBuf>, body: &Value) -> Option<Value> {
     let client = client(config)?;
     let post = async |path: &str, body: &Value, limit: u64| {
@@ -281,9 +283,8 @@ async fn next(config: Option<PathBuf>, body: &Value) -> Option<Value> {
                     let id = json!({"id": answer["id"]});
                     // Without its agent nobody would read it. Then it stays in the queue.
                     if runs_for(agent) && post("inbox/confirm", &id, 5).await.ok()?["ok"] == true {
-                        return Some(
-                            json!({"text": answer["text"], "user": answer["user"], "interrupt": answer["interrupt"]}),
-                        );
+                        return Some(json!({"text": answer["text"], "user": answer["user"],
+                            "interrupt": answer["interrupt"], "after": answer["after"]}));
                     }
                 }
             }

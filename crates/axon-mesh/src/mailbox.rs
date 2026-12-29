@@ -36,18 +36,24 @@ pub(crate) enum Kind {
     Prompt,
     /// The same, and the turn that runs is to end first.
     Interrupt,
+    /// Goes with the result of a tool call and never begins a turn.
+    Note,
 }
 
 struct Letter {
     id: Uuid,
     text: String,
     kind: Kind,
+    /// For a note: what the result says that it belongs to.
+    after: Option<String>,
 }
 
 struct Reader {
     sender: oneshot::Sender<Letter>,
     /// It can also hand on what the user has written, as the user's own words.
     takes_prompts: bool,
+    /// An older plugin would begin a turn with a note.
+    takes_notes: bool,
 }
 
 #[derive(Default)]
@@ -68,6 +74,7 @@ impl Mailboxes {
         &self,
         instance: &InstanceId,
         takes_prompts: bool,
+        takes_notes: bool,
     ) -> Option<oneshot::Receiver<Letter>> {
         let (sender, receiver) = oneshot::channel();
         let mut waiting = self.waiting.lock().unwrap();
@@ -81,6 +88,7 @@ impl Mailboxes {
         let reader = Reader {
             sender,
             takes_prompts,
+            takes_notes,
         };
         waiting.insert(instance.clone(), reader);
         Some(receiver)
@@ -138,11 +146,33 @@ impl Mailboxes {
 
     /// False if no process has confirmed it. Then none prints it either.
     pub(crate) async fn put(&self, instance: &InstanceId, text: &str, kind: Kind) -> bool {
+        self.send(instance, text, kind, None).await
+    }
+
+    /// The agent reads this after the result that contains `after`, or never.
+    pub(crate) async fn put_note(&self, instance: &InstanceId, text: &str, after: &str) -> bool {
+        self.send(instance, text, Kind::Note, Some(after.to_owned()))
+            .await
+    }
+
+    async fn send(
+        &self,
+        instance: &InstanceId,
+        text: &str,
+        kind: Kind,
+        after: Option<String>,
+    ) -> bool {
         let id = Uuid::new_v4();
         let (confirm, mut confirmed) = oneshot::channel();
         self.unconfirmed.lock().unwrap().insert(id, confirm);
         let text = text.to_owned();
-        let sent = self.hand_over(instance, Letter { id, text, kind }).await;
+        let letter = Letter {
+            id,
+            text,
+            kind,
+            after,
+        };
+        let sent = self.hand_over(instance, letter).await;
         let done = sent
             && match tokio::time::timeout(CONFIRM, &mut confirmed).await {
                 Ok(result) => result.is_ok(),
@@ -153,7 +183,7 @@ impl Mailboxes {
                 }
             };
         self.unconfirmed.lock().unwrap().remove(&id);
-        if sent && !done && kind != Kind::News {
+        if sent && !done && matches!(kind, Kind::Prompt | Kind::Interrupt) {
             let mut failed = self.failed.lock().unwrap();
             failed.insert(instance.clone(), Instant::now());
         }
@@ -169,9 +199,11 @@ impl Mailboxes {
             }
             let reader = {
                 let mut waiting = self.waiting.lock().unwrap();
-                let fits = waiting
-                    .get(instance)
-                    .is_some_and(|r| r.takes_prompts || !takes_prompts);
+                let reader = waiting.get(instance);
+                if letter.kind == Kind::Note && reader.is_some_and(|r| !r.takes_notes) {
+                    return false;
+                }
+                let fits = reader.is_some_and(|r| r.takes_prompts || !takes_prompts);
                 fits.then(|| waiting.remove(instance)).flatten()
             };
             let Some(reader) = reader else {
@@ -199,7 +231,7 @@ impl Mailboxes {
         self: &std::sync::Arc<Self>,
         instance: &InstanceId,
     ) -> tokio::task::JoinHandle<Option<String>> {
-        let (boxes, letter) = (self.clone(), self.wait(instance, false).unwrap());
+        let (boxes, letter) = (self.clone(), self.wait(instance, false, false).unwrap());
         tokio::spawn(async move {
             let letter = letter.await.ok()?;
             boxes.confirm(letter.id).then_some(letter.text)
@@ -213,7 +245,7 @@ impl Mailboxes {
         instance: &InstanceId,
         act: impl AsyncFnOnce(String) -> T + Send + 'static,
     ) -> impl Future<Output = Option<T>> {
-        let (boxes, letter) = (self.clone(), self.wait(instance, true).unwrap());
+        let (boxes, letter) = (self.clone(), self.wait(instance, true, false).unwrap());
         async move {
             let letter = letter.await.ok()?;
             let done = act(letter.text).await;
@@ -227,7 +259,7 @@ impl Mailboxes {
         self: &std::sync::Arc<Self>,
         instance: &InstanceId,
     ) -> tokio::task::JoinHandle<bool> {
-        let letter = self.wait(instance, true).unwrap();
+        let letter = self.wait(instance, true, false).unwrap();
         tokio::spawn(async move { letter.await.is_ok() })
     }
 
@@ -239,10 +271,10 @@ impl Mailboxes {
     ) -> std::sync::Arc<Mutex<Vec<(String, Kind)>>> {
         let all = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (boxes, instance, seen) = (self.clone(), instance.clone(), all.clone());
-        let mut letter = boxes.wait(&instance, true).unwrap();
+        let mut letter = boxes.wait(&instance, true, true).unwrap();
         tokio::spawn(async move {
             while let Ok(l) = letter.await {
-                letter = boxes.wait(&instance, true).unwrap();
+                letter = boxes.wait(&instance, true, true).unwrap();
                 if boxes.confirm(l.id) {
                     seen.lock().unwrap().push((l.text, l.kind));
                 }
@@ -260,6 +292,8 @@ pub(crate) struct Wait {
     instance_id: InstanceId,
     #[serde(default)]
     prompts: bool,
+    #[serde(default)]
+    notes: bool,
 }
 
 /// Answers with `text`, with `again` when it is time to ask again, or with
@@ -274,7 +308,8 @@ pub(crate) async fn wait(
     let Some(agent) = mesh.waits_for(&request, caller).await? else {
         return Ok(Json(json!({})));
     };
-    let Some(mut letter) = mesh.mailboxes.wait(&request.instance_id, request.prompts) else {
+    let (id, notes) = (&request.instance_id, request.notes);
+    let Some(mut letter) = mesh.mailboxes.wait(id, request.prompts, notes) else {
         return Ok(Json(json!({})));
     };
     // Something may be there already.
@@ -303,8 +338,9 @@ pub(crate) async fn wait(
     Ok(Json(match letter {
         Some(l) => json!({
             "text": l.text,
-            "user": l.kind != Kind::News,
+            "user": matches!(l.kind, Kind::Prompt | Kind::Interrupt),
             "interrupt": l.kind == Kind::Interrupt,
+            "after": l.after,
             "id": l.id,
             "agent": agent,
         }),
@@ -454,11 +490,11 @@ async fn a_message_counts_only_if_it_was_confirmed() {
     assert_eq!(new.await.unwrap().as_deref(), Some("two"));
 
     // Its process has died.
-    drop(boxes.wait(&id, false));
+    drop(boxes.wait(&id, false, false));
     assert!(!boxes.is_open(&id) && !boxes.put(&id, "three", Kind::News).await);
 
     // It got the message, but was too late to say so, and must not print it.
-    let letter = boxes.wait(&id, false).unwrap();
+    let letter = boxes.wait(&id, false, false).unwrap();
     assert!(!boxes.put(&id, "four", Kind::News).await);
     assert!(!boxes.confirm(letter.await.unwrap().id));
     assert!(boxes.unconfirmed.lock().unwrap().is_empty());
@@ -476,7 +512,10 @@ async fn only_a_process_that_can_tell_them_apart_gets_prompts() {
     let all = boxes.full_reader(&id);
     assert_eq!(old.await.unwrap(), None);
     assert!(boxes.takes_prompts(&id).await);
-    assert!(boxes.wait(&id, false).is_none(), "the hook of a turn's end");
+    assert!(
+        boxes.wait(&id, false, false).is_none(),
+        "the hook of a turn's end"
+    );
     assert!(boxes.put(&id, "mine", Kind::Prompt).await);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(boxes.put(&id, "news", Kind::News).await);
@@ -503,14 +542,17 @@ async fn a_message_waits_for_the_next_process() {
     for gone in [false, true] {
         if gone {
             // Its time was up just now, but it is still listed.
-            drop(boxes.wait(&id, true));
+            drop(boxes.wait(&id, true, false));
         }
         leave();
-        assert!(boxes.wait(&id, false).is_none(), "the hook of Claude");
+        assert!(
+            boxes.wait(&id, false, false).is_none(),
+            "the hook of Claude"
+        );
         let (next, launch) = (boxes.clone(), id.clone());
         let next = tokio::spawn(async move {
             tokio::time::sleep(GAP / 4).await;
-            let letter = next.wait(&launch, true).unwrap().await.unwrap();
+            let letter = next.wait(&launch, true, false).unwrap().await.unwrap();
             next.confirm(letter.id).then_some(letter.text)
         });
         assert!(boxes.put(&id, "one", Kind::Prompt).await);

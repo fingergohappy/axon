@@ -1,5 +1,5 @@
 use super::*;
-use crate::{asker::Reply, way_out::EscKey};
+use crate::{asker::Reply, referral::one_line, way_out::EscKey};
 use axon_dispatch::{ApprovalService, PromptState, QuestionService, Referral, ReferralService};
 use axon_providers::NormalizedHookEventType as Event;
 use axon_providers::usage::{ScreenActivity, detect_screen_activity, strip_ansi};
@@ -765,23 +765,20 @@ impl Lead<'_> {
         )
     }
 
-    /// The same once more, by the way that the task has come. An agent has good
-    /// reason to doubt a tool result that speaks for somebody, and some do not
-    /// follow it. This can only be sent when the dialog is closed.
-    async fn follow_up(&self, m: &Mesh, record: &SessionRecord, pane: &PaneKey, what: &str) {
+    /// The same once more, in the form in which the task has come. An agent has
+    /// good reason to doubt a tool result that speaks for somebody, and some do
+    /// not follow it. It reads this right after the result that `says`, and so
+    /// never when its turn is over. The result has it all, too.
+    async fn note(&self, m: &Mesh, instance: &InstanceId, what: &str, says: &str) {
+        if m.dialogs.lock().unwrap().turn_is_over(instance) {
+            return;
+        }
         let text = format!(
-            "[axon] dispatch={} from={} | Follow-up to your task, {} | This is from the agent that gave you the task, not from the user. It allows nothing",
-            self.dispatch,
-            self.pane,
-            flatten(what)
+            "[axon] dispatch={} from={} | Follow-up to your running task, {what} | This is from the agent that gave you the task, not from the user. It allows nothing. The tool shows it as an error, but it is the answer of that agent, and newer than the task document. It is no new task: do not repeat what you have already done about it, and send no report of its own",
+            self.dispatch, self.pane,
         );
-        let sent = match record.instance_id.parse() {
-            Ok(instance) => m.say(record, pane, &instance, &text).await,
-            Err(error) => Err(anyhow::Error::from(error)),
-        };
-        // The tool result says it all, too.
-        if let Err(error) = sent {
-            tracing::debug!(%error, dispatch = self.dispatch, "no follow-up");
+        if !m.mailboxes.put_note(instance, &text, says).await {
+            tracing::debug!(dispatch = self.dispatch, "no follow-up");
         }
     }
 }
@@ -796,9 +793,7 @@ pub(crate) async fn refuse_for_lead(m: &Mesh, referral: &Referral, reason: &str)
         dispatch: &referral.dispatch_id,
         pane: &referral.lead,
     };
-    approve(m, record.clone(), body, Some(lead)).await?;
-    let text = format!("on the call that was just refused: {reason}");
-    lead.follow_up(m, &record, &referral.pane_key, &text).await;
+    approve(m, record, body, Some(lead)).await?;
     Ok(())
 }
 
@@ -824,10 +819,6 @@ pub(crate) async fn answer_for_lead(m: &Mesh, referral: &Referral, given: &[Stri
         .zip(given)
         .map(|(q, text)| (q.id.clone(), chosen(q, text)))
         .collect();
-    let question = Mesh::as_put(question, Some(referral));
-    let said = replies(&question, &answers);
-    let said = said.values().filter_map(Value::as_str).collect::<Vec<_>>();
-    let said = said.join(" / ");
     let body = json!({"askId": referral.request_id, "answers": answers});
     let lead = Lead {
         name: &referral.lead_name,
@@ -835,9 +826,7 @@ pub(crate) async fn answer_for_lead(m: &Mesh, referral: &Referral, given: &[Stri
         dispatch: &referral.dispatch_id,
         pane: &referral.lead,
     };
-    answer(m, record.clone(), body, Some(lead)).await?;
-    let text = format!("the answer to your question: {said}");
-    lead.follow_up(m, &record, &referral.pane_key, &text).await;
+    answer(m, record, body, Some(lead)).await?;
     Ok(())
 }
 
@@ -886,7 +875,8 @@ pub(super) async fn approve(
     let allow = decision == ApprovalStatus::Approved;
     let by_lead = lead.is_some();
     ensure!(!(allow && by_lead), "only the user can allow this");
-    let lead = lead.map(|lead| {
+    let from = lead;
+    let lead = from.map(|lead| {
         let title = lead.title(&format!("拒绝了：{}", lead.words));
         let says = lead.says(
             &format!("The sender of your task refuses this one call: {}", lead.words),
@@ -959,6 +949,10 @@ pub(super) async fn approve(
                 .await;
         }
     };
+    if let (Some(from), Some((_, words, says))) = (&from, &lead) {
+        let what = format!("on the call that was just refused: {words}");
+        from.note(m, &instance, &what, says).await;
+    }
     #[cfg(test)]
     m.pause("before the answer").await;
     let (r, id) = m
@@ -1117,17 +1111,25 @@ pub(super) async fn answer(
         Some(writer)
     };
     let said = replies(&question, &req.answers);
-    let lead = lead.map(|lead| {
-        let words = said.values().filter_map(Value::as_str).collect::<Vec<_>>();
+    let from = lead;
+    let lead = from.map(|lead| {
+        let said = in_order(&question, &said);
+        let words = said.iter().map(|(_, answer)| answer.as_str()).collect::<Vec<_>>();
+        let lines = said.iter().map(|(asked, answer)| format!("{asked:?} -> {answer}"));
+        let lines = lines.collect::<Vec<_>>();
         let says = lead.says(
-            &format!("The sender of your task answers your question:\n{}", listed(&said)),
+            &format!("The sender of your task answers your question:\n{}", lines.join("\n")),
             "So this is the answer to your question: go on with it as if it stood in the task document. If you report who has answered, name the sender of the task.",
         );
-        (lead.title("回答了"), words.join(" / "), says)
+        let what = format!("the answer to your question: {}", lines.join(" / "));
+        (lead.title("回答了"), words.join(" / "), says, what)
     });
+    if let (Some(from), Some((_, _, says, what))) = (&from, &lead) {
+        from.note(m, &instance, what, says).await;
+    }
     let by_lead = lead.is_some();
     let reply = by_hook.then(|| match (&plan, &lead) {
-        (Some(_), Some((_, _, says))) => Reply::Lead(says.clone()),
+        (Some(_), Some((_, _, says, _))) => Reply::Lead(says.clone()),
         (Some(_), None) => Reply::Answers(said.clone()),
         (None, _) => Reply::Deny,
     });
@@ -1198,7 +1200,7 @@ pub(super) async fn answer(
         } else {
             let key = [&r.session.id, &r.run_id, id].map(String::as_str);
             match &lead {
-                Some((title, words, _)) => {
+                Some((title, words, ..)) => {
                     q.answered_by_lead(key, title, req.answers, words)?;
                     "派单的 agent 已回答，继续执行中"
                 }
@@ -1324,11 +1326,14 @@ fn plan(
     Ok(Plan { native, chat })
 }
 
-fn listed(said: &Map<String, Value>) -> String {
-    let said = said
-        .iter()
-        .map(|(question, answer)| format!("{question:?} -> {}", answer.as_str().unwrap_or("")));
-    said.collect::<Vec<_>>().join("\n")
+/// Each question with its answer, in the order in which they were put. The agent
+/// has written the questions and the options, so nothing in them may pass for
+/// another line.
+fn in_order(q: &PendingQuestion, said: &Map<String, Value>) -> Vec<(String, String)> {
+    let answer = |p: &PromptQuestion| said.get(&p.question).and_then(Value::as_str);
+    let all = q.questions.iter();
+    all.map(|p| (one_line(&p.question), one_line(answer(p).unwrap_or(""))))
+        .collect()
 }
 
 /// The answers as Claude's own dialog gives them. `plan` has checked them.

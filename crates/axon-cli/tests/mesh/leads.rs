@@ -46,7 +46,7 @@ impl<'a> FakeClaude<'a> {
                 && fake.dir.join("orders").exists()
         });
         fake.order(&format!(
-            "listen() {{ sh -c \"'{AXON}' hook --provider claude --wait --json < /dev/null >> inbox 2>&1; echo listen > orders\" & }}"
+            "listen() {{ sh -c \"AXON_INBOX_NOTES=1 '{AXON}' hook --provider claude --wait --json < /dev/null >> inbox 2>&1; echo listen > orders\" & }}"
         ));
         fake.order("listen");
         fake.hook(
@@ -126,6 +126,22 @@ impl<'a> FakeClaude<'a> {
 
     fn inbox(&self) -> String {
         fs::read_to_string(self.dir.join("inbox")).unwrap_or_default()
+    }
+
+    /// The plugin has this, to be read after a result and not as a prompt. It is
+    /// there before the result.
+    fn notes(&self, text: &str, after: &str) {
+        let inbox = self.inbox();
+        let mut all = inbox
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        let note = all.find(|m| m["text"].as_str().is_some_and(|t| t.contains(text)));
+        let note = note.unwrap_or_else(|| panic!("no note: {text}\n{inbox}"));
+        assert_eq!(note["after"], after);
+        assert_eq!(
+            (&note["user"], &note["interrupt"]),
+            (&json!(false), &json!(false))
+        );
     }
 
     fn hears(&self, text: &str) {
@@ -323,9 +339,9 @@ fn through_the_lead(owner: &Node, lead: &Node, gateway: &Node) {
             && message.contains("one call: name the full path\n"),
         "{message}"
     );
-    // Also as a message, by the way that the task has come.
-    let followed = "| Follow-up to your task, on the call that was just refused: name the full path | This is from the agent that gave you the task, not from the user.";
-    worker.hears(followed);
+    // Its plugin has a note that goes with this result only.
+    let followed = "| Follow-up to your running task, on the call that was just refused: name the full path | This is from the agent that gave you the task, not from the user. It allows nothing.";
+    worker.notes(followed, message);
     assert!(!rang("one") && card("one").is_none());
     let again = lead.axon(&format!("approval deny {id} --reason no"));
     assert!(again.contains("is over"), "{again}");
@@ -368,7 +384,9 @@ fn through_the_lead(owner: &Node, lead: &Node, gateway: &Node) {
     assert!(message.contains("It is not the user"), "{message}");
     assert!(message.contains("The user has set Axon up so"), "{message}");
     assert!(message.contains("\"Which?\" -> y"), "{message}");
-    worker.hears("| Follow-up to your task, the answer to your question: y | This is from");
+    let followed =
+        "| Follow-up to your running task, the answer to your question: \"Which?\" -> y | This is";
+    worker.notes(followed, message);
 
     // The lead does nothing. The user is told in the end, without a word from it.
     set_leads(owner, &[&lead.key], 10);

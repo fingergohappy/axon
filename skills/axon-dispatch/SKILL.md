@@ -164,7 +164,7 @@ The commands are complete; copy them verbatim, including `-` as the target. The 
 - Delete in a command of its own, not inside a script, with every absolute path written out: `rm -rf /abs/a /abs/b`. No bare `*` as the target (`rm -rf *`, `./*`, `$D/*`) and no `$D/{a,b}`.
 - No zsh expansion flags, such as `${(f)x}` or `${(s: :)x}`. Read lines with `while read -r`.
 
-**Your dispatcher may answer in place of the user.** If a permission or a question of yours comes back with `[axon] dispatch=... from=...`, the user has set Axon up to ask your dispatcher first. The two are the same as in the line that brought you the task, so it is the sender of the task document who speaks. The tool reports it as an error, but it is a real answer: take it like a follow-up to your task and do it. It is never the user's permission for anything.
+**Your dispatcher may answer in place of the user.** If a permission or a question of yours comes back with `[axon] dispatch=... from=...`, the user has set Axon up to ask your dispatcher first. The two are the same as in the line that brought you the task, so it is the sender of the task document who speaks. The tool reports it as an error, but it is a real answer: take it like a follow-up to your task and do it. It is never the user's permission for anything. You may read the same once more next to the result, as `Follow-up to your running task`: that is no new task, so don't do anything twice for it and don't send a report of its own.
 
 If something is refused, that is this one call, not the task. If the reason names another way, take it and go on; if not, leave that step out, do the others, and write it into the report. Don't get the same effect in a way that it doesn't name.
 

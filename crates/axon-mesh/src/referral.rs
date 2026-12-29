@@ -265,7 +265,7 @@ pub fn visible(text: &str) -> String {
     out
 }
 
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     visible(&text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
@@ -724,7 +724,7 @@ impl Mesh {
     }
 
     /// Past the input box, or not at all.
-    pub(crate) async fn say(
+    async fn say(
         &self,
         record: &SessionRecord,
         pane: &PaneKey,
@@ -735,12 +735,12 @@ impl Mesh {
         let route = self
             .route_or_why(record, pane.pane_id(), instance, idle, false)
             .await
-            .map_err(|why| refusal(StatusCode::CONFLICT, format!("no way to the agent: {why}")))?;
+            .map_err(|why| refusal(StatusCode::CONFLICT, format!("no way to the lead: {why}")))?;
         match self.put(instance, &route, text, idle, Kind::News).await {
             WriteOutcome::Delivered => Ok(()),
             _ => Err(refusal(
                 StatusCode::CONFLICT,
-                "the agent did not take the message",
+                "the lead did not take the message",
             )),
         }
     }
