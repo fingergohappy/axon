@@ -41,6 +41,9 @@ pub mod quic;
 mod rest;
 mod runtime;
 mod search;
+mod takes_draft;
+#[cfg(test)]
+mod takes_draft_tests;
 mod templates;
 mod term;
 mod tls;
@@ -405,6 +408,9 @@ struct Inner {
     drafts: Mutex<HashMap<axon_proto::address::InstanceId, DraftState>>,
     /// Each with a number, and until when the terminal may take them.
     keys_under_way: Mutex<HashMap<axon_proto::address::InstanceId, Vec<(u64, std::time::Instant)>>>,
+    takes: Mutex<HashMap<axon_proto::address::InstanceId, takes_draft::Takes>>,
+    #[cfg(test)]
+    looks_for_a_way: std::sync::atomic::AtomicUsize,
     /// Prompts that agents reported since the last message was sent to them.
     /// Has an entry only for launches whose hooks are known to work.
     hook_reports: Mutex<HashMap<axon_proto::address::InstanceId, HookReports>>,
@@ -713,6 +719,9 @@ impl Mesh {
             started: chrono::Utc::now(),
             drafts: Mutex::default(),
             keys_under_way: Mutex::default(),
+            takes: Mutex::default(),
+            #[cfg(test)]
+            looks_for_a_way: Default::default(),
             hook_reports: Mutex::default(),
             mailboxes: Default::default(),
             askers: Default::default(),
@@ -829,6 +838,7 @@ impl Mesh {
         let kept = |id: &axon_proto::address::InstanceId| !exited.contains(id);
         self.drafts.lock().unwrap().retain(|id, _| kept(id));
         self.keys_under_way.lock().unwrap().retain(|id, _| kept(id));
+        self.takes.lock().unwrap().retain(|id, _| kept(id));
         self.hook_reports.lock().unwrap().retain(|id, _| kept(id));
         self.dialogs.lock().unwrap().retain(kept);
         self.statuses.lock().unwrap().retain(|id, _| kept(id));

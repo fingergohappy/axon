@@ -48,6 +48,7 @@ struct Held {
     reason: Option<WaitsFor>,
     /// Why nothing went past the input box, for the log.
     direct: &'static str,
+    instance: Option<InstanceId>,
 }
 
 /// A message of the user that is still in the queue.
@@ -657,7 +658,10 @@ impl Mesh {
         // After Esc, both take a message from the input box only. Claude can end
         // its turn without that, but then a command goes on in the background.
         if interrupt && status == GateState::Running {
-            let has_draft = self.input_draft(&instance).await?.has_text;
+            let draft = self.input_draft(&instance).await?;
+            let provider = self.providers.registry.get(record.session.provider);
+            let has_draft = draft.has_text
+                || draft.interrupted && crate::input_box::gives_back(provider.as_deref());
             match record.session.provider {
                 ProviderId::Codex => return Ok(None),
                 ProviderId::Claude if !has_draft => return Ok(None),
@@ -820,17 +824,14 @@ impl Mesh {
         let mut held = Held::default();
         let sent = self.try_deliver(key, alerts, &mut held).await?;
         if !sent && let Some(reason) = held.reason {
-            self.note_wait(key, reason, held.direct).await?;
+            self.note_wait(key, reason, held).await?;
         }
         Ok(sent)
     }
 
     /// Tells clients why the first message of the user waits, if that is new.
-    async fn note_wait(&self, key: &PaneKey, reason: WaitsFor, direct: &'static str) -> Result<()> {
-        let pane = key.clone();
-        let item = self
-            .db(move |m| Ok(DispatchService::new(m.store.clone()).note_wait(&pane, reason)?))
-            .await?;
+    async fn note_wait(&self, key: &PaneKey, reason: WaitsFor, held: Held) -> Result<()> {
+        let item = self.note_first(key, reason, held.instance).await?;
         let mut waiting = self.waiting.lock().unwrap();
         // The user may have taken one back.
         waiting.retain(|id, w| w.pane != *key || item.is_some_and(|(item, ..)| item == *id));
@@ -851,7 +852,7 @@ impl Mesh {
         if waited >= LONG_WAIT && entry.logged != Some(kind) {
             entry.logged = Some(kind);
             let waited = waited.num_seconds();
-            info!(pane = %key, item, ?reason, no_direct_way = direct, waited, "a message of the user waits");
+            info!(pane = %key, item, ?reason, no_direct_way = held.direct, waited, "a message of the user waits");
         }
         Ok(())
     }
@@ -886,6 +887,7 @@ impl Mesh {
             held.reason = Some(WaitsFor::Other);
             return Ok(false);
         };
+        held.instance = Some(physical.instance_id.clone());
         if self.is_starting(&physical.instance_id) {
             // It has just been given another one.
             held.reason = Some(WaitsFor::Turn);
@@ -3846,7 +3848,7 @@ async fn a_stop_is_seen_whatever_happens_meanwhile() -> Result<()> {
     f.keys("next").await?;
     tokio::time::sleep(quiet).await;
     let before = now()?;
-    service.note_wait(&f.pane.pane_key, WaitsFor::Typing)?;
+    service.note_wait(&f.pane.pane_key, WaitsFor::Typing, true)?;
     assert!(before != now()?);
     f.mesh.sample_with(f.pane.clone(), before).await?;
     assert_eq!(f.status()?, Idle, "the reason is no part of it");

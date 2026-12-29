@@ -238,6 +238,13 @@ async fn the_user_can_send_at_once_unless_a_menu_is_open() -> Result<()> {
         change(&f, |r| r.state_known = false)?;
         f.keys("half a sen").await?;
         let second = queue("m-2").await?;
+        // But the user has to know that the text goes along.
+        assert!(
+            phone(&f, "queue", Some(&second), now.clone())
+                .await
+                .is_err()
+        );
+        assert!(record(&f)?.session.queue[0].takes_draft);
         phone(&f, "queue", Some(&second), now.clone()).await?;
         assert!(f.received().await?.ends_with("\x1b[200~m-2\x1b[201~\r"));
 

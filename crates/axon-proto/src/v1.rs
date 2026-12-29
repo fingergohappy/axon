@@ -156,6 +156,12 @@ pub struct QueuedPrompt {
     /// with an older version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<WaitsFor>,
+    /// Only for the first in the queue, also while that is paused, and for one
+    /// behind it that was refused for this when the user sent it. If this was
+    /// sent now, the text that nobody has sent in the input box of the terminal
+    /// would go with it. Left out if not, or if it is not known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_draft: bool,
 }
 
 /// What keeps a message in the queue.
@@ -772,6 +778,7 @@ mod tests {
             message_id: None,
             attachments: vec![],
             waits_for: None,
+            takes_draft: false,
         };
         assert_eq!(
             to_value(prompt).unwrap()["createdAt"],
@@ -884,12 +891,15 @@ mod tests {
                 message_id: None,
                 attachments: vec![],
                 waits_for: None,
+                takes_draft: false,
             },
             json!({"id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z"}),
         );
         let mut waiting = json!({
             "id": "q1", "text": "test", "createdAt": "1970-01-01T00:00:00Z", "waitsFor": "draft"
         });
+        round_trip::<QueuedPrompt>(waiting.clone());
+        waiting["takesDraft"] = json!(true);
         round_trip::<QueuedPrompt>(waiting.clone());
         // From a newer node.
         waiting["waitsFor"] = json!("moonrise");

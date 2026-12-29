@@ -306,6 +306,19 @@ async fn way(case: Case) -> Result<Way> {
     };
     let is_again = unknown(&pressed);
     let mut pressed = pressed;
+    // What a restart leaves of a command looks like a draft. Then the phone has
+    // to learn that, also from the next look at the queue, and can ask.
+    if pressed
+        .as_ref()
+        .is_err_and(|e| e.to_string() == "the input box holds unsent text")
+    {
+        deliver(&f).await?;
+        let first = record(&f)?.session.queue[0].clone();
+        let is_told = first.takes_draft || first.waits_for == Some(axon_proto::v1::WaitsFor::Draft);
+        ensure!(is_told, "nobody is told: {first:?}");
+        let body = json!({"action": "interrupt"});
+        pressed = phone(&f, "queue", Some(&first.id), body).await;
+    }
     for n in 3..6 {
         if !unknown(&pressed) {
             break;

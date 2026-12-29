@@ -235,7 +235,7 @@ async fn a_pause_and_its_end_are_told_at_once() -> Result<()> {
     // The log names what clients see, and a key is no news.
     let since = seq(&f)?;
     for reason in [WaitsFor::Typing, WaitsFor::Draft] {
-        let noted = service.note_wait(key, reason)?.expect("a message");
+        let noted = service.note_wait(key, reason, true)?.expect("a message");
         assert_eq!(noted.2, WaitsFor::Other);
     }
     assert_eq!(seq(&f)?, since);
