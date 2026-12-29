@@ -474,3 +474,37 @@ fn rebuild_offline_peer(a: &Node, b: &mut Node) {
     b.start();
     event(&mut live, "resync.required", |_| true);
 }
+
+#[test]
+fn a_machine_takes_another_name_until_it_has_a_window() {
+    let root = tempfile::tempdir().unwrap();
+    let peers = format!("[[peers]]\nid = \"b\"\nurl = \"http://{}\"\n", free_tcp());
+    let mut node = Node::configure(root.path(), "a", free_tcp(), &peers);
+    let config = node.dir.join("config.toml");
+    let rename = |node: &mut Node, name: &'static str| {
+        let text = fs::read_to_string(&config).unwrap();
+        let line = |name: &str| format!("node_id = \"{name}\"");
+        fs::write(&config, text.replace(&line(node.id), &line(name))).unwrap();
+        node.id = name;
+    };
+    node.start();
+    eventually("it has looked for the other machine", || {
+        node.exists("SELECT 1 FROM peers_cache WHERE node_id=?", "b")
+    });
+    node.stop(false);
+    rename(&mut node, "gamma");
+    node.start();
+    let key: PaneKey = node
+        .cli(None, &["new", "--cmd", "exec cat"])
+        .parse()
+        .unwrap();
+    assert_eq!(key.node_id(), "gamma");
+    node.cli(None, &["kill", &key.to_string()]);
+    node.stop(false);
+
+    rename(&mut node, "delta");
+    let daemon = node.command().args(["daemon"]).output().unwrap();
+    let said = String::from_utf8_lossy(&daemon.stderr);
+    assert!(!daemon.status.success());
+    assert!(said.contains("belongs to the machine name gamma"), "{said}");
+}

@@ -222,11 +222,20 @@ impl Store {
         }
         let stored: String = tx.query_row("SELECT owner_node_id FROM meta", [], |r| r.get(0))?;
         if stored != owner {
-            return Err(Error::Renamed {
-                path: path.display().to_string(),
-                stored,
-                owner: owner.into(),
-            });
+            if !is_unused(&tx)? {
+                return Err(Error::Renamed {
+                    path: path.display().to_string(),
+                    stored,
+                    owner: owner.into(),
+                });
+            }
+            // What it has heard from others may be about another machine now, and
+            // whoever has heard from it starts anew.
+            tx.execute_batch("DELETE FROM peers_cache; DELETE FROM projection_cursors;")?;
+            tx.execute(
+                "UPDATE meta SET owner_node_id=?1,latest_seq=0,log_epoch=max(log_epoch+1,?2)",
+                params![owner, Utc::now().timestamp_micros()],
+            )?;
         }
         let has_history = cursor(&tx)?.seq > 0;
         tx.commit()?;
@@ -656,6 +665,23 @@ fn decode_peer(r: &rusqlite::Row<'_>) -> Result<HostSummary> {
 
 fn timestamp(seconds: i64) -> Result<chrono::DateTime<Utc>> {
     chrono::DateTime::from_timestamp(seconds, 0).ok_or(Error::Invalid("timestamp"))
+}
+
+/// Whether there is nothing yet that has the name of this machine in it. So any
+/// table counts that is not known to be without it, also a later one.
+fn is_unused(tx: &Transaction<'_>) -> Result<bool> {
+    const WITHOUT: [&str; 4] = ["meta", "peers_cache", "projection_cursors", "devices"];
+    let tables = tx
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for table in tables.iter().filter(|name| !WITHOUT.contains(&&***name)) {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM \"{table}\")");
+        if tx.query_row(&sql, [], |r| r.get(0))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn cursor(tx: &Transaction<'_>) -> Result<HostCursor> {

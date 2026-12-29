@@ -2,9 +2,9 @@
 # All of them: https://github.com/fingergohappy/axon/blob/main/deploy/config.example.toml
 # Nobody else may read this file, because it holds secrets (mode 600).
 
-# What other machines and phones call this one. The database belongs to this
-# name: with another one Axon does not start before you move the database away,
-# and its history goes with it. So choose it before you use Axon.
+# What other machines and phones call this one. Choose it before you use Axon:
+# after the first window the database belongs to this name. With another one Axon
+# does not start before you move the database away, and its history goes with it.
 # node_id = "alpha"
 
 # Only programs on this machine get in here. `axon pair` changes it for a phone,

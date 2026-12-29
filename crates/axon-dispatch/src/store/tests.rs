@@ -793,3 +793,51 @@ fn the_name_of_the_owner_waits_for_who_holds_the_database() -> Result<()> {
     ends.join().unwrap();
     Ok(())
 }
+
+/// Who connects several machines finds out only then that two have one name.
+#[test]
+fn only_a_database_that_was_not_used_takes_another_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("axon.db");
+    let db = Store::open(&file, "old")?;
+    let before = db.cursor()?;
+    let health = PeerHealth {
+        node_id: "new".into(),
+        online: true,
+        rtt_ms: 10,
+        boot_id: "b".into(),
+        version: "1".into(),
+        updated_at: Utc::now(),
+        error: String::new(),
+    };
+    db.cache_peer(&health, None)?;
+    db.write(|tx| Ok(tx.execute("INSERT INTO devices VALUES('phone','{}')", [])?))?;
+    drop(db);
+
+    let db = Store::open(&file, "new")?;
+    assert_eq!(Store::owner_of(&file)?.as_deref(), Some("new"));
+    let now = db.cursor()?;
+    assert!(now.log_epoch > before.log_epoch && now.seq == 0, "{now:?}");
+    let count = |table: &str| -> Result<u32> {
+        let sql = format!("SELECT count(*) FROM {table}");
+        db.read(|tx| Ok(tx.query_row(&sql, [], |r| r.get(0))?))
+    };
+    // It is not a peer of itself, and the phone still belongs to it.
+    assert_eq!((count("peers_cache")?, count("devices")?), (0, 1));
+
+    // A closed window is history, too.
+    let tree = crate::WorkspaceTreeService::new(db.clone());
+    tree.create_session("s", "work")?;
+    drop((tree, db));
+    let error = Store::open(&file, "newer").err().unwrap();
+    assert!(matches!(error, Error::Renamed { .. }));
+    assert_eq!(Store::owner_of(&file)?.as_deref(), Some("new"));
+
+    // So is what a later version may keep.
+    let file = dir.path().join("later.db");
+    let db = Store::open(&file, "old")?;
+    db.write(|tx| Ok(tx.execute_batch("CREATE TABLE later(x); INSERT INTO later VALUES(1)")?))?;
+    drop(db);
+    assert!(Store::open(&file, "new").is_err());
+    Ok(())
+}

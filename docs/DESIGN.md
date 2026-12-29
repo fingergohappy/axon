@@ -102,7 +102,7 @@
   - **新客户端（Nekox / v2）**：使用按节点向量游标 `cursors: Map<hostId, { logEpoch, seq }>`，消除跨节点取 `max(seq)` 导致的静默漏事件。
   - **旧版 Nekox v1（单整数 `seq`）**：每个接入网关维护本入口的连续投影序号供 `/v1/bootstrap`、`/v1/events`、`/v1/ws` 共用；客户端切换入口时必须重新执行 `GET /v1/bootstrap` 并重订阅（不承诺跨入口复用同一整数 `seq`）。
 - **Owner 路由**：`GET /v1/bootstrap` 与 `GET /v1/topology` 并行聚合所有在线 peer（单节点超时快返，绝不被离线机器拖慢；聚合部分失败时保留该节点旧视图并标陈旧，绝不误发 `removedPaneKeys`）；写操作根据 `hostId` / `sessionId` / `channelId` 的 Owner 字段直接定向转发。
-- **命名与引用规范**：延续 `SanitizeNodeName` 规范（小写 `[a-z0-9_-]`，连续 `-` 折叠、截断至 24 字符后再去尾 `-`，空则回退 `"node"`）；**禁用保留节点名 `local` 与 `native`**，启动时校验本机 `node_id` 与 `peers.toml` 无别名冲突。
+- **命名与引用规范**：延续 `SanitizeNodeName` 规范（小写 `[a-z0-9_-]`，连续 `-` 折叠、截断至 24 字符后再去尾 `-`，空则回退 `"node"`）；**禁用保留节点名 `local` 与 `native`**，启动时校验本机 `node_id` 与 `peers.toml` 无别名冲突。数据库归第一次启动时的名字所有；只有还没用过时（除 `meta`、peer 缓存和手机登记外每张表都是空的），写上新的 `node_id` 启动才会改名，同时清掉 peer 缓存并换新的 `log_epoch`。用过以后改名会拒绝启动，因为名字已经写进各处的编号、文档和别的机器里。
 
 #### 平面 B：Dispatch & Channel 总线平面（`/v1/dispatch`、`/v1/channels/*`）
 保留 `docs/axon-channel/` 已经证明极好用的**文档契约**（文档即消息、append-only、`## Task` / `## Report` / `## Follow-up` 标题校验、`DONE:` / `BLOCKED:` / `QUESTION:` 单行状态头），只将**传输与投递层**彻底下沉：
