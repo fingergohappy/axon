@@ -222,8 +222,9 @@ pub(super) async fn patch(m: &Mesh, id: String, body: Value) -> Result<Response>
         .db(move |m| {
             let mut r = active(m, &id)?;
             let edits = patch.apply(&mut r)?;
-            SessionService::new(m.store.clone()).edit(&r, edits, None)?;
-            Ok(r.session)
+            let sessions = SessionService::new(m.store.clone());
+            sessions.edit(&r, edits, None)?;
+            Ok(sessions.as_told(r.session)?)
         })
         .await?;
     Ok(Json(json!({"session":s})).into_response())

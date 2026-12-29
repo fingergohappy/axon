@@ -40,6 +40,7 @@ mod projection;
 mod push;
 #[cfg(feature = "quic")]
 pub mod quic;
+mod referral;
 mod refusal;
 mod rest;
 mod runtime;
@@ -57,6 +58,7 @@ mod way_out;
 mod way_out_tests;
 mod workers;
 
+pub use referral::visible;
 pub use term::link::WsTermStream;
 pub use tls::http_client_builder;
 pub use workers::Observer;
@@ -64,7 +66,8 @@ pub use workers::Observer;
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
     AXON_TIMELINE_RETENTION_SECS, ChannelService, DispatchService, DraftService,
-    EVENT_RETENTION_SECS, InputDraft, SessionService, Store, TimelineService, WorkspaceTreeService,
+    EVENT_RETENTION_SECS, InputDraft, ReferralService, SessionService, Store, TimelineService,
+    WorkspaceTreeService,
 };
 
 #[derive(Default)]
@@ -1508,6 +1511,8 @@ impl Mesh {
                 .route("/internal/listeners", get(listen::list))
                 .route("/internal/hook", post(runtime::hook))
                 .route("/internal/approval", post(asker::wait))
+                .route("/internal/referral", post(referral::request))
+                .route("/internal/referrals", get(referral::list))
                 .route("/internal/inbox", post(mailbox::wait))
                 .route("/internal/inbox/confirm", post(mailbox::confirm))
                 .route("/internal/inbox/agy", post(courier::introduce))
@@ -1545,6 +1550,9 @@ impl Mesh {
             .route("/peer/v1/channels/{owner}/{id}/append", post(bus::append))
             .route("/peer/v1/channels/{owner}/{id}/accept", post(bus::accept))
             .route("/peer/v1/watchdog/alert", post(bus::push))
+            .route("/peer/v1/referral/ask", post(referral::ask))
+            .route("/peer/v1/referral/act", post(referral::act))
+            .route("/peer/v1/referral/decided", post(referral::decided))
             .route(
                 "/peer/v1/invoke",
                 post(invoke::receive).layer(DefaultBodyLimit::max(invoke::MAX_PEER_REQUEST)),
@@ -1723,6 +1731,7 @@ impl Mesh {
                 let pruned_dispatches = m.prune_dispatches_in_db()?;
                 let pruned_timeline = TimelineService::new(m.store.clone())
                     .prune_jsonl_and_closed(now - AXON_TIMELINE_RETENTION_SECS)?;
+                ReferralService::new(m.store.clone()).prune(now)?;
                 Ok((pruned_events, pruned_dispatches, pruned_timeline))
             })
             .await?;
@@ -1832,6 +1841,7 @@ impl Mesh {
                     let pruned_timeline = TimelineService::new(m.store.clone())
                         .prune_jsonl_and_closed(now - AXON_TIMELINE_RETENTION_SECS)?;
                     DraftService::new(m.store.clone()).prune()?;
+                    ReferralService::new(m.store.clone()).prune(now)?;
                     if pruned_events > 0
                         || retired > 0
                         || pruned_dispatches > 0
@@ -2025,6 +2035,7 @@ pub async fn serve(
     let mut stopped = None;
     let result = async {
         mesh.startup().await?;
+        mesh.resume_referrals().await;
         let transcripts = transcripts.insert(mesh.follow_transcripts(cancel));
         let wait_for_stop = move || {
             let mut rx = wait.clone();

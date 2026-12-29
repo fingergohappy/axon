@@ -3,6 +3,7 @@
 mod output;
 
 mod agent;
+mod approval;
 mod attach;
 mod client;
 mod history;
@@ -299,6 +300,9 @@ enum Command {
     /// Run an agent without a terminal, one process per turn.
     #[command(subcommand)]
     Worker(worker::Action),
+    /// Decide about what an agent asks for while it works on your task.
+    #[command(subcommand)]
+    Approval(approval::Action),
     /// See and operate the desktop of a Mac, through the Nekox app there.
     Mac(mac::Mac),
     /// Send a task document to a pane, or the next turn to a headless worker.
@@ -1005,6 +1009,7 @@ async fn run(cli: Cli) -> Result<()> {
         Template(action) => action.run(&api, &node).await?,
         Start(options) => options.run(&api, &node, sender()?).await?,
         Worker(action) => action.run(&api, &node, sender()?).await?,
+        Approval(action) => action.run(&api).await?,
         Dispatch {
             target,
             doc_path,

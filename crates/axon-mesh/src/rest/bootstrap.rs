@@ -365,7 +365,7 @@ async fn local(m: &Mesh) -> Result<BootstrapResponse> {
         .db(|m| {
             let page = m.store.events_after(0, 1)?;
             let svc = SessionService::new(m.store.clone());
-            let sessions: Vec<_> = svc.list()?.into_iter().map(|r| r.session).collect();
+            let sessions: Vec<_> = svc.list_as_told()?.into_iter().map(|r| r.session).collect();
             let node = m.store.owner().to_owned();
             Ok(BootstrapResponse {
                 protocol_version: 1,

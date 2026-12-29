@@ -23,6 +23,9 @@ use crate::Mesh;
 #[derive(Serialize, Deserialize)]
 pub(super) struct Origin {
     pub sender: Option<InstanceId>,
+    /// The task has come from a process in that pane.
+    #[serde(default)]
+    pub is_proven: bool,
     pub boot_id: String,
 }
 
@@ -204,6 +207,9 @@ impl Origins<'_> {
         let watchdog = WatchdogService::new(self.store.clone());
         if let Some(instance) = origin.sender {
             watchdog.watch_sender(id, &instance)?;
+            if origin.is_proven {
+                watchdog.prove_sender(id)?;
+            }
         }
         if saved.status == Status::Delivered {
             if !origin.boot_id.is_empty() {
@@ -291,6 +297,7 @@ fn unknown_and_queued_keep_original_launch_and_boot_across_restart() -> Result<(
             &request,
             &receipt,
             Some(Origin {
+                is_proven: false,
                 sender: Some("old".parse()?),
                 boot_id: "first".into(),
             }),
@@ -359,6 +366,7 @@ fn signed_exit_after_lost_response_binds_only_the_original_sender() -> Result<()
         &request,
         &receipt,
         Some(Origin {
+            is_proven: false,
             sender: Some("first".parse()?),
             boot_id: String::new(),
         }),

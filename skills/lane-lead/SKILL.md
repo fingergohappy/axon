@@ -85,6 +85,7 @@ Dispatch them all, then tell the user in one table: window, pane key, tree, mode
 
 - **The user asks "what is X about?"**: answer from what you already know (the ticket, the brief, the code), in plain language with the concrete numbers. Don't interrupt a lane to ask it.
 - **A lane knocks back `QUESTION:`**: put it to the user as background first, then the options and your recommendation, one question at a time. Append the user's answer with `axon channel append` and dispatch the same document again. If the receipt says `blocked_waiting`, the lane has a menu open: `axon peek` it and settle that first.
+- **A lane wants permission (`[axon] approval=...`)**: read all of it with `axon approval show`, then refuse it, answer it, or pass it on with your judgement. How: skill axon-dispatch.
 - **`BLOCKED: [watchdog]`**: Axon noticed the lane went quiet; the lane didn't say so. `axon peek` it once. Waiting for its own reviewers or a long test run is normal; sitting at a prompt or gone is not.
 - **`BLOCKED:`**: unblock it yourself if it's mechanical (a missing tunnel, a stale branch); otherwise it's a question for the user.
 - **`DONE:`** (or `QUESTION: 待合`): a claim. Read the `## Report`, look at the diff or PR, check the command output it quotes. Then relay the result, the evidence and what it skipped. Relaying only the status line passes on something you haven't checked. If it holds up and nothing is left for the user, go straight on to section 5.

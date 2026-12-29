@@ -31,6 +31,8 @@ type Key = (InstanceId, String);
 pub(crate) enum Reply {
     Allow,
     Deny,
+    /// From the agent that gave the task. The one that asks goes on with it.
+    Lead(String),
     /// By the text of each question, as Claude wants them.
     Answers(Map<String, Value>),
 }
@@ -55,7 +57,7 @@ impl Askers {
         self.1.lock().unwrap().retain(|((_, i), _)| i != id);
     }
 
-    fn wait(&self, instance: &InstanceId, id: &str) -> oneshot::Receiver<Reply> {
+    pub(crate) fn wait(&self, instance: &InstanceId, id: &str) -> oneshot::Receiver<Reply> {
         let (sender, receiver) = oneshot::channel();
         let key = (instance.clone(), id.to_owned());
         let mut all = self.0.lock().unwrap();
@@ -151,6 +153,7 @@ fn decision(reply: Reply) -> Value {
     match reply {
         Reply::Allow => json!({"decision": "allow"}),
         Reply::Deny => json!({"decision": "deny"}),
+        Reply::Lead(words) => json!({"decision": "deny", "lead": words}),
         Reply::Answers(answers) => json!({"decision": "allow", "answers": answers}),
     }
 }

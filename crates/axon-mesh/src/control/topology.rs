@@ -128,7 +128,7 @@ impl Mesh {
             .db(|m| {
                 Ok((
                     m.store.snapshot()?,
-                    SessionService::new(m.store.clone()).list()?,
+                    SessionService::new(m.store.clone()).list_as_told()?,
                 ))
             })
             .await?;

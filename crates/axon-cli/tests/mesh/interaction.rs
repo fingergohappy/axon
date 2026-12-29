@@ -3,7 +3,7 @@
 use super::*;
 use reqwest::Method;
 
-fn request(node: &Node, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+pub(super) fn request(node: &Node, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
     let req = node
         .http
         .request(method, format!("http://{}/v1/{path}", node.addr))
@@ -20,7 +20,7 @@ fn request(node: &Node, method: Method, path: &str, body: Value) -> (StatusCode,
 }
 
 #[track_caller]
-fn ok((code, value): (StatusCode, Value)) -> Value {
+pub(super) fn ok((code, value): (StatusCode, Value)) -> Value {
     assert_eq!(code, StatusCode::OK, "{value}");
     value
 }

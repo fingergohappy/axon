@@ -67,6 +67,42 @@ impl WatchdogService {
         })
     }
 
+    /// The task has come from a process in the pane of its sender.
+    pub fn prove_sender(&self, id: &str) -> Result<()> {
+        self.store.write(|tx| {
+            let json = tx
+                .query_row(
+                    "SELECT state_json FROM watchdog_state WHERE dispatch_id=?",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut state = State::decode(json)?;
+            if state.sender_instance.is_none() {
+                return Err(Error::Conflict("sender launch not bound"));
+            }
+            state.sender_is_proven = true;
+            state.save(tx, id)
+        })
+    }
+
+    /// The launch that has sent this task. None if that is not certain, or
+    /// the task is over.
+    pub fn lead_of(&self, id: &str) -> Result<Option<InstanceId>> {
+        self.store.read(|tx| {
+            let json = tx
+                .query_row(
+                    "SELECT state_json FROM watchdog_state JOIN dispatches USING(dispatch_id)
+                     WHERE dispatch_id=? AND watch_closed=0",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let state = State::decode(json)?;
+            Ok(state.sender_instance.filter(|_| state.sender_is_proven))
+        })
+    }
+
     /// Remote destinations use begin_push. Local destinations use claim_inbox.
     /// A sender outside a managed pane can inspect its inbox without injection.
     pub fn pending(&self) -> Result<Vec<AlertDelivery>> {

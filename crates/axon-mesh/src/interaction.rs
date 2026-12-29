@@ -126,6 +126,8 @@ struct Request {
     keys: Vec<String>,
 }
 
+pub(crate) use answers::{NobodyWaits, answer_for_lead, refuse_for_lead};
+
 pub(crate) async fn handle(
     m: &Mesh,
     record: SessionRecord,
@@ -147,8 +149,8 @@ pub(crate) async fn handle(
         }
         "send-now" => queue::send_now(m, record, serde_json::from_value(body)?).await,
         "queue" => queue::control(m, record, qid, method, body).await,
-        "approve" => answers::approve(m, record, body).await,
-        "answer" => answers::answer(m, record, body).await,
+        "approve" => answers::approve(m, record, body, None).await,
+        "answer" => answers::answer(m, record, body, None).await,
         "models" | "model" => models::models(m, record, (action == "model").then_some(body)).await,
         "commands" => models::commands(m, record).await,
         "keys" => {

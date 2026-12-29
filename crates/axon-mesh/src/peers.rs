@@ -804,6 +804,7 @@ pub(crate) mod tests {
             &req,
             &receipt,
             Some(Origin {
+                is_proven: false,
                 sender: Some("sender-inst".parse()?),
                 boot_id: "boot-1".into(),
             }),
@@ -936,6 +937,7 @@ pub(crate) mod tests {
             &req,
             &receipt,
             Some(Origin {
+                is_proven: false,
                 sender: Some("sender-inst".parse()?),
                 boot_id: "boot-1".into(),
             }),

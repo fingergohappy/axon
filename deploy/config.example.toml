@@ -32,3 +32,20 @@ apns_endpoint = ""
 push_relay_url = ""
 push_relay_token = ""
 bark_url = ""
+
+# When a Claude that works on a dispatched task wants permission or has a
+# question, ask the agent that gave the task before the user. That one can
+# refuse, answer a question, or pass it on to the user with its judgement. It can
+# allow nothing. Meanwhile the user sees the request in the conversation and can
+# answer it, but is not notified. Only the agents in these panes are asked, and
+# only about a task that they sent from there; `axon tree` shows the keys.
+# Belongs into the file of the machine where the working agent runs, and needs no
+# restart. Has no effect on a machine without auth_token. Has to stay at the end,
+# below all other settings. Take it out before going back to an Axon that does not
+# know it, which would not start.
+# [approvals]
+# ask = ["ffl:p-0123456789abcdef"]
+# Seconds until the user is notified anyway, 10 to 90. With permissions bypassed
+# Claude itself refuses a dangerous rm two minutes after it has asked, and this
+# time counts: with 45 the user has 75 seconds left.
+# wait = 45

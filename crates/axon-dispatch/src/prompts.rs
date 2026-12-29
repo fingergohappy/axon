@@ -1,6 +1,6 @@
 //! Owner-side claim is committed before the caller sends any keystrokes.
 //! An interrupted applying claim never reverts to pending on retry or restart.
-use crate::{Error, Result, Store, store::emit_session};
+use crate::{Error, Outcome, Result, Store, referrals, store::emit_session};
 use axon_proto::v1::{
     ApprovalStatus, PendingApproval, PendingQuestion, QuestionAnswers, QuestionStatus,
 };
@@ -41,6 +41,7 @@ pub(crate) trait Prompt: Serialize + DeserializeOwned {
     fn created_at(&self) -> chrono::DateTime<Utc>;
     fn pending(&self) -> bool;
     fn expire(&mut self);
+    fn outcome(&self) -> Outcome;
 
     fn emit(&self, tx: &Transaction<'_>, run: &str, event: &str) -> Result<()> {
         let kind = format!("{}.{}", Self::NAME, event);
@@ -73,6 +74,13 @@ impl Prompt for PendingApproval {
         self.status = ApprovalStatus::ResolvedTerminal;
         self.resolved_at = Some(Utc::now());
     }
+    fn outcome(&self) -> Outcome {
+        match self.status {
+            ApprovalStatus::Approved => Outcome::UserAllowed,
+            ApprovalStatus::Denied => Outcome::UserRefused,
+            _ => Outcome::Terminal,
+        }
+    }
 }
 
 impl Prompt for PendingQuestion {
@@ -96,6 +104,13 @@ impl Prompt for PendingQuestion {
     fn expire(&mut self) {
         self.status = QuestionStatus::ResolvedTerminal;
         self.resolved_at = Some(Utc::now());
+    }
+    fn outcome(&self) -> Outcome {
+        match self.status {
+            QuestionStatus::Submitted => Outcome::UserAnswered,
+            QuestionStatus::Cancelled => Outcome::UserRefused,
+            _ => Outcome::Terminal,
+        }
     }
 }
 
@@ -123,12 +138,23 @@ pub(crate) fn insert<P: Prompt>(tx: &Transaction<'_>, run: &str, item: &P) -> Re
             params![item.session(), run, item.id(), serde_json::to_string(item)?],
         )?;
     if changed > 0 {
-        item.emit(tx, run, "requested")?;
+        request(tx, run, item)?;
     }
     Ok(changed > 0)
 }
 
-fn get<P: Prompt>(tx: &Transaction<'_>, key: [&str; 3]) -> Result<Option<(PromptState, P)>> {
+/// Asks the user, unless another agent is to look at it first.
+fn request<P: Prompt>(tx: &Transaction<'_>, run: &str, item: &P) -> Result<()> {
+    if referrals::is_held(tx, [item.session(), run, item.id()])? {
+        return Ok(());
+    }
+    item.emit(tx, run, "requested")
+}
+
+pub(crate) fn get<P: Prompt>(
+    tx: &Transaction<'_>,
+    key: [&str; 3],
+) -> Result<Option<(PromptState, P)>> {
     let row = tx
         .query_row(
             &format!(
@@ -206,6 +232,33 @@ fn claim<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<P> {
     })
 }
 
+/// Tells about a request that was held back until now.
+pub(crate) fn announce<P: Prompt>(
+    tx: &Transaction<'_>,
+    key: [&str; 3],
+    change: impl FnOnce(&mut P),
+) -> Result<()> {
+    revise(tx, key, change)?.emit(tx, key[1], "requested")
+}
+
+pub(crate) fn revise<P: Prompt>(
+    tx: &Transaction<'_>,
+    key: [&str; 3],
+    change: impl FnOnce(&mut P),
+) -> Result<P> {
+    let (_, mut item) = get::<P>(tx, key)?.ok_or(Error::NotFound)?;
+    change(&mut item);
+    tx.execute(
+        &format!(
+            "UPDATE {} SET data_json=? WHERE session_id=? AND run_id=? AND {}=?",
+            P::TABLE,
+            P::KEY
+        ),
+        params![serde_json::to_string(&item)?, key[0], key[1], key[2]],
+    )?;
+    Ok(item)
+}
+
 /// Nothing was done about it after all, so it can be answered again.
 fn release<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<()> {
     store.write(|tx| {
@@ -221,11 +274,21 @@ fn release<P: Prompt>(store: &Store, key: [&str; 3]) -> Result<()> {
             return Err(Error::Conflict("prompt not applying"));
         }
         let (_, item) = get::<P>(tx, key)?.ok_or(Error::NotFound)?;
-        item.emit(tx, key[1], "requested")
+        request(tx, key[1], &item)
     })
 }
 
 fn resolve<P: Prompt>(store: &Store, key: [&str; 3], apply: impl FnOnce(&mut P)) -> Result<()> {
+    resolve_by(store, key, None, apply)
+}
+
+/// `lead`: what the agent that gave the task has done, in its words, if it was not the user.
+fn resolve_by<P: Prompt>(
+    store: &Store,
+    key: [&str; 3],
+    lead: Option<(Outcome, &str)>,
+    apply: impl FnOnce(&mut P),
+) -> Result<()> {
     store.write(|tx| {
         let (_, mut item) = get::<P>(tx, key)?.ok_or(Error::NotFound)?;
         apply(&mut item);
@@ -240,6 +303,8 @@ fn resolve<P: Prompt>(store: &Store, key: [&str; 3], apply: impl FnOnce(&mut P))
         if changed != 1 {
             return Err(Error::Conflict("prompt not applying"));
         }
+        let (outcome, words) = lead.unwrap_or((item.outcome(), ""));
+        referrals::settled(tx, key, outcome, words)?;
         item.emit(tx, key[1], "resolved")
     })
 }
@@ -268,6 +333,7 @@ fn expire_items<P: Prompt>(
             &format!("UPDATE {} SET status='expired',data_json=? WHERE session_id=? AND run_id=? AND {}=?", P::TABLE, P::KEY),
             params![serde_json::to_string(&item)?, session, run, item.id()],
         )?;
+        referrals::settled(tx, [session, run, item.id()], item.outcome(), "")?;
         item.emit(tx, run, "resolved")?;
     }
     Ok(n)
@@ -323,6 +389,7 @@ pub(crate) fn expire_one(tx: &Transaction<'_>, key: [&str; 3]) -> Result<()> {
             &format!("UPDATE {} SET status='expired',data_json=?4 WHERE session_id=?1 AND run_id=?2 AND {}=?3", P::TABLE, P::KEY),
             params![key[0], key[1], key[2], serde_json::to_string(&item)?],
         )?;
+        referrals::settled(tx, key, item.outcome(), "")?;
         item.emit(tx, key[1], "resolved")
     }
     one::<PendingApproval>(tx, key)?;
@@ -391,6 +458,15 @@ impl ApprovalService {
             },
         )
     }
+    /// The agent that gave the task has refused it. `title` says so on the card.
+    pub fn refused_by_lead(&self, key: [&str; 3], title: &str, reason: &str) -> Result<()> {
+        let lead = Some((Outcome::LeadRefused, reason));
+        resolve_by(&self.0, key, lead, |item: &mut PendingApproval| {
+            item.status = ApprovalStatus::Denied;
+            item.resolved_at = Some(Utc::now());
+            item.summary = format!("{} · {title}", item.summary);
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -453,11 +529,28 @@ impl QuestionService {
             }
             item.answers = Some(answers(&item)).filter(|a| !a.is_empty());
             item.expire();
+            referrals::settled(tx, key, item.outcome(), "")?;
             tx.execute(
                 "UPDATE questions SET status='expired',data_json=?4 WHERE session_id=?1 AND run_id=?2 AND ask_id=?3",
                 params![key[0], key[1], key[2], serde_json::to_string(&item)?],
             )?;
             item.emit(tx, key[1], "resolved")
+        })
+    }
+    /// The agent that gave the task has answered it. `title` says so on the card.
+    pub fn answered_by_lead(
+        &self,
+        key: [&str; 3],
+        title: &str,
+        answers: QuestionAnswers,
+        words: &str,
+    ) -> Result<()> {
+        let lead = Some((Outcome::LeadAnswered, words));
+        resolve_by(&self.0, key, lead, |item: &mut PendingQuestion| {
+            item.status = QuestionStatus::Submitted;
+            item.answers = Some(answers);
+            item.resolved_at = Some(Utc::now());
+            item.title = format!("{} · {title}", item.title);
         })
     }
     pub fn answer(

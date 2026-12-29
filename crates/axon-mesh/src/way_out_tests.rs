@@ -844,6 +844,7 @@ fn alert(f: &AgentFixture) -> Result<Vec<axon_dispatch::watchdog::AlertDelivery>
     };
     let origins = f.mesh.origins();
     let origin = crate::origins::Origin {
+        is_proven: false,
         sender: Some(f.pane.instance_id.clone()),
         boot_id: String::new(),
     };

@@ -125,6 +125,16 @@ pub(super) fn setup(config: &NodeConfig) -> Result<(Option<Queue>, Option<Worker
 
 impl Mesh {
     pub(crate) fn enqueue(&self, r: &SessionRecord, notice: Notice<'_>) {
+        self.enqueue_from(r, notice, None);
+    }
+
+    /// `from`: the agent that passes it on, and what it says about it.
+    pub(crate) fn enqueue_from(
+        &self,
+        r: &SessionRecord,
+        notice: Notice<'_>,
+        from: Option<(&str, &str)>,
+    ) {
         let Some(queue) = &self.push else { return };
         let s = &r.session;
         if !r.active || !s.attached || s.muted {
@@ -149,6 +159,14 @@ impl Mesh {
             provider: provider(s.provider).as_str().into(),
             ..Default::default()
         };
+        if let Some((name, note)) = from {
+            n.title = format!(
+                "{} 转来 · {}",
+                axon_providers::clip_line(name, 64),
+                s.machine_id
+            );
+            n.body = format!("它的判断：{note}");
+        }
         let mut wait = None;
         let (category, event, key, action, seq, kind) = match notice {
             Notice::Approval(id, seq) => {

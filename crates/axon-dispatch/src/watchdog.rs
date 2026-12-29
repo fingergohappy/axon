@@ -148,6 +148,10 @@ struct State {
     peer_unreachable: bool,
     boot_id: Option<String>,
     sender_instance: Option<InstanceId>,
+    /// Axon has seen that this launch has sent the task. Otherwise somebody
+    /// has only said so.
+    #[serde(default)]
+    sender_is_proven: bool,
 }
 
 impl State {

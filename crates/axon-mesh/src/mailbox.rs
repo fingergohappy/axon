@@ -206,6 +206,21 @@ impl Mailboxes {
         })
     }
 
+    /// For tests: one that acts on a message before the sender knows that it has it.
+    #[cfg(test)]
+    pub(crate) fn quick_reader<T: Send + 'static>(
+        self: &std::sync::Arc<Self>,
+        instance: &InstanceId,
+        act: impl AsyncFnOnce(String) -> T + Send + 'static,
+    ) -> impl Future<Output = Option<T>> {
+        let (boxes, letter) = (self.clone(), self.wait(instance, true).unwrap());
+        async move {
+            let letter = letter.await.ok()?;
+            let done = act(letter.text).await;
+            boxes.confirm(letter.id).then_some(done)
+        }
+    }
+
     /// For tests: one that gets a message and says nothing.
     #[cfg(test)]
     pub(crate) fn silent_reader(
