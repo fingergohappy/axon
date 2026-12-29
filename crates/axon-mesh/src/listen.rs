@@ -1,0 +1,176 @@
+//! Listeners that wait for their address.
+//!
+//! A laptop changes its network, a router gives out another address, Tailscale
+//! connects long after the start. The daemon goes on without the listener then,
+//! because the socket on this machine and the windows do not depend on it.
+use crate::{Api, Mesh};
+use anyhow::Result;
+use axum::{Json, extract::State};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    io,
+    net::{SocketAddr, UdpSocket},
+    sync::Mutex,
+    time::Duration,
+};
+
+const RETRY: Duration = Duration::from_secs(3);
+/// An address that goes away takes no listener with it: that one works again
+/// when the address is back. This is only to tell.
+const CHECK: Duration = Duration::from_secs(15);
+
+/// The keys in config.toml.
+pub(crate) const TCP: &str = "listen";
+#[cfg(feature = "quic")]
+pub(crate) const QUIC: &str = "quic_listen";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Listener {
+    key: &'static str,
+    address: String,
+    /// What is wrong and what to do. None if it listens.
+    problem: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Listening(Mutex<BTreeMap<&'static str, Listener>>);
+
+impl Listening {
+    /// Logs only what is new.
+    fn set(&self, key: &'static str, address: &str, problem: Option<String>) {
+        let mut all = self.0.lock().unwrap();
+        let old = all.get(key).and_then(|old| old.problem.clone());
+        match &problem {
+            Some(problem) if old.as_ref() != Some(problem) => {
+                tracing::warn!("not listening on {address}: {problem}");
+            }
+            None if old.is_some() => tracing::info!("listening on {address} now"),
+            _ => {}
+        }
+        let address = address.to_owned();
+        all.insert(
+            key,
+            Listener {
+                key,
+                address,
+                problem,
+            },
+        );
+    }
+}
+
+pub(crate) async fn list(State(m): State<Mesh>) -> Api<Vec<Listener>> {
+    Ok(Json(
+        m.listening.0.lock().unwrap().values().cloned().collect(),
+    ))
+}
+
+fn problem(key: &str, error: &anyhow::Error) -> String {
+    let choose = match key {
+        TCP => "To choose another one: axon pair",
+        _ => "Or change quic_listen in config.toml and run: axon service restart",
+    };
+    match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+        Some(io::ErrorKind::AddrNotAvailable) => format!(
+            "this machine does not have that address now. Axon listens there as soon as it is back. {choose}"
+        ),
+        Some(io::ErrorKind::AddrInUse) => format!(
+            "another program uses that port. Axon listens there as soon as it is free. Or change {key} in config.toml and run: axon service restart"
+        ),
+        _ => format!("{error}. Correct {key} in config.toml and run: axon service restart"),
+    }
+}
+
+/// Goes on with the first try until it works. None if the daemon stops first.
+pub(crate) async fn wait<T>(
+    m: &Mesh,
+    key: &'static str,
+    address: &str,
+    mut tried: Result<T>,
+    mut again: impl AsyncFnMut() -> Result<T>,
+) -> Option<T> {
+    let mut stop = m.stop.clone();
+    loop {
+        match tried {
+            Ok(listener) => {
+                m.listening.set(key, address, None);
+                return Some(listener);
+            }
+            Err(error) => m.listening.set(key, address, Some(problem(key, &error))),
+        }
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => return None,
+            _ = tokio::time::sleep(RETRY) => {}
+        }
+        tried = again().await;
+    }
+}
+
+/// Tells when the address of a listener goes away and comes back. Never ends.
+pub(crate) async fn watch(m: &Mesh, key: &'static str, address: &str, at: Option<SocketAddr>) {
+    let at = at.filter(|at| !at.ip().is_loopback() && !at.ip().is_unspecified());
+    let Some(mut at) = at else {
+        return std::future::pending().await;
+    };
+    at.set_port(0);
+    loop {
+        tokio::time::sleep(CHECK).await;
+        let gone = UdpSocket::bind(at)
+            .err()
+            .filter(|error| error.kind() == io::ErrorKind::AddrNotAvailable);
+        let gone = gone.map(|error| problem(key, &error.into()));
+        m.listening.set(key, address, gone);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peers::tests::node;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_port_in_use_is_taken_when_it_is_free() -> Result<()> {
+        let (_dir, m, _stop) = node("a", "b", "http://127.0.0.1:1".into())?;
+        let other = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = other.local_addr()?.to_string();
+        let mut count = 0;
+        let bind = async || Ok(TcpListener::bind(&address).await?);
+        let tried = bind().await;
+        let mut other = Some(other);
+        let again = async || {
+            count += 1;
+            let all = list(State(m.clone())).await.ok().unwrap().0;
+            let problem = all[0].problem.clone().unwrap();
+            assert!(problem.contains("another program"), "{problem}");
+            other.take();
+            bind().await
+        };
+        let listener = wait(&m, TCP, &address, tried, again).await.unwrap();
+        assert_eq!((count, listener.local_addr()?.to_string()), (1, address));
+        let all = list(State(m.clone())).await.ok().unwrap().0;
+        assert_eq!((all[0].key, &all[0].problem), (TCP, &None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_address_of_another_machine_does_not_hold_up_the_end() -> Result<()> {
+        let (_dir, m, stop) = node("a", "b", "http://127.0.0.1:1".into())?;
+        // TEST-NET-1, which no machine has.
+        let address = "192.0.2.1:7420";
+        let bind = async || Ok(TcpListener::bind(address).await?);
+        let tried = bind().await;
+        let waiting = wait(&m, TCP, address, tried, bind);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let all = list(State(m.clone())).await.ok().unwrap().0;
+        let problem = all[0].problem.as_deref().unwrap();
+        assert!(problem.contains("does not have that address"), "{problem}");
+        assert!(problem.contains("axon pair"), "{problem}");
+        stop.send_replace(true);
+        assert!(waiting.await.is_none());
+        Ok(())
+    }
+}

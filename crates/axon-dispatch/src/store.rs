@@ -183,7 +183,11 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > MIGRATIONS.len() {
-            return Err(Error::Conflict("unsupported schema version"));
+            return Err(Error::Newer {
+                path: path.display().to_string(),
+                found: version,
+                known: MIGRATIONS.len(),
+            });
         }
         for (index, migration) in MIGRATIONS.iter().enumerate().skip(version) {
             for sql in *migration {
@@ -204,7 +208,11 @@ impl Store {
         }
         let stored: String = tx.query_row("SELECT owner_node_id FROM meta", [], |r| r.get(0))?;
         if stored != owner {
-            return Err(Error::Conflict("database belongs to another owner"));
+            return Err(Error::Renamed {
+                path: path.display().to_string(),
+                stored,
+                owner: owner.into(),
+            });
         }
         let has_history = cursor(&tx)?.seq > 0;
         tx.commit()?;

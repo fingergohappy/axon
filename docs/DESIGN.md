@@ -89,6 +89,8 @@
 
 #### 平面 A：Peer Mesh 平面（`/peer/v1/*`）
 - 节点清单来自共享的 `~/.config/axon/peers.toml`（Tailscale DNS/IP + 端口 + `cluster_secret` HMAC）。
+- **连不上时说明原因**（`refusal.rs`）：`/peer/v1/health` 的 401 带上理由（密钥不同、名字不符、不认识对方、时钟相差太多）。名字和时钟只告诉签名能证明持有同一个 `cluster_secret` 的一方，其他人只知道密钥不同。放行仍只由 `auth::peer` 决定。
+- **监听等地址**（`listen.rs`）：`listen` 或 `quic_listen` 绑不上时 daemon 照常运行，每 3 秒重试；绑上之后每 15 秒看一次地址还在不在。原因在私有 socket 的 `/internal/listeners` 上。只有同一个运行目录里已有另一个 daemon 时才退出。
 - **心跳与 `boot_id`**：节点周期性探测（默认 15s）并缓存各 peer 的在线状态、RTT、OS `boot_id`、版本号；发现远端 `boot_id` 变化时自动对账清理对应陈旧会话缓存。
 - **Owner 事件日志与跨节点游标**：每个 Owner 节点在本地 SQLite 同事务提交状态与单调事件 `(owner_node, log_epoch, seq)`（数据库重建时递增 `log_epoch`，独立于 OS `boot_id`）。Peer 只提供本地视图快照与增量拉取（`/peer/v1/snapshot`、`/peer/v1/events?after_seq=...&epoch=...`，**禁止递归扇出**）。
   - **事件只在内存**：事件是发给在线客户端与 Peer 的队列，不是记录；对话在各 agent 自己的 JSONL 里，其余状态在各自的表里。它放在 SQLite 临时表，最多 5000 条、32 MB、24 小时，只有状态和游标落盘。

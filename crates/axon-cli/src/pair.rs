@@ -418,7 +418,8 @@ impl Pair {
 }
 
 fn is_token_missing(error: &anyhow::Error) -> bool {
-    error.downcast_ref() == Some(&ConfigError::EmptyAuthTokenForRemoteListen)
+    let error = error.downcast_ref::<axon_mesh::BadConfig>();
+    error.is_some_and(|bad| bad.error == ConfigError::EmptyAuthTokenForRemoteListen)
 }
 
 fn needs_name(path: &Path) -> String {

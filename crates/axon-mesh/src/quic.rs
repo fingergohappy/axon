@@ -10,7 +10,7 @@ pub(crate) use client::peer_stream;
 pub use client::{QuicTermClient, TermTab, connect_prefer_quic};
 pub use events::{EventsStream, QuicEventsStream, connect_events_prefer_quic};
 
-use crate::{Mesh, auth::remember_nonce, term, tls};
+use crate::{Mesh, auth::remember_nonce, listen, term, tls};
 use anyhow::{Context, Result, ensure};
 use axon_proto::{
     address::PaneKey,
@@ -272,6 +272,28 @@ impl Server {
             endpoint: endpoint(socket.into_std()?, Some(server))?,
             reloader: acceptor.reloader.clone(),
         }))
+    }
+}
+
+/// Serves as soon as the address is there.
+pub(super) async fn run(
+    tried: Result<Option<Server>>,
+    mesh: &Mesh,
+    acceptor: Option<&tls::Acceptor>,
+) -> io::Result<()> {
+    let address = &mesh.config.quic_listen;
+    if address.is_empty() {
+        return Ok(());
+    }
+    let again = async || Server::bind(&mesh.config, acceptor).await;
+    let server = listen::wait(mesh, listen::QUIC, address, tried, again).await;
+    let Some(server) = server.flatten() else {
+        return Ok(());
+    };
+    let at = server.endpoint.local_addr().ok();
+    tokio::select! {
+        result = serve(Some(server), mesh.clone()) => result,
+        _ = listen::watch(mesh, listen::QUIC, address, at) => Ok(()),
     }
 }
 

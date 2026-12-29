@@ -1,4 +1,4 @@
-use crate::{Api, Mesh, auth::Sender, panes::meta};
+use crate::{Api, Mesh, auth::Sender, panes::meta, refusal};
 use anyhow::{Result, ensure};
 use axon_dispatch::{
     DispatchService, WatchdogService, watchdog::PeerReconciliation as Reconciliation,
@@ -182,25 +182,39 @@ impl Mesh {
         );
         Ok(view)
     }
-    async fn heartbeat(&self, node: &str) -> Result<bool> {
+    pub(crate) async fn heartbeat(&self, node: &str) -> Result<bool> {
         let start = Instant::now();
         let mut h = match timeout(
             Duration::from_secs(5),
-            self.get::<PeerHealth>(node, "/peer/v1/health"),
+            self.get::<PeerHealth>(node, refusal::HEALTH),
         )
         .await
-        {
-            Ok(Ok(h)) if h.node_id == node && h.online => h,
-            _ => PeerHealth {
+        .map_err(anyhow::Error::from)
+        .and_then(|answer| answer)
+        .and_then(|h| {
+            ensure!(
+                h.node_id == node && h.online,
+                "the answer of another machine"
+            );
+            Ok(h)
+        }) {
+            Ok(h) => h,
+            Err(error) => PeerHealth {
                 node_id: node.into(),
                 online: false,
                 rtt_ms: 0,
                 boot_id: String::new(),
                 version: String::new(),
                 updated_at: Utc::now(),
-                error: "peer unavailable".into(),
+                error: refusal::describe(
+                    &self.config.node_id,
+                    node,
+                    self.peers.get(node).map_or("", |peer| &peer.url),
+                    &error,
+                ),
             },
         };
+        self.noted.heartbeat(node, &h.error);
         h.rtt_ms = start.elapsed().as_millis() as u64;
         h.updated_at = Utc::now();
         let pre_queued = {

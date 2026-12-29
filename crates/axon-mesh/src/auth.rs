@@ -244,6 +244,9 @@ impl Mesh {
         ] {
             headers.insert(http::HeaderName::from_bytes(k.as_bytes())?, v.parse()?);
         }
+        if path == crate::refusal::HEALTH {
+            headers.insert(crate::refusal::TARGET, node.parse()?);
+        }
         Ok((format!("{base}{path}"), headers))
     }
     pub(crate) async fn rpc<T: DeserializeOwned>(
