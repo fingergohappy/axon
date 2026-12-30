@@ -16,6 +16,7 @@ use std::{
 
 pub const MAX_FINISHED_BACKGROUND_TASKS: usize = 8;
 const RETAIN_FINISHED: usize = 32;
+const MAX_PENDING: usize = 64;
 const GRACE_SECONDS: i64 = 15;
 const ZERO_FRAMES: u8 = 2;
 type Time = DateTime<Utc>;
@@ -141,25 +142,16 @@ impl BackgroundTaskTracker {
         let kind = event.kind.unwrap_or(Shell);
         match event.action.as_str() {
             "pending_call" => {
-                if !alias.is_empty() {
-                    self.pending.retain(|p| p.alias_id != alias);
-                    if event.immediate {
-                        self.start(alias, kind, event, None, now);
-                    }
+                // Nothing could tell later which task this call has started.
+                if alias.is_empty() {
+                    return;
                 }
-                // agy calls have no alias and match a kind-specific FIFO.
-                let same_queue = |p: &&Event| {
-                    if alias.is_empty() {
-                        p.alias_id.is_empty() && p.kind == Some(kind)
-                    } else {
-                        !p.alias_id.is_empty()
-                    }
-                };
-                let cap = if alias.is_empty() { 16 } else { 64 };
-                if self.pending.iter().filter(same_queue).count() >= cap
-                    && let Some(i) = self.pending.iter().position(|p| same_queue(&p))
-                {
-                    self.pending.remove(i);
+                self.pending.retain(|p| p.alias_id != alias);
+                if event.immediate {
+                    self.start(alias, kind, event, None, now);
+                }
+                if self.pending.len() >= MAX_PENDING {
+                    self.pending.pop_front();
                 }
                 self.pending.push_back(Event {
                     alias_id: alias.into(),
@@ -185,7 +177,7 @@ impl BackgroundTaskTracker {
                 {
                     return;
                 }
-                let pending = self.take_pending(alias, kind, &event.title);
+                let pending = self.take_pending(alias);
                 if !alias.is_empty() && alias != id {
                     self.promote(alias, id);
                 }
@@ -275,6 +267,16 @@ impl BackgroundTaskTracker {
                 }
             }
             "snapshot_subagents" => self.snapshot(event, now),
+            "snapshot_shells" => {
+                let ts = stamp(&event.ts, now);
+                for state in self.states.values_mut().filter(|s| {
+                    s.live()
+                        && s.item.kind == Shell
+                        && !event.snapshot.iter().any(|t| t.id == s.item.id)
+                }) {
+                    state.finish(&ts, None);
+                }
+            }
             _ => return,
         }
         self.prune();
@@ -299,18 +301,8 @@ impl BackgroundTaskTracker {
         self.aliases.insert(alias.into(), id.into());
     }
 
-    fn take_pending(&mut self, alias: &str, kind: Kind, hint: &str) -> Option<Event> {
-        let candidate = |p: &Event| p.alias_id.is_empty() && p.kind == Some(kind);
-        let i = self
-            .pending
-            .iter()
-            .position(|p| !alias.is_empty() && p.alias_id == alias)
-            .or_else(|| {
-                self.pending
-                    .iter()
-                    .position(|p| candidate(p) && matches_hint(hint, &p.title, &p.subtitle))
-            })
-            .or_else(|| self.pending.iter().position(candidate))?;
+    fn take_pending(&mut self, alias: &str) -> Option<Event> {
+        let i = self.pending.iter().position(|p| p.alias_id == alias)?;
         self.pending.remove(i)
     }
 
@@ -693,37 +685,52 @@ mod tests {
     }
 
     #[test]
-    fn pending_titles_use_command_hints_then_fifo() {
+    fn a_task_only_gets_the_title_of_its_own_call() {
         let mut t = BackgroundTaskTracker::new();
-        for title in ["first", "second"] {
-            assert!(!t.apply(
-                &Event {
-                    title: title.into(),
-                    ..event("pending_call", "", "")
-                },
-                time(0)
-            ));
+        for (title, alias) in [("first", "a"), ("second", "b"), ("nameless", "")] {
+            let call = Event {
+                title: title.into(),
+                ..event("pending_call", "", alias)
+            };
+            assert!(!t.apply(&call, time(0)));
         }
-        t.apply(
-            &Event {
-                title: "Second job".into(),
-                ..event("start", "2", "")
-            },
-            time(1),
-        );
-        t.apply(&event("start", "1", ""), time(2));
-        assert_eq!(
-            t.items()
-                .iter()
-                .map(|i| i.title.as_str())
-                .collect::<Vec<_>>(),
-            ["first", "second"]
-        );
+        for (id, alias) in [("1", "unknown"), ("2", "b"), ("3", "")] {
+            let start = Event {
+                title: format!("command {id}"),
+                ..event("start", id, alias)
+            };
+            t.apply(&start, time(id.parse().unwrap()));
+        }
+        let titles: Vec<_> = t.items().into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["command 3", "second", "command 1"]);
         for n in 0..100 {
             t.apply(&event("pending_call", "", &n.to_string()), time(n));
-            t.apply(&event("pending_call", "", ""), time(n));
         }
-        assert_eq!(t.pending.len(), 64 + 16);
+        assert_eq!(t.pending.len(), MAX_PENDING);
+    }
+
+    #[test]
+    fn a_list_of_shells_ends_those_that_it_does_not_name() {
+        let mut t = BackgroundTaskTracker::new();
+        for id in ["old", "kept"] {
+            t.apply(&event("start", id, ""), time(0));
+        }
+        let agent = Event {
+            kind: Some(Subagent),
+            ..event("start", "agent", "")
+        };
+        t.apply(&agent, time(0));
+        let list = Event {
+            snapshot: vec![running("kept", Shell, String::new())],
+            ..event("snapshot_shells", "", "")
+        };
+        assert!(t.apply(&list, time(1)));
+        assert!(!t.apply(&list, time(2)));
+        let ended: Vec<_> = (t.items().into_iter())
+            .filter(|i| i.status == Done)
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ended, ["old"]);
     }
 
     #[test]

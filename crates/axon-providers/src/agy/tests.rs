@@ -428,6 +428,164 @@ async fn background_starts_and_finishes() {
     assert_eq!(tasks[0].status, BackgroundTaskStatus::Error);
 }
 
+const CONVERSATION: &str = "00000000-0000-4000-8000-000000000001";
+
+fn at_step(step: i64, kind: &str, content: String) -> Value {
+    let source = if kind == "GENERIC" { "MODEL" } else { "SYSTEM" };
+    json!({"step_index":step,"type":kind,"source":source,"status":"DONE","content":content,
+        "created_at":format!("2026-01-01T00:{:02}:00Z", step)})
+}
+
+fn commands(step: i64, commands: &[(&str, &str)]) -> Value {
+    let calls: Vec<_> = commands
+        .iter()
+        .map(|(summary, line)| {
+            json!({"name":"run_command","args":{
+                "toolSummary":format!("\"{summary}\""),"CommandLine":format!("\"{line}\"")}})
+        })
+        .collect();
+    json!({"step_index":step,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","tool_calls":calls})
+}
+
+fn went_on(step: i64, line: &str) -> Value {
+    let text = format!(
+        "Created At: 2026-01-01T00:00:00Z\nTool is running as a background task with task id: {CONVERSATION}/task-{step}\nTask Description: {line}\nTask logs are available at: file:///tmp/task-{step}.log"
+    );
+    let mut row = at_step(step, "GENERIC", text);
+    row["status"] = "RUNNING".into();
+    row
+}
+
+fn result_at(step: i64, text: &str) -> Value {
+    let head = "Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\n";
+    at_step(step, "GENERIC", format!("{head}{text}"))
+}
+
+async fn tasks_of(rows: &[Value]) -> Vec<crate::BackgroundTaskItem> {
+    let (_tmp, env, r) = setup();
+    let log: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    fs::write(&r.transcript_path, log).unwrap();
+    let events = AgyProvider::default()
+        .background_history(&r, &env)
+        .await
+        .unwrap();
+    let mut tracker = crate::BackgroundTaskTracker::new();
+    for event in &events {
+        tracker.apply(event, chrono::Utc::now());
+    }
+    tracker.items()
+}
+
+#[tokio::test]
+async fn a_cancelled_task_has_stopped() {
+    let id = |n| format!("{CONVERSATION}/task-{n}");
+    let result = result_at(4, &format!("Task \"{}\" cancelled.", id(2)));
+    let message = at_step(
+        5,
+        "SYSTEM_MESSAGE",
+        format!(
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-01T00:05:00Z sender={0} priority=MESSAGE_PRIORITY_HIGH content=Task id \"{0}\" was canceled with result:\nTool execution was canceled\nLog: file:///tmp/task-2.log\n</SYSTEM_MESSAGE>",
+            id(2)
+        ),
+    );
+    // Either of them tells it.
+    for told in [vec![&result, &message], vec![&result], vec![&message]] {
+        let mut rows = vec![
+            commands(1, &[("Serve", "serve"), ("Watch", "watch")]),
+            went_on(2, "serve"),
+            went_on(3, "watch"),
+        ];
+        rows.extend(told.into_iter().cloned());
+        let tasks = tasks_of(&rows).await;
+        let seen: Vec<_> = tasks
+            .iter()
+            .map(|t| (t.title.as_str(), t.status, t.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Watch", BackgroundTaskStatus::Running, None),
+                ("Serve", BackgroundTaskStatus::Done, Some("Stopped")),
+            ]
+        );
+    }
+    // A command that prints the same says nothing.
+    let quoted = result_at(4, &format!("Output:\nTask \"{}\" cancelled.", id(2)));
+    let other = "Output:\nTool is running as a background task with task id: other/task-9";
+    let rows = [
+        commands(1, &[("Serve", "serve")]),
+        went_on(2, "serve"),
+        quoted,
+        result_at(5, other),
+    ];
+    let tasks = tasks_of(&rows).await;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, BackgroundTaskStatus::Running);
+}
+
+#[tokio::test]
+async fn the_list_of_running_tasks_ends_the_others() {
+    let listed = |step: i64| {
+        let task = json!({"taskId":format!("{CONVERSATION}/task-{step}"),"toolSummary":"Any"});
+        format!(
+            "You have 1 background task(s) currently running:\n{}",
+            json!([task])
+        )
+    };
+    let none = "No background tasks are currently running.".to_owned();
+    let cut = "You have 1 background task(s) currently running:\n[{\"taskId\":\"a".to_owned();
+    for (text, running) in [(listed(3), 1), (none, 0), (cut, 2)] {
+        let rows = [
+            commands(1, &[("Serve", "serve"), ("Watch", "watch")]),
+            went_on(2, "serve"),
+            went_on(3, "watch"),
+            result_at(4, &text),
+        ];
+        let tasks = tasks_of(&rows).await;
+        let left: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .collect();
+        assert_eq!(left.len(), running, "{text}");
+        assert!(running != 1 || left[0].title == "Watch");
+    }
+}
+
+#[tokio::test]
+async fn a_task_is_named_after_its_own_command() {
+    let rows = [
+        // These two end at once.
+        commands(1, &[("Look at files", "ls"), ("Count lines", "wc")]),
+        result_at(2, "Command exited with code 0"),
+        result_at(3, "Command exited with code 0"),
+        commands(
+            4,
+            &[
+                ("Read it", "cat"),
+                ("Fetch the package", "curl"),
+                ("Build", "make"),
+            ],
+        ),
+        result_at(5, "Command exited with code 0"),
+        went_on(6, "curl"),
+        went_on(7, "make"),
+        // Its call is not in the log.
+        went_on(9, "sleep"),
+    ];
+    let names: Vec<_> = (tasks_of(&rows).await.into_iter())
+        .map(|t| (t.title, t.subtitle))
+        .collect();
+    let name = |title: &str, line: Option<&str>| (title.to_owned(), line.map(str::to_owned));
+    assert_eq!(
+        names,
+        [
+            name("sleep", None),
+            name("Build", Some("make")),
+            name("Fetch the package", Some("curl")),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn empty_log_restarts_step_numbers() {
     let (_tmp, env, r) = setup();

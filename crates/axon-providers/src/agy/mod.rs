@@ -228,6 +228,17 @@ impl AgentProvider for AgyProvider {
         tokio::task::spawn_blocking(move || history::poll(&file, cursor.as_ref())).await?
     }
 
+    async fn background_history(
+        &self,
+        reference: &TranscriptRef,
+        env: &EnvMap,
+    ) -> anyhow::Result<Vec<crate::BackgroundTaskEvent>> {
+        let Some(file) = transcript_path(reference, env) else {
+            return Ok(vec![]);
+        };
+        tokio::task::spawn_blocking(move || history::background_events(&file)).await?
+    }
+
     async fn fetch_history(
         &self,
         reference: &TranscriptRef,

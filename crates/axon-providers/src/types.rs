@@ -93,6 +93,15 @@ pub trait AgentProvider: Send + Sync {
             anchor_ts: None,
         })
     }
+    /// What the whole log tells about background tasks, to correct what an
+    /// earlier version has stored. Empty if that is not needed.
+    async fn background_history(
+        &self,
+        _transcript: &TranscriptRef,
+        _env: &EnvMap,
+    ) -> anyhow::Result<Vec<BackgroundTaskEvent>> {
+        Ok(vec![])
+    }
     /// The newest entries as `poll_transcript` reports them, with INTERRUPT.
     async fn recent_entries(
         &self,

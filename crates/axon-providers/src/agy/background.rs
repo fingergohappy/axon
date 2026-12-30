@@ -32,7 +32,8 @@ fn unquote(v: &Value) -> String {
     serde_json::from_str::<String>(s).unwrap_or_else(|_| s.into())
 }
 
-pub(super) fn call(name: &str, args: &Value, ts: &str) -> Vec<Event> {
+/// `at` is the step that the result of this call gets.
+pub(super) fn call(name: &str, args: &Value, ts: &str, at: Option<i64>) -> Vec<Event> {
     let mut out = vec![];
     match name {
         "run_command" | "invoke_subagent" => {
@@ -50,6 +51,7 @@ pub(super) fn call(name: &str, args: &Value, ts: &str) -> Vec<Event> {
                 out.push(Event {
                     title,
                     subtitle,
+                    alias_id: alias(at),
                     ..event("pending_call", kind, "", ts)
                 });
             }
@@ -143,6 +145,37 @@ fn subagent(value: &Value, file: &Path) -> Option<BackgroundTaskItem> {
     })
 }
 
+/// The lines before the text of a result. What is said about tasks counts only
+/// right after them, as a command can print the same.
+const HEAD: &str = r"(?i)\A(?:\s*(?:Created|Completed) At:.*\n)*\s*";
+
+/// Told as the result of the call and once more as a message.
+fn cancelled(id: &str, ts: &str) -> Event {
+    Event {
+        status: Some(Done),
+        detail: words::STOPPED.into(),
+        only_known: true,
+        ..event("finish", Shell, id, ts)
+    }
+}
+
+fn listed(tasks: &Value) -> Option<Vec<BackgroundTaskItem>> {
+    let item = |task: &Value| {
+        Some(BackgroundTaskItem {
+            id: task["taskId"].as_str()?.into(),
+            kind: Shell,
+            title: clip_line(string(&task["toolSummary"]), 80),
+            subtitle: None,
+            status: Running,
+            started_at: None,
+            finished_at: None,
+            log_path: None,
+            detail: None,
+        })
+    };
+    tasks.as_array()?.iter().map(item).collect()
+}
+
 fn payload(rest: &str, start: char) -> Option<Value> {
     serde_json::Deserializer::from_str(&rest[rest.find(start)?..])
         .into_iter()
@@ -150,18 +183,51 @@ fn payload(rest: &str, start: char) -> Option<Value> {
         .ok()
 }
 
-pub(super) fn generic(text: &str, ts: &str, file: &Path) -> Vec<Event> {
+/// Joins a call to its result: only that tells which of several calls went on in
+/// the background.
+fn alias(step: Option<i64>) -> String {
+    step.map(|n| format!("step-{n}")).unwrap_or_default()
+}
+
+pub(super) fn generic(text: &str, ts: &str, file: &Path, step: Option<i64>) -> Vec<Event> {
     static START: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)Tool is running as a background task with task id:\s*(\S+)").unwrap()
+        Regex::new(&format!(
+            r"{HEAD}Tool is running as a background task with task id:\s*(\S+)"
+        ))
+        .unwrap()
     });
     static ACTIVE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)active subagent\(s\):").unwrap());
+    static CANCELLED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r#"{HEAD}Task "([^"]+)" cancell?ed\b"#)).unwrap());
+    static LIST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"{HEAD}(?:(No background tasks are)|You have \d+ background task\(s\)) currently running"
+        ))
+        .unwrap()
+    });
     let mut out = vec![];
+    if let Some(c) = CANCELLED.captures(text) {
+        out.push(cancelled(&c[1], ts));
+    }
+    if let Some(c) = LIST.captures(text)
+        && let Some(tasks) = match c.get(1) {
+            Some(_) => Some(vec![]),
+            // Nothing is known from a list that was cut off.
+            None => payload(text, '[').and_then(|v| listed(&v)),
+        }
+    {
+        out.push(Event {
+            snapshot: tasks,
+            ..event("snapshot_shells", Shell, "", ts)
+        });
+    }
     if let Some(c) = START.captures(text) {
         out.push(Event {
             status: Some(Running),
             title: clip_line(field(text, "Task Description:"), 80),
             log_path: log_path(field(text, "Task logs are available at:")),
+            alias_id: alias(step),
             ..event("start", Shell, &c[1], ts)
         });
     }
@@ -174,6 +240,7 @@ pub(super) fn generic(text: &str, ts: &str, file: &Path) -> Vec<Event> {
             title: task.title,
             subtitle: task.subtitle.unwrap_or_default(),
             log_path: task.log_path.unwrap_or_default(),
+            alias_id: alias(step),
             ..event("start", Subagent, &task.id, ts)
         });
     }
@@ -193,9 +260,16 @@ pub(super) fn system(text: &str, ts: &str, exit: &Regex) -> Vec<Event> {
         LazyLock::new(|| Regex::new(r#"(?i)Task id "([^"]+)" finished with result:"#).unwrap());
     static FAILURE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)timed?\s*out|killed|terminated|failed|error:").unwrap());
+    static CANCELED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)Task id "([^"]+)" was cancell?ed\b"#).unwrap());
     let mut out = vec![];
     for block in text.split("[Message]") {
-        if let Some(task) = FINISH.captures(block) {
+        if let Some(task) = CANCELED.captures(block) {
+            out.push(Event {
+                log_path: log_path(field(block, "Log:")),
+                ..cancelled(&task[1], ts)
+            });
+        } else if let Some(task) = FINISH.captures(block) {
             let duration = field(block, "Duration:");
             let (failed, detail) = match exit.captures(block) {
                 Some(c) => (
@@ -254,7 +328,12 @@ mod tests {
         let env = EnvMap::from([("HOME".into(), dir.path().to_str().unwrap().to_owned())]);
         let file = Path::new(user_home(&env)).join("transcript.jsonl");
         let list = serde_json::json!([{"conversationId":ID,"role":"Check API"}]);
-        let events = generic(&format!("有 1 个 AcTiVe Subagent(S):\n{list}"), "", &file);
+        let events = generic(
+            &format!("有 1 个 AcTiVe Subagent(S):\n{list}"),
+            "",
+            &file,
+            None,
+        );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action, "snapshot_subagents");
         assert_eq!(events[0].snapshot[0].id, ID);

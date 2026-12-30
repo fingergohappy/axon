@@ -101,6 +101,23 @@ pub(super) fn poll(
     })
 }
 
+/// What the whole log tells about background tasks.
+pub(super) fn background_events(file: &Path) -> anyhow::Result<Vec<crate::BackgroundTaskEvent>> {
+    let mut cursor = StreamCursor {
+        file: file.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let mut events = vec![];
+    loop {
+        let read = poll(file, Some(&cursor))?;
+        events.extend(read.entries.into_iter().flat_map(|e| e.background_events));
+        match read.next_cursor {
+            Some(next) if next.offset > cursor.offset => cursor = next,
+            _ => return Ok(events),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn fetch(
     file: &Path,
@@ -278,7 +295,7 @@ fn parse_records(mut records: Vec<(u64, Value)>, file: &Path) -> Vec<ChatEntry> 
             }
             ("PLANNER_RESPONSE", "MODEL") => planner(&r, text, ts, &mut line_out),
             ("GENERIC", "MODEL") if !text.is_empty() => {
-                let events = background::generic(text, ts, file);
+                let events = background::generic(text, ts, file, step_index);
                 if let Some((summary, is_error)) = result(text) {
                     line_out.push(ChatEntry {
                         is_error,
@@ -313,7 +330,9 @@ fn planner(r: &Value, text: &str, ts: &str, out: &mut Vec<ChatEntry>) {
     let calls = array(&r["tool_calls"]);
     let mut tools = vec![];
     let mut asked = false;
-    for call in calls {
+    for (n, call) in calls.iter().enumerate() {
+        // The results follow in the order of the calls.
+        let at = r["step_index"].as_i64().map(|step| step + 1 + n as i64);
         let name = string(&call["name"]);
         let args = &call["args"];
         if name == "ask_question" {
@@ -331,7 +350,7 @@ fn planner(r: &Value, text: &str, ts: &str, out: &mut Vec<ChatEntry>) {
         tools.push(ChatEntry {
             tool_label: label.clone(),
             tool_diffs: tool_diff(name, args).into_iter().collect(),
-            background_events: background::call(name, args, ts),
+            background_events: background::call(name, args, ts, at),
             ..entry("tool", &label, ts)
         });
     }

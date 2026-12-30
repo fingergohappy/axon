@@ -3,12 +3,15 @@ use std::{collections::HashMap, path::Path, time::Duration};
 use anyhow::Result;
 use axon_dispatch::{SessionRecord, SessionService, TimelineService, WorkspaceTreeService};
 use axon_proto::{
-    v1::{SessionStatus, StepItem, StepKind, TimelineItem, TimelineItemType},
+    v1::{
+        BackgroundTaskKind, BackgroundTaskStatus, SessionStatus, StepItem, StepKind, TimelineItem,
+        TimelineItemType,
+    },
     v2::PaneLifecycleState,
     words::{self, Word},
 };
 use axon_providers::{
-    ChatEntry, HistoryCursor, TranscriptRef, TranscriptWatcher, clip_line,
+    BackgroundTaskEvent, ChatEntry, HistoryCursor, TranscriptRef, TranscriptWatcher, clip_line,
     watcher::{TranscriptUpdate, WatchOptions, WatchTarget},
 };
 use chrono::{DateTime, Utc};
@@ -105,6 +108,8 @@ impl Mesh {
             targets: HashMap::new(),
         });
         self.providers.ready.notify_waiters();
+        // Before the first batch, which is newer than what this reads.
+        self.correct_tasks().await;
         // Finish each accepted batch before checking cancellation. The
         // watcher advances its cursor upon enqueue, so drain before exit.
         {
@@ -141,6 +146,58 @@ impl Mesh {
         }
         while let Some(update) = rx.recv().await {
             self.commit_batch(update).await;
+        }
+        Ok(())
+    }
+
+    /// An earlier version could take a task for running that had long ended, or
+    /// give it the name of another one. The watcher does not read the log again.
+    async fn correct_tasks(&self) {
+        let list = |m: &Mesh| Ok(SessionService::new(m.store.clone()).list()?);
+        let records = match self.db(list).await {
+            Ok(records) => records,
+            Err(error) => return warn!(%error, "reading background tasks failed"),
+        };
+        for record in records {
+            let mut tasks = record.session.background_tasks.iter();
+            if !record.active || !tasks.any(|t| t.status == BackgroundTaskStatus::Running) {
+                continue;
+            }
+            let Some(provider) = self.providers.registry.get(record.session.provider) else {
+                continue;
+            };
+            let log = target(&record).transcript;
+            let corrected = match provider.background_history(&log, &self.providers.env).await {
+                Ok(events) if events.is_empty() => continue,
+                Ok(events) => self.db(move |m| m.replay_tasks(&record, &events)).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = corrected {
+                warn!(%error, "correcting background tasks failed");
+            }
+        }
+    }
+
+    fn replay_tasks(&self, seen: &SessionRecord, events: &[BackgroundTaskEvent]) -> Result<()> {
+        let sessions = SessionService::new(self.store.clone());
+        let Some(mut record) =
+            (sessions.by_pane(&seen.pane_key)?).filter(|r| r.active && r.run_id == seen.run_id)
+        else {
+            return Ok(());
+        };
+        let before = record.session.background_tasks.clone();
+        self.providers.track_tasks(&mut record, |tasks| {
+            for event in events {
+                // Tasks of which nothing is stored are none of this.
+                if event.kind == Some(BackgroundTaskKind::Shell)
+                    && (event.id.is_empty() || before.iter().any(|t| t.id == event.id))
+                {
+                    tasks.apply(event, Utc::now());
+                }
+            }
+        });
+        if record.session.background_tasks != before {
+            self.publish_session_ephemeral(&mut record, false, &[])?;
         }
         Ok(())
     }
@@ -719,7 +776,7 @@ pub(crate) fn timeline_item_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axon_providers::{BackgroundTaskEvent, DiffFile, DiffSummary, PromptQuestion};
+    use axon_providers::{DiffFile, DiffSummary, PromptQuestion};
 
     #[tokio::test]
     async fn readiness_waiter_is_registered_before_lock_acquisition() {

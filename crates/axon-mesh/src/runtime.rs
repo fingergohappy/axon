@@ -158,7 +158,20 @@ pub(crate) fn resolve_turn_completion(
         .iter()
         .any(|t| t.status == BackgroundTaskStatus::Running);
 
-    if candidate_done {
+    // An end that was put off is due once the agent itself says that nothing goes
+    // on, whatever tasks are known here.
+    let is_due = record.deferred_done_at.is_some()
+        && matches!(
+            hint,
+            CompletionHint::Hook {
+                fully_idle: Some(true),
+                ..
+            } | CompletionHint::Hook {
+                immediate: true,
+                ..
+            }
+        );
+    if candidate_done || is_due {
         let defer = match hint {
             CompletionHint::Hook {
                 immediate: true, ..
@@ -915,6 +928,145 @@ mod agy_background_done_tests {
             count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
             1
         );
+        assert_eq!(push_worker.drain_done_pushes(), 1);
+        Ok(())
+    }
+
+    /// A log in which one command ends at once, and the next one goes on in the
+    /// background and is cancelled.
+    fn log_with_a_cancelled_task(dir: &std::path::Path) -> Result<String> {
+        let call = |step: i64, summary: &str, line: &str| {
+            json!({"step_index":step,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+                "tool_calls":[{"name":"run_command",
+                    "args":{"toolSummary":summary,"CommandLine":line}}]})
+        };
+        let result = |step: i64, text: &str| {
+            json!({"step_index":step,"type":"GENERIC","source":"MODEL","status":"DONE",
+                "created_at":"2026-01-01T00:00:00Z","content":text})
+        };
+        let rows = [
+            call(1, "Look at files", "ls"),
+            result(2, "Command exited with code 0"),
+            call(3, "Fetch the package", "curl"),
+            result(
+                4,
+                "Tool is running as a background task with task id: c/task-4\nTask Description: curl",
+            ),
+            result(5, "Task \"c/task-4\" cancelled."),
+        ];
+        let path = dir.join("transcript.jsonl");
+        std::fs::write(&path, rows.map(|r| format!("{r}\n")).concat())?;
+        Ok(path.display().to_string())
+    }
+
+    /// What versions before this one have stored: a task that never ends, with
+    /// the name of another command.
+    #[tokio::test]
+    async fn a_task_that_was_stored_as_running_is_corrected_after_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mesh, _worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let sessions = SessionService::new(mesh.store.clone());
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+        record.transcript_path = log_with_a_cancelled_task(dir.path())?;
+        record.session.background_tasks = vec![
+            BackgroundTaskItem {
+                id: "c/task-4".into(),
+                title: "Look at files".into(),
+                subtitle: Some("ls".into()),
+                ..running_bg_task()
+            },
+            // The log says nothing of it.
+            running_bg_task(),
+        ];
+        sessions.upsert(&record)?;
+
+        // Ends by itself, as the daemon of these tests stops at once.
+        mesh.collect_providers().await?;
+        let after = sessions.by_instance(pane.instance_id.as_str())?.unwrap();
+        let tasks = after.session.background_tasks;
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0], running_bg_task());
+        assert_eq!(tasks[1].status, BackgroundTaskStatus::Done);
+        assert_eq!(tasks[1].title, "Fetch the package");
+        assert_eq!(tasks[1].subtitle.as_deref(), Some("curl"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_task_does_not_put_off_the_end_of_the_turn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mesh, _worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+        record.session.status = SessionStatus::Running;
+        // The user has not looked at an earlier turn.
+        record.session.unread_count = 1;
+        record.transcript_path = log_with_a_cancelled_task(dir.path())?;
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let target = transcript::target(&record);
+        let agy = mesh.providers.registry.get(ProviderId::Agy).unwrap();
+        let start = axon_providers::StreamCursor {
+            file: record.transcript_path.clone(),
+            ..Default::default()
+        };
+        let mut entries = agy
+            .poll_transcript(&target.transcript, Some(&start), &mesh.providers.env)
+            .await?
+            .entries;
+        entries.push(ChatEntry {
+            role: "assistant".into(),
+            text: "Stopped it.".into(),
+            is_final: Some(true),
+            ..Default::default()
+        });
+        mesh.ingest_entries(TranscriptUpdate::without_ack(
+            target,
+            entries,
+            String::new(),
+        ))?;
+        assert_eq!(
+            count_pane_done_events(&mesh.store, &pane.pane_key.to_string()),
+            1
+        );
+        let after = SessionService::new(mesh.store.clone())
+            .by_instance(pane.instance_id.as_str())?
+            .unwrap();
+        assert_eq!(after.deferred_done_at, None);
+        Ok(())
+    }
+
+    /// Whatever else keeps a task here for running that has ended.
+    #[test]
+    fn a_put_off_end_is_told_when_agy_says_that_it_is_idle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mesh, mut push_worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+        record.session.status = SessionStatus::Running;
+        record.session.unread_count = 1;
+        record.session.background_tasks = vec![running_bg_task()];
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+        let dones = || count_pane_done_events(&mesh.store, &pane.pane_key.to_string());
+        mesh.ingest_entries(TranscriptUpdate::without_ack(
+            transcript::target(&record),
+            vec![ChatEntry {
+                role: "assistant".into(),
+                text: "All done.".into(),
+                is_final: Some(true),
+                ..Default::default()
+            }],
+            String::new(),
+        ))?;
+        assert_eq!(dones(), 0);
+        assert_eq!(push_worker.drain_done_pushes(), 0);
+        let hook: hook::Hook = serde_json::from_value(json!({
+            "provider": "agy",
+            "paneId": pane.pane_key.pane_id(),
+            "instanceId": pane.instance_id.as_str(),
+            "payload": {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true},
+        }))?;
+        assert!(mesh.ingest_hook(hook, None, None, None)?.accepted);
+        assert_eq!(dones(), 1);
         assert_eq!(push_worker.drain_done_pushes(), 1);
         Ok(())
     }
