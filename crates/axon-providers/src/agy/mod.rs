@@ -353,15 +353,15 @@ impl AgentProvider for AgyProvider {
         env: &EnvMap,
     ) -> anyhow::Result<ModelStateSnapshot> {
         let models = self.catalog.get(env).await;
-        self.choices.find_log(agent_pid, env).await;
-        let (screen, path, choices) = (screen.to_owned(), path.to_owned(), self.choices.clone());
-        let state = tokio::task::spawn_blocking(move || {
-            choices.with(agent_pid, |c| models::inspect(models, &screen, &path, c))
-        });
-        Ok(ModelStateSnapshot {
-            is_complete: agent_pid > 1,
-            ..state.await?
+        let (screen, path, env) = (screen.to_owned(), path.to_owned(), env.clone());
+        let choices = self.choices.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            choices.with(agent_pid, |choice| {
+                let log = choice.read_log(agent_pid, &env);
+                models::inspect(models, &screen, &path, choice, log.is_ok())
+            })
         })
+        .await?)
     }
 
     fn build_switch_model_command(&self, family: &ModelFamilyOption, effort: &str) -> String {

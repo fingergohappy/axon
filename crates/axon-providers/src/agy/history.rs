@@ -18,7 +18,7 @@ use crate::{
 static EXIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)Command exited with code (\d+)").unwrap());
 
-fn pending(line: &str, has_later: bool) -> bool {
+pub(super) fn pending(line: &str, has_later: bool) -> bool {
     let Ok(r) = serde_json::from_str::<Value>(line) else {
         return false;
     };

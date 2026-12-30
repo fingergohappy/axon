@@ -413,8 +413,12 @@ impl Running {
     }
 
     async fn look(&self, screen: &str) -> ModelStateSnapshot {
+        self.look_with(&self.p, 42, screen).await
+    }
+
+    async fn look_with(&self, p: &AgyProvider, pid: u32, screen: &str) -> ModelStateSnapshot {
         let path = self.session.to_str().unwrap();
-        let state = self.p.inspect_model_state(42, screen, path, &self.env);
+        let state = p.inspect_model_state(pid, screen, path, &self.env);
         state.await.unwrap()
     }
 
@@ -475,11 +479,10 @@ async fn a_model_that_is_only_mentioned_does_not_count() {
     // Without its log nothing tells what was chosen.
     fs::remove_file(agy.tmp.path().join("42/fd/7")).unwrap();
     fs::remove_file(agy.log()).unwrap();
-    let state = agy.look(text).await;
+    let state = agy.look_with(&AgyProvider::default(), 42, text).await;
     assert_eq!(state.current_model_label, "");
     assert_eq!(state.current_effort, "");
     assert_eq!(state.current_model_id, "");
-    assert!(state.is_complete, "an earlier one must not stay");
 }
 
 #[tokio::test]
@@ -549,10 +552,163 @@ async fn files_that_did_not_change_are_not_read_again() {
     mode(0o000);
     assert_eq!(agy.look("").await, first);
     mode(0o600);
-    // Half a line is not read yet.
+    // Half a line is not taken for a whole one, nor read again and again.
     let half = "I1230 12:03:13.707052    2371 model_config_manager.go:568] Propagating sel";
     Running::append(&agy.log(), half);
+    Running::append(&agy.session, r#"{"type":"USER_INPUT","sta"#);
     assert_eq!(agy.look("").await, first);
+    mode(0o000);
+    assert_eq!(agy.look("").await, first);
+    mode(0o600);
+}
+
+#[tokio::test]
+async fn a_long_read_does_not_hold_up_others() {
+    let agy = Running::new();
+    agy.choose("Orchestrator (Neon)", 60);
+    let step = json!({"type":"GENERIC","status":"DONE","content":"x".repeat(1000)});
+    let long = format!("{step}\n").repeat(60_000);
+    fs::write(&agy.session, long).unwrap();
+    // Another agy, in a menu.
+    let other = agy.tmp.path().join("43/fd");
+    fs::create_dir_all(&other).unwrap();
+    let log = agy.log().with_file_name("cli-20261230_120000.log");
+    fs::copy(agy.log(), &log).unwrap();
+    symlink(log, other.join("7")).unwrap();
+    agy.p.warm_model_catalog(&agy.env).await;
+
+    let mut first = std::pin::pin!(agy.look(""));
+    let begin = tokio::time::timeout(std::time::Duration::from_millis(20), &mut first);
+    assert!(begin.await.is_err(), "this test needs a longer file");
+    let second = agy.p.inspect_model_state(43, "", "", &agy.env);
+    let second = second.await.unwrap();
+    assert_eq!(second.current_model_label, "Orchestrator (Neon)");
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let is_reading = first.as_mut().poll(&mut cx).is_pending();
+    assert!(is_reading, "it had to wait for the other one");
+    first.await;
+}
+
+#[tokio::test]
+async fn a_session_file_that_is_written_anew() {
+    let agy = Running::new();
+    agy.choose("Orchestrator (Neon)", 60);
+    agy.user();
+    let before = fs::read_to_string(&agy.session).unwrap();
+    // The answer is still being written, so its tool is missing.
+    agy.answer("gemini-4-neon-low", "", 50);
+    let running = fs::read_to_string(&agy.session).unwrap();
+    fs::write(
+        &agy.session,
+        running.replace("DONE\",\"step", "RUNNING\",\"step"),
+    )
+    .unwrap();
+    agy.look("").await;
+    fs::write(&agy.session, before).unwrap();
+    agy.answer("gemini-4-neon-low", "exit_plan_mode", 50);
+    agy.answer("gemini-4-neon-medium", "run_command", 49);
+    agy.user();
+    agy.answer("gemini-4-neon-medium", "", 48);
+    let state = agy.look("").await;
+    assert_eq!(state.current_effort, "low");
+    // For a moment it is empty, and then only its beginning is there.
+    let whole = fs::read_to_string(&agy.session).unwrap();
+    for part in [
+        "",
+        &whole[..40],
+        whole.split_inclusive('\n').next().unwrap(),
+    ] {
+        fs::write(&agy.session, part).unwrap();
+        assert_eq!(agy.look("").await, state, "{part}");
+    }
+    // Another file takes its place.
+    let new = agy.tmp.path().join("new");
+    fs::write(&new, whole).unwrap();
+    fs::rename(&new, &agy.session).unwrap();
+    assert_eq!(agy.look("").await, state);
+    agy.choose("Orchestrator (Neon)", 40);
+    agy.turn("gemini-4-neon-xhigh", "gemini-4-neon-medium", 30);
+    assert_eq!(agy.model("").await[1], "xhigh");
+}
+
+#[tokio::test]
+async fn a_line_that_got_mixed_up_does_not_count() {
+    let agy = Running::new();
+    let text = "Propagating selected model override to backend: label=";
+    let torn = format!(
+        "I1230 12:20:38.600000     300 model_config_manager.go:568] {text}\"OrcheI1230 12:20:38.600100     301 http_helpers.go:974] URL: \"x\"\n"
+    );
+    Running::append(&agy.log(), &torn);
+    assert!(!agy.look("").await.is_complete, "something was chosen");
+    agy.choose("Gemini Neon (High)", 60);
+    Running::append(&agy.log(), &torn);
+    // Agy writes a command of several lines as it is.
+    let command = format!(
+        "I1230 12:20:39.600000     300 go_command.go:1541] {text}\"Gemini Carbon (Low)\"\n"
+    );
+    Running::append(&agy.log(), &command);
+    assert_eq!(agy.model("").await[0], "Gemini Neon (High)");
+}
+
+#[tokio::test]
+async fn what_cannot_be_read_now_is_not_reported_as_empty() {
+    let agy = Running::new();
+    let state = agy.look("").await;
+    assert!(state.is_complete, "nothing was chosen yet");
+    agy.choose("Orchestrator (Neon)", 60);
+    agy.turn("gemini-4-neon-xhigh", "gemini-helium-high", 50);
+    let state = agy.look("").await;
+    assert!(state.is_complete);
+    assert_eq!(state.current_effort, "xhigh");
+    // Both have grown, and cannot be opened.
+    let files = [agy.log(), agy.session.clone()];
+    let mode = |mode| {
+        for file in &files {
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    Running::append(&agy.log(), "I1230 12:03:13.707052     215 x.go:1] more\n");
+    agy.user();
+    mode(0o000);
+    let [label, effort, _] = agy.model("").await;
+    assert_eq!([&*label, &*effort], ["Orchestrator (Neon)", "xhigh"]);
+    // The daemon has just started.
+    let new = AgyProvider::default();
+    assert!(!agy.look_with(&new, 42, "").await.is_complete);
+    mode(0o600);
+    fs::set_permissions(&agy.session, fs::Permissions::from_mode(0o000)).unwrap();
+    let state = agy.look_with(&new, 42, "").await;
+    assert_eq!((state.is_complete, &*state.current_effort), (false, ""));
+    mode(0o600);
+    assert_eq!(agy.look_with(&new, 42, "").await.current_effort, "xhigh");
+    // The files of the process cannot be listed.
+    assert!(!agy.look_with(&new, 44, "").await.is_complete);
+    // The list of the models cannot be had yet, so the planner has no name.
+    let exe = agy.tmp.path().join("agy");
+    fs::remove_file(exe).unwrap();
+    let new = AgyProvider::default();
+    let state = agy.look_with(&new, 42, "").await;
+    assert_eq!(
+        (state.is_complete, &*state.current_model_label),
+        (false, "")
+    );
+}
+
+#[tokio::test]
+async fn the_planner_after_a_stop_and_in_another_conversation() {
+    let mut agy = Running::new();
+    agy.choose("Orchestrator (Neon)", 60);
+    agy.user();
+    agy.answer("gemini-4-neon-medium", "run_command", 50);
+    agy.choose("Orchestrator (Neon)", 40);
+    let step = json!({"type":"GENERIC","source":"MODEL","status":"CANCELED"});
+    Running::append(&agy.session, &format!("{step}\n"));
+    agy.user();
+    agy.answer("gemini-4-neon-xhigh", "run_command", 30);
+    assert_eq!(agy.model("").await[1], "xhigh");
+    // `/clear`: the choice stays.
+    agy.session = agy.tmp.path().join("other.jsonl");
+    assert_eq!(agy.model("").await[1], "xhigh");
 }
 
 #[tokio::test]

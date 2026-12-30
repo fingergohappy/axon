@@ -8,76 +8,66 @@
 //! planner, so that one is read from the session file.
 use std::{
     collections::HashMap,
-    fs::{self, File},
-    io::{self, BufRead, BufReader, Seek, SeekFrom},
+    fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDateTime, Utc};
-use regex::bytes::Regex;
+use regex::Regex;
 use serde::Deserialize;
 
-use super::models::Shown;
-use crate::{EnvMap, env::open_files};
+use super::{history, models::Shown};
+use crate::{EnvMap, StreamCursor, env::open_files_now, transcript_io::read_batch_until_indexed};
 
-/// By the PID of the agy.
+/// By the PID of the agy, with the time when it was started if that is known.
 #[derive(Default)]
-pub(super) struct Choices(Mutex<HashMap<u32, Choice>>);
+pub(super) struct Choices(Mutex<HashMap<u32, Entry>>);
 
-/// Enough for all that run at once. Those that have ended are not kept forever.
+type Entry = (Option<u64>, Arc<Mutex<Choice>>);
+
+/// Those that have ended are forgotten when there are so many.
 const LIMIT: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Choice {
-    start: Option<u64>,
     log: Follow<Log>,
     session: Follow<Answers>,
     /// What its status line last said, which a menu can hide.
     pub(super) shown: Option<Shown>,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Choices {
-    fn lock(&self) -> MutexGuard<'_, HashMap<u32, Choice>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Finds the log of this agy, unless it is known.
-    pub(super) async fn find_log(&self, pid: u32, env: &EnvMap) {
-        if pid <= 1 {
-            return;
-        }
-        let start = axon_mux::proc::read_start_time(pid);
-        {
-            let mut all = self.lock();
-            if all.len() >= LIMIT && !all.contains_key(&pid) {
-                all.clear();
-            }
-            let choice = all.entry(pid).or_default();
-            if choice.start != start {
-                *choice = Choice {
-                    start,
-                    ..Default::default()
-                };
-            }
-            if choice.log.path.is_file() {
-                return;
-            }
-        }
-        let files = open_files(pid, env).await.unwrap_or_default();
-        // The name is the time when it was begun.
-        let log = files.into_iter().filter(|file| is_log(file)).max();
-        if let Some(choice) = self.lock().get_mut(&pid) {
-            choice.log = Follow::new(log.unwrap_or_default());
-        }
-    }
-
+    /// Reads files, so it may take long. Others can go on meanwhile.
     pub(super) fn with<T>(&self, pid: u32, f: impl FnOnce(&mut Choice) -> T) -> T {
+        let choice = self.of(pid, axon_mux::proc::read_start_time(pid));
+        f(&mut lock(&choice))
+    }
+
+    fn of(&self, pid: u32, start: Option<u64>) -> Arc<Mutex<Choice>> {
         if pid <= 1 {
             // It is not known, so nothing can be kept for it.
-            return f(&mut Choice::default());
+            return Default::default();
         }
-        f(self.lock().entry(pid).or_default())
+        let mut all = lock(&self.0);
+        if all.len() >= LIMIT && !all.contains_key(&pid) {
+            all.retain(|pid, (start, _)| {
+                start.is_some_and(|start| axon_mux::proc::is_running(*pid, start))
+            });
+        }
+        let (known, choice) = all.entry(pid).or_default();
+        if start.is_some() && *known != start {
+            if known.is_some() {
+                *choice = Default::default();
+            }
+            *known = start;
+        }
+        choice.clone()
     }
 }
 
@@ -89,63 +79,113 @@ fn is_log(file: &Path) -> bool {
 }
 
 impl Choice {
+    /// Reads what is new in the log of this agy. An error does not mean that
+    /// nothing is chosen.
+    pub(super) fn read_log(&mut self, pid: u32, env: &EnvMap) -> io::Result<()> {
+        if !self.log.path.is_file() {
+            let files = open_files_now(pid, env).ok_or(io::ErrorKind::Other)?;
+            // The name is the time when it was begun.
+            let log = files.into_iter().filter(|file| is_log(file)).max();
+            self.log.go_to(&log.ok_or(io::ErrorKind::NotFound)?);
+        }
+        self.log.read()?;
+        match self.log.state.is_torn {
+            true if self.log.state.chosen.is_none() => Err(io::ErrorKind::InvalidData.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// The chosen model as agy calls it.
-    pub(super) fn model(&mut self) -> Option<String> {
-        self.log.read().ok()?;
+    pub(super) fn model(&self) -> Option<String> {
         Some(self.log.state.chosen.as_ref()?.0.clone())
     }
 
     /// The id of the model that plans in the Orchestrator that is chosen now.
     /// None before its first answer: the last one may be of another choice.
-    pub(super) fn planner(&mut self, session: &str) -> Option<String> {
-        let since = self.log.state.chosen.as_ref()?.1;
-        if self.session.path != Path::new(session) {
-            self.session = Follow::new(session.into());
+    pub(super) fn planner(&mut self, session: &str) -> io::Result<Option<String>> {
+        let Some((_, since)) = self.log.state.chosen else {
+            return Ok(None);
+        };
+        // The planner is the same in another conversation of this agy.
+        self.session.go_to(Path::new(session));
+        let read = match self.session.read() {
+            // It comes with the first message.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            read => read,
+        };
+        let planner = self.session.state.planner.as_ref();
+        match planner.filter(|(at, _)| *at >= since) {
+            Some((_, model)) => Ok(Some(model.clone())),
+            None => read.map(|()| None),
         }
-        self.session.read().ok()?;
-        let (at, model) = self.session.state.planner.as_ref()?;
-        (*at >= since).then(|| model.clone())
     }
 }
 
-/// A file that only grows, read once.
+/// A file that is only read where it is new.
 #[derive(Default)]
 struct Follow<T> {
     path: PathBuf,
-    offset: u64,
+    cursor: Option<StreamCursor>,
+    /// How the file was when all of it had been read.
+    seen: Option<[i64; 5]>,
     state: T,
 }
 
 trait Lines: Default {
-    fn line(&mut self, line: &[u8]);
+    fn line(&mut self, line: &str);
+    /// Everything is read again. What was found stays until there is newer.
+    fn restart(&mut self) {}
+    /// Whether this line is still being written.
+    fn is_pending(_line: &str, _has_later: bool) -> bool {
+        false
+    }
 }
 
 impl<T: Lines> Follow<T> {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            ..Default::default()
+    fn go_to(&mut self, path: &Path) {
+        if self.path != path {
+            self.path = path.into();
+            self.cursor = None;
+            self.seen = None;
+            self.state.restart();
         }
     }
 
-    /// Takes in the whole lines that are new.
     fn read(&mut self) -> io::Result<()> {
-        let len = fs::metadata(&self.path)?.len();
-        if len < self.offset {
-            *self = Self::new(std::mem::take(&mut self.path));
-        }
-        if len == self.offset {
+        let meta = fs::metadata(&self.path)?;
+        let seen = [
+            meta.len() as i64,
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.dev() as i64,
+            meta.ino() as i64,
+        ];
+        if self.seen == Some(seen) {
             return Ok(());
         }
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut file = BufReader::new(file);
-        let mut line = Vec::new();
-        while file.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
-            self.offset += line.len() as u64;
-            self.state.line(&line);
-            line.clear();
+        // A large file comes in several parts.
+        loop {
+            let mut from = self.cursor.as_ref().map_or(0, |c| c.offset);
+            let batch = read_batch_until_indexed(&self.path, self.cursor.as_ref(), T::is_pending)?;
+            if batch.file_len == 0 {
+                // It is about to be written anew.
+                break;
+            }
+            let first = batch.lines.first().map_or(batch.next.offset, |l| l.offset);
+            if first < from {
+                self.state.restart();
+                from = 0;
+            }
+            for line in &batch.lines {
+                self.state.line(&line.text);
+            }
+            let end = batch.next.offset;
+            self.cursor = Some(batch.next);
+            if end <= from || end >= batch.file_len {
+                break;
+            }
         }
+        self.seen = Some(seen);
         Ok(())
     }
 }
@@ -155,21 +195,26 @@ struct Log {
     /// The model, and when agy last said so. It says so with every choice,
     /// also if only the planner of an Orchestrator is another one now.
     chosen: Option<(String, DateTime<Utc>)>,
+    /// Several threads write at once, and some lines get mixed up. Whether one
+    /// about a choice did.
+    is_torn: bool,
 }
 
 impl Lines for Log {
-    fn line(&mut self, line: &[u8]) {
+    fn line(&mut self, line: &str) {
         static CHOICE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"^I(\d{4} \d\d:\d\d:\d\d)\S* +\d+ [\w.]+:\d+\] Propagating selected model override to backend: label=(".*")\s*$"#).unwrap()
+            Regex::new(r#"^I(\d{4} \d\d:\d\d:\d\d)\S* +\d+ model_config_manager\.go:\d+\] Propagating selected model override to backend: label="([^"\\]+)"\s*$"#).unwrap()
         });
-        let Some(found) = CHOICE.captures(line) else {
+        if !line.contains("Propagating selected model override") {
             return;
-        };
-        let label = serde_json::from_slice::<String>(&found[2]).unwrap_or_default();
-        let time = std::str::from_utf8(&found[1]).ok().and_then(log_time);
-        self.chosen = time
-            .filter(|_| !label.trim().is_empty())
-            .map(|time| (label.trim().into(), time));
+        }
+        let choice = CHOICE
+            .captures(line)
+            .and_then(|found| Some((found[2].trim().to_owned(), log_time(&found[1])?)));
+        match choice {
+            Some(choice) => self.chosen = Some(choice),
+            None => self.is_torn = true,
+        }
     }
 }
 
@@ -206,6 +251,8 @@ impl Default for Answers {
 #[derive(Deserialize)]
 struct Step {
     r#type: String,
+    #[serde(default)]
+    status: String,
     created_at: Option<DateTime<Utc>>,
     model: Option<String>,
     #[serde(default)]
@@ -219,8 +266,8 @@ struct Call {
 }
 
 impl Lines for Answers {
-    fn line(&mut self, line: &[u8]) {
-        let Ok(step) = serde_json::from_slice::<Step>(line) else {
+    fn line(&mut self, line: &str) {
+        let Ok(step) = serde_json::from_str::<Step>(line) else {
             return;
         };
         match (step.r#type.as_str(), step.created_at, step.model) {
@@ -229,12 +276,57 @@ impl Lines for Answers {
             ("PLANNER_RESPONSE", Some(at), Some(model)) => {
                 if step.tool_calls.iter().any(|c| c.name == "enter_plan_mode") {
                     self.planner_is_next = true;
-                } else if std::mem::take(&mut self.planner_is_next) {
+                } else if std::mem::take(&mut self.planner_is_next)
+                    && self.planner.as_ref().is_none_or(|(last, _)| at >= *last)
+                {
                     self.planner = Some((at, model));
                 }
                 self.is_over = step.tool_calls.is_empty();
             }
             _ => {}
         }
+        // The user has stopped the turn.
+        self.is_over |= matches!(step.status.as_str(), "CANCELED" | "CANCELLED");
+    }
+
+    fn restart(&mut self) {
+        *self = Self {
+            planner: self.planner.take(),
+            ..Default::default()
+        };
+    }
+
+    fn is_pending(line: &str, has_later: bool) -> bool {
+        history::pending(line, has_later)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_another_process_makes_forget() {
+        let choices = Choices::default();
+        let first = choices.of(42, Some(7));
+        assert!(Arc::ptr_eq(&first, &choices.of(42, Some(7))));
+        // Its start could not be read this time.
+        assert!(Arc::ptr_eq(&first, &choices.of(42, None)));
+        assert!(!Arc::ptr_eq(&first, &choices.of(42, Some(8))));
+        let new = choices.of(43, None);
+        assert!(Arc::ptr_eq(&new, &choices.of(43, Some(9))));
+    }
+
+    #[test]
+    fn many_ended_ones_do_not_push_out_one_that_runs() {
+        let choices = Choices::default();
+        let own = std::process::id();
+        let start = axon_mux::proc::read_start_time(own);
+        let running = choices.of(own, start);
+        for pid in 0..200 {
+            choices.of(i32::MAX as u32 - pid, Some(1));
+            assert!(lock(&choices.0).len() <= LIMIT);
+        }
+        assert!(Arc::ptr_eq(&running, &choices.of(own, start)));
     }
 }

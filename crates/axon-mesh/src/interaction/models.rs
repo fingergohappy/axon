@@ -62,7 +62,7 @@ pub(super) async fn models(m: &Mesh, mut r: SessionRecord, body: Option<Value>) 
         .unwrap_or_default();
     let pid = r.process.split(':').next().and_then(|pid| pid.parse().ok());
     let pid = pid.unwrap_or_default();
-    let snap = p
+    let mut snap = p
         .inspect_model_state(pid, &screen, &r.transcript_path, &m.providers.env)
         .await
         .map_err(|_| error(ERR_PROVIDER_ERROR, "model inspection failed"))?;
@@ -78,7 +78,6 @@ pub(super) async fn models(m: &Mesh, mut r: SessionRecord, body: Option<Value>) 
         "missing modelId or effort"
     );
     let mut commands = vec![];
-    let mut efforts = &snap.available_efforts;
     if !id.is_empty() {
         ensure!(snap.supports_model_switch, "model switching unsupported");
         let family = snap
@@ -89,16 +88,18 @@ pub(super) async fn models(m: &Mesh, mut r: SessionRecord, body: Option<Value>) 
         s.model_id.clone_from(&family.id);
         s.model_label.clone_from(&family.label);
         s.model_short.clone_from(&family.short_label);
-        efforts = &family.efforts;
-        if !efforts.contains(&s.effort) {
+        if !family.efforts.contains(&s.effort) {
             s.effort.clone_from(&family.default_effort)
         }
         commands.push(p.build_switch_model_command(family, effort));
+        // From here on it is about the new model.
+        snap.available_efforts = family.efforts.clone();
+        snap.supports_effort_switch = !snap.available_efforts.is_empty();
     }
     let model_effort = s.effort.clone();
     if !effort.is_empty() {
         ensure!(
-            snap.supports_effort_switch && efforts.iter().any(|s| s == effort),
+            snap.supports_effort_switch && snap.available_efforts.iter().any(|s| s == effort),
             "unsupported effort"
         );
         s.effort = effort.to_string();
@@ -147,13 +148,16 @@ pub(super) async fn models(m: &Mesh, mut r: SessionRecord, body: Option<Value>) 
         if i + 1 < commands.len() {
             applied.session.effort.clone_from(&model_effort);
         }
+        let is_other_model = !id.is_empty();
         let session = m
             .db(move |m| {
                 let mut live = current(m, &applied)?;
                 let s = &mut live.session;
-                s.model_id = applied.session.model_id;
-                s.model_label = applied.session.model_label;
-                s.model_short = applied.session.model_short;
+                if is_other_model {
+                    s.model_id = applied.session.model_id;
+                    s.model_label = applied.session.model_label;
+                    s.model_short = applied.session.model_short;
+                }
                 s.effort = applied.session.effort;
                 s.updated_at = chrono::Utc::now();
                 SessionService::new(m.store.clone()).upsert(&live)?;
@@ -165,4 +169,75 @@ pub(super) async fn models(m: &Mesh, mut r: SessionRecord, body: Option<Value>) 
         }
     }
     Err(error(ERR_BAD_REQUEST, "no switch command"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_fixture::AgentFixture;
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+    /// An agy that shows this, and whose session has this model.
+    async fn agy(screen: &str, label: &str) -> Result<(AgentFixture, SessionRecord)> {
+        let mut f = AgentFixture::of("agy").await?;
+        let bin = f.dir().join("bin");
+        fs::create_dir(&bin)?;
+        let exe = bin.join("agy");
+        fs::write(
+            &exe,
+            "#!/bin/sh\nprintf 'sample-high  Sample (High)\\nsample-low  Sample (Low)\\norchestrator  Orchestrator (Neon)\\n'\n",
+        )?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+        let env = [
+            ("HOME", f.dir().display().to_string()),
+            ("PATH", bin.display().to_string()),
+        ];
+        let mesh = Arc::get_mut(&mut f.mesh.0).expect("nobody else has it");
+        mesh.providers.env = env.map(|(k, v)| (k.to_owned(), v)).into();
+        f.draw(screen).await?;
+        f.mesh.sample_screen(f.pane.clone()).await?;
+        let sessions = SessionService::new(f.mesh.store.clone());
+        let mut record = sessions
+            .by_instance(f.pane.instance_id.as_str())?
+            .expect("a session");
+        record.session.status = SessionStatus::Idle;
+        record.state_known = true;
+        record.session.model_id = "sample-high".into();
+        record.session.model_label = label.into();
+        record.session.effort = "high".into();
+        f.mesh.note_status(&record)?;
+        sessions.upsert(&record)?;
+        Ok((f, record))
+    }
+
+    #[tokio::test]
+    async fn from_an_orchestrator_to_a_model_with_an_effort() -> Result<()> {
+        let bar = "Orchestrator (Neon) │ ctx 5%";
+        let (f, record) = agy(bar, "Orchestrator (Neon)").await?;
+        let now = models(&f.mesh, record.clone(), None).await?;
+        assert_eq!(now["supportsEffortSwitch"], false, "{now}");
+        let wish = json!({"modelId":"sample","effort":"low"});
+        let result = models(&f.mesh, record, Some(wish)).await?;
+        let catalog = &result["catalog"];
+        assert_eq!(catalog["currentModelLabel"], "Sample", "{result}");
+        assert_eq!(catalog["currentEffort"], "low");
+        assert_eq!(catalog["supportsEffortSwitch"], true);
+        assert!(f.received().await?.contains("/model sample-low"));
+        f.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn another_effort_leaves_the_model() -> Result<()> {
+        // Nothing on the screen tells the model.
+        let (f, record) = agy("ready", "Sample (High)").await?;
+        let result = models(&f.mesh, record, Some(json!({"effort":"low"}))).await?;
+        let session = &result["session"];
+        assert_eq!(session["modelLabel"], "Sample (High)", "{result}");
+        assert_eq!(session["modelId"], "sample-high");
+        assert_eq!(session["effort"], "low");
+        assert!(f.received().await?.contains("/effort low"));
+        f.close().await;
+        Ok(())
+    }
 }

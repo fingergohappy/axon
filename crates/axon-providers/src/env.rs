@@ -62,32 +62,32 @@ pub(crate) async fn all_open_files(pid: u32, env: &EnvMap) -> Option<Vec<PathBuf
 }
 
 pub(crate) async fn open_files(pid: u32, env: &EnvMap) -> Option<Vec<PathBuf>> {
+    let env = env.clone();
+    tokio::task::spawn_blocking(move || open_files_now(pid, &env))
+        .await
+        .ok()?
+}
+
+/// The same on this thread. None if they could not be listed.
+pub(crate) fn open_files_now(pid: u32, env: &EnvMap) -> Option<Vec<PathBuf>> {
     if pid <= 1 {
         return None;
     }
+    let root = env.get("AXON_PROC_ROOT");
     #[cfg(target_os = "macos")]
-    if !env.contains_key("AXON_PROC_ROOT") {
-        return tokio::task::spawn_blocking(move || {
-            let mut targets = axon_mux::proc::open_file_paths(pid)?;
-            targets.sort();
-            Some(targets)
-        })
-        .await
-        .ok()?;
-    }
-    let root = env.get("AXON_PROC_ROOT").map_or("/proc", String::as_str);
-    let fd_dir = Path::new(root).join(pid.to_string()).join("fd");
-    tokio::task::spawn_blocking(move || {
-        let mut targets: Vec<_> = fs::read_dir(fd_dir)
-            .ok()?
-            .flatten()
-            .filter_map(|e| fs::read_link(e.path()).ok())
-            .collect();
+    if root.is_none() {
+        let mut targets = axon_mux::proc::open_file_paths(pid)?;
         targets.sort();
-        Some(targets)
-    })
-    .await
-    .ok()?
+        return Some(targets);
+    }
+    let fd_dir = Path::new(root.map_or("/proc", String::as_str)).join(format!("{pid}/fd"));
+    let mut targets: Vec<_> = fs::read_dir(fd_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| fs::read_link(e.path()).ok())
+        .collect();
+    targets.sort();
+    Some(targets)
 }
 
 #[cfg(test)]

@@ -593,6 +593,15 @@ pub(super) fn follow_process(record: &mut SessionRecord, pid: u32) -> bool {
         record.hook_at = None;
         record.native_session_id.clear();
         record.transcript_path.clear();
+        let s = &mut record.session;
+        for field in [
+            &mut s.model_id,
+            &mut s.model_label,
+            &mut s.model_short,
+            &mut s.effort,
+        ] {
+            field.clear();
+        }
     }
     is_new
 }
@@ -667,6 +676,21 @@ fn update_usage(record: &mut SessionRecord, screen: &str, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_process_has_another_model() {
+        let mut record = crate::runtime::fixture();
+        let pid = std::process::id();
+        follow_process(&mut record, pid);
+        record.session.model_label = "Sample (High)".into();
+        record.session.effort = "high".into();
+        assert!(!follow_process(&mut record, pid));
+        assert_eq!(record.session.effort, "high");
+        record.process = format!("{pid}:1");
+        assert!(follow_process(&mut record, pid));
+        let session = &record.session;
+        assert_eq!([&session.model_label, &session.effort], [""; 2]);
+    }
 
     #[test]
     fn a_model_that_is_not_known_replaces_an_old_one_only_if_that_is_sure() {

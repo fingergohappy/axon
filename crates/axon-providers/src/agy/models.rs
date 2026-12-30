@@ -245,34 +245,50 @@ pub(super) fn inspect(
     screen: &str,
     path: &str,
     choice: &mut Choice,
+    // Whether the log could be read.
+    is_logged: bool,
 ) -> ModelStateSnapshot {
     let mut state = ModelStateSnapshot {
         supports_model_switch: !models.is_empty(),
+        supports_effort_switch: true,
         available_efforts: EFFORTS[..3].iter().map(|s| s.to_string()).collect(),
+        // Without the list there is no id for the name.
+        is_complete: is_logged && !models.is_empty(),
         models,
         ..Default::default()
     };
-    if let Some(shown) = status_line(screen, &state.models) {
-        choice.shown = Some(shown);
+    let line = status_line(screen, &state.models);
+    if line.is_some() {
+        choice.shown.clone_from(&line);
     }
-    let chosen = choice.model();
     let shown = choice.shown.clone();
-    let mut model = chosen.or_else(|| Some(shown.as_ref()?.model.clone()));
+    let line = line.filter(|_| !is_logged).map(|line| line.model);
+    let model = line.or_else(|| choice.model());
+    let Some(mut model) = model.or_else(|| Some(shown.as_ref()?.model.clone())) else {
+        return state;
+    };
     let mut effort = None;
-    if model.as_ref().is_some_and(|m| ORCHESTRATOR.is_match(m)) {
+    if ORCHESTRATOR.is_match(&model) {
         let answered = choice.planner(path);
-        let answered = answered.and_then(|id| label_of(&id, &state.models));
+        let is_read = answered.is_ok();
+        let answered = answered.ok().flatten();
+        let label = answered.as_ref().and_then(|id| label_of(id, &state.models));
         let shown = shown.filter(|s| ORCHESTRATOR.is_match(&s.model));
-        let planner = answered.or_else(|| shown?.planner);
+        let planner = label.or_else(|| shown?.planner);
         if let Some(caps) = planner.as_ref().and_then(|p| EFFORT.captures(p)) {
             // The name in the log stays the same with any planner.
-            model = Some(orchestrator(&caps[1]));
+            model = orchestrator(&caps[1]);
             effort = Some(caps[2].to_ascii_lowercase());
+        } else if !is_read || (answered.is_some() && state.models.is_empty()) {
+            // There is a planner, but not known which one until the file or
+            // the list of the models can be read.
+            state.is_complete = false;
+            state.supports_effort_switch = false;
+            state.available_efforts.clear();
+            return state;
         }
     }
-    if let Some(model) = model {
-        identify(&model, &mut state);
-    }
+    identify(&model, &mut state);
     if let Some(effort) = effort {
         state.current_effort = effort;
     }
