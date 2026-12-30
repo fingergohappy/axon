@@ -151,8 +151,11 @@ mod tests {
             other.take();
             bind()
         };
-        let listener = wait(&m, TCP, &address, tried, again).await.unwrap();
-        assert_eq!((count, listener.local_addr()?.to_string()), (1, address));
+        let waiting = wait(&m, TCP, &address, tried, again);
+        let listener = tokio::time::timeout(10 * RETRY, waiting).await?.unwrap();
+        assert_eq!(listener.local_addr()?.to_string(), address);
+        // Something else can have the port for a moment.
+        assert!(count >= 1);
         let all = list(State(m.clone())).await.ok().unwrap().0;
         assert_eq!((all[0].key, &all[0].problem), (TCP, &None));
         Ok(())

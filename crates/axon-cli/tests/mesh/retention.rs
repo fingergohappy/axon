@@ -965,7 +965,8 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
     };
 
     // Stub `claude`: records argv, CLAUDE_CONFIG_DIR, and SECRET_TOKEN on each launch;
-    // stays alive until `exit_flag` appears, then exits cleanly with code 0.
+    // stays alive until `exit_flag` appears, then exits cleanly with code 0. Both stubs rename
+    // what they have written, so a file that is there is complete.
     let stub_claude = stub_bin.join("claude");
     fs::write(
         &stub_claude,
@@ -973,7 +974,8 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
             "#!{}\n\
              mode=initial\n\
              for a in \"$@\"; do [ \"$a\" = \"--resume\" ] && mode=restored; done\n\
-             {{ printf 'ARGV=%s\\n' \"$*\"; printf 'CLAUDE_CONFIG_DIR=%s\\n' \"${{CLAUDE_CONFIG_DIR:-}}\"; printf 'SECRET_TOKEN=%s\\n' \"${{SECRET_TOKEN:-}}\"; }} > '{}/claude-'\"$mode\"'.txt'\n\
+             {{ printf 'ARGV=%s\\n' \"$*\"; printf 'CLAUDE_CONFIG_DIR=%s\\n' \"${{CLAUDE_CONFIG_DIR:-}}\"; printf 'SECRET_TOKEN=%s\\n' \"${{SECRET_TOKEN:-}}\"; }} > \"$0.$$\"\n\
+             mv \"$0.$$\" '{}/claude-'\"$mode\"'.txt'\n\
              while [ ! -f '{}' ]; do sleep 0.05; done\n\
              exit 0\n",
             interpreter("claude").display(),
@@ -1001,7 +1003,8 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
                prev=\"$a\"\n\
              done\n\
              if [ \"$mode\" = \"restored\" ]; then\n\
-               printf 'ARGV=%s\\n' \"$*\" > '{}/agy-restored-'\"$sid\"'.txt'\n\
+               printf 'ARGV=%s\\n' \"$*\" > \"$0.$$\"\n\
+               mv \"$0.$$\" '{}/agy-restored-'\"$sid\"'.txt'\n\
                if [ \"$sid\" = \"agy-fail-id\" ] && [ -f '{}' ]; then exit 42; fi\n\
              fi\n\
              while true; do sleep 0.1; done\n",
@@ -1379,7 +1382,7 @@ fn panes_that_ended_with_the_daemon_are_over_and_persisted_agents_come_back() {
     });
 
     node.start_with(&[("PATH", &path)]);
-    eventually("the agent is back", || log.is_file());
+    eventually("the agent is back", || has_lines(&log, 1));
     assert_eq!(fs::read_to_string(&log).unwrap().trim(), "resume t-1");
     let state = |key: &PaneKey| {
         let sql = "SELECT lifecycle_state FROM pane_instances WHERE pane_key=? ORDER BY rowid DESC";
@@ -1619,8 +1622,7 @@ fn a_codex_that_axon_resumes_has_its_own_process() {
         fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o755)).unwrap();
     };
     let started = |what: &str| {
-        eventually(what, || log.is_file());
-        eventually(what, || !fs::read_to_string(&log).unwrap().is_empty());
+        eventually(what, || has_lines(&log, 1));
         let line = fs::read_to_string(&log).unwrap();
         fs::remove_file(&log).unwrap();
         line.trim_end().to_owned()
@@ -1699,6 +1701,11 @@ fn persist_before_restart(node: &Node, n: u32, provider: &str) {
         .unwrap();
 }
 
+/// A file is there before its text, so this looks for so many complete lines.
+fn has_lines(file: &Path, count: usize) -> bool {
+    fs::read_to_string(file).is_ok_and(|text| text.matches('\n').count() >= count)
+}
+
 /// The live windows in their order.
 fn live_windows(node: &Node) -> Vec<String> {
     let db = node.db();
@@ -1748,7 +1755,7 @@ fn a_codex_that_does_not_answer_holds_up_nobody_else() {
         live_windows(&node) == ["window 1", "window 2", "window 3", "window 4"]
     });
     let said = || fs::read_to_string(&log).unwrap();
-    eventually("both run", || said().lines().count() == 3);
+    eventually("both run", || has_lines(&log, 3));
     // Asked once for both of them.
     let resumed = "--no-daemon resume t-1";
     assert_eq!(
