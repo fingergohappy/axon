@@ -314,7 +314,7 @@ impl AgentProvider for ClaudeProvider {
 
     async fn inspect_model_state(
         &self,
-        _pane: &str,
+        _: u32,
         screen: &str,
         transcript: &str,
         env: &EnvMap,

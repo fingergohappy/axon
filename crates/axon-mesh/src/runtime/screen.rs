@@ -8,7 +8,10 @@ use axon_dispatch::{
     PersistService, SessionRecord, SessionService, WorkspaceTreeService, tree::PaneInstance,
 };
 use axon_mux::{Mux, ProcessInfo, ProcessSnapshot, boot_id, read_start_time};
-use axon_proto::{v1::SessionStatus, v2::PaneLifecycleState};
+use axon_proto::{
+    v1::{AgentSession, SessionStatus},
+    v2::PaneLifecycleState,
+};
 use axon_providers::{ModelStateSnapshot, NativeSession, usage};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
@@ -348,10 +351,10 @@ impl Mesh {
             .get(record.session.provider)
             .context("unknown provider")?;
         if let Ok(model) = adapter
-            .inspect_model_state(name, &screen, &record.transcript_path, &self.providers.env)
+            .inspect_model_state(pid, &screen, &record.transcript_path, &self.providers.env)
             .await
         {
-            update_model(&mut record, model);
+            update_model(&mut record.session, &model);
         }
         // Right after a stopped turn without a report from the agent, silence
         // means that it really stopped: a working agent keeps drawing.
@@ -590,6 +593,15 @@ pub(super) fn follow_process(record: &mut SessionRecord, pid: u32) -> bool {
         record.hook_at = None;
         record.native_session_id.clear();
         record.transcript_path.clear();
+        let s = &mut record.session;
+        for field in [
+            &mut s.model_id,
+            &mut s.model_label,
+            &mut s.model_short,
+            &mut s.effort,
+        ] {
+            field.clear();
+        }
     }
     is_new
 }
@@ -628,23 +640,19 @@ fn apply_native_session(record: &mut SessionRecord, native: NativeSession) {
     record.transcript_path = native.transcript_path;
 }
 
-fn update_model(record: &mut SessionRecord, model: ModelStateSnapshot) {
-    let s = &mut record.session;
-    if !model.current_model_id.is_empty() {
-        s.model_id = model.current_model_id;
-    }
-    if !model.current_model_label.is_empty() {
-        s.model_label = model.current_model_label;
-    }
-    if !model.current_effort.is_empty() {
-        s.effort = model.current_effort;
-    }
-    if let Some(choice) = model
-        .models
-        .iter()
-        .find(|m| m.id == model.current_family_id)
-    {
-        s.model_short.clone_from(&choice.short_label);
+pub(crate) fn update_model(s: &mut AgentSession, model: &ModelStateSnapshot) {
+    let set = |field: &mut String, value: &String| {
+        if model.is_complete || !value.is_empty() {
+            field.clone_from(value);
+        }
+    };
+    set(&mut s.model_id, &model.current_model_id);
+    set(&mut s.model_label, &model.current_model_label);
+    set(&mut s.effort, &model.current_effort);
+    let mut families = model.models.iter();
+    match families.find(|m| m.id == model.current_family_id) {
+        Some(family) => s.model_short.clone_from(&family.short_label),
+        None => set(&mut s.model_short, &String::new()),
     }
 }
 
@@ -668,6 +676,47 @@ fn update_usage(record: &mut SessionRecord, screen: &str, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_process_has_another_model() {
+        let mut record = crate::runtime::fixture();
+        let pid = std::process::id();
+        follow_process(&mut record, pid);
+        record.session.model_label = "Sample (High)".into();
+        record.session.effort = "high".into();
+        assert!(!follow_process(&mut record, pid));
+        assert_eq!(record.session.effort, "high");
+        record.process = format!("{pid}:1");
+        assert!(follow_process(&mut record, pid));
+        let session = &record.session;
+        assert_eq!([&session.model_label, &session.effort], [""; 2]);
+    }
+
+    #[test]
+    fn a_model_that_is_not_known_replaces_an_old_one_only_if_that_is_sure() {
+        let mut session = crate::runtime::fixture().session;
+        let chosen = ModelStateSnapshot {
+            current_model_id: "sample-high".into(),
+            current_model_label: "Sample (High)".into(),
+            current_effort: "high".into(),
+            is_complete: true,
+            ..Default::default()
+        };
+        update_model(&mut session, &chosen);
+        let first = session.clone();
+        update_model(&mut session, &chosen);
+        assert_eq!(session, first, "nothing to tell the phones");
+        // Its status line was hidden.
+        update_model(&mut session, &ModelStateSnapshot::default());
+        assert_eq!(session, first);
+        let unknown = ModelStateSnapshot {
+            is_complete: true,
+            ..Default::default()
+        };
+        update_model(&mut session, &unknown);
+        let left = [&session.model_id, &session.model_label, &session.effort];
+        assert_eq!(left, [""; 3]);
+    }
 
     #[test]
     fn snapshot_requires_the_same_boot_process_and_start_time() {

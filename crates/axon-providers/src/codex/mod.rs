@@ -348,7 +348,7 @@ impl AgentProvider for CodexProvider {
 
     async fn inspect_model_state(
         &self,
-        _: &str,
+        _: u32,
         screen: &str,
         transcript: &str,
         env: &EnvMap,

@@ -1,5 +1,6 @@
 //! Google Antigravity CLI.
 mod background;
+mod choice;
 mod history;
 mod models;
 pub(crate) use history::requests;
@@ -31,6 +32,7 @@ use crate::{
 #[derive(Default)]
 pub struct AgyProvider {
     catalog: models::Catalog,
+    choices: Arc<choice::Choices>,
 }
 
 fn gemini(env: &EnvMap) -> Option<PathBuf> {
@@ -345,17 +347,21 @@ impl AgentProvider for AgyProvider {
 
     async fn inspect_model_state(
         &self,
-        _: &str,
+        agent_pid: u32,
         screen: &str,
         path: &str,
         env: &EnvMap,
     ) -> anyhow::Result<ModelStateSnapshot> {
         let models = self.catalog.get(env).await;
         let (screen, path, env) = (screen.to_owned(), path.to_owned(), env.clone());
-        Ok(
-            tokio::task::spawn_blocking(move || models::inspect(models, &screen, &path, &env))
-                .await?,
-        )
+        let choices = self.choices.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            choices.with(agent_pid, |choice| {
+                let log = choice.read_log(agent_pid, &env);
+                models::inspect(models, &screen, &path, choice, log.is_ok())
+            })
+        })
+        .await?)
     }
 
     fn build_switch_model_command(&self, family: &ModelFamilyOption, effort: &str) -> String {

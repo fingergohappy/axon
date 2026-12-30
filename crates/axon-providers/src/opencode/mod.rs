@@ -125,7 +125,7 @@ impl AgentProvider for OpenCodeProvider {
     }
     async fn inspect_model_state(
         &self,
-        _: &str,
+        _: u32,
         screen: &str,
         _: &str,
         _: &EnvMap,
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(temp.path().read_dir().unwrap().count(), 0);
         let state = p
             .inspect_model_state(
-                "",
+                0,
                 "Model: outdated\n┃ Build · \x1b[32mvendor/model-x\x1b[0m · high",
                 "",
                 &env,
