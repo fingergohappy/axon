@@ -1973,6 +1973,9 @@ async fn an_agent_that_the_user_has_used_is_not_taken_for_a_new_one() -> Result<
         (&["go\r"], true),
         (&["go", "\x1b[13u"], true),
         (&["go", "\x1b[57414u"], true),
+        // Text and Enter in one piece, however Enter is encoded.
+        (&["go\x1b[13u"], true),
+        (&["go\x1b[27;1;13~"], true),
     ] {
         for key in keys {
             f.keys(key).await?;

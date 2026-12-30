@@ -113,6 +113,8 @@ fn line_count(n: usize) -> usize {
 async fn run(m: &Mesh, key: &PaneKey, launch: &InstanceId, action: &Action) -> Result<Value> {
     if !action.command.trim().is_empty() {
         let command = format!("{}\r", action.command.trim());
+        let now = chrono::Utc::now();
+        m.last_sent.lock().unwrap().insert(launch.clone(), now);
         interaction::input(m, key, launch, command.as_bytes()).await?;
         let wait = if action.wait_ms == 0 {
             800

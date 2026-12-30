@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axon_dispatch::{SessionService, WorkspaceTreeService};
 use axon_mux::{Mux, SpawnRequest};
 use axon_proto::{
@@ -185,8 +185,15 @@ impl AgentFixture {
 
     /// Another daemon takes the place of this one. The agent goes on.
     pub async fn restart(&mut self) -> Result<()> {
+        self.restart_at(chrono::Utc::now()).await
+    }
+
+    /// The same, but as if it had started then.
+    pub async fn restart_at(&mut self, started: chrono::DateTime<chrono::Utc>) -> Result<()> {
         let cfg = self.mesh.config.clone();
         self.mesh = Self::daemon(cfg, self._dir.path(), self._stop.subscribe())?;
+        let mesh = std::sync::Arc::get_mut(&mut self.mesh.0);
+        mesh.context("the daemon is in use")?.started = started;
         let shims = self.mesh.mux.reconcile_shims().await?;
         ensure!(shims.live.len() == 1, "the agent is gone: {shims:?}");
         Ok(())

@@ -13,6 +13,9 @@ use crate::{
 
 /// Somebody types this in the terminal, where it arrives.
 pub(super) async fn types(f: &AgentFixture, text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
     phone(f, "keys", None, json!({"text": text})).await?;
     f.mesh.db(|_| Ok(())).await
 }
@@ -37,11 +40,14 @@ pub(super) fn first(f: &AgentFixture) -> Result<String> {
     Ok(record(f)?.session.queue[0].id.clone())
 }
 
-/// Nothing was sent for a while, so no report of it can still come.
-fn long_after(f: &AgentFixture) {
-    let at = chrono::Utc::now() - chrono::Duration::seconds(31);
+fn ago(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::seconds(seconds)
+}
+
+/// The last message was sent so many seconds ago.
+fn sent_before(f: &AgentFixture, seconds: i64) {
     let mut last = f.mesh.last_sent.lock().unwrap();
-    last.insert(f.pane.instance_id.clone(), at);
+    last.insert(f.pane.instance_id.clone(), ago(seconds));
 }
 
 /// The user has this one sent, whatever is in the box.
@@ -92,14 +98,16 @@ async fn a_message_that_was_alone_in_the_box_leaves_it_empty() -> Result<()> {
                 let what = format!("{program} {keys:?} {restarts}");
                 types(&f, keys).await?;
                 if restarts {
-                    f.restart().await?;
+                    // This one knows of nothing that was sent.
+                    f.restart_at(ago(31)).await?;
                     has_reported(&f, program)?;
                     f.report(SessionStatus::Idle)?;
+                } else {
+                    sent_before(&f, 31);
                 }
                 send(&f, "one", "queue").await?;
                 send(&f, "two", "queue").await?;
                 assert!(!deliver(&f).await?, "{what}");
-                long_after(&f);
                 send_first(&f, "send_now").await?;
                 assert!(holds_text(&f).await?, "{what}");
                 reports(&f, program, "one")?;
@@ -119,36 +127,120 @@ async fn a_message_that_was_alone_in_the_box_leaves_it_empty() -> Result<()> {
     Ok(())
 }
 
-/// The report can be that of an earlier one with the same words, while Enter has
-/// not sent this one.
+/// Then Enter has not sent this one, and the report is that of another one with
+/// the same words, however late it comes.
 #[tokio::test]
-async fn the_same_words_do_not_count_soon_after_another_message() -> Result<()> {
-    for program in ["claude", "codex"] {
-        let f = resting(program).await?;
-        types(&f, "好\r").await?;
-        types(&f, "half ").await?;
+async fn the_same_words_do_not_empty_a_box_with_text() -> Result<()> {
+    for (before, keys) in [
+        ("", "half "),
+        ("", "half\\"),
+        ("", "/model"),
+        ("", "half\x1b[D"),
+        ("", "\x1b[Ahalf"),
+        // What was there before the daemon started is unknown, this is not.
+        ("\x1b[A", "x"),
+    ] {
+        let mut f = resting("claude").await?;
+        types(&f, before).await?;
+        f.restart_at(ago(31)).await?;
+        has_reported(&f, "claude")?;
+        f.report(SessionStatus::Idle)?;
+        types(&f, keys).await?;
         send_now(&f, "好").await?;
-        reports(&f, program, "好")?;
-        assert!(holds_text(&f).await?, "{program}");
-
-        // Nor if something was pressed, which may have come after Enter.
-        long_after(&f);
-        send_now(&f, "好").await?;
-        types(&f, "x").await?;
-        reports(&f, program, "好")?;
-        assert!(holds_text(&f).await?, "{program}");
+        reports(&f, "claude", "好")?;
+        assert!(holds_text(&f).await?, "{before:?} {keys:?}");
         f.close().await;
     }
-    // Nobody knows what was sent before this daemon started.
-    let mut f = resting("claude").await?;
-    types(&f, "half ").await?;
-    f.restart().await?;
-    has_reported(&f, "claude")?;
-    f.report(SessionStatus::Idle)?;
-    send_now(&f, "好").await?;
-    reports(&f, "claude", "好")?;
-    assert!(holds_text(&f).await?);
-    f.close().await;
+    Ok(())
+}
+
+/// The report can be that of an earlier message with the same words, while Enter
+/// has not sent this one.
+#[tokio::test]
+async fn the_same_words_do_not_count_soon_after_another_message() -> Result<()> {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Sent {
+        Typed(&'static str),
+        /// Esc has put it back into the box.
+        Again,
+        /// The dialog has just gone, which was not reported yet.
+        AfterDialog,
+        FromPhone,
+        /// `/tmux/panes/{id}/run`
+        Run,
+    }
+    use Sent::*;
+    for sent in [
+        Typed("好\r"),
+        Typed("好\x1b[13u"),
+        Typed("好\x1b[27;1;13~"),
+        Again,
+        AfterDialog,
+        FromPhone,
+        Run,
+    ] {
+        let f = resting("claude").await?;
+        let status = match sent {
+            Again => SessionStatus::Running,
+            AfterDialog => SessionStatus::Waiting,
+            _ => SessionStatus::Idle,
+        };
+        f.report(status)?;
+        sent_before(&f, 31);
+        match sent {
+            Typed(keys) => types(&f, keys).await?,
+            Again => {
+                types(&f, "\x1b").await?;
+                f.report(SessionStatus::Idle)?;
+                types(&f, "\r").await?;
+            }
+            AfterDialog => types(&f, "好\r").await?,
+            FromPhone => drop(send_now(&f, "好").await?),
+            Run => {
+                let body = json!({"command": "好", "waitMs": 1}).to_string();
+                let request = axum::extract::Request::post("/").body(body.into())?;
+                let pane = f.pane.pane_key.pane_id().to_string();
+                let action = Some("run".into());
+                crate::compat::handle(&f.mesh, "panes", Some(pane), action, request).await?;
+            }
+        }
+        f.report(SessionStatus::Idle)?;
+        types(&f, "\x1b[A").await?;
+        send_now(&f, "好").await?;
+        reports(&f, "claude", "好")?;
+        assert!(holds_text(&f).await?, "{sent:?}");
+        f.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_same_words_count_after_a_while_if_nothing_was_pressed() -> Result<()> {
+    for (seconds, restarts, key, empties) in [
+        (20, false, "", false),
+        (31, false, "", true),
+        (31, false, "x", false),
+        (20, true, "", false),
+        (31, true, "", true),
+        // The clock was set back.
+        (-60, false, "", false),
+    ] {
+        let mut f = resting("claude").await?;
+        types(&f, "\x1b[A").await?;
+        if restarts {
+            f.restart_at(ago(seconds)).await?;
+            has_reported(&f, "claude")?;
+            f.report(SessionStatus::Idle)?;
+        } else {
+            sent_before(&f, seconds);
+        }
+        send_now(&f, "好").await?;
+        types(&f, key).await?;
+        reports(&f, "claude", "好")?;
+        let what = format!("{seconds} {restarts} {key:?}");
+        assert_eq!(holds_text(&f).await?, !empties, "{what}");
+        f.close().await;
+    }
     Ok(())
 }
 
@@ -352,8 +444,11 @@ async fn a_message_past_the_box_leaves_what_is_in_it() -> Result<()> {
     let got = f.mesh.mailboxes.full_reader(&f.pane.instance_id);
     types(&f, "half a thought").await?;
     send(&f, "one", "queue").await?;
+    sent_before(&f, 31);
     let now = json!({"action": "send_now"});
     phone(&f, "queue", Some(&first(&f)?), now).await?;
+    let last = f.mesh.last_sent.lock().unwrap()[&f.pane.instance_id];
+    assert!(last > ago(30));
     f.received().await?;
     assert_eq!(got.lock().unwrap()[0].0, "one");
     f.hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "one"}))?;

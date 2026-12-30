@@ -1378,6 +1378,8 @@ impl Mesh {
         let mut choices = 0;
         // Whether these keys refuse the dialog, and whether by Esc.
         let mut refuses = None;
+        // Whether they send text.
+        let mut sends = false;
         let changed = {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
@@ -1397,7 +1399,10 @@ impl Mesh {
                     refuses = keys.contains(&MenuKey::No).then_some(false);
                 } else {
                     let typed = state.dialog.holds_text();
+                    let submits = state.dialog.submits();
                     state.dialog.feed(bytes);
+                    // The dialog may be gone already.
+                    sends = state.dialog.submits() != submits;
                     // The text belongs to the choice.
                     let enter = menu_keys(bytes) == Some(vec![MenuKey::Enter]);
                     choices = usize::from(typed && !state.dialog.holds_text() && enter);
@@ -1420,14 +1425,14 @@ impl Mesh {
                     Some(keys) => keys.contains(&MenuKey::Enter),
                     None => bytes.contains(&b'\r'),
                 };
-                if enter && (status.is_none() || keys.is_none() || !state.tracker.is_clean()) {
-                    let mut last = self.last_sent.lock().unwrap();
-                    last.insert(instance.clone(), chrono::Utc::now());
-                }
+                // After Esc the agent may have put its prompt back.
+                let has_text = !state.tracker.is_clean() || state.interrupted;
+                sends = enter && (status.is_none() || keys.is_none() || has_text);
                 let (submits, menu) = (state.tracker.submits(), state.tracker.has_menu());
                 let exits = state.tracker.exits();
                 let escs = state.tracker.free_escs();
                 state.tracker.feed(bytes);
+                sends |= keys.is_none() && state.tracker.submits() != submits;
                 if state.tracker.exits() != exits {
                     state.menu_closed = state.last_key;
                 }
@@ -1455,6 +1460,10 @@ impl Mesh {
             }
             state.stored() != before
         };
+        if sends {
+            let mut last = self.last_sent.lock().unwrap();
+            last.insert(instance.clone(), chrono::Utc::now());
+        }
         if let Some(by_esc) = refuses {
             self.dialogs.lock().unwrap().refuse_first(instance, by_esc);
         }

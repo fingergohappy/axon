@@ -29,8 +29,9 @@ pub(crate) struct Boxed {
     pub(crate) entered_at: Option<Instant>,
     /// Something was pressed that may have come before Enter or after it.
     is_disturbed: bool,
-    /// The report of what was sent before it may still come.
-    follows_another: bool,
+    /// Whether a report of just this text can mean that there was nothing else in
+    /// the box. Otherwise it is that of an earlier message with the same words.
+    may_be_alone: bool,
 }
 
 /// What stood in the box before a message.
@@ -54,13 +55,11 @@ impl DraftState {
     pub(crate) fn prompt_reported(&mut self, prompt: &str) {
         let prompt = without_space(prompt);
         let is_this = |message: &mut Boxed| {
-            // With what was in the box before it, it is longer. If it is the same,
-            // the box was empty, whatever the keys made of it, or this is the
-            // report of an earlier message with the same words.
+            // With what was in the box before it, it is longer.
             message.entered_at.is_some()
                 && !message.text.is_empty()
                 && prompt.ends_with(&message.text)
-                && (prompt != message.text || !message.follows_another)
+                && (prompt != message.text || message.may_be_alone)
         };
         let Some(message) = self.boxed.take_if(is_this) else {
             return;
@@ -166,9 +165,11 @@ impl Mesh {
         instance: &InstanceId,
         text: &str,
     ) -> Option<(u64, Before)> {
-        // Nobody knows what was sent before the daemon started.
+        // The report of what was sent before may still come. Nobody knows what
+        // that was if the daemon has just started.
         let last_sent = self.last_sent.lock().unwrap().get(instance).copied();
         let since = chrono::Utc::now() - last_sent.unwrap_or(self.started);
+        let may_be_late = since.to_std().unwrap_or_default() < REPORTED_WITHIN;
         let mut drafts = self.drafts.lock().unwrap();
         let draft = drafts.get_mut(instance)?;
         let before = match &draft.tracker {
@@ -182,7 +183,7 @@ impl Mesh {
             text: without_space(text),
             entered_at: None,
             is_disturbed: self.has_keys_under_way(instance) || !draft.tracker.is_between_keys(),
-            follows_another: since.to_std().unwrap_or_default() < REPORTED_WITHIN,
+            may_be_alone: draft.tracker.may_be_empty() && !may_be_late,
         });
         Some((id, before))
     }

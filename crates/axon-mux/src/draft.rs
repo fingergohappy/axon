@@ -10,7 +10,9 @@ const MAX_PENDING: usize = 4096;
 pub struct DraftTracker {
     /// Characters in the box, or None when it holds an unknown amount.
     typed: Option<usize>,
-    /// How many of them are white space at the start.
+    /// If that is unknown: how many characters are there in any case.
+    at_least: usize,
+    /// How many of those typed are white space at the start.
     blanks: usize,
     /// Esc was the last thing that happened to an empty box. Agents may put
     /// the interrupted prompt back into it.
@@ -41,6 +43,7 @@ impl Default for DraftTracker {
     fn default() -> Self {
         Self {
             typed: Some(0),
+            at_least: 0,
             blanks: 0,
             escaped: false,
             command: false,
@@ -131,9 +134,20 @@ impl DraftTracker {
         !self.holds_text() && self.is_between_keys()
     }
 
-    /// Something may have been typed that was not seen here.
+    /// Something may have been typed that was not seen here. What was typed
+    /// before is still there.
     pub fn unsure(&mut self) {
+        self.at_least = self.typed.unwrap_or(self.at_least);
         self.typed = None;
+    }
+
+    /// Whether the box may be empty, or hold white space only, as far as the
+    /// keys tell.
+    pub fn may_be_empty(&self) -> bool {
+        match self.typed {
+            Some(n) => n == self.blanks,
+            None => self.at_least == 0,
+        }
     }
 
     /// Whether a menu may have the keyboard.
@@ -211,7 +225,7 @@ impl DraftTracker {
             }
             let Some((seq, len)) = escape(rest) else {
                 if rest.len() > MAX_PENDING {
-                    self.typed = None;
+                    self.unsure();
                 } else {
                     self.pending = rest.to_vec();
                 }
@@ -227,12 +241,14 @@ impl DraftTracker {
             self.blanks += 1;
         }
         self.typed = self.typed.map(|n| n + 1);
+        self.at_least += 1;
         self.escaped = false;
         self.after_backslash = false;
     }
 
     fn clear(&mut self) {
         self.typed = Some(0);
+        self.at_least = 0;
         self.blanks = 0;
         self.escaped = false;
         self.command = false;
@@ -282,8 +298,18 @@ impl DraftTracker {
         self.lines = true;
     }
 
+    /// Nobody can tell how much is left.
+    fn delete_some(&mut self) {
+        if self.typed != Some(0) {
+            self.typed = None;
+        }
+        self.at_least = 0;
+        self.after_backslash = false;
+    }
+
     /// Ctrl+U deletes up to the start of the line.
     fn delete_line(&mut self) {
+        self.at_least = 0;
         if self.typed.is_some() && !self.lines {
             self.typed = Some(0);
             self.blanks = 0;
@@ -294,6 +320,7 @@ impl DraftTracker {
 
     fn backspace(&mut self) {
         self.typed = self.typed.map(|n| n.saturating_sub(1));
+        self.at_least = self.at_least.saturating_sub(1);
         self.blanks = self.blanks.min(self.typed.unwrap_or(0));
         self.command &= self.typed != Some(0);
         self.after_backslash = false;
@@ -320,11 +347,15 @@ impl DraftTracker {
             0x15 => self.delete_line(),
             0x08 | 0x7f => self.backspace(),
             // Tab accepts a suggestion, Ctrl+P recalls, Ctrl+Y inserts.
-            b'\t' | 0x10 | 0x19 => self.typed = None,
+            b'\t' | 0x10 | 0x19 => self.unsure(),
             // Ctrl+O shows the transcript instead of the box, or hides it.
             0x0f => self.transcript = !self.transcript,
             // Ctrl+R searches the history, Ctrl+G opens an editor.
-            0x07 | 0x12 => self.typed = None,
+            0x07 | 0x12 => self.unsure(),
+            // Ctrl+W deletes a word.
+            0x17 => self.delete_some(),
+            // Ctrl+K deletes what is behind the cursor.
+            0x0b => self.delete_behind(),
             // Ctrl+A and Ctrl+B move the cursor.
             0x01 | 0x02 => self.moved(),
             0x00..=0x1f => {}
@@ -340,16 +371,23 @@ impl DraftTracker {
     /// Backspace no longer removes what was typed last.
     fn moved(&mut self) {
         if self.typed != Some(0) {
-            self.typed = None;
+            self.unsure();
         }
         self.after_backslash = false;
+    }
+
+    /// There is nothing as long as the cursor was not moved.
+    fn delete_behind(&mut self) {
+        if self.typed.is_none() {
+            self.delete_some();
+        }
     }
 
     fn arrow(&mut self, last: u8) {
         match last {
             // Up recalls an earlier prompt, Right accepts a suggestion.
             b'A' | b'C' => {
-                self.typed = None;
+                self.unsure();
                 self.after_backslash = false;
             }
             b'D' | b'H' => self.moved(),
@@ -365,6 +403,7 @@ impl DraftTracker {
             Escape::Key => self.esc(),
             Escape::Alt(b'\r' | b'\n') => self.new_line(),
             Escape::Alt(b'b' | b'B') => self.moved(),
+            Escape::Alt(0x08 | 0x7f) => self.delete_some(),
             Escape::Alt(_) | Escape::Other => {}
             Escape::Ss3(last) => self.arrow(last),
             Escape::Csi(params, b'u') => self.kitty(params),
@@ -379,6 +418,7 @@ impl DraftTracker {
                         }
                     }
                     Some(b"1" | b"7") => self.moved(),
+                    Some(b"3") => self.delete_behind(),
                     _ => {}
                 }
             }
@@ -417,9 +457,11 @@ impl DraftTracker {
             13 if mods == 0 => self.enter(),
             13 => self.new_line(),
             27 => self.escape(Escape::Key),
+            // With Alt or Ctrl it deletes a word.
+            8 | 127 if mods & !shift != 0 => self.delete_some(),
             8 | 127 => self.backspace(),
             9 if mods == shift => {}
-            9 => self.typed = None,
+            9 => self.unsure(),
             // Keys without text, such as a modifier on its own.
             0xe000..=0xf8ff => {}
             _ if mods == ctrl && (0x40..0x80).contains(&code) => self.byte(code as u8 & 0x1f),
@@ -580,6 +622,62 @@ mod tests {
             t.feed(keys.as_bytes());
             assert_eq!(t.starts_a_prompt(), is_prompt, "{keys:?}");
         }
+    }
+
+    #[test]
+    fn text_that_is_there_in_any_case() {
+        for (keys, may_be_empty) in [
+            ("", true),
+            ("  ", true),
+            ("half", false),
+            ("/model", false),
+            // These may put something there, but take nothing away.
+            ("\x1b[A", true),
+            ("\x1b[C", true),
+            ("\t", true),
+            ("half\x1b[A", false),
+            ("half\x1b[D", false),
+            ("half\t", false),
+            ("\x1b[Ax", false),
+            ("\x1b[Axy\x7f", false),
+            ("\x1b[Ax\x7f", true),
+            ("\x1b[Ax\r", true),
+            // These delete an unknown amount.
+            ("half\x17", true),
+            ("half\x1b\x7f", true),
+            ("half\x1b[127;3u", true),
+            ("half\x1b[127;5u", true),
+            ("half\x1b[119;5u", true),
+            ("half\x1b[D\x0b", true),
+            ("half\x1b[D\x1b[3~", true),
+            ("half\x1b[D\x15", true),
+            ("half\x17x", false),
+            // Nothing is behind the cursor.
+            ("half\x0b", false),
+            ("half\x1b[3~", false),
+        ] {
+            let mut t = DraftTracker::default();
+            t.feed(keys.as_bytes());
+            assert_eq!(t.may_be_empty(), may_be_empty, "{keys:?}");
+            // Where that is not certain, it still counts as filled.
+            let is_empty = matches!(keys, "") || keys.ends_with('\r');
+            assert_eq!(t.holds_text(), !is_empty, "{keys:?}");
+        }
+        // Nothing to delete.
+        for keys in ["\x17", "\x0b", "\x1b\x7f", "\x1b[3~", "\x1b[127;3u"] {
+            assert!(!has_text(&[keys]), "{keys:?}");
+        }
+        let mut t = DraftTracker::restored(true, false);
+        assert!(t.may_be_empty() && t.holds_text());
+        t.feed(b"x");
+        assert!(!t.may_be_empty());
+        // Such as after a dialog.
+        t = DraftTracker::default();
+        t.unsure();
+        assert!(t.may_be_empty() && t.holds_text());
+        t.feed(b"x");
+        t.unsure();
+        assert!(!t.may_be_empty());
     }
 
     #[test]
