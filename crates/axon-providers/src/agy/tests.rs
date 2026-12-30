@@ -306,12 +306,38 @@ fn hooks_commands_and_immediate_input() {
     assert_eq!(cancel_stop.fully_idle, Some(true));
 }
 
-/// A running agy with PID 42 and the files that it has.
+/// The name of the log that this process would begin so long after its start.
+fn log_name(pid: u32, seconds: i64) -> String {
+    let start = axon_mux::proc::started_at(pid).unwrap();
+    let time = chrono::DateTime::<chrono::Local>::from(start) + chrono::Duration::seconds(seconds);
+    time.format("cli-%Y%m%d_%H%M%S.log").to_string()
+}
+
+/// Something that was started just now.
+struct Started(std::process::Child);
+
+impl Started {
+    fn new() -> Self {
+        let mut command = std::process::Command::new("/bin/sleep");
+        Self(command.arg("600").spawn().unwrap())
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A running agy and the files that it has. This process stands in for it.
 struct Running {
     tmp: TempDir,
     env: EnvMap,
     p: AgyProvider,
     session: PathBuf,
+    log: PathBuf,
+    pid: u32,
 }
 
 const NEW_BAR: &str =
@@ -339,10 +365,11 @@ impl Running {
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         let agy = tmp.path().join(".gemini/antigravity-cli");
         fs::create_dir_all(agy.join("log")).unwrap();
-        fs::create_dir_all(tmp.path().join("42/fd")).unwrap();
-        let log = agy.join("log/cli-20261230_115311.log");
+        let pid = std::process::id();
+        fs::create_dir_all(tmp.path().join(format!("{pid}/fd"))).unwrap();
+        let log = agy.join("log").join(log_name(pid, 1));
         fs::write(&log, "Log file created at: 2026/12/30 11:53:11\n").unwrap();
-        symlink(log, tmp.path().join("42/fd/7")).unwrap();
+        symlink(&log, tmp.path().join(format!("{pid}/fd/7"))).unwrap();
         // What the user has chosen last, in whichever agy.
         fs::write(
             agy.join("settings.json"),
@@ -356,12 +383,27 @@ impl Running {
             env,
             p,
             session,
+            log,
+            pid,
         }
     }
 
     fn log(&self) -> PathBuf {
-        let name = ".gemini/antigravity-cli/log/cli-20261230_115311.log";
-        self.tmp.path().join(name)
+        self.log.clone()
+    }
+
+    /// This process opens the log of an agy that was started so many seconds
+    /// after it, and where this model is chosen.
+    fn follow(&self, pid: u32, seconds: i64, label: &str) {
+        let log = self.log.with_file_name(log_name(pid, seconds));
+        let time = chrono::Local::now().format("%m%d %H:%M:%S%.6f");
+        let line = format!(
+            "I{time}     323 model_config_manager.go:568] Propagating selected model override to backend: label={label:?}\n"
+        );
+        fs::write(&log, line).unwrap();
+        let fd = self.tmp.path().join(format!("{pid}/fd"));
+        fs::create_dir_all(&fd).unwrap();
+        symlink(log, fd.join(seconds.to_string())).unwrap();
     }
 
     fn append(file: &Path, line: &str) {
@@ -413,7 +455,7 @@ impl Running {
     }
 
     async fn look(&self, screen: &str) -> ModelStateSnapshot {
-        self.look_with(&self.p, 42, screen).await
+        self.look_with(&self.p, self.pid, screen).await
     }
 
     async fn look_with(&self, p: &AgyProvider, pid: u32, screen: &str) -> ModelStateSnapshot {
@@ -477,9 +519,9 @@ async fn a_model_that_is_only_mentioned_does_not_count() {
     let text = "Gemini Carbon (High)\nModel set to Gemini Carbon (High)\n  done";
     assert_eq!(agy.model(text).await[0], "Gemini Neon (Medium)");
     // Without its log nothing tells what was chosen.
-    fs::remove_file(agy.tmp.path().join("42/fd/7")).unwrap();
+    fs::remove_file(agy.tmp.path().join(format!("{}/fd/7", agy.pid))).unwrap();
     fs::remove_file(agy.log()).unwrap();
-    let state = agy.look_with(&AgyProvider::default(), 42, text).await;
+    let state = agy.look_with(&AgyProvider::default(), agy.pid, text).await;
     assert_eq!(state.current_model_label, "");
     assert_eq!(state.current_effort, "");
     assert_eq!(state.current_model_id, "");
@@ -517,7 +559,7 @@ async fn an_orchestrator_is_named_after_its_planner() {
 #[tokio::test]
 async fn the_status_line_serves_without_the_log() {
     let agy = Running::new();
-    fs::remove_file(agy.tmp.path().join("42/fd/7")).unwrap();
+    fs::remove_file(agy.tmp.path().join(format!("{}/fd/7", agy.pid))).unwrap();
     for (bar, label, effort) in [
         (NEW_BAR, "Orchestrator (Neon)", "high"),
         (OLD_BAR, "Orchestrator (Neon)", ""),
@@ -563,6 +605,38 @@ async fn files_that_did_not_change_are_not_read_again() {
 }
 
 #[tokio::test]
+async fn the_log_of_a_later_agy_says_nothing_about_this_one() {
+    let agy = Running::new();
+    agy.choose("Gemini Neon (XHigh)", 60);
+    agy.follow(agy.pid, 8660, "Orchestrator (Neon)");
+    let [label, effort, _] = agy.model("").await;
+    assert_eq!([&*label, &*effort], ["Gemini Neon (Xhigh)", "xhigh"]);
+    // Only the other one is left.
+    fs::remove_file(agy.tmp.path().join(format!("{}/fd/7", agy.pid))).unwrap();
+    let state = agy.look_with(&AgyProvider::default(), agy.pid, "").await;
+    assert_eq!(
+        (state.is_complete, &*state.current_model_label),
+        (false, "")
+    );
+}
+
+#[tokio::test]
+async fn its_own_log_replaces_another_one_but_not_the_reverse() {
+    let agy = Running::new();
+    let new = Started::new();
+    let pid = new.0.id();
+    let label = async || agy.look_with(&agy.p, pid, "").await.current_model_label;
+    agy.follow(pid, 20, "Gemini Carbon (Low)");
+    assert_eq!(label().await, "Gemini Carbon (Low)");
+    agy.follow(pid, 1, "Gemini Neon (High)");
+    assert_eq!(label().await, "Gemini Neon (High)");
+    for seconds in [10, 600] {
+        agy.follow(pid, seconds, "Gemini Carbon (Low)");
+        assert_eq!(label().await, "Gemini Neon (High)");
+    }
+}
+
+#[tokio::test]
 async fn a_long_read_does_not_hold_up_others() {
     let agy = Running::new();
     agy.choose("Orchestrator (Neon)", 60);
@@ -570,17 +644,14 @@ async fn a_long_read_does_not_hold_up_others() {
     let long = format!("{step}\n").repeat(60_000);
     fs::write(&agy.session, long).unwrap();
     // Another agy, in a menu.
-    let other = agy.tmp.path().join("43/fd");
-    fs::create_dir_all(&other).unwrap();
-    let log = agy.log().with_file_name("cli-20261230_120000.log");
-    fs::copy(agy.log(), &log).unwrap();
-    symlink(log, other.join("7")).unwrap();
+    let other = Started::new();
+    agy.follow(other.0.id(), 1, "Orchestrator (Neon)");
     agy.p.warm_model_catalog(&agy.env).await;
 
     let mut first = std::pin::pin!(agy.look(""));
     let begin = tokio::time::timeout(std::time::Duration::from_millis(20), &mut first);
     assert!(begin.await.is_err(), "this test needs a longer file");
-    let second = agy.p.inspect_model_state(43, "", "", &agy.env);
+    let second = agy.p.inspect_model_state(other.0.id(), "", "", &agy.env);
     let second = second.await.unwrap();
     assert_eq!(second.current_model_label, "Orchestrator (Neon)");
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -674,20 +745,24 @@ async fn what_cannot_be_read_now_is_not_reported_as_empty() {
     assert_eq!([&*label, &*effort], ["Orchestrator (Neon)", "xhigh"]);
     // The daemon has just started.
     let new = AgyProvider::default();
-    assert!(!agy.look_with(&new, 42, "").await.is_complete);
+    assert!(!agy.look_with(&new, agy.pid, "").await.is_complete);
     mode(0o600);
     fs::set_permissions(&agy.session, fs::Permissions::from_mode(0o000)).unwrap();
-    let state = agy.look_with(&new, 42, "").await;
+    let state = agy.look_with(&new, agy.pid, "").await;
     assert_eq!((state.is_complete, &*state.current_effort), (false, ""));
     mode(0o600);
-    assert_eq!(agy.look_with(&new, 42, "").await.current_effort, "xhigh");
+    assert_eq!(
+        agy.look_with(&new, agy.pid, "").await.current_effort,
+        "xhigh"
+    );
     // The files of the process cannot be listed.
-    assert!(!agy.look_with(&new, 44, "").await.is_complete);
+    let other = Started::new();
+    assert!(!agy.look_with(&new, other.0.id(), "").await.is_complete);
     // The list of the models cannot be had yet, so the planner has no name.
     let exe = agy.tmp.path().join("agy");
     fs::remove_file(exe).unwrap();
     let new = AgyProvider::default();
-    let state = agy.look_with(&new, 42, "").await;
+    let state = agy.look_with(&new, agy.pid, "").await;
     assert_eq!(
         (state.is_complete, &*state.current_model_label),
         (false, "")

@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
-use chrono::{DateTime, Datelike, Days, Local, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDateTime, TimeDelta, Utc};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -33,6 +33,8 @@ const LIMIT: usize = 64;
 #[derive(Default)]
 pub(super) struct Choice {
     log: Follow<Log>,
+    /// Whether that log is certainly its own.
+    is_sure: bool,
     session: Follow<Answers>,
     /// What its status line last said, which a menu can hide.
     pub(super) shown: Option<Shown>,
@@ -71,22 +73,56 @@ impl Choices {
     }
 }
 
-fn is_log(file: &Path) -> bool {
-    let name = file.file_name().and_then(|name| name.to_str());
-    file.parent()
-        .is_some_and(|dir| dir.ends_with("antigravity-cli/log"))
-        && name.is_some_and(|name| name.starts_with("cli-") && name.ends_with(".log"))
+/// How long after its start an agy may begin its log. It takes about a second.
+const LATEST: TimeDelta = TimeDelta::seconds(30);
+
+/// When this log was begun, by the local time in its name.
+fn begun(file: &Path) -> Option<NaiveDateTime> {
+    if !file.parent()?.ends_with("antigravity-cli/log") {
+        return None;
+    }
+    let name = file.file_name()?.to_str()?;
+    NaiveDateTime::parse_from_str(name, "cli-%Y%m%d_%H%M%S.log").ok()
+}
+
+/// The log of the agy that was started at this local time. It also has the
+/// newest log of all open, which is of an agy that was started later.
+fn own_log(files: Vec<PathBuf>, start: NaiveDateTime) -> Option<PathBuf> {
+    // The name has no fractions of a second, and the start may be a bit off.
+    let times = start - TimeDelta::seconds(3)..=start + LATEST;
+    let logs = files.into_iter().filter_map(|f| Some((begun(&f)?, f)));
+    let own = logs.filter(|(time, _)| times.contains(time)).min();
+    own.map(|(_, file)| file)
 }
 
 impl Choice {
+    /// Its own log, and whether no other one can still turn out to be it.
+    fn find_log(pid: u32, env: &EnvMap) -> Option<(PathBuf, bool)> {
+        let start = DateTime::<Local>::from(axon_mux::proc::started_at(pid)?);
+        let is_sure = Local::now() > start + LATEST;
+        let log = own_log(open_files_now(pid, env)?, start.naive_local())?;
+        Some((log, is_sure))
+    }
+
     /// Reads what is new in the log of this agy. An error does not mean that
     /// nothing is chosen.
     pub(super) fn read_log(&mut self, pid: u32, env: &EnvMap) -> io::Result<()> {
-        if !self.log.path.is_file() {
-            let files = open_files_now(pid, env).ok_or(io::ErrorKind::Other)?;
-            // The name is the time when it was begun.
-            let log = files.into_iter().filter(|file| is_log(file)).max();
-            self.log.go_to(&log.ok_or(io::ErrorKind::NotFound)?);
+        let is_there = self.log.path.is_file();
+        if !(is_there && self.is_sure) {
+            match Self::find_log(pid, env) {
+                Some((path, is_sure)) => {
+                    if path != self.log.path {
+                        // What the other one said was not about this agy.
+                        self.log = Follow {
+                            path,
+                            ..Default::default()
+                        };
+                    }
+                    self.is_sure = is_sure;
+                }
+                None if is_there => {}
+                None => return Err(io::ErrorKind::NotFound.into()),
+            }
         }
         self.log.read()?;
         match self.log.state.is_torn {
@@ -304,6 +340,28 @@ impl Lines for Answers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn its_own_log_is_the_one_from_its_start() {
+        let start = "2026-12-29T22:22:09.7".parse().unwrap();
+        let own = |names: &[&str]| {
+            let dir = Path::new("/x/.gemini/antigravity-cli/log");
+            let files = names.iter().map(|name| dir.join(name)).collect();
+            let log = own_log(files, start)?;
+            Some(log.file_name()?.to_str()?.to_owned())
+        };
+        let (mine, later) = ("cli-20261229_222210.log", "cli-20261230_004629.log");
+        assert_eq!(own(&[later, mine, later]).as_deref(), Some(mine));
+        // Another one was started at nearly the same time.
+        let next = "cli-20261229_222211.log";
+        assert_eq!(own(&[next, mine]).as_deref(), Some(mine));
+        // The time in the name is without the fraction.
+        let same = "cli-20261229_222209.log";
+        assert_eq!(own(&[later, same]).as_deref(), Some(same));
+        for others in [&[later][..], &["cli-20261229_212210.log", "cli-x.log"], &[]] {
+            assert_eq!(own(others), None, "{others:?}");
+        }
+    }
 
     #[test]
     fn only_another_process_makes_forget() {
