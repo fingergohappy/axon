@@ -388,7 +388,7 @@ async fn model_config_cache_screen_and_switches() {
         "model = \"gpt-demo\" # default\nmodel_reasoning_effort = 'xhigh'\n[mcp]\nmodel = 'ignored'\n",
     );
     let first = CodexProvider
-        .inspect_model_state("", "", &transcript, &env)
+        .inspect_model_state(0, "", &transcript, &env)
         .await
         .unwrap();
     assert_eq!(first.current_model_id, "gpt-demo");
@@ -403,7 +403,7 @@ async fn model_config_cache_screen_and_switches() {
         "Model changed to gpt-a (high) for this conversation.",
     ] {
         let state = CodexProvider
-            .inspect_model_state("", screen, &transcript, &env)
+            .inspect_model_state(0, screen, &transcript, &env)
             .await
             .unwrap();
         assert_eq!(state.current_family_id, "gpt-a");

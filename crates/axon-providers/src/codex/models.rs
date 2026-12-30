@@ -181,5 +181,6 @@ pub(super) fn inspect(screen: &str, dir: Option<&Path>) -> Snapshot {
         supports_model_switch: !models.is_empty(),
         supports_effort_switch: true,
         models,
+        is_complete: false,
     }
 }

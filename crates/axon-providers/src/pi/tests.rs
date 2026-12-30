@@ -367,12 +367,7 @@ printf 'provider  model  ctx  cost  thinking\nalpha  demo  100k  1  yes\nbeta  d
     );
     let (_, state) = tokio::join!(
         p.warm_model_catalog(&env),
-        p.inspect_model_state(
-            "",
-            "42%/100k (alpha) demo • thinking xhigh\x1b[0m",
-            "",
-            &env
-        )
+        p.inspect_model_state(0, "42%/100k (alpha) demo • thinking xhigh\x1b[0m", "", &env)
     );
     let state = state.unwrap();
     assert_eq!(state.models.len(), 2);
@@ -389,7 +384,7 @@ printf 'provider  model  ctx  cost  thinking\nalpha  demo  100k  1  yes\nbeta  d
     assert_eq!(p.build_switch_effort_command("MAX"), "/thinking max");
     assert_eq!(p.build_switch_effort_command("bogus"), "");
     let beta = p
-        .inspect_model_state("", "5%/20k (beta) demo", "", &env)
+        .inspect_model_state(0, "5%/20k (beta) demo", "", &env)
         .await
         .unwrap();
     assert_eq!(beta.current_family_id, "beta/demo");

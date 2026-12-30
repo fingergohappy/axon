@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::screen::update_model;
 use axon_dispatch::dispatch::WriteOutcome;
 use axon_proto::{v2::DispatchDeliveryMode, words};
 use axon_providers::ModelStateSnapshot;
@@ -59,19 +60,13 @@ pub(super) async fn models(m: &Mesh, mut r: SessionRecord, body: Option<Value>) 
         .peek_capture(&s.pane_id, 30, false)
         .await
         .unwrap_or_default();
+    let pid = r.process.split(':').next().and_then(|pid| pid.parse().ok());
+    let pid = pid.unwrap_or_default();
     let snap = p
-        .inspect_model_state(&s.pane_id, &screen, &r.transcript_path, &m.providers.env)
+        .inspect_model_state(pid, &screen, &r.transcript_path, &m.providers.env)
         .await
         .map_err(|_| error(ERR_PROVIDER_ERROR, "model inspection failed"))?;
-    if !snap.current_model_id.is_empty() {
-        s.model_id.clone_from(&snap.current_model_id)
-    }
-    if !snap.current_model_label.is_empty() {
-        s.model_label.clone_from(&snap.current_model_label)
-    }
-    if !snap.current_effort.is_empty() {
-        s.effort.clone_from(&snap.current_effort)
-    }
+    update_model(s, &snap);
     let Some(body) = body else {
         return Ok(catalog(s, &snap));
     };

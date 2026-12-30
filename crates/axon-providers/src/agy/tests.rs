@@ -306,9 +306,258 @@ fn hooks_commands_and_immediate_input() {
     assert_eq!(cancel_stop.fully_idle, Some(true));
 }
 
+/// A running agy with PID 42 and the files that it has.
+struct Running {
+    tmp: TempDir,
+    env: EnvMap,
+    p: AgyProvider,
+    session: PathBuf,
+}
+
+const NEW_BAR: &str =
+    "> \n────\n? for shortcuts      auto · Orchestrator · Gemini Neon · high · █ 90%(3d";
+const OLD_BAR: &str =
+    "────\nOrchestrator (Neon) │ ctx ███████░ 88% (450k/512k) │ 5h ███████░ 83% │ ~";
+
+impl Running {
+    fn new() -> Self {
+        let (tmp, env, _) = setup();
+        let exe = tmp.path().join("agy");
+        let ids = ["low", "medium", "high", "xhigh"].map(|effort| {
+            let title = match effort {
+                "xhigh" => "XHigh".into(),
+                _ => format!("{}{}", effort[..1].to_uppercase(), &effort[1..]),
+            };
+            let of = |id, label| format!("{id}-{effort}\t{label} ({title})\n");
+            of("gemini-4-neon", "Gemini Neon")
+                + &of("gemini-4-carbon", "Gemini Carbon")
+                + &of("gemini-helium", "Gemini Helium")
+        });
+        let list = ids.concat()
+            + "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n";
+        fs::write(&exe, format!("#!/bin/sh\nprintf '{list}'\n")).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let agy = tmp.path().join(".gemini/antigravity-cli");
+        fs::create_dir_all(agy.join("log")).unwrap();
+        fs::create_dir_all(tmp.path().join("42/fd")).unwrap();
+        let log = agy.join("log/cli-20261230_115311.log");
+        fs::write(&log, "Log file created at: 2026/12/30 11:53:11\n").unwrap();
+        symlink(log, tmp.path().join("42/fd/7")).unwrap();
+        // What the user has chosen last, in whichever agy.
+        fs::write(
+            agy.join("settings.json"),
+            r#"{"model":"Gemini Carbon (Low)"}"#,
+        )
+        .unwrap();
+        let session = tmp.path().join("transcript.jsonl");
+        let p = AgyProvider::default();
+        Self {
+            tmp,
+            env,
+            p,
+            session,
+        }
+    }
+
+    fn log(&self) -> PathBuf {
+        let name = ".gemini/antigravity-cli/log/cli-20261230_115311.log";
+        self.tmp.path().join(name)
+    }
+
+    fn append(file: &Path, line: &str) {
+        let mut text = fs::read_to_string(file).unwrap_or_default();
+        text += line;
+        fs::write(file, text).unwrap();
+    }
+
+    /// The user chooses a model, so many minutes ago.
+    fn choose(&self, label: &str, minutes: i64) {
+        let time = chrono::Local::now() - chrono::Duration::minutes(minutes);
+        let time = time.format("%m%d %H:%M:%S%.6f");
+        Self::append(
+            &self.log(),
+            &format!(
+                "I{time}     323 model_config_manager.go:568] Propagating selected model override to backend: label={label:?}\nI{time}     215 manager.go:2181] Reloading system slash commands\n"
+            ),
+        );
+    }
+
+    fn user(&self) {
+        let step = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-30T20:00:15Z","content":"go on"});
+        Self::append(&self.session, &format!("{step}\n"));
+    }
+
+    /// A model answers, so many minutes ago, with a call of this tool.
+    fn answer(&self, model: &str, tool: &str, minutes: i64) {
+        let time = Utc::now() - chrono::Duration::minutes(minutes);
+        let mut step = json!({
+            "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":3,
+            "created_at":time.to_rfc3339_opts(SecondsFormat::Secs, true),"model":model,
+            "input_tokens":9,"output_tokens":1,"cache_read_tokens":0
+        });
+        if tool.is_empty() {
+            step["content"] = "ok".into();
+        } else {
+            let args = json!({"model":"gemini-helium-low","CommandLine":"echo '\"model\":\"gemini-helium-low\"'"});
+            step["tool_calls"] = json!([{"name":tool,"args":args}]);
+        }
+        Self::append(&self.session, &format!("{step}\n"));
+    }
+
+    /// A turn of an Orchestrator that ends with its executor.
+    fn turn(&self, planner: &str, executor: &str, minutes: i64) {
+        self.user();
+        self.answer(planner, "exit_plan_mode", minutes);
+        self.answer(executor, "run_command", minutes);
+        self.answer(executor, "", minutes);
+    }
+
+    async fn look(&self, screen: &str) -> ModelStateSnapshot {
+        let path = self.session.to_str().unwrap();
+        let state = self.p.inspect_model_state(42, screen, path, &self.env);
+        state.await.unwrap()
+    }
+
+    /// The label, the effort and the id.
+    async fn model(&self, screen: &str) -> [String; 3] {
+        let state = self.look(screen).await;
+        [
+            state.current_model_label,
+            state.current_effort,
+            state.current_model_id,
+        ]
+    }
+}
+
 #[tokio::test]
-async fn model_catalog_and_precedence() {
-    let (tmp, env, r) = setup();
+async fn the_model_is_the_one_that_the_user_has_chosen() {
+    let agy = Running::new();
+    agy.choose("Orchestrator (Neon)", 60);
+    agy.turn("gemini-4-neon-high", "gemini-helium-high", 50);
+    let orchestrator = [
+        "Orchestrator (Neon)",
+        "high",
+        "gemini-pro-orchestrator-neon",
+    ];
+    for bar in ["", OLD_BAR, NEW_BAR] {
+        assert_eq!(agy.model(bar).await, orchestrator, "{bar}");
+    }
+    // Then another model, and no message since.
+    agy.choose("Gemini Neon (XHigh)", 10);
+    let bar = "? for shortcuts      auto · Gemini Neon · xhigh · ▇ 81%(3d) · 1 task(s) · /tasks";
+    for bar in [bar, ""] {
+        let expected = ["Gemini Neon (Xhigh)", "xhigh", "gemini-4-neon-xhigh"];
+        assert_eq!(agy.model(bar).await, expected);
+    }
+    // `/effort low`.
+    agy.choose("Gemini Neon (Low)", 5);
+    assert_eq!(agy.model("").await[1], "low");
+}
+
+#[tokio::test]
+async fn a_new_agy_without_a_conversation() {
+    let agy = Running::new();
+    agy.choose("Orchestrator (Neon)", 1);
+    let [label, effort, _] = agy.model(NEW_BAR).await;
+    assert_eq!([&*label, &*effort], ["Orchestrator (Neon)", "high"]);
+    // A menu is open.
+    assert_eq!(agy.model("Switch Model\n  Gemini Carbon").await[1], "high");
+}
+
+#[tokio::test]
+async fn a_model_that_is_only_mentioned_does_not_count() {
+    let agy = Running::new();
+    agy.choose("Gemini Neon (Medium)", 60);
+    agy.user();
+    agy.answer("gemini-4-neon-medium", "run_command", 1);
+    let text = "Gemini Carbon (High)\nModel set to Gemini Carbon (High)\n  done";
+    assert_eq!(agy.model(text).await[0], "Gemini Neon (Medium)");
+    // Without its log nothing tells what was chosen.
+    fs::remove_file(agy.tmp.path().join("42/fd/7")).unwrap();
+    fs::remove_file(agy.log()).unwrap();
+    let state = agy.look(text).await;
+    assert_eq!(state.current_model_label, "");
+    assert_eq!(state.current_effort, "");
+    assert_eq!(state.current_model_id, "");
+    assert!(state.is_complete, "an earlier one must not stay");
+}
+
+#[tokio::test]
+async fn an_orchestrator_is_named_after_its_planner() {
+    let agy = Running::new();
+    // The log says the same with every planner.
+    agy.choose("Orchestrator (Neon)", 60);
+    agy.turn("gemini-4-neon-xhigh", "gemini-4-neon-medium", 50);
+    assert_eq!(agy.model("").await[1], "xhigh");
+    // A message during a turn is read by the executor.
+    agy.user();
+    agy.answer("gemini-4-neon-xhigh", "exit_plan_mode", 40);
+    agy.answer("gemini-4-neon-medium", "run_command", 40);
+    agy.user();
+    agy.answer("gemini-4-neon-medium", "run_command", 40);
+    agy.answer("gemini-4-neon-medium", "", 40);
+    assert_eq!(agy.model("").await[1], "xhigh");
+    // The executor hands back.
+    agy.user();
+    agy.answer("gemini-4-neon-medium", "enter_plan_mode", 40);
+    assert_eq!(agy.model("").await[1], "xhigh");
+    // Another planner. Who it is shows with its first answer.
+    agy.choose("Orchestrator (Neon)", 30);
+    assert_eq!(agy.model(OLD_BAR).await[..2], ["Orchestrator (Neon)", ""]);
+    let bar = NEW_BAR.replace("Neon · high", "Carbon · medium");
+    let carbon = ["Orchestrator (Carbon)", "medium", "gemini-pro-orchestrator"];
+    assert_eq!(agy.model(&bar).await, carbon);
+    agy.turn("gemini-4-carbon-low", "gemini-4-neon-medium", 20);
+    assert_eq!(agy.model("").await[..2], ["Orchestrator (Carbon)", "low"]);
+}
+
+#[tokio::test]
+async fn the_status_line_serves_without_the_log() {
+    let agy = Running::new();
+    fs::remove_file(agy.tmp.path().join("42/fd/7")).unwrap();
+    for (bar, label, effort) in [
+        (NEW_BAR, "Orchestrator (Neon)", "high"),
+        (OLD_BAR, "Orchestrator (Neon)", ""),
+        (
+            "? for shortcuts   plan · Gemini Neon · xhigh · ▇ 81%(3d) · /tasks",
+            "Gemini Neon (Xhigh)",
+            "xhigh",
+        ),
+        (
+            "\x1b[1m● Gemini Helium (Low) │ ctx 12%\x1b[0m",
+            "Gemini Helium (Low)",
+            "low",
+        ),
+        ("a menu", "Gemini Helium (Low)", "low"),
+    ] {
+        assert_eq!(agy.model(bar).await[..2], [label, effort], "{bar}");
+    }
+}
+
+#[tokio::test]
+async fn files_that_did_not_change_are_not_read_again() {
+    let agy = Running::new();
+    agy.choose("Orchestrator (Neon)", 60);
+    agy.turn("gemini-4-neon-high", "gemini-helium-high", 50);
+    let first = agy.look("").await;
+    let files = [agy.log(), agy.session.clone()];
+    let mode = |mode| {
+        for file in &files {
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    mode(0o000);
+    assert_eq!(agy.look("").await, first);
+    mode(0o600);
+    // Half a line is not read yet.
+    let half = "I1230 12:03:13.707052    2371 model_config_manager.go:568] Propagating sel";
+    Running::append(&agy.log(), half);
+    assert_eq!(agy.look("").await, first);
+}
+
+#[tokio::test]
+async fn model_commands_and_the_list_of_models() {
+    let (tmp, env, _) = setup();
     let exe = tmp.path().join("agy");
     fs::write(
         &exe,
@@ -319,12 +568,11 @@ printf 'sample-high  Sample (High)\nsample-low  Sample (Low)\nsample-low  Ignore
     )
     .unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(&r.transcript_path, LOG).unwrap();
     let p = AgyProvider::default();
     p.warm_model_catalog(&env).await;
     fs::remove_file(exe).unwrap();
-    let inspect = |screen| p.inspect_model_state("", screen, &r.transcript_path, &env);
-    let state = inspect("no bar").await.unwrap();
+    let inspect = |screen| p.inspect_model_state(0, screen, "", &env);
+    let state = inspect("Sample (High) │ ctx").await.unwrap();
     assert_eq!(state.models.len(), 2);
     assert_eq!(state.current_model_id, "sample-high");
     assert_eq!(state.current_effort, "high");
@@ -343,23 +591,17 @@ printf 'sample-high  Sample (High)\nsample-low  Sample (Low)\nsample-low  Ignore
     );
     assert_eq!(p.build_switch_effort_command(" XHIGH "), "/effort xhigh");
     assert_eq!(p.build_switch_effort_command("unknown"), "");
-    let state = inspect("\x1b[1m● Sample (Low) │ ctx 12%\x1b[0m")
-        .await
-        .unwrap();
-    assert_eq!(state.current_model_id, "sample-low");
+    // Nothing is kept for a process that is not known.
+    assert_eq!(inspect("").await.unwrap().current_model_id, "");
     let state = inspect("Orchestrator (Neon) │ ctx").await.unwrap();
     assert_eq!(state.current_model_id, "gemini-pro-orchestrator-neon");
     assert!(!state.supports_effort_switch);
-
-    let settings = tmp.path().join(".gemini/antigravity-cli");
-    fs::create_dir_all(&settings).unwrap();
-    fs::write(settings.join("settings.json"), r#"{"model":"offline"}"#).unwrap();
-    let offline = AgyProvider::default()
-        .inspect_model_state("", "", "", &env)
-        .await
-        .unwrap();
-    assert!(!offline.supports_model_switch);
-    assert_eq!(offline.current_model_id, "offline");
+    let p = AgyProvider::default();
+    let state = p.inspect_model_state(0, "Gemini Neon (XHigh) │ ctx", "", &env);
+    let state = state.await.unwrap();
+    assert!(!state.supports_model_switch);
+    assert_eq!(state.current_model_label, "Gemini Neon (Xhigh)");
+    assert_eq!(state.current_effort, "xhigh");
 }
 
 #[tokio::test]

@@ -284,7 +284,7 @@ async fn catalog_and_settings_fallback_screen_then_transcript() {
         "settings.json",
         r#"{"model":"opus","effortLevel":"high","modelSettings":{"claude-opus-5-9":{},"claude-opus-5-10":{},"claude-fable-5-2":{}}}"#,
     );
-    let snapshot = p.inspect_model_state("", "", "", &env).await.unwrap();
+    let snapshot = p.inspect_model_state(0, "", "", &env).await.unwrap();
     assert_eq!(snapshot.current_model_label, "Claude Opus 5.10");
     assert_eq!(snapshot.current_effort, "high");
     assert_eq!(snapshot.models[1].id, "fable");
@@ -312,7 +312,7 @@ async fn catalog_and_settings_fallback_screen_then_transcript() {
     ]}}}"#,
     );
     let s = p
-        .inspect_model_state("", "plain", transcript, &env)
+        .inspect_model_state(0, "plain", transcript, &env)
         .await
         .unwrap();
     assert_eq!(s.models.len(), 3);
@@ -324,7 +324,7 @@ async fn catalog_and_settings_fallback_screen_then_transcript() {
         "Claude Opus 5.6 with xhigh effort",
     ] {
         let s = p
-            .inspect_model_state("", screen, transcript, &env)
+            .inspect_model_state(0, screen, transcript, &env)
             .await
             .unwrap();
         assert_eq!(s.current_family_id, "opus");

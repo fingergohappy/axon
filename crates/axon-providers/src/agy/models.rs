@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom};
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -10,7 +9,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-use super::settings;
+use super::choice::Choice;
 use crate::{EnvMap, ModelFamilyOption, ModelStateSnapshot};
 
 pub(super) const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -186,57 +185,66 @@ pub(super) fn switch(family: &ModelFamilyOption, effort: &str) -> String {
     format!("/model {id}")
 }
 
-fn screen_model(screen: &str, models: &[ModelFamilyOption]) -> Option<String> {
-    static SET: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)Model set to\s+(.+)$").unwrap());
-    for line in ANSI
-        .replace_all(screen, "")
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(16)
-    {
-        if let Some(caps) = SET.captures(line) {
-            return Some(caps[1].trim().into());
-        }
-        let head = line
-            .split(['│', '|'])
-            .next()?
-            .trim_start_matches('●')
-            .trim();
-        if EFFORT.is_match(head)
-            || ORCHESTRATOR.is_match(head)
-            || models.iter().any(|f| f.label.eq_ignore_ascii_case(head))
-        {
-            return Some(head.into());
-        }
-    }
-    None
+/// What the status line of agy says about the model.
+#[derive(Clone, PartialEq)]
+pub(super) struct Shown {
+    model: String,
+    /// What plans in an Orchestrator.
+    planner: Option<String>,
 }
 
-fn transcript_model(path: &str) -> Option<String> {
-    static MODEL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#""model"\s*:\s*"([^"]+)""#).unwrap());
-    if !std::path::Path::new(path).is_file() {
-        return None;
+/// The status line of agy is the last line of the screen. The user can have a
+/// program that writes another one, which mostly begins with the model.
+fn status_line(screen: &str, models: &[ModelFamilyOption]) -> Option<Shown> {
+    static OWN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|\s)[a-z-]+ · (Orchestrator · )?([^·]+) · (low|medium|high|xhigh|max)(?: ·|$)",
+        )
+        .unwrap()
+    });
+    let screen = ANSI.replace_all(screen, "");
+    let lines = screen.lines().rev().map(str::trim);
+    let mut lines = lines.filter(|s| !s.is_empty()).take(16);
+    let last = lines.next()?;
+    if let Some(caps) = OWN.captures(last) {
+        let model = format!("{} ({})", caps[2].trim(), &caps[3]);
+        return Some(match caps.get(1) {
+            Some(_) => Shown {
+                model: orchestrator(&caps[2]),
+                planner: Some(model),
+            },
+            None => Shown {
+                model,
+                planner: None,
+            },
+        });
     }
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(65536))).ok()?;
-    let mut buf = Vec::new();
-    file.take(65536).read_to_end(&mut buf).ok()?;
-    MODEL
-        .captures_iter(&String::from_utf8_lossy(&buf))
-        .last()
-        .map(|c| c[1].trim().into())
+    // Without a separator it may be an item of a menu, or text of a reply.
+    std::iter::once(last).chain(lines).find_map(|line| {
+        let (head, _) = line.split_once(['│', '|'])?;
+        let head = head.trim_start_matches('●').trim();
+        let is_model = EFFORT.is_match(head)
+            || ORCHESTRATOR.is_match(head)
+            || models.iter().any(|f| f.label.eq_ignore_ascii_case(head));
+        is_model.then(|| Shown {
+            model: head.into(),
+            planner: None,
+        })
+    })
+}
+
+/// As agy calls an Orchestrator with this planner.
+fn orchestrator(planner: &str) -> String {
+    let planner = planner.trim();
+    let name = planner.strip_prefix("Gemini ").unwrap_or(planner);
+    format!("Orchestrator ({name})")
 }
 
 pub(super) fn inspect(
     models: Vec<ModelFamilyOption>,
     screen: &str,
     path: &str,
-    env: &EnvMap,
+    choice: &mut Choice,
 ) -> ModelStateSnapshot {
     let mut state = ModelStateSnapshot {
         supports_model_switch: !models.is_empty(),
@@ -244,14 +252,47 @@ pub(super) fn inspect(
         models,
         ..Default::default()
     };
-    let query = screen_model(screen, &state.models)
-        .or_else(|| transcript_model(path))
-        .or_else(|| settings(env)["model"].as_str().map(|s| s.trim().to_owned()));
-    if let Some(query) = query {
-        identify(&query, &mut state);
+    if let Some(shown) = status_line(screen, &state.models) {
+        choice.shown = Some(shown);
+    }
+    let chosen = choice.model();
+    let shown = choice.shown.clone();
+    let mut model = chosen.or_else(|| Some(shown.as_ref()?.model.clone()));
+    let mut effort = None;
+    if model.as_ref().is_some_and(|m| ORCHESTRATOR.is_match(m)) {
+        let answered = choice.planner(path);
+        let answered = answered.and_then(|id| label_of(&id, &state.models));
+        let shown = shown.filter(|s| ORCHESTRATOR.is_match(&s.model));
+        let planner = answered.or_else(|| shown?.planner);
+        if let Some(caps) = planner.as_ref().and_then(|p| EFFORT.captures(p)) {
+            // The name in the log stays the same with any planner.
+            model = Some(orchestrator(&caps[1]));
+            effort = Some(caps[2].to_ascii_lowercase());
+        }
+    }
+    if let Some(model) = model {
+        identify(&model, &mut state);
+    }
+    if let Some(effort) = effort {
+        state.current_effort = effort;
     }
     state.supports_effort_switch = !state.available_efforts.is_empty();
     state
+}
+
+/// Such as "Gemini Neon (high)" for the id of that model.
+fn label_of(id: &str, models: &[ModelFamilyOption]) -> Option<String> {
+    models.iter().find_map(|family| {
+        let mut variants = family.variant_ids.iter();
+        let (effort, _) = variants.find(|(_, v)| v.eq_ignore_ascii_case(id))?;
+        Some(format!("{} ({effort})", family.label))
+    })
+}
+
+fn with_effort(label: &str, effort: &str) -> String {
+    let mut title = effort.to_owned();
+    title[..1].make_ascii_uppercase();
+    format!("{label} ({title})")
 }
 
 fn identify(query: &str, state: &mut ModelStateSnapshot) {
@@ -274,17 +315,16 @@ fn identify(query: &str, state: &mut ModelStateSnapshot) {
             state.current_model_label = family.label.clone();
             if effort != "default" {
                 state.current_effort = effort.clone();
-                let mut title = effort.clone();
-                title[..1].make_ascii_uppercase();
-                state.current_model_label = format!("{} ({title})", family.label);
+                state.current_model_label = with_effort(&family.label, effort);
             }
             return;
         }
     }
-    // The status line and transcript remain useful when the CLI is offline.
+    // What is chosen is known even if the list of the models is not.
     state.current_model_label = base.into();
     if let Some(caps) = suffix {
         state.current_effort = caps[2].to_ascii_lowercase();
+        state.current_model_label = with_effort(base, &state.current_effort);
     } else if let Some(caps) = ORCHESTRATOR.captures(query) {
         state.current_model_id = match caps[1].trim().to_ascii_lowercase().as_str() {
             "neon" => "gemini-pro-orchestrator-neon",
@@ -357,8 +397,6 @@ echo "sample  Sample"
     fn model_inspection_yields_while_blocking_pool_is_busy() {
         let dir = TempDir::new().unwrap();
         let env = EnvMap::from([("HOME".into(), dir.path().to_str().unwrap().to_owned())]);
-        let transcript = dir.path().join("transcript.jsonl");
-        fs::write(&transcript, r#"{"model":"offline"}"#).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .build()
@@ -368,12 +406,13 @@ echo "sample  Sample"
             let blocker = tokio::task::spawn_blocking(move || wait.recv());
             let provider = AgyProvider::default();
             let mut inspect =
-                provider.inspect_model_state("", "", transcript.to_str().unwrap(), &env);
+                provider.inspect_model_state(0, "Orchestrator (Carbon) │ ctx", "", &env);
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(inspect.as_mut().poll(&mut cx).is_pending());
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
-            assert_eq!(inspect.await.unwrap().current_model_id, "offline");
+            let state = inspect.await.unwrap();
+            assert_eq!(state.current_model_id, "gemini-pro-orchestrator");
         });
     }
 }

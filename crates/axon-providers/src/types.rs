@@ -192,7 +192,7 @@ pub trait AgentProvider: Send + Sync {
     fn dismiss_question_esc_count(&self, question_count: usize) -> usize;
     async fn inspect_model_state(
         &self,
-        pane_id: &str,
+        agent_pid: u32,
         screen_tail: &str,
         transcript_path: &str,
         env: &EnvMap,
@@ -479,6 +479,9 @@ pub struct ModelStateSnapshot {
     pub available_efforts: Vec<String>,
     pub supports_model_switch: bool,
     pub supports_effort_switch: bool,
+    /// Whether what is empty here is not known, so that nothing that was found
+    /// earlier may stand for it. Otherwise it was only not seen this time.
+    pub is_complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
