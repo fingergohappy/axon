@@ -3,10 +3,7 @@ use std::{collections::HashMap, path::Path, time::Duration};
 use anyhow::Result;
 use axon_dispatch::{SessionRecord, SessionService, TimelineService, WorkspaceTreeService};
 use axon_proto::{
-    v1::{
-        BackgroundTaskKind, BackgroundTaskStatus, SessionStatus, StepItem, StepKind, TimelineItem,
-        TimelineItemType,
-    },
+    v1::{BackgroundTaskStatus, SessionStatus, StepItem, StepKind, TimelineItem, TimelineItemType},
     v2::PaneLifecycleState,
     words::{self, Word},
 };
@@ -108,8 +105,6 @@ impl Mesh {
             targets: HashMap::new(),
         });
         self.providers.ready.notify_waiters();
-        // Before the first batch, which is newer than what this reads.
-        self.correct_tasks().await;
         // Finish each accepted batch before checking cancellation. The
         // watcher advances its cursor upon enqueue, so drain before exit.
         {
@@ -117,6 +112,9 @@ impl Mesh {
             let mut scan = tokio::spawn(async move {
                 mesh.scan_screens().await;
             });
+            // It can take long, and only ends tasks, so nothing waits for it.
+            let mesh = self.clone();
+            let corrected = tokio::spawn(async move { mesh.correct_tasks().await });
             tokio::pin!(cancel);
             let mut scan_done = false;
             loop {
@@ -136,6 +134,8 @@ impl Mesh {
                 scan.abort();
                 let _ = scan.await;
             }
+            corrected.abort();
+            let _ = corrected.await;
         }
         rx.close();
         while let Ok(update) = rx.try_recv() {
@@ -186,16 +186,8 @@ impl Mesh {
             return Ok(());
         };
         let before = record.session.background_tasks.clone();
-        self.providers.track_tasks(&mut record, |tasks| {
-            for event in events {
-                // Tasks of which nothing is stored are none of this.
-                if event.kind == Some(BackgroundTaskKind::Shell)
-                    && (event.id.is_empty() || before.iter().any(|t| t.id == event.id))
-                {
-                    tasks.apply(event, Utc::now());
-                }
-            }
-        });
+        self.providers
+            .track_tasks(&mut record, |tasks| tasks.correct(events, Utc::now()));
         if record.session.background_tasks != before {
             self.publish_session_ephemeral(&mut record, false, &[])?;
         }

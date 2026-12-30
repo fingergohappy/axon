@@ -78,6 +78,9 @@ pub struct BackgroundTaskTracker {
     aliases: HashMap<String, String>,
     pending: VecDeque<Event>,
     sequence: u64,
+    /// The last task that was known when agy was asked for a list.
+    listed: u64,
+    keeps_all: bool,
 }
 
 impl BackgroundTaskTracker {
@@ -128,6 +131,42 @@ impl BackgroundTaskTracker {
         }
         self.prune();
         before != self.items()
+    }
+
+    /// Corrects the shells that seem to run by all that the log tells. Never
+    /// starts one again, and leaves alone what the log does not mention.
+    pub fn correct(&mut self, log: &[Event], now: Time) {
+        let runs = |id: &str| {
+            let state = self.states.get(id.trim());
+            state.is_some_and(|s| s.live() && s.item.kind == Shell)
+        };
+        let mut told = Self {
+            keeps_all: true,
+            ..Default::default()
+        };
+        let mut named = HashSet::new();
+        for event in log.iter().filter(|e| e.kind == Some(Shell)) {
+            if event.id.is_empty() || runs(&event.id) {
+                told.process(event, now);
+                if event.action == "start" {
+                    named.insert(event.id.trim());
+                }
+            }
+        }
+        for (id, state) in told.states {
+            let Some(mine) = self.states.get_mut(&id) else {
+                continue;
+            };
+            if named.contains(id.as_str()) {
+                mine.item.title = state.item.title;
+                mine.item.subtitle = state.item.subtitle;
+            }
+            if state.item.status != Running {
+                mine.item.status = state.item.status;
+                mine.item.finished_at = state.item.finished_at;
+                mine.item.detail = state.item.detail;
+            }
+        }
     }
 
     pub fn apply(&mut self, event: &Event, now: Time) -> bool {
@@ -267,11 +306,16 @@ impl BackgroundTaskTracker {
                 }
             }
             "snapshot_subagents" => self.snapshot(event, now),
+            "list_shells" => self.listed = self.sequence,
             "snapshot_shells" => {
                 let ts = stamp(&event.ts, now);
+                // A command of the same turn can go on in the background only
+                // after the list was made.
+                let listed = self.listed;
                 for state in self.states.values_mut().filter(|s| {
                     s.live()
                         && s.item.kind == Shell
+                        && s.order <= listed
                         && !event.snapshot.iter().any(|t| t.id == s.item.id)
                 }) {
                     state.finish(&ts, None);
@@ -561,7 +605,7 @@ impl BackgroundTaskTracker {
     }
 
     fn prune(&mut self) {
-        if self.states.len() <= RETAIN_FINISHED {
+        if self.keeps_all || self.states.len() <= RETAIN_FINISHED {
             return;
         }
         let old: Vec<_> = self
@@ -724,6 +768,9 @@ mod tests {
             snapshot: vec![running("kept", Shell, String::new())],
             ..event("snapshot_shells", "", "")
         };
+        // Nothing tells when it was asked for.
+        assert!(!t.apply(&list, time(1)));
+        t.apply(&event("list_shells", "", ""), time(1));
         assert!(t.apply(&list, time(1)));
         assert!(!t.apply(&list, time(2)));
         let ended: Vec<_> = (t.items().into_iter())
@@ -731,6 +778,37 @@ mod tests {
             .map(|i| i.id)
             .collect();
         assert_eq!(ended, ["old"]);
+    }
+
+    #[test]
+    fn a_log_corrects_every_shell_that_seems_to_run_and_no_other() {
+        let shell = |action: &str, id: &str| Event {
+            kind: Some(Shell),
+            title: format!("{action} {id}"),
+            ..event(action, id, "")
+        };
+        let mut t = BackgroundTaskTracker::new();
+        let mut log = vec![];
+        for n in 0..50 {
+            t.apply(&shell("start", &n.to_string()), time(n));
+            log.push(shell("start", &n.to_string()));
+            log.push(shell("finish", &n.to_string()));
+        }
+        for id in ["unknown to the log", "ended"] {
+            t.apply(&shell("start", id), time(60));
+        }
+        t.apply(&shell("finish", "ended"), time(61));
+        // The end of this one is not in the log, nor the start of the next.
+        log.push(shell("start", "ended"));
+        log.push(shell("start", "of another session"));
+        log.extend([shell("list_shells", ""), shell("snapshot_shells", "")]);
+        t.correct(&log, time(70));
+        let items = t.items();
+        let left: Vec<_> = items.iter().filter(|i| i.status == Running).collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].title, "start unknown to the log");
+        assert_eq!(t.states["ended"].item.status, Done);
+        assert!(!t.states.contains_key("of another session"));
     }
 
     #[test]

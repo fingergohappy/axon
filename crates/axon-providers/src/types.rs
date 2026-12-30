@@ -94,7 +94,8 @@ pub trait AgentProvider: Send + Sync {
         })
     }
     /// What the whole log tells about background tasks, to correct what an
-    /// earlier version has stored. Empty if that is not needed.
+    /// earlier version has stored. Empty if that is not needed. Stops when it
+    /// is dropped.
     async fn background_history(
         &self,
         _transcript: &TranscriptRef,

@@ -538,7 +538,9 @@ mod agy_background_done_tests {
             dir.join("axon.sock"),
             std::env::current_exe()?,
         )?;
-        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        // Without it the daemon stops.
+        std::mem::forget(stop_tx);
         let (mesh, worker) = Mesh::new(
             cfg,
             Default::default(),
@@ -968,6 +970,22 @@ mod agy_background_done_tests {
         let sessions = SessionService::new(mesh.store.clone());
         let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
         record.transcript_path = log_with_a_cancelled_task(dir.path())?;
+        let row = |step: i64, content: &str| {
+            json!({"step_index":step,"type":"GENERIC","source":"MODEL","status":"DONE",
+                "created_at":"2026-01-01T00:00:00Z","content":content})
+        };
+        let rows = [
+            json!({"step_index":6,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+                "tool_calls":[{"name":"manage_task","args":{"Action":"list"}}]}),
+            row(7, "No background tasks are currently running."),
+            row(
+                9,
+                "Tool is running as a background task with task id: c/task-9\nTask Description: make",
+            ),
+        ];
+        let log = std::fs::read_to_string(&record.transcript_path)?;
+        let more = rows.map(|r| format!("{r}\n")).concat();
+        std::fs::write(&record.transcript_path, log + &more)?;
         record.session.background_tasks = vec![
             BackgroundTaskItem {
                 id: "c/task-4".into(),
@@ -977,18 +995,82 @@ mod agy_background_done_tests {
             },
             // The log says nothing of it.
             running_bg_task(),
+            // The log does not tell its end.
+            BackgroundTaskItem {
+                id: "c/task-9".into(),
+                status: BackgroundTaskStatus::Done,
+                ..running_bg_task()
+            },
         ];
         sessions.upsert(&record)?;
 
-        // Ends by itself, as the daemon of these tests stops at once.
-        mesh.collect_providers().await?;
-        let after = sessions.by_instance(pane.instance_id.as_str())?.unwrap();
-        let tasks = after.session.background_tasks;
-        assert_eq!(tasks.len(), 2);
+        let (_guard, cancel) = tokio::sync::oneshot::channel();
+        let _daemon = mesh.follow_transcripts(cancel);
+        let tasks = changed_tasks(&mesh, &record).await?;
+        assert_eq!(tasks.len(), 3);
         assert_eq!(tasks[0], running_bg_task());
-        assert_eq!(tasks[1].status, BackgroundTaskStatus::Done);
-        assert_eq!(tasks[1].title, "Fetch the package");
-        assert_eq!(tasks[1].subtitle.as_deref(), Some("curl"));
+        let task = |id: &str| tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(task("c/task-9"), &record.session.background_tasks[2]);
+        let corrected = task("c/task-4");
+        assert_eq!(corrected.status, BackgroundTaskStatus::Done);
+        assert_eq!(corrected.title, "Fetch the package");
+        assert_eq!(corrected.subtitle.as_deref(), Some("curl"));
+        Ok(())
+    }
+
+    /// The tasks of this session once they are others than these.
+    async fn changed_tasks(mesh: &Mesh, old: &SessionRecord) -> Result<Vec<BackgroundTaskItem>> {
+        let sessions = SessionService::new(mesh.store.clone());
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let now = sessions.by_instance(&old.instance_id)?.unwrap();
+            if now.session.background_tasks != old.session.background_tasks {
+                return Ok(now.session.background_tasks);
+            }
+            anyhow::ensure!(tokio::time::Instant::now() < end, "nothing has changed");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The transcripts are followed while an old log is read, and the daemon can stop.
+    #[tokio::test]
+    async fn nothing_waits_for_the_correction_of_tasks() -> Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let (mesh, _worker, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+        let mut record = mesh.providers.new_session(&pane, ProviderId::Agy)?;
+        let log = dir.path().join("transcript.jsonl");
+        // Makes the older way read the full log as well.
+        let cut = json!({"step_index":0,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "content":"Hello","truncated_fields":["content"]});
+        std::fs::write(&log, format!("{cut}\n"))?;
+        // Takes no space, but a long time to read.
+        std::fs::File::create(dir.path().join("transcript_full.jsonl"))?.set_len(1 << 38)?;
+        record.transcript_path = log.display().to_string();
+        record.session.background_tasks = vec![running_bg_task()];
+        SessionService::new(mesh.store.clone()).upsert(&record)?;
+
+        let (guard, cancel) = tokio::sync::oneshot::channel();
+        let daemon = mesh.follow_transcripts(cancel);
+        let writes = async {
+            for step in 1.. {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let row = json!({"step_index":step,"type":"GENERIC","source":"MODEL",
+                    "status":"DONE","content":"Task \"task-1\" cancelled."});
+                writeln!(
+                    std::fs::OpenOptions::new().append(true).open(&log)?,
+                    "{row}"
+                )?;
+            }
+            anyhow::Ok(())
+        };
+        let tasks = tokio::select! {
+            tasks = changed_tasks(&mesh, &record) => tasks?,
+            failed = writes => return failed,
+        };
+        assert_eq!(tasks[0].status, BackgroundTaskStatus::Done);
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), daemon).await???;
         Ok(())
     }
 

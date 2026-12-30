@@ -465,10 +465,12 @@ async fn tasks_of(rows: &[Value]) -> Vec<crate::BackgroundTaskItem> {
     let (_tmp, env, r) = setup();
     let log: String = rows.iter().map(|row| format!("{row}\n")).collect();
     fs::write(&r.transcript_path, log).unwrap();
-    let events = AgyProvider::default()
-        .background_history(&r, &env)
-        .await
-        .unwrap();
+    let agy = AgyProvider::default();
+    let events = agy.background_history(&r, &env).await.unwrap();
+    let start = StreamCursor::default();
+    let polled = agy.poll_transcript(&r, Some(&start), &env).await.unwrap();
+    let polled = polled.entries.into_iter().flat_map(|e| e.background_events);
+    assert_eq!(polled.collect::<Vec<_>>(), events);
     let mut tracker = crate::BackgroundTaskTracker::new();
     for event in &events {
         tracker.apply(event, chrono::Utc::now());
@@ -523,6 +525,136 @@ async fn a_cancelled_task_has_stopped() {
     assert_eq!(tasks[0].status, BackgroundTaskStatus::Running);
 }
 
+/// The output of a task can quote anything, also from this repository.
+#[tokio::test]
+async fn what_a_message_quotes_ends_nothing() {
+    let id = |n| format!("{CONVERSATION}/task-{n}");
+    let message = |sender: &str, content: String| {
+        let text = format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user\n[Message] timestamp=2026-01-01T00:05:00Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content={content}"
+        );
+        at_step(5, "SYSTEM_MESSAGE", text)
+    };
+    for end in ["was canceled with result:", "finished with result:"] {
+        let sentence = format!("Task id \"{}\" {end}", id(3));
+        let whole = format!("[Message] sender={} content={sentence}", id(3));
+        for quoted in [&sentence, &format!("text: {whole}"), &whole] {
+            let output = |status| {
+                format!(
+                    "Task id \"{}\" {status} with result:\nCommand exited with code 0\nCommand output:\n{quoted}\n1",
+                    id(2)
+                )
+            };
+            for (told, status) in [
+                (message(&id(2), output("finished")), "exit 0"),
+                (message(&id(2), output("was canceled")), "Stopped"),
+            ] {
+                let rows = [
+                    commands(1, &[("Test", "test"), ("Serve", "serve")]),
+                    went_on(2, "test"),
+                    went_on(3, "serve"),
+                    told,
+                ];
+                let tasks = tasks_of(&rows).await;
+                let seen: Vec<_> = tasks
+                    .iter()
+                    .map(|t| (t.title.as_str(), t.status, t.detail.as_deref()))
+                    .collect();
+                assert_eq!(
+                    seen,
+                    [
+                        ("Serve", BackgroundTaskStatus::Running, None),
+                        ("Test", BackgroundTaskStatus::Done, Some(status)),
+                    ],
+                    "{quoted}"
+                );
+            }
+        }
+        // So can another agent.
+        let mut other = message(CONVERSATION, format!("I saw {sentence}"));
+        other["step_index"] = 6.into();
+        let rows = [
+            commands(1, &[("Test", "test"), ("Serve", "serve")]),
+            went_on(3, "serve"),
+            message("system", format!("I saw this:\n{sentence}")),
+            other,
+        ];
+        let tasks = tasks_of(&rows).await;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, BackgroundTaskStatus::Running);
+    }
+}
+
+/// These commands, and the question which tasks run.
+fn and_a_list(step: i64, others: &[(&str, &str)]) -> Value {
+    let mut row = commands(step, others);
+    let list = json!({"name":"manage_task","args":{"Action":"\"list\""}});
+    row["tool_calls"].as_array_mut().unwrap().push(list);
+    row
+}
+
+/// It is answered at once, while the command before it is still waited for.
+#[tokio::test]
+async fn a_list_says_nothing_of_a_command_of_the_same_turn() {
+    let none = "No background tasks are currently running.";
+    let rows = [
+        commands(1, &[("Watch", "watch")]),
+        went_on(2, "watch"),
+        and_a_list(3, &[("Serve", "serve")]),
+        went_on(4, "serve"),
+        result_at(5, none),
+    ];
+    let tasks = tasks_of(&rows).await;
+    let running: Vec<_> = tasks
+        .iter()
+        .filter(|t| t.status == BackgroundTaskStatus::Running)
+        .map(|t| t.title.as_str())
+        .collect();
+    assert_eq!(running, ["Serve"]);
+}
+
+#[tokio::test]
+async fn a_list_that_the_log_has_cut_ends_nothing() {
+    let mut list = result_at(4, "No background tasks are currently running.");
+    list["truncated_fields"] = json!(["content"]);
+    let rows = [
+        commands(1, &[("Serve", "serve")]),
+        went_on(2, "serve"),
+        and_a_list(3, &[]),
+        list,
+    ];
+    let tasks = tasks_of(&rows).await;
+    assert_eq!(tasks[0].status, BackgroundTaskStatus::Running);
+}
+
+#[tokio::test]
+async fn the_history_of_tasks_is_read_from_the_full_log() {
+    let (_tmp, env, r) = setup();
+    fs::write(&r.transcript_path, "").unwrap();
+    let full = r
+        .transcript_path
+        .replace("transcript.jsonl", "transcript_full.jsonl");
+    // A row that is still written, or was cut off, says nothing.
+    let mut late = commands(3, &[("Later", "later")]);
+    late["status"] = "RUNNING".into();
+    let rows = [
+        commands(1, &[("Serve", "serve")]),
+        went_on(2, "serve"),
+        late,
+    ];
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    fs::write(&full, format!("{text}{}", went_on(4, "later"))).unwrap();
+    let agy = AgyProvider::default();
+    let events = agy.background_history(&r, &env).await.unwrap();
+    let actions: Vec<_> = events.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, ["pending_call", "start", "pending_call"]);
+    assert_eq!(events[0].subtitle, "serve");
+
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let events = history::background_events(Path::new(&full), &stop).unwrap();
+    assert!(events.is_empty());
+}
+
 #[tokio::test]
 async fn the_list_of_running_tasks_ends_the_others() {
     let listed = |step: i64| {
@@ -534,12 +666,15 @@ async fn the_list_of_running_tasks_ends_the_others() {
     };
     let none = "No background tasks are currently running.".to_owned();
     let cut = "You have 1 background task(s) currently running:\n[{\"taskId\":\"a".to_owned();
-    for (text, running) in [(listed(3), 1), (none, 0), (cut, 2)] {
+    let fewer = listed(3).replace("have 1", "have 2");
+    let other = "You have 1 background task(s) currently running:\n- Watch []".to_owned();
+    for (text, running) in [(listed(3), 1), (none, 0), (cut, 2), (fewer, 2), (other, 2)] {
         let rows = [
             commands(1, &[("Serve", "serve"), ("Watch", "watch")]),
             went_on(2, "serve"),
             went_on(3, "watch"),
-            result_at(4, &text),
+            and_a_list(4, &[]),
+            result_at(5, &text),
         ];
         let tasks = tasks_of(&rows).await;
         let left: Vec<_> = tasks

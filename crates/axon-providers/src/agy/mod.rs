@@ -9,7 +9,10 @@ mod tests;
 use axon_proto::words;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
@@ -236,7 +239,16 @@ impl AgentProvider for AgyProvider {
         let Some(file) = transcript_path(reference, env) else {
             return Ok(vec![]);
         };
-        tokio::task::spawn_blocking(move || history::background_events(&file)).await?
+        // Nothing else ends the read when nobody waits for it any more.
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = Stop(Default::default());
+        let flag = stop.0.clone();
+        tokio::task::spawn_blocking(move || history::background_events(&file, &flag)).await?
     }
 
     async fn fetch_history(

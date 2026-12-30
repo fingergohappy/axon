@@ -77,6 +77,9 @@ pub(super) fn call(name: &str, args: &Value, ts: &str, at: Option<i64>) -> Vec<E
             }
             _ => {}
         },
+        "manage_task" if unquote(&args["Action"]).eq_ignore_ascii_case("list") => {
+            out.push(event("list_shells", Shell, "", ts));
+        }
         "send_message" => {
             let id = unquote(&args["Recipient"]);
             if UUID.is_match(&id) {
@@ -189,7 +192,14 @@ fn alias(step: Option<i64>) -> String {
     step.map(|n| format!("step-{n}")).unwrap_or_default()
 }
 
-pub(super) fn generic(text: &str, ts: &str, file: &Path, step: Option<i64>) -> Vec<Event> {
+/// `is_cut` if the log has only a part of the text.
+pub(super) fn generic(
+    text: &str,
+    ts: &str,
+    file: &Path,
+    step: Option<i64>,
+    is_cut: bool,
+) -> Vec<Event> {
     static START: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
             r"{HEAD}Tool is running as a background task with task id:\s*(\S+)"
@@ -202,7 +212,7 @@ pub(super) fn generic(text: &str, ts: &str, file: &Path, step: Option<i64>) -> V
         LazyLock::new(|| Regex::new(&format!(r#"{HEAD}Task "([^"]+)" cancell?ed\b"#)).unwrap());
     static LIST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"{HEAD}(?:(No background tasks are)|You have \d+ background task\(s\)) currently running"
+            r"{HEAD}(?:No background tasks are|You have (\d+) background task\(s\)) currently running"
         ))
         .unwrap()
     });
@@ -210,11 +220,14 @@ pub(super) fn generic(text: &str, ts: &str, file: &Path, step: Option<i64>) -> V
     if let Some(c) = CANCELLED.captures(text) {
         out.push(cancelled(&c[1], ts));
     }
-    if let Some(c) = LIST.captures(text)
+    if !is_cut
+        && let Some(c) = LIST.captures(text)
         && let Some(tasks) = match c.get(1) {
-            Some(_) => Some(vec![]),
-            // Nothing is known from a list that was cut off.
-            None => payload(text, '[').and_then(|v| listed(&v)),
+            None => Some(vec![]),
+            // A list that is not understood would end tasks that still run.
+            Some(count) => payload(&text[c.get(0).unwrap().end()..], '[')
+                .and_then(|v| listed(&v))
+                .filter(|tasks| count.as_str().parse() == Ok(tasks.len())),
         }
     {
         out.push(Event {
@@ -256,20 +269,27 @@ pub(super) fn generic(text: &str, ts: &str, file: &Path, step: Option<i64>) -> V
 }
 
 pub(super) fn system(text: &str, ts: &str, exit: &Regex) -> Vec<Event> {
-    static FINISH: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(?i)Task id "([^"]+)" finished with result:"#).unwrap());
+    static MESSAGE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^(?:<SYSTEM_MESSAGE>)?\[Message\]").unwrap());
+    // The output of the task follows, and can contain anything.
+    static END: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)\A\s*(?:[a-z]+=\S+\s+)*(?:content=\s*)?Task id "([^"]+)" (?:finished with result:|was (cancell?ed)\b)"#,
+        )
+        .unwrap()
+    });
     static FAILURE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)timed?\s*out|killed|terminated|failed|error:").unwrap());
-    static CANCELED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(?i)Task id "([^"]+)" was cancell?ed\b"#).unwrap());
     let mut out = vec![];
-    for block in text.split("[Message]") {
-        if let Some(task) = CANCELED.captures(block) {
-            out.push(Event {
-                log_path: log_path(field(block, "Log:")),
-                ..cancelled(&task[1], ts)
-            });
-        } else if let Some(task) = FINISH.captures(block) {
+    for block in MESSAGE.split(text) {
+        if let Some(task) = END.captures(block) {
+            if task.get(2).is_some() {
+                out.push(Event {
+                    log_path: log_path(field(block, "Log:")),
+                    ..cancelled(&task[1], ts)
+                });
+                break;
+            }
             let duration = field(block, "Duration:");
             let (failed, detail) = match exit.captures(block) {
                 Some(c) => (
@@ -288,6 +308,8 @@ pub(super) fn system(text: &str, ts: &str, exit: &Regex) -> Vec<Event> {
                 detail,
                 ..event("finish", Shell, &task[1], ts)
             });
+            // agy sends each of these alone, so what follows is still output.
+            break;
         } else if let Some(id) = block
             .split_whitespace()
             .find_map(|s| s.strip_prefix("sender="))
@@ -333,6 +355,7 @@ mod tests {
             "",
             &file,
             None,
+            false,
         );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action, "snapshot_subagents");

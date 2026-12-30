@@ -3,13 +3,15 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::Regex;
 use serde_json::Value;
 
 use super::{background, string};
 use crate::{
-    ChatEntry, StreamCursor, TranscriptPollResult, clip_line, parse_ask_questions,
+    BackgroundTaskEvent, ChatEntry, StreamCursor, TranscriptPollResult, clip_line,
+    parse_ask_questions,
     transcript_io::{MAX_LINE, anchor_until_indexed, paged_history, read_batch_until_indexed},
 };
 
@@ -101,21 +103,61 @@ pub(super) fn poll(
     })
 }
 
-/// What the whole log tells about background tasks.
-pub(super) fn background_events(file: &Path) -> anyhow::Result<Vec<crate::BackgroundTaskEvent>> {
-    let mut cursor = StreamCursor {
-        file: file.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
-    let mut events = vec![];
-    loop {
-        let read = poll(file, Some(&cursor))?;
-        events.extend(read.entries.into_iter().flat_map(|e| e.background_events));
-        match read.next_cursor {
-            Some(next) if next.offset > cursor.offset => cursor = next,
-            _ => return Ok(events),
+/// What the whole log tells about background tasks, in one pass. Ends early if
+/// `stop` is set, for a log can be large.
+pub(super) fn background_events(
+    file: &Path,
+    stop: &AtomicBool,
+) -> anyhow::Result<Vec<BackgroundTaskEvent>> {
+    // Most of the log is about something else.
+    static SIGNS: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new("run_command|manage_task|ackground task|Task id|cancel").unwrap()
+    });
+    // It holds in full what the short one leaves out.
+    let full = file.with_file_name("transcript_full.jsonl");
+    let file = if full.is_file() { &full } else { file };
+    let mut reader = BufReader::new(File::open(file)?);
+    let (mut line, mut events) = (vec![], vec![]);
+    let mut is_rest = false;
+    while !stop.load(Ordering::Relaxed) {
+        line.clear();
+        if (reader.by_ref().take(MAX_LINE)).read_until(b'\n', &mut line)? == 0 {
+            break;
         }
+        let is_end = line.ends_with(b"\n");
+        if is_end
+            && !is_rest
+            && SIGNS.is_match(&line)
+            && let Ok(record) = serde_json::from_slice::<Value>(&line)
+        {
+            let ts = string(&record["created_at"]);
+            match (string(&record["type"]), string(&record["source"])) {
+                ("PLANNER_RESPONSE", "MODEL") => {
+                    for (n, call) in array(&record["tool_calls"]).iter().enumerate() {
+                        events.extend(called(&record, n, call, ts));
+                    }
+                }
+                ("GENERIC", "MODEL") => events.extend(went_on(&record, ts, file)),
+                ("SYSTEM_MESSAGE", _) => {
+                    events.extend(background::system(string(&record["content"]), ts, &EXIT));
+                }
+                _ => {}
+            }
+        }
+        is_rest = !is_end;
     }
+    Ok(events)
+}
+
+fn called(r: &Value, n: usize, call: &Value, ts: &str) -> Vec<BackgroundTaskEvent> {
+    // The results follow in the order of the calls.
+    let at = r["step_index"].as_i64().map(|step| step + 1 + n as i64);
+    background::call(string(&call["name"]), &call["args"], ts, at)
+}
+
+fn went_on(r: &Value, ts: &str, file: &Path) -> Vec<BackgroundTaskEvent> {
+    let (text, step) = (string(&r["content"]), r["step_index"].as_i64());
+    background::generic(text, ts, file, step, is_cut(r, "content"))
 }
 
 #[cfg(test)]
@@ -147,12 +189,15 @@ fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn restore_field(record: &Value, key: &str) -> bool {
-    let clipped = array(&record["truncated_fields"])
+fn is_cut(record: &Value, key: &str) -> bool {
+    array(&record["truncated_fields"])
         .iter()
-        .any(|field| field == key);
+        .any(|field| field == key)
+}
+
+fn restore_field(record: &Value, key: &str) -> bool {
     match string(&record["type"]) {
-        "PLANNER_RESPONSE" | "USER_INPUT" => clipped,
+        "PLANNER_RESPONSE" | "USER_INPUT" => is_cut(record, key),
         "SYSTEM_MESSAGE" if key == "content" => {
             let text = string(&record["content"]);
             text.contains("finished with result:") && !EXIT.is_match(text)
@@ -295,7 +340,7 @@ fn parse_records(mut records: Vec<(u64, Value)>, file: &Path) -> Vec<ChatEntry> 
             }
             ("PLANNER_RESPONSE", "MODEL") => planner(&r, text, ts, &mut line_out),
             ("GENERIC", "MODEL") if !text.is_empty() => {
-                let events = background::generic(text, ts, file, step_index);
+                let events = went_on(&r, ts, file);
                 if let Some((summary, is_error)) = result(text) {
                     line_out.push(ChatEntry {
                         is_error,
@@ -331,8 +376,6 @@ fn planner(r: &Value, text: &str, ts: &str, out: &mut Vec<ChatEntry>) {
     let mut tools = vec![];
     let mut asked = false;
     for (n, call) in calls.iter().enumerate() {
-        // The results follow in the order of the calls.
-        let at = r["step_index"].as_i64().map(|step| step + 1 + n as i64);
         let name = string(&call["name"]);
         let args = &call["args"];
         if name == "ask_question" {
@@ -350,7 +393,7 @@ fn planner(r: &Value, text: &str, ts: &str, out: &mut Vec<ChatEntry>) {
         tools.push(ChatEntry {
             tool_label: label.clone(),
             tool_diffs: tool_diff(name, args).into_iter().collect(),
-            background_events: background::call(name, args, ts, at),
+            background_events: called(r, n, call, ts),
             ..entry("tool", &label, ts)
         });
     }
