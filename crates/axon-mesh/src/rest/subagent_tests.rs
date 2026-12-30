@@ -1,9 +1,5 @@
 //! Codex works with subagents: the conversation, its state and its preview stay those of the agent.
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{io::Write, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use axon_dispatch::{SessionRecord, SessionService, tree::WorkspaceTreeService};
@@ -263,7 +259,7 @@ struct Opens(std::fs::File);
 
 #[cfg(target_os = "linux")]
 impl Opens {
-    fn of(path: &Path) -> Result<Self> {
+    fn of(path: &std::path::Path) -> Result<Self> {
         use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
         let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
         // With the end of each, or the system reports several as one.
