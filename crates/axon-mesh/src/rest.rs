@@ -4,6 +4,8 @@ mod agent;
 pub(crate) mod bootstrap;
 pub(crate) mod devices;
 mod sessions;
+#[cfg(test)]
+mod subagent_tests;
 
 use crate::{Mesh, auth, compat, files, interaction};
 use anyhow::{Context, Result, ensure};

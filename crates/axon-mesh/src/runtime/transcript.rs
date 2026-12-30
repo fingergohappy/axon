@@ -86,6 +86,10 @@ impl Mesh {
     }
 
     async fn follow(&self, cancel: oneshot::Receiver<()>) -> Result<()> {
+        // Before the watcher reads any of them.
+        if let Err(error) = self.db(|m| m.correct_files()).await {
+            tracing::warn!(%error, "cannot correct the files of sessions");
+        }
         let (tx, mut rx) = mpsc::channel(64);
         let mut cursor_path = Path::new(&self.config.db_path).as_os_str().to_owned();
         cursor_path.push(".transcripts.json");
@@ -146,6 +150,21 @@ impl Mesh {
         }
         while let Some(update) = rx.recv().await {
             self.commit_batch(update).await;
+        }
+        Ok(())
+    }
+
+    /// An earlier version could take the file of a subagent for that of the session.
+    fn correct_files(&self) -> Result<()> {
+        let sessions = SessionService::new(self.store.clone());
+        for mut record in sessions.list()? {
+            let reference = target(&record).transcript;
+            let provider = self.providers.registry.get(record.session.provider);
+            let own = provider.and_then(|p| p.own_transcript(&reference, &self.providers.env));
+            if let Some(path) = own {
+                record.transcript_path = path;
+                sessions.upsert(&record)?;
+            }
         }
         Ok(())
     }

@@ -52,6 +52,11 @@ pub trait AgentProvider: Send + Sync {
         crate::detect_foreground_agent(ctx, crate::signature(self.id()))
     }
     fn normalize_hook(&self, raw: &serde_json::Value) -> Option<NormalizedHookEvent>;
+    /// Whether a subagent with a session file of its own reports this. It says nothing about the
+    /// turn of the agent.
+    fn is_by_subagent(&self, _raw: &serde_json::Value) -> bool {
+        false
+    }
     /// None follows an existing file from its last complete record. Pass a
     /// default cursor to replay from zero. A missing file has no next cursor.
     async fn poll_transcript(
@@ -121,6 +126,11 @@ pub trait AgentProvider: Send + Sync {
         allow_cwd_fallback: bool,
         env: &EnvMap,
     ) -> Option<NativeSession>;
+    /// The file of this session, if `transcript` names that of one of its subagents instead. Empty
+    /// if it is not found.
+    fn own_transcript(&self, _transcript: &TranscriptRef, _env: &EnvMap) -> Option<String> {
+        None
+    }
     /// The conversation that this process has in front of its user, only if
     /// that is certain right now. What the hooks have told may be older.
     async fn shown_session(&self, _agent_pid: u32, _env: &EnvMap) -> Option<String> {

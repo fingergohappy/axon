@@ -617,3 +617,96 @@ fn knows_the_process_that_terminals_share() {
         assert_eq!(super::is_shared_process(&argv), is, "{line}");
     }
 }
+
+const SUBAGENT: &str = "11111111-2222-4333-8444-555555555554";
+
+/// The file of a subagent, as 0.180.0 begins it.
+fn subagent_file(home: &Path) -> PathBuf {
+    let meta = json!({"type": "session_meta", "payload": {
+        "session_id": ID, "id": SUBAGENT, "parent_thread_id": ID, "cwd": "/workspace/demo",
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": ID, "depth": 1,
+            "agent_path": "/root/alpha"}}},
+        "thread_source": "subagent"}});
+    let path = format!("sessions/2026/01/01/rollout-2026-01-01T12-00-05-{SUBAGENT}.jsonl");
+    write(home, &path, &format!("{meta}\n"))
+}
+
+#[test]
+fn a_subagent_reports_only_its_tools_and_requests() {
+    let (dir, _env) = isolated();
+    let home = dir.path().join("profile");
+    let (main, sub) = (write(&home, MAIN, SAMPLE), subagent_file(&home));
+    let hook = |event: &str, file: &Path, agent: Option<&str>| {
+        let mut raw = json!({"hook_event_name": event, "session_id": ID, "transcript_path": file,
+            "cwd": "/workspace/demo", "tool_name": "Bash", "tool_input": {"command": "ls"}});
+        if let Some(agent) = agent {
+            raw["agent_id"] = agent.into();
+        }
+        CodexProvider.normalize_hook(&raw)
+    };
+    for event in ["PostToolUse", "PermissionRequest"] {
+        // The second one is known only by its file.
+        for agent in [Some(SUBAGENT), None] {
+            let hook = hook(event, &sub, agent).unwrap();
+            assert_eq!(hook.session_id, ID, "{event}");
+            assert_eq!((&*hook.transcript_path, &*hook.cwd), ("", ""), "{event}");
+        }
+        let hook = hook(event, &main, None).unwrap();
+        assert_eq!(hook.transcript_path, main.display().to_string());
+        assert_eq!(hook.cwd, "/workspace/demo");
+    }
+    let turns = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "Stop",
+        "Interrupt",
+        "SessionEnd",
+    ];
+    for event in turns {
+        assert!(hook(event, &main, None).is_some(), "{event}");
+        assert!(hook(event, &sub, None).is_none(), "{event}");
+        assert!(hook(event, &sub, Some(SUBAGENT)).is_none(), "{event}");
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_is_never_the_session_of_a_process() {
+    let (dir, env) = isolated();
+    let home = dir.path().join("profile");
+    let (main, sub) = (write(&home, MAIN, SAMPLE), subagent_file(&home));
+    let fds = dir.path().join("proc/42/fd");
+    fs::create_dir_all(&fds).unwrap();
+    let native = async || {
+        CodexProvider
+            .resolve_native_session("", 42, "", false, &env)
+            .await
+    };
+    let lock = |id: &str| write(&home, &format!("thread-writer-locks/{id}.lock"), "");
+    symlink(&sub, fds.join("1")).unwrap();
+    assert_eq!(native().await, None);
+    symlink(lock(SUBAGENT), fds.join("2")).unwrap();
+    assert_eq!(native().await, None);
+    symlink(lock(ID), fds.join("3")).unwrap();
+    let found = native().await.unwrap();
+    assert_eq!(found.session_id, ID);
+    assert_eq!(found.transcript_path, main.display().to_string());
+}
+
+#[tokio::test]
+async fn the_file_of_a_subagent_is_not_read_for_that_of_its_session() {
+    let (dir, env) = isolated();
+    let home = dir.path().join("profile");
+    let (main, sub) = (write(&home, MAIN, SAMPLE), subagent_file(&home));
+    let mut r = TranscriptRef {
+        session_id: ID.into(),
+        transcript_path: sub.display().to_string(),
+        ..Default::default()
+    };
+    let source = async |r: &TranscriptRef| CodexProvider.fetch_history(r, 0, &env).await.unwrap().1;
+    assert_eq!(source(&r).await, main.display().to_string());
+    fs::remove_file(&main).unwrap();
+    assert_eq!(source(&r).await, "");
+    // Its own conversation can be read, for example from the history.
+    r.session_id = SUBAGENT.into();
+    assert_eq!(source(&r).await, sub.display().to_string());
+}

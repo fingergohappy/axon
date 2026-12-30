@@ -39,6 +39,12 @@ fn metadata(path: &Path) -> Option<Meta> {
     None
 }
 
+/// Whether this is the file of a subagent of that session.
+pub(super) fn is_of_subagent(path: &Path, session: &str) -> bool {
+    !session.is_empty()
+        && metadata(path).is_some_and(|m| m.subagent && !m.id.eq_ignore_ascii_case(session))
+}
+
 // Newest date directories first. Do not follow links when searching a profile.
 fn walk(dir: &Path, depth: u8, visit: &mut impl FnMut(PathBuf) -> bool) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -104,8 +110,21 @@ fn by_cwd(root: &Path, cwd: &str) -> Option<(PathBuf, String)> {
     })
 }
 
-pub(super) fn resolve(r: &TranscriptRef, env: &EnvMap, strict: bool) -> Option<PathBuf> {
+/// See `AgentProvider::own_transcript`.
+pub(super) fn own_file(r: &TranscriptRef, env: &EnvMap) -> Option<PathBuf> {
+    // The name tells it without a look into the file.
+    let named = ROLLOUT.captures(&r.transcript_path)?;
     let path = Path::new(&r.transcript_path);
+    if named[1].eq_ignore_ascii_case(&r.session_id) || !is_of_subagent(path, &r.session_id) {
+        return None;
+    }
+    let root = super::profile(&r.transcript_path, env)?.join("sessions");
+    Some(by_id(&root, &r.session_id).unwrap_or_default())
+}
+
+pub(super) fn resolve(r: &TranscriptRef, env: &EnvMap, strict: bool) -> Option<PathBuf> {
+    let own = own_file(r, env);
+    let path = own.as_deref().unwrap_or(Path::new(&r.transcript_path));
     if path.is_file() {
         return Some(path.to_owned());
     }
@@ -186,43 +205,41 @@ pub(super) fn native(
     fallback: bool,
     env: &EnvMap,
 ) -> Option<NativeSession> {
-    let mut lock = None;
-    let mut subagent = None;
+    // Codex refuses to resume a subagent, so none of them is the conversation of the user.
+    let is_subagent = |path: &Path| metadata(path).is_some_and(|m| m.subagent);
     for path in &files {
-        let Some(s) = path.to_str() else { continue };
-        if let Some(caps) = ROLLOUT.captures(s) {
-            if !path.is_file() {
-                continue;
-            }
-            let session = NativeSession {
+        if let Some(s) = path.to_str()
+            && let Some(caps) = ROLLOUT.captures(s)
+            && path.is_file()
+            && !is_subagent(path)
+        {
+            return Some(NativeSession {
                 session_id: caps[1].into(),
                 transcript_path: s.into(),
-            };
-            if metadata(path).is_some_and(|m| m.subagent) {
-                subagent.get_or_insert(session);
-            } else {
-                return Some(session);
-            }
-        } else if lock.is_none()
-            && let Some(caps) = LOCK.captures(s)
-        {
-            lock = Some((path, caps[1].to_owned()));
+            });
         }
     }
-    if let Some((path, session_id)) = lock {
+    for path in &files {
+        let Some(caps) = path.to_str().and_then(|s| LOCK.captures(s)) else {
+            continue;
+        };
+        let session_id = caps[1].to_owned();
         // A profile inferred from the actual lock may differ from the daemon's.
         let rollout = path
             .parent()
             .and_then(Path::parent)
             .and_then(|p| by_id(&p.join("sessions"), &session_id))
             .or_else(|| by_id(&home_dir(env)?.join("sessions"), &session_id));
+        if rollout.as_deref().is_some_and(is_subagent) {
+            continue;
+        }
         return Some(NativeSession {
             session_id,
             transcript_path: rollout.map(|p| p.display().to_string()).unwrap_or_default(),
         });
     }
-    if subagent.is_some() || !fallback {
-        return subagent;
+    if !fallback {
+        return None;
     }
     let (path, session_id) = by_cwd(&home_dir(env)?.join("sessions"), cwd)?;
     Some(NativeSession {

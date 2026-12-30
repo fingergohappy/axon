@@ -445,7 +445,10 @@ impl Mesh {
             request_id = Some(id);
         }
         let kind = event.event_type;
-        record.state_known = true;
+        // What a tool of a subagent has done does not tell what the agent itself does.
+        let by_subagent = adapter.is_by_subagent(&payload);
+        let is_beside = by_subagent && kind == Event::ToolUse;
+        record.state_known |= !is_beside;
         record.hook_at = (kind != Event::SessionEnd).then(|| Utc::now().timestamp_millis());
         if replaced {
             // What the last one has reported says nothing about this one.
@@ -510,13 +513,20 @@ impl Mesh {
         {
             record.session.status = SessionStatus::Running;
         }
+        let status = record.session.status;
         let done = apply_hook(&mut record, &event);
         // Only a subagent goes on.
         if kind == Event::ToolUse && turn_over {
             record.session.status = SessionStatus::Idle;
             record.session.preview.clone_from(&preview);
+        } else if is_beside {
+            // The agent goes on once the dialog of a subagent is closed.
+            if status != SessionStatus::Waiting {
+                record.session.status = status;
+            }
+            record.session.preview.clone_from(&preview);
         }
-        let is_news = self.providers.turns.hook(&record, &event);
+        let is_news = !by_subagent && self.providers.turns.hook(&record, &event);
         if kind == Event::TurnDone {
             let words = self.providers.turns.preview(&record);
             record.session.preview = clip_line(&words.unwrap_or_default(), 160);

@@ -22,6 +22,9 @@ pub(crate) use session::is_subagent_meta;
 mod tests;
 mod tools;
 
+const SESSION: &[&str] = &["session_id", "sessionId", "thread-id", "thread_id"];
+const TRANSCRIPT: &[&str] = &["transcript_path", "transcriptPath"];
+
 #[derive(Default)]
 pub struct CodexProvider;
 
@@ -200,6 +203,15 @@ impl AgentProvider for CodexProvider {
             }
             _ => return None,
         };
+        let by_subagent = self.is_by_subagent(raw);
+        let is_shared = matches!(
+            event_type,
+            Event::ToolUse | Event::Permission | Event::Question | Event::Waiting
+        );
+        if by_subagent && !is_shared {
+            return None;
+        }
+        let of_agent = |value: &str| if by_subagent { "" } else { value }.to_owned();
         Some(NormalizedHookEvent {
             event_type,
             summary,
@@ -208,9 +220,9 @@ impl AgentProvider for CodexProvider {
             first_step: None,
             provider_id: self.id(),
             pane_id: first(raw, &["paneId", "pane_id"]).into(),
-            session_id: first(raw, &["session_id", "sessionId", "thread-id", "thread_id"]).into(),
-            transcript_path: first(raw, &["transcript_path", "transcriptPath"]).into(),
-            cwd: field(raw, "cwd").into(),
+            session_id: first(raw, SESSION).into(),
+            transcript_path: of_agent(first(raw, TRANSCRIPT)),
+            cwd: of_agent(field(raw, "cwd")),
             ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         })
     }
@@ -282,6 +294,17 @@ impl AgentProvider for CodexProvider {
         tokio::task::spawn_blocking(move || session::native(files, &cwd, fallback, &env))
             .await
             .ok()?
+    }
+
+    // It reports with the session of the agent, but with its own file.
+    fn is_by_subagent(&self, raw: &Value) -> bool {
+        let (session, agent) = (first(raw, SESSION), field(raw, "agent_id"));
+        !agent.is_empty() && agent != session
+            || session::is_of_subagent(Path::new(first(raw, TRANSCRIPT)), session)
+    }
+
+    fn own_transcript(&self, transcript: &TranscriptRef, env: &EnvMap) -> Option<String> {
+        session::own_file(transcript, env).map(|path| path.display().to_string())
     }
 
     async fn shown_session(&self, pid: u32, env: &EnvMap) -> Option<String> {
