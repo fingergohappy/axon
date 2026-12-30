@@ -1274,4 +1274,142 @@ mod agy_background_done_tests {
             assert_eq!(record.deferred_done_at, None);
         }
     }
+
+    /// Agy with a prompt, and what its hooks and its log report. The fields are those of 1.6.6.
+    struct Agy {
+        mesh: Mesh,
+        push: crate::push::Worker,
+        pane: PaneInstance,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Agy {
+        fn new() -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let (mesh, push, pane) = mesh_at(&dir.path().join("axon.db"), dir.path())?;
+            let agy = Self {
+                mesh,
+                push,
+                pane,
+                _dir: dir,
+            };
+            agy.hook("main", "SessionStart", json!({}))?;
+            agy.hook("main", "PreInvocation", json!({"initialNumSteps": 1}))?;
+            Ok(agy)
+        }
+
+        fn hook(&self, id: &str, event: &str, more: serde_json::Value) -> Result<()> {
+            self.hook_of("main", id, event, more)
+        }
+
+        fn hook_of(
+            &self,
+            root: &str,
+            id: &str,
+            event: &str,
+            more: serde_json::Value,
+        ) -> Result<()> {
+            let mut raw = json!({"hookEventName": event, "conversationId": id,
+                "rootConversationId": root, "cwd": "/w",
+                "transcriptPath": format!("/brain/{id}/.system_generated/logs/transcript_full.jsonl")});
+            let more = more.as_object().expect("an object").clone();
+            raw.as_object_mut().expect("an object").extend(more);
+            // An error is what a hook of another conversation got.
+            let _ = hook_from(&self.mesh, &self.pane, "agy", raw);
+            Ok(())
+        }
+
+        fn stop(&self, id: &str, fully_idle: bool) -> Result<()> {
+            let more = json!({"terminationReason": "NO_TOOL_CALL", "error": "",
+                "fullyIdle": fully_idle});
+            self.hook(id, "Stop", more)
+        }
+
+        fn record(&self) -> Result<SessionRecord> {
+            let sessions = SessionService::new(self.mesh.store.clone());
+            Ok(sessions
+                .by_instance(self.pane.instance_id.as_str())?
+                .unwrap())
+        }
+
+        async fn look(&self) -> Result<()> {
+            let now = self.record()?;
+            self.mesh
+                .save_sample(
+                    self.pane.clone(),
+                    Some(now.clone()),
+                    now,
+                    Some("> \n".into()),
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_keeps_its_conversation_while_subagents_begin_and_end() -> Result<()> {
+        let agy = Agy::new()?;
+        let before = agy.record()?;
+        assert_eq!(before.native_session_id, "main");
+        for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"] {
+            agy.hook("sub", event, json!({"toolCall": {"name": "run_command"}}))?;
+            assert_eq!(agy.record()?, before, "{event}");
+        }
+        agy.stop("sub", true)?;
+        assert_eq!(agy.record()?, before);
+
+        // `/new`, `/fork` and `/resume`: that conversation has no other root.
+        agy.hook_of("next", "next", "SessionStart", json!({}))?;
+        let next = agy.record()?;
+        assert_eq!(next.native_session_id, "next");
+        assert_ne!(next.run_id, before.run_id);
+        // Those that the last one has left behind say nothing about this one.
+        agy.hook("sub", "PreInvocation", json!({}))?;
+        agy.stop("sub", true)?;
+        assert_eq!(agy.record()?, next);
+        Ok(())
+    }
+
+    /// While it waits for its subagents, the end of its turn is put off for ten minutes.
+    #[tokio::test]
+    async fn agy_is_not_told_to_have_ended_while_its_subagents_report() -> Result<()> {
+        let passes = |agy: &Agy| -> Result<()> {
+            let mut record = agy.record()?;
+            let since = record.deferred_done_at.context("not put off")?;
+            record.deferred_done_at = Some(since - AGY_BG_DONE_FALLBACK_SECS);
+            SessionService::new(agy.mesh.store.clone()).upsert(&record)?;
+            Ok(())
+        };
+        for event in [
+            "SessionStart",
+            "PreInvocation",
+            "PreToolUse",
+            "PostToolUse",
+            "Stop",
+        ] {
+            let mut agy = Agy::new()?;
+            agy.hook("sub", "SessionStart", json!({}))?;
+            agy.stop("main", false)?;
+            passes(&agy)?;
+            let before = agy.record()?;
+            agy.hook("sub", event, json!({"fullyIdle": false}))?;
+            let mut after = agy.record()?;
+            assert!(after.deferred_done_at > before.deferred_done_at, "{event}");
+            after.deferred_done_at = before.deferred_done_at;
+            assert_eq!(after, before, "{event}");
+            agy.look().await?;
+            assert_eq!(agy.push.drain_done_pushes(), 0, "{event}");
+
+            // One that another conversation has left behind does not count.
+            passes(&agy)?;
+            agy.hook_of("last", "old", event, json!({"fullyIdle": false}))?;
+            for _ in 0..2 {
+                agy.look().await?;
+            }
+            assert_eq!(agy.push.drain_done_pushes(), 1, "{event}");
+            // Its own end is not put off again.
+            agy.hook("sub", event, json!({"fullyIdle": false}))?;
+            assert_eq!(agy.record()?.deferred_done_at, None, "{event}");
+        }
+        Ok(())
+    }
 }

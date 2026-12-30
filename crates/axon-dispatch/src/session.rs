@@ -345,6 +345,23 @@ impl SessionService {
         })
     }
 
+    /// Counts the time that the end of a turn may be put off from now on, if it is put off. Nothing
+    /// that clients know has changed.
+    pub fn put_off_longer(&self, instance_id: &str, native_session_id: &str) -> Result<()> {
+        self.0.write(|tx| {
+            tx.prepare_cached(
+                "UPDATE sessions SET deferred_done_at=?3 WHERE instance_id=?1
+                 AND native_session_id=?2 AND active=1 AND deferred_done_at<?3",
+            )?
+            .execute(params![
+                instance_id,
+                native_session_id,
+                chrono::Utc::now().timestamp()
+            ])?;
+            Ok(())
+        })
+    }
+
     pub fn as_told(&self, mut session: AgentSession) -> Result<AgentSession> {
         self.0.read(|tx| referrals::tell(tx, &mut session))?;
         Ok(session)

@@ -308,6 +308,11 @@ impl Mesh {
             payload["agent_id"] = id.into();
         }
         let Some(event) = adapter.normalize_hook(&payload) else {
+            // Agy ends its turn to wait for its subagents, and this one still works.
+            if by_subagent && let Some(root) = payload["rootConversationId"].as_str() {
+                let sessions = SessionService::new(self.store.clone());
+                sessions.put_off_longer(instance_id.as_str(), root)?;
+            }
             return Ok(Taken::default());
         };
         // Only matters if it has left a dialog behind.

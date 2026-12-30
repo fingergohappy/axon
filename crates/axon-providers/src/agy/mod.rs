@@ -175,7 +175,15 @@ impl AgentProvider for AgyProvider {
         )
     }
 
+    // Each conversation of a subagent runs all hooks. It has no tool to ask the user.
+    fn subagent(&self, raw: &Value) -> Option<String> {
+        background::is_of_subagent(raw).then(|| string(&raw["conversationId"]).into())
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
+        if self.subagent(raw).is_some() {
+            return None;
+        }
         let reason = string(&raw["terminationReason"]);
         let error = string(&raw["error"]);
         let tool = string(&raw["toolCall"]["name"]);
