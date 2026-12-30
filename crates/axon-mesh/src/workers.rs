@@ -1969,6 +1969,8 @@ async fn an_agent_that_the_user_has_used_is_not_taken_for_a_new_one() -> Result<
     for (keys, sends) in [
         (&["\r"][..], false),
         (&["\x1b[B", "\x1b[13u"], false),
+        (&["\x1b[27;1;13~"], false),
+        (&["go", "\x1b[27;1;13~"], true),
         (&["go", "\r"], true),
         (&["go\r"], true),
         (&["go", "\x1b[13u"], true),

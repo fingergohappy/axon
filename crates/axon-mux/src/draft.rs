@@ -12,6 +12,8 @@ pub struct DraftTracker {
     typed: Option<usize>,
     /// If that is unknown: how many characters are there in any case.
     at_least: usize,
+    /// The cursor was moved, so there may be text behind it.
+    cursor_moved: bool,
     /// How many of those typed are white space at the start.
     blanks: usize,
     /// Esc was the last thing that happened to an empty box. Agents may put
@@ -44,6 +46,7 @@ impl Default for DraftTracker {
         Self {
             typed: Some(0),
             at_least: 0,
+            cursor_moved: false,
             blanks: 0,
             escaped: false,
             command: false,
@@ -249,6 +252,7 @@ impl DraftTracker {
     fn clear(&mut self) {
         self.typed = Some(0);
         self.at_least = 0;
+        self.cursor_moved = false;
         self.blanks = 0;
         self.escaped = false;
         self.command = false;
@@ -307,9 +311,11 @@ impl DraftTracker {
         self.after_backslash = false;
     }
 
-    /// Ctrl+U deletes up to the start of the line.
+    /// Ctrl+U deletes up to the start of the line, and leaves other lines.
     fn delete_line(&mut self) {
-        self.at_least = 0;
+        if !self.lines {
+            self.at_least = 0;
+        }
         if self.typed.is_some() && !self.lines {
             self.typed = Some(0);
             self.blanks = 0;
@@ -355,7 +361,9 @@ impl DraftTracker {
             // Ctrl+W deletes a word.
             0x17 => self.delete_some(),
             // Ctrl+K deletes what is behind the cursor.
-            0x0b => self.delete_behind(),
+            0x0b => self.delete_behind(false),
+            // Ctrl+E moves the cursor to the end.
+            0x05 => self.cursor_moved = false,
             // Ctrl+A and Ctrl+B move the cursor.
             0x01 | 0x02 => self.moved(),
             0x00..=0x1f => {}
@@ -372,14 +380,18 @@ impl DraftTracker {
     fn moved(&mut self) {
         if self.typed != Some(0) {
             self.unsure();
+            self.cursor_moved = true;
         }
         self.after_backslash = false;
     }
 
-    /// There is nothing as long as the cursor was not moved.
-    fn delete_behind(&mut self) {
-        if self.typed.is_none() {
-            self.delete_some();
+    /// Delete takes one character at most, and more with Ctrl or Alt.
+    fn delete_behind(&mut self, is_one: bool) {
+        match (self.cursor_moved, is_one) {
+            // There is nothing behind the cursor.
+            (false, _) => {}
+            (true, true) => self.at_least = self.at_least.saturating_sub(1),
+            (true, false) => self.delete_some(),
         }
     }
 
@@ -391,6 +403,7 @@ impl DraftTracker {
                 self.after_backslash = false;
             }
             b'D' | b'H' => self.moved(),
+            b'F' => self.cursor_moved = false,
             _ => {}
         }
     }
@@ -407,6 +420,7 @@ impl DraftTracker {
             Escape::Alt(_) | Escape::Other => {}
             Escape::Ss3(last) => self.arrow(last),
             Escape::Csi(params, b'u') => self.kitty(params),
+            Escape::Csi(params, b'~') if released(params) => {}
             Escape::Csi(params, b'~') => {
                 let mut parts = params.split(|&b| b == b';');
                 match parts.next() {
@@ -418,7 +432,13 @@ impl DraftTracker {
                         }
                     }
                     Some(b"1" | b"7") => self.moved(),
-                    Some(b"3") => self.delete_behind(),
+                    Some(b"4" | b"8") => self.cursor_moved = false,
+                    Some(b"3") => {
+                        let modifiers = parts.next().and_then(|p| p.split(|&b| b == b':').next());
+                        // Shift, Caps Lock and Num Lock change nothing.
+                        let mods = modifiers.and_then(number).unwrap_or(1).saturating_sub(1);
+                        self.delete_behind(mods & 0x3e == 0);
+                    }
                     _ => {}
                 }
             }
@@ -551,6 +571,10 @@ pub fn menu_keys(bytes: &[u8]) -> Option<Vec<MenuKey>> {
         rest = &rest[len..];
         match seq {
             Escape::Csi(params, _) if released(params) => {}
+            // xterm modifyOtherKeys, without a modifier
+            Escape::Csi(params, b'~') if params.starts_with(b"27;1;") => {
+                keys.push(plain(number(&params[5..])?)?);
+            }
             Escape::Csi(params, b'u') => {
                 let code = params
                     .split(|b| matches!(b, b';' | b':'))
@@ -649,12 +673,29 @@ mod tests {
             ("half\x1b[127;5u", true),
             ("half\x1b[119;5u", true),
             ("half\x1b[D\x0b", true),
-            ("half\x1b[D\x1b[3~", true),
+            ("half\x1b[D\x1b[3;3~", true),
+            ("half\x1b[D\x1b[3;5~", true),
             ("half\x1b[D\x15", true),
             ("half\x17x", false),
-            // Nothing is behind the cursor.
+            // Nothing is behind the cursor, whatever else is unknown.
             ("half\x0b", false),
             ("half\x1b[3~", false),
+            ("\x1b[Ahalf\x0b", false),
+            ("\x1b[Ahalf\x1b[3~", false),
+            ("\thalf\x1b[3;5~", false),
+            ("half\x1b[D\x1b[F\x0b", false),
+            ("half\x1b[D\x05\x0b", false),
+            ("half\x1b[D\x1b[4~\x0b", false),
+            ("half\x1b[D\r\x1b[Ahalf\x0b", false),
+            // One character at most, when the key goes down.
+            ("half\x1b[D\x1b[3~", false),
+            ("half\x1b[D\x1b[3;2~", false),
+            ("ab\x1b[D\x1b[3;1:1~\x1b[3;1:3~", false),
+            ("ab\x1b[D\x1b[3~\x1b[3~", true),
+            // Another line is still there.
+            ("\x1b[Aone\\\rtwo\x15", false),
+            ("one\\\rtwo\x1b[D\x15", false),
+            ("\x1b[Aone\x15", true),
         ] {
             let mut t = DraftTracker::default();
             t.feed(keys.as_bytes());
@@ -669,7 +710,7 @@ mod tests {
         }
         let mut t = DraftTracker::restored(true, false);
         assert!(t.may_be_empty() && t.holds_text());
-        t.feed(b"x");
+        t.feed(b"x\x0b\x1b[3~");
         assert!(!t.may_be_empty());
         // Such as after a dialog.
         t = DraftTracker::default();
@@ -869,6 +910,9 @@ mod tests {
         assert_eq!(keys("\x1b[50u"), Some(vec![Number(2)]));
         assert_eq!(keys("\x1b[50;1:3u"), None);
         assert_eq!(keys("\x1b[13;129u"), Some(vec![Enter]));
+        assert_eq!(keys("\x1b[27;1;13~"), Some(vec![Enter]));
+        assert_eq!(keys("\x1b[27;2;13~"), None);
+        assert_eq!(keys("\x1b[3~"), None);
         assert_eq!(keys("\x1b[B\r"), Some(vec![Other, Enter]));
         assert_eq!(keys("\x1b[1;1:1B\x1b[1;1:3B"), Some(vec![Other]));
         assert_eq!(keys("\x1b[57400u"), Some(vec![Number(1)]));
