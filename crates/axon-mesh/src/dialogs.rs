@@ -294,10 +294,16 @@ impl Dialogs {
 
     /// Whether this agent, a subagent or not, has a dialog.
     pub fn asks(&self, instance: &InstanceId, payload: &Value) -> bool {
+        self.held_by(instance, payload) > 0
+    }
+
+    /// How many dialogs this agent has, with those that are answered but may still be there.
+    pub fn held_by(&self, instance: &InstanceId, payload: &Value) -> usize {
         let agent = agent(payload);
-        self.0
-            .get(instance)
-            .is_some_and(|s| s.open.iter().chain(&s.answered).any(|d| d.agent == agent))
+        self.0.get(instance).map_or(0, |s| {
+            let all = s.open.iter().chain(&s.answered);
+            all.filter(|d| d.agent == agent).count()
+        })
     }
 
     pub fn is_open(&self, instance: &InstanceId) -> bool {

@@ -52,10 +52,10 @@ pub trait AgentProvider: Send + Sync {
         crate::detect_foreground_agent(ctx, crate::signature(self.id()))
     }
     fn normalize_hook(&self, raw: &serde_json::Value) -> Option<NormalizedHookEvent>;
-    /// Whether a subagent with a session file of its own reports this. It says nothing about the
-    /// turn of the agent.
-    fn is_by_subagent(&self, _raw: &serde_json::Value) -> bool {
-        false
+    /// The id of the subagent that reports this, if it has a session file of its own. It says nothing
+    /// about the turn of the agent. This can read that file if the hook does not name the subagent.
+    fn subagent(&self, _raw: &serde_json::Value) -> Option<String> {
+        None
     }
     /// None follows an existing file from its last complete record. Pass a
     /// default cursor to replay from zero. A missing file has no next cursor.
@@ -126,8 +126,8 @@ pub trait AgentProvider: Send + Sync {
         allow_cwd_fallback: bool,
         env: &EnvMap,
     ) -> Option<NativeSession>;
-    /// The file of this session, if `transcript` names that of one of its subagents instead. Empty
-    /// if it is not found.
+    /// The file of this session, if `transcript` names that of one of its subagents instead and the
+    /// right one is found.
     fn own_transcript(&self, _transcript: &TranscriptRef, _env: &EnvMap) -> Option<String> {
         None
     }

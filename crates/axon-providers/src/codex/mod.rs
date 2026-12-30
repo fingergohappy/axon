@@ -203,7 +203,7 @@ impl AgentProvider for CodexProvider {
             }
             _ => return None,
         };
-        let by_subagent = self.is_by_subagent(raw);
+        let by_subagent = self.subagent(raw).is_some();
         let is_shared = matches!(
             event_type,
             Event::ToolUse | Event::Permission | Event::Question | Event::Waiting
@@ -297,14 +297,17 @@ impl AgentProvider for CodexProvider {
     }
 
     // It reports with the session of the agent, but with its own file.
-    fn is_by_subagent(&self, raw: &Value) -> bool {
+    fn subagent(&self, raw: &Value) -> Option<String> {
         let (session, agent) = (first(raw, SESSION), field(raw, "agent_id"));
-        !agent.is_empty() && agent != session
-            || session::is_of_subagent(Path::new(first(raw, TRANSCRIPT)), session)
+        if !agent.is_empty() && agent != session {
+            return Some(agent.into());
+        }
+        session::subagent_of(Path::new(first(raw, TRANSCRIPT)), session)
     }
 
     fn own_transcript(&self, transcript: &TranscriptRef, env: &EnvMap) -> Option<String> {
-        session::own_file(transcript, env).map(|path| path.display().to_string())
+        let own = session::own_file(transcript, env).filter(|p| !p.as_os_str().is_empty());
+        own.map(|path| path.display().to_string())
     }
 
     async fn shown_session(&self, pid: u32, env: &EnvMap) -> Option<String> {

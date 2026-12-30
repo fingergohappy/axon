@@ -87,9 +87,7 @@ impl Mesh {
 
     async fn follow(&self, cancel: oneshot::Receiver<()>) -> Result<()> {
         // Before the watcher reads any of them.
-        if let Err(error) = self.db(|m| m.correct_files()).await {
-            tracing::warn!(%error, "cannot correct the files of sessions");
-        }
+        self.correct_files().await;
         let (tx, mut rx) = mpsc::channel(64);
         let mut cursor_path = Path::new(&self.config.db_path).as_os_str().to_owned();
         cursor_path.push(".transcripts.json");
@@ -155,16 +153,41 @@ impl Mesh {
     }
 
     /// An earlier version could take the file of a subagent for that of the session.
-    fn correct_files(&self) -> Result<()> {
-        let sessions = SessionService::new(self.store.clone());
-        for mut record in sessions.list()? {
-            let reference = target(&record).transcript;
-            let provider = self.providers.registry.get(record.session.provider);
-            let own = provider.and_then(|p| p.own_transcript(&reference, &self.providers.env));
-            if let Some(path) = own {
-                record.transcript_path = path;
-                sessions.upsert(&record)?;
+    pub(crate) async fn correct_files(&self) {
+        let list = |m: &Mesh| Ok(SessionService::new(m.store.clone()).list()?);
+        let records = match self.db(list).await {
+            Ok(records) => records,
+            Err(error) => return warn!(%error, "reading the files of sessions failed"),
+        };
+        let mesh = self.clone();
+        // It can read files and search folders, so it does not hold the database.
+        let find = move || {
+            let own = |r: &SessionRecord| {
+                let provider = mesh.providers.registry.get(r.session.provider)?;
+                provider.own_transcript(&target(r).transcript, &mesh.providers.env)
+            };
+            let found = records
+                .into_iter()
+                .filter_map(|r| own(&r).map(|path| (r, path)));
+            found.collect::<Vec<_>>()
+        };
+        let found = tokio::task::spawn_blocking(find).await;
+        for (record, path) in found.unwrap_or_default() {
+            // One of a pane that has ended cannot be stored.
+            if let Err(error) = self.db(move |m| m.correct_file(&record, path)).await {
+                warn!(%error, "correcting the file of a session failed");
             }
+        }
+    }
+
+    fn correct_file(&self, seen: &SessionRecord, path: String) -> Result<()> {
+        let sessions = SessionService::new(self.store.clone());
+        let is_same = |r: &SessionRecord| {
+            r.active && r.run_id == seen.run_id && r.transcript_path == seen.transcript_path
+        };
+        if let Some(mut record) = sessions.by_pane(&seen.pane_key)?.filter(is_same) {
+            record.transcript_path = path;
+            sessions.upsert(&record)?;
         }
         Ok(())
     }

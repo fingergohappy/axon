@@ -301,6 +301,12 @@ impl Mesh {
             .registry
             .get(req.provider)
             .context("unknown provider")?;
+        // From here on the hook names it, and its file is not read again.
+        let subagent = adapter.subagent(&payload);
+        let by_subagent = subagent.is_some();
+        if let Some(id) = subagent {
+            payload["agent_id"] = id.into();
+        }
         let Some(event) = adapter.normalize_hook(&payload) else {
             return Ok(Taken::default());
         };
@@ -446,7 +452,6 @@ impl Mesh {
         }
         let kind = event.event_type;
         // What a tool of a subagent has done does not tell what the agent itself does.
-        let by_subagent = adapter.is_by_subagent(&payload);
         let is_beside = by_subagent && kind == Event::ToolUse;
         record.state_known |= !is_beside;
         record.hook_at = (kind != Event::SessionEnd).then(|| Utc::now().timestamp_millis());
@@ -455,9 +460,10 @@ impl Mesh {
             self.forget_agent(&instance_id)?;
         }
         self.note_prompt_report(&instance_id, req.provider, kind, &payload)?;
-        let (was_open, open, turn_over, gone) = {
+        let (was_open, open, turn_over, gone, has_closed) = {
             let mut dialogs = self.dialogs.lock().unwrap();
             let was_open = dialogs.is_open(&instance_id);
+            let held = dialogs.held_by(&instance_id, &payload);
             let requests = dialogs.requests(&instance_id);
             if agent_ended {
                 dialogs.agent_ended(&instance_id, &payload);
@@ -484,7 +490,8 @@ impl Mesh {
             {
                 gone.push(id.into());
             }
-            (was_open, open, over, gone)
+            let has_closed = dialogs.held_by(&instance_id, &payload) < held;
+            (was_open, open, over, gone, has_closed)
         };
         // Those that are still open keep the session waiting.
         for id in &gone {
@@ -520,8 +527,9 @@ impl Mesh {
             record.session.status = SessionStatus::Idle;
             record.session.preview.clone_from(&preview);
         } else if is_beside {
-            // The agent goes on once the dialog of a subagent is closed.
-            if status != SessionStatus::Waiting {
+            // The agent goes on once the dialog of this subagent is closed. It can wait for another
+            // one that is not known, as after a restart.
+            if status != SessionStatus::Waiting || !has_closed {
                 record.session.status = status;
             }
             record.session.preview.clone_from(&preview);

@@ -39,10 +39,15 @@ fn metadata(path: &Path) -> Option<Meta> {
     None
 }
 
-/// Whether this is the file of a subagent of that session.
-pub(super) fn is_of_subagent(path: &Path, session: &str) -> bool {
-    !session.is_empty()
-        && metadata(path).is_some_and(|m| m.subagent && !m.id.eq_ignore_ascii_case(session))
+/// The subagent of that session that this file belongs to.
+pub(super) fn subagent_of(path: &Path, session: &str) -> Option<String> {
+    // The name tells it for nearly all, without a look into the file.
+    let named = path.to_str().and_then(|p| ROLLOUT.captures(p));
+    if session.is_empty() || named.is_some_and(|n| n[1].eq_ignore_ascii_case(session)) {
+        return None;
+    }
+    let meta = metadata(path)?;
+    (meta.subagent && !meta.id.eq_ignore_ascii_case(session)).then_some(meta.id)
 }
 
 // Newest date directories first. Do not follow links when searching a profile.
@@ -110,14 +115,12 @@ fn by_cwd(root: &Path, cwd: &str) -> Option<(PathBuf, String)> {
     })
 }
 
-/// See `AgentProvider::own_transcript`.
+/// See `AgentProvider::own_transcript`. Empty if it is not found.
 pub(super) fn own_file(r: &TranscriptRef, env: &EnvMap) -> Option<PathBuf> {
-    // The name tells it without a look into the file.
-    let named = ROLLOUT.captures(&r.transcript_path)?;
-    let path = Path::new(&r.transcript_path);
-    if named[1].eq_ignore_ascii_case(&r.session_id) || !is_of_subagent(path, &r.session_id) {
+    if !ROLLOUT.is_match(&r.transcript_path) {
         return None;
     }
+    subagent_of(Path::new(&r.transcript_path), &r.session_id)?;
     let root = super::profile(&r.transcript_path, env)?.join("sessions");
     Some(by_id(&root, &r.session_id).unwrap_or_default())
 }
