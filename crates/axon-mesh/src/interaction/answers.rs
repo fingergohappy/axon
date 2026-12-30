@@ -11,15 +11,19 @@ use std::{
 };
 
 /// What a request is called if the agent does not tell more. One can be from before
-/// the language was changed.
+/// the language was changed, or from an agent that writes it a little differently.
 fn says_nothing(text: &str) -> bool {
+    let text = normalize_ws_preserve_case(text);
+    let text = text.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | ':' | '!' | '?' | '…' | '。' | '：' | '！' | '？')
+    });
     [
         words::AWAITS_APPROVAL,
         words::AWAITS_INPUT,
         words::AWAITS_CONFIRMATION,
     ]
     .iter()
-    .any(|word| word.is(text.trim()))
+    .any(|word| word.is(text))
 }
 
 fn distinctive_tokens(text: &str) -> Vec<String> {
@@ -30,7 +34,9 @@ fn distinctive_tokens(text: &str) -> Vec<String> {
         "allow",
         "proceed",
         "confirm",
+        "confirmation",
         "continue",
+        "input",
         "waiting",
         "required",
         "needed",
@@ -1597,6 +1603,11 @@ mod tests {
             "等待授权",
             "等待输入",
             "等待确认",
+            "waiting for input",
+            "Waiting  for\ninput.",
+            "WAITING FOR CONFIRMATION!",
+            "等待输入。",
+            "等待授权 ：",
         ] {
             let nameless = PendingApproval {
                 summary: summary.into(),
@@ -1608,6 +1619,22 @@ mod tests {
             );
             assert!(!approval_matches_screen(&screen, &nameless), "{summary}");
             assert!(distinctive_tokens(summary).is_empty(), "{summary}");
+        }
+        assert!(distinctive_tokens("Input needed: confirmation").is_empty());
+        assert_eq!(distinctive_tokens("Input file name"), ["file", "name"]);
+        // A command is compared as a whole, so one with these words still matches.
+        for command in [
+            "input",
+            "confirmation",
+            "./waiting for input.sh",
+            "cat input",
+        ] {
+            let card = PendingApproval {
+                command: command.into(),
+                ..approval_a.clone()
+            };
+            let screen = format!("Do you want to proceed?\nBash({command})\n1. Yes\n2. No\n");
+            assert!(approval_matches_screen(&screen, &card), "{command}");
         }
 
         // Shared command prefix (`cargo test -p foo` vs `cargo test -p bar`) must NOT match.

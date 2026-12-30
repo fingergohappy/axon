@@ -35,9 +35,12 @@ impl Word {
         }
     }
 
-    /// Whether it is this text, whatever the language was when it was written.
+    /// Whether it is this text, whatever the language was when it was written, and in
+    /// capitals or not.
     pub fn is(self, text: &str) -> bool {
-        [self.en, self.zh].contains(&text)
+        [self.en, self.zh]
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(text))
     }
 }
 
@@ -107,10 +110,10 @@ words! {
     // In the timeline.
     QUESTION = "Question", "提问";
     BACKGROUND_TASK = "Background task", "后台任务";
-    BACKGROUND_TASK_NEWS = "News of a background task", "后台任务通知";
+    BACKGROUND_TASK_NEWS = "Background task update", "后台任务通知";
     BACKGROUND_TASK_RUNNING = "Background task running", "后台任务运行中";
     BACKGROUND_SHELL = "Background shell", "后台 Shell";
-    BACKGROUND_SHELL_RUNNING = "Background shell running", "后台 Shell运行中";
+    BACKGROUND_SHELL_RUNNING = "Background shell running", "后台 Shell 运行中";
     SUBAGENT = "Subagent", "子代理";
     SUBAGENT_RUNNING = "Subagent running", "子代理运行中";
     SCHEDULED_TASK = "Scheduled task", "定时任务";
@@ -142,7 +145,7 @@ words! {
 
     // Shortcuts.
     KEY_STOP = "Stop generating", "中断生成";
-    KEY_FORCE_STOP = "Force to stop", "强制中断";
+    KEY_FORCE_STOP = "Force stop", "强制中断";
     KEY_UP = "Up", "上移选项";
     KEY_DOWN = "Down", "下移选项";
     KEY_CONFIRM = "Confirm", "确认";
@@ -211,7 +214,7 @@ phrases! {
         "{request} · “{name}”, who gave the task, adds: {note}",
         "{request} · 派单的「{name}」补充，它的判断：{note}";
     /// The title of a notification.
-    from_lead(name, machine) = "From {name} · {machine}", "{name} 转来 · {machine}";
+    from_lead(name, machine) = "Forwarded by {name} · {machine}", "{name} 转来 · {machine}";
     /// Its text.
     lead_says(note) = "It says: {note}", "它的判断：{note}";
     more_characters(start, count) =
@@ -224,7 +227,7 @@ phrases! {
 
     background_task(id) = "Background task {id}", "后台任务 {id}";
     background_task_is(id, state) = "Background task {id} ({state})", "后台任务 {id} ({state})";
-    files_changed(first, count) = "{first} ({count} files)", "{first} 等 {count} 个文件";
+    files_changed(first, count) = "{first} and more ({count} files)", "{first} 等 {count} 个文件";
 
     model_efforts(efforts) = "Effort: {efforts}", "档位：{efforts}";
     model_from_pi_settings(provider) =

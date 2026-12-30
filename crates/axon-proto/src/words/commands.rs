@@ -112,7 +112,7 @@ commands! {
         "/export": "Export this session as HTML or Markdown", "导出当前会话为 HTML/Markdown";
         "/copy": "Copy the last reply", "复制最后一条助手回复";
         "/login": "Sign in or renew the sign-in", "登录或刷新账号认证";
-        "/hotkeys": "Show the present shortcuts", "查看当前生效的快捷键列表";
+        "/hotkeys": "Show active shortcuts", "查看当前生效的快捷键列表";
         "/help": "List all commands", "查看全部可用命令";
     }
 }

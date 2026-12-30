@@ -85,7 +85,7 @@ fn a_text_follows_the_language_and_is_known_in_every_one() {
     let (done, passed, _) = with(Language::Zh, both);
     assert_eq!(done, "已完成");
     assert_eq!(passed, "Write · 派单的「lead」转来，它的判断：fine");
-    assert!(AWAITS_INPUT.is("等待输入") && AWAITS_INPUT.is("Waiting for input"));
+    assert!(AWAITS_INPUT.is("等待输入") && AWAITS_INPUT.is("waiting for Input"));
     assert!(!AWAITS_INPUT.is("Waiting for input?"));
 }
 

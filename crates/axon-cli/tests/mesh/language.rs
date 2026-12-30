@@ -143,7 +143,7 @@ fn a_user_reads_english() {
         Expected {
             done: "Done",
             compact: "Compact the context to free space",
-            title: "From ",
+            title: "Forwarded by ",
             note: "It says: looks fine",
             passed_on: "passed on by “",
             allowed: "Allowed: ",

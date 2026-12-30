@@ -559,7 +559,7 @@ mod tests {
         reply.is_final = None;
         acc.push(&mut reply, "/work");
         let summary = reply.diff_summary.unwrap();
-        assert_eq!(summary.summary, "a.rs (14 files)");
+        assert_eq!(summary.summary, "a.rs and more (14 files)");
         assert_eq!(
             (summary.file_count, summary.additions, summary.files.len()),
             (14, 173, 12)
