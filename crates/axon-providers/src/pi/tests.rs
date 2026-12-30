@@ -204,7 +204,7 @@ async fn lazy_first_turn_partial_line_and_history_summary() {
             "question"
         ]
     );
-    assert_eq!(entries[0].text, "Change demo files\n[图片]");
+    assert_eq!(entries[0].text, "Change demo files\n[Image]");
     assert_eq!(entries[1].ts, "2026-01-01T00:00:01Z");
     assert_eq!(entries[2].is_final, Some(false));
     let edit = &entries[3].tool_diffs[0];

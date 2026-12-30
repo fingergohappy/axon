@@ -440,23 +440,7 @@ mod tests {
         Ok((items, has_more))
     }
 
-    #[tokio::test]
-    async fn timeline_merges_chronologically_dedups_phone_prompt_and_pages_cleanly() -> Result<()> {
-        let (tmp, mesh) = search_fixture()?;
-        let path = tmp.path().join("merge.jsonl");
-        std::fs::write(
-            &path,
-            concat!(
-                r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"term-1"}}"#,
-                "\n",
-                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"ans-1"}],"stop_reason":"end_turn"}}"#,
-                "\n",
-                r#"{"type":"user","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"from phone"}}"#,
-                "\n",
-                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:06Z","message":{"role":"assistant","content":[{"type":"text","text":"ans-2"}],"stop_reason":"end_turn"}}"#,
-                "\n"
-            ),
-        )?;
+    fn claude_session(mesh: &Mesh, path: &std::path::Path) -> Result<SessionRecord> {
         let mut record = mesh.providers.new_session(
             &PaneInstance {
                 pane_key: "a:p1".parse()?,
@@ -478,6 +462,27 @@ mod tests {
         )?;
         record.transcript_path = path.display().to_string();
         SessionService::new(mesh.store.clone()).upsert(&record)?;
+        Ok(record)
+    }
+
+    #[tokio::test]
+    async fn timeline_merges_chronologically_dedups_phone_prompt_and_pages_cleanly() -> Result<()> {
+        let (tmp, mesh) = search_fixture()?;
+        let path = tmp.path().join("merge.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"term-1"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"ans-1"}],"stop_reason":"end_turn"}}"#,
+                "\n",
+                r#"{"type":"user","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"from phone"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-01-01T00:00:06Z","message":{"role":"assistant","content":[{"type":"text","text":"ans-2"}],"stop_reason":"end_turn"}}"#,
+                "\n"
+            ),
+        )?;
+        let record = claude_session(&mesh, &path)?;
 
         let tl = TimelineService::new(mesh.store.clone());
         // Phone prompt at 00:00:03Z (echoed in JSONL at 00:00:04Z) + axon_send at 00:00:05Z.
@@ -560,6 +565,39 @@ mod tests {
         // Unknown cursor returns empty page.
         let (empty, more) = fetch_page(&mesh, &record, "limit=10&before=nonexistent-id").await?;
         assert!(empty.is_empty() && !more);
+        Ok(())
+    }
+
+    /// The first message is from before an update of Axon, the second waited in the
+    /// queue meanwhile, and the third came after it.
+    #[tokio::test]
+    async fn timeline_shows_a_picture_once_whichever_version_has_sent_it() -> Result<()> {
+        let (tmp, mesh) = search_fixture()?;
+        let path = tmp.path().join("pictures.jsonl");
+        let sent = [
+            ("[图片] a.png", "图片在: /m/a.png"),
+            ("look", "图片在: /m/b.png\nlook"),
+            ("[Image] c.png", "Image: /m/c.png"),
+        ];
+        let record = claude_session(&mesh, &path)?;
+        let mut lines = String::new();
+        for (n, (text, paste)) in sent.iter().enumerate() {
+            let at = format!("2026-01-01T00:00:0{n}Z");
+            let picture = paste.lines().next().unwrap().split_once(": ").unwrap().1;
+            let item = serde_json::from_value(json!({
+                "id": format!("db-{n}"), "type": "user", "origin": "iphone", "text": text, "ts": at,
+                "attachments": [{"id": n.to_string(), "kind": "image", "name": "x.png", "size": 1,
+                    "mimeType": "image/png", "url": "", "localPath": picture, "createdAt": at}]
+            }))?;
+            TimelineService::new(mesh.store.clone()).append(&record.session.id, &item)?;
+            let line = json!({"type": "user", "timestamp": at,
+                "message": {"role": "user", "content": paste}});
+            lines += &format!("{line}\n");
+        }
+        std::fs::write(&path, lines)?;
+        let (items, _) = fetch_page(&mesh, &record, "limit=20").await?;
+        let shown: Vec<_> = items.iter().map(|i| (&*i.origin, &*i.text)).collect();
+        assert_eq!(shown, sent.map(|(text, _)| ("iphone", text)));
         Ok(())
     }
 

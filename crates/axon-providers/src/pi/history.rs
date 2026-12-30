@@ -75,15 +75,11 @@ fn text(content: &Value, images: bool) -> String {
         .join("\n");
     if images {
         let count = parts.iter().filter(|v| v["type"] == "image").count();
-        if count > 0 {
+        if let Some(mark) = crate::commands::picture_mark(count) {
             if !text.is_empty() {
                 text.push('\n')
             }
-            if count == 1 {
-                text.push_str("[图片]")
-            } else {
-                text.push_str(&format!("[图片 ×{count}]"))
-            }
+            text.push_str(&mark)
         }
     }
     text

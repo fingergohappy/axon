@@ -159,7 +159,7 @@ axon leave   # disconnects from Nekox without killing the pane
 ```
 
 Receive images/files from iPhone:
-- When the user sends an image or file from Nekox iOS, Axon saves it locally and injects `图片在: /abs/path/...` or `文件在: /abs/path/...` into your pane — inspect it directly with your file-reading tool.
+- When the user sends an image or file from Nekox iOS, Axon saves it locally and injects `Image: /abs/path/...` or `File: /abs/path/...` into your pane, one line per file and before the text of the user. Inspect it directly with your file-reading tool. Older versions of Axon write `图片在: /abs/path/...` and `文件在: /abs/path/...`, which mean the same.
 
 Send images, screenshots, diagrams, or files to iPhone (`发到手机` / `把截图发给我`):
 

@@ -315,16 +315,25 @@ pub(crate) async fn save(
     .await?
 }
 
+/// What an agent gets for a message with files.
 pub(crate) fn injected_text(text: &str, attachments: &[Attachment]) -> String {
+    told_as(["Image", "File"], text, attachments)
+}
+
+/// The same from an older version. Conversations and queues still have it.
+pub(crate) fn old_injected_text(text: &str, attachments: &[Attachment]) -> String {
+    told_as(["图片在", "文件在"], text, attachments)
+}
+
+fn told_as([image, file]: [&str; 2], text: &str, attachments: &[Attachment]) -> String {
     let mut lines = attachments
         .iter()
         .map(|att| {
-            let kind = if att.kind == AttachmentKind::Image {
-                "图片"
-            } else {
-                "文件"
+            let kind = match att.kind {
+                AttachmentKind::Image => image,
+                AttachmentKind::File => file,
             };
-            format!("{kind}在: {}", att.local_path)
+            format!("{kind}: {}", att.local_path)
         })
         .collect::<Vec<_>>();
     if !text.trim().is_empty() {
@@ -629,16 +638,18 @@ pub(super) async fn serve(m: &Mesh, id: String, req: Request, p: Params) -> Resu
     Ok(builder.body(Body::from_stream(ReaderStream::new(file.take(end - start))))?)
 }
 
+/// Shown for a message that has only files. Older versions wrote `[图片] a.png`,
+/// `[文件] a.txt`, `[2 张图片] a.png 等` and `[2 个附件] a.txt 等`.
 pub(crate) fn label(files: &[Attachment]) -> String {
     let Some(first) = files.first() else {
         return String::new();
     };
     let images = files.iter().all(|a| a.kind == AttachmentKind::Image);
     match (images, files.len()) {
-        (true, 1) => format!("[图片] {}", first.name),
-        (false, 1) => format!("[文件] {}", first.name),
-        (true, n) => format!("[{n} 张图片] {} 等", first.name),
-        (false, n) => format!("[{n} 个附件] {} 等", first.name),
+        (true, 1) => format!("[Image] {}", first.name),
+        (false, 1) => format!("[File] {}", first.name),
+        (true, n) => format!("[{n} images] {}, …", first.name),
+        (false, n) => format!("[{n} files] {}, …", first.name),
     }
 }
 
@@ -710,6 +721,36 @@ mod tests {
         std::fs::rename(&inbox, &moved).unwrap();
         drop(batch);
         assert_eq!(std::fs::read_dir(moved).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn files_are_told_in_english() {
+        let file = |kind, name: &str| Attachment {
+            id: "a".into(),
+            kind,
+            name: name.into(),
+            mime_type: String::new(),
+            size: 1,
+            url: String::new(),
+            local_path: format!("/m/{name}"),
+            width: None,
+            height: None,
+            created_at: Default::default(),
+            source: None,
+        };
+        let image = file(AttachmentKind::Image, "a b.png");
+        let text = file(AttachmentKind::File, "c.txt");
+        let both = [image.clone(), text.clone()];
+        let told = injected_text(" look ", &both);
+        assert_eq!(told, "Image: /m/a b.png\nFile: /m/c.txt\nlook");
+        let told = old_injected_text(" look ", &both);
+        assert_eq!(told, "图片在: /m/a b.png\n文件在: /m/c.txt\nlook");
+        assert_eq!(injected_text(" ", &both[..1]), "Image: /m/a b.png");
+
+        assert_eq!(label(&both[..1]), "[Image] a b.png");
+        assert_eq!(label(&both[1..]), "[File] c.txt");
+        assert_eq!(label(&[image.clone(), image]), "[2 images] a b.png, …");
+        assert_eq!(label(&[text, both[0].clone()]), "[2 files] c.txt, …");
     }
 
     #[test]

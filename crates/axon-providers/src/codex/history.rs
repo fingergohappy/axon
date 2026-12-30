@@ -1,17 +1,13 @@
 use super::{field, first, tools};
-use crate::{ChatEntry, INTERRUPT, clip_line};
+use crate::{ChatEntry, INTERRUPT, clip_line, commands::picture_mark};
 use serde_json::Value;
 
 fn images(mut text: String, n: usize) -> String {
-    if n > 0 {
+    if let Some(mark) = picture_mark(n) {
         if !text.is_empty() {
             text.push('\n')
         }
-        if n == 1 {
-            text.push_str("[图片]")
-        } else {
-            text.push_str(&format!("[图片 ×{n}]"))
-        }
+        text.push_str(&mark)
     }
     text
 }

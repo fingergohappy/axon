@@ -398,6 +398,29 @@ async fn interruptions_and_commands_are_reported_live_and_hidden_from_history() 
 }
 
 #[tokio::test]
+async fn pasted_pictures_are_counted_below_the_text() {
+    let (tmp, env) = isolated();
+    let user = |pictures: usize, text: &str| {
+        let mut content = vec![json!({"type": "image"}); pictures];
+        content.push(json!({"type": "text", "text": text}));
+        json!({"type": "user", "message": {"role": "user", "content": content}})
+    };
+    // The words of an older version stay as they were written.
+    let rows = [user(1, "one"), user(2, "two"), user(0, "图片在: /m/a.png")];
+    let rows = rows.map(|row| format!("{row}\n")).concat();
+    let r = TranscriptRef {
+        transcript_path: write(tmp.path(), "demo.jsonl", &rows).display().to_string(),
+        ..Default::default()
+    };
+    let (history, _) = ClaudeProvider.fetch_history(&r, 10, &env).await.unwrap();
+    let texts: Vec<_> = history.iter().map(|e| &*e.text).collect();
+    assert_eq!(
+        texts,
+        ["one\n[Image]", "two\n[2 images]", "图片在: /m/a.png"]
+    );
+}
+
+#[tokio::test]
 async fn queued_command_attachments_parse_user_prompts_and_task_notifications() {
     let (tmp, env) = isolated();
     let rows = [

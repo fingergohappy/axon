@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use super::{Providers, fresh_id};
-use crate::Mesh;
+use crate::{Mesh, files};
 
 pub(super) struct Bindings {
     watcher: TranscriptWatcher,
@@ -545,14 +545,15 @@ pub(crate) fn phone_prompt_matches_jsonl(db: &TimelineItem, jsonl: &TimelineItem
     if j.is_empty() {
         return false;
     }
-    if db.attachments.is_empty() {
-        j == normalize_for_dedup(&db.text)
-    } else {
-        let with_text =
-            normalize_for_dedup(&crate::files::injected_text(&db.text, &db.attachments));
-        let only_atts = normalize_for_dedup(&crate::files::injected_text("", &db.attachments));
-        j == with_text || j == only_atts || j == normalize_for_dedup(&db.text)
+    let is = |text: &str| j == normalize_for_dedup(text);
+    if is(&db.text) {
+        return true;
     }
+    // An older version may have sent it, or put it into the queue.
+    !db.attachments.is_empty()
+        && [files::injected_text, files::old_injected_text]
+            .iter()
+            .any(|told| is(&told(&db.text, &db.attachments)) || is(&told("", &db.attachments)))
 }
 
 /// Drop JSONL user echoes that correspond 1-to-1 with persisted phone-origin prompts.
@@ -771,6 +772,50 @@ mod tests {
 
         record.run_id = fresh_id();
         assert_ne!(record.run_id, first.session_id);
+    }
+
+    /// Before an update, Axon wrote Chinese words before a path and as the text of
+    /// a message without one. Its messages are still in conversations and queues.
+    #[test]
+    fn a_message_with_files_is_known_by_the_words_of_every_version() {
+        let ts: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let file = |kind: &str, path: &str| {
+            json!({"id": path, "kind": kind, "name": "a", "mimeType": "", "size": 1,
+                "url": "", "localPath": path, "createdAt": ts})
+        };
+        let phone = |text: &str| TimelineItem {
+            item_type: TimelineItemType::User,
+            origin: "iphone".into(),
+            text: text.into(),
+            attachments: serde_json::from_value(json!([
+                file("image", "/m/a b.png"),
+                file("file", "/m/c.txt")
+            ]))
+            .unwrap(),
+            ts,
+            ..Default::default()
+        };
+        let written = |text: &str| TimelineItem {
+            item_type: TimelineItemType::User,
+            text: text.into(),
+            ts,
+            ..Default::default()
+        };
+        let (new, old) = (
+            "Image: /m/a b.png\nFile: /m/c.txt",
+            "图片在: /m/a b.png\n文件在: /m/c.txt",
+        );
+        for paths in [new, old] {
+            let is = |db: &TimelineItem, text: &str| phone_prompt_matches_jsonl(db, &written(text));
+            assert!(is(&phone("look"), &format!("{paths}\nlook")), "{paths}");
+            assert!(!is(&phone("look"), &format!("{paths}\nother")), "{paths}");
+            for label in ["[2 files] a, …", "[2 个附件] a 等"] {
+                assert!(is(&phone(label), paths), "{label}: {paths}");
+            }
+            let mut other = phone("[2 files] a, …");
+            other.attachments[1].local_path = "/m/d.txt".into();
+            assert!(!is(&other, paths), "{paths}");
+        }
     }
 
     #[test]

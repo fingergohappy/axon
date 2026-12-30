@@ -1,7 +1,9 @@
 use std::sync::LazyLock;
 
 use super::{field, first_line, tools};
-use crate::{COMMAND_DONE, ChatEntry, INTERRUPT, clip_line, parse_ask_questions};
+use crate::{
+    COMMAND_DONE, ChatEntry, INTERRUPT, clip_line, commands::picture_mark, parse_ask_questions,
+};
 use regex::Regex;
 use serde_json::Value;
 
@@ -118,11 +120,7 @@ fn user(rec: &Value, content: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
         return;
     }
     let mut clean: Vec<_> = texts.into_iter().filter_map(clean_user).collect();
-    match images {
-        0 => {}
-        1 => clean.push("[图片]".into()),
-        n => clean.push(format!("[图片 ×{n}]")),
-    }
+    clean.extend(picture_mark(images));
     if !clean.is_empty() {
         out.push(entry("user", clean.join("\n"), ts))
     }

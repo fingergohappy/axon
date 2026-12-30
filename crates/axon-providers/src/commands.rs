@@ -5,6 +5,16 @@ pub(crate) fn is_one_of(command: &str, names: &[&str]) -> bool {
     names.contains(&command.trim())
 }
 
+/// Stands for the pictures in a message. Older versions wrote `[图片]` and
+/// `[图片 ×2]`.
+pub(crate) fn picture_mark(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("[Image]".into()),
+        n => Some(format!("[{n} images]")),
+    }
+}
+
 pub fn clip_line(s: &str, limit: usize) -> String {
     let limit = if limit == 0 { 80 } else { limit };
     let mut line = s.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -60,7 +60,7 @@ async fn replay_and_incremental_rollout() {
             "assistant"
         ]
     );
-    assert_eq!(e[0].text, "update demo\n[图片]");
+    assert_eq!(e[0].text, "update demo\n[Image]");
     assert_eq!(e[1].text, "choose size");
     assert_eq!(e[1].questions[0].options[1].label, "64");
     assert_eq!(e[2].text, "checking demo");
@@ -94,7 +94,7 @@ async fn replay_and_incremental_rollout() {
         .await
         .unwrap();
     assert_eq!(append.entries.len(), 1);
-    assert_eq!(append.entries[0].text, "next\n[图片 ×2]");
+    assert_eq!(append.entries[0].text, "next\n[2 images]");
 }
 
 #[tokio::test]

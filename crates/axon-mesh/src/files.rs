@@ -38,7 +38,8 @@ use serde_json::json;
 use crate::{Mesh, rest::error};
 pub(crate) use document::is_document;
 pub(crate) use media::{
-    FormParts, MAX_UPLOAD, clean, injected_text, label, multipart, pane_upload, save,
+    FormParts, MAX_UPLOAD, clean, injected_text, label, multipart, old_injected_text, pane_upload,
+    save,
 };
 pub(crate) use replace::{start as start_writing, stop as stop_writing, wait as wait_for_write};
 pub(crate) use text::{CONFIG, forward, is_route as is_text_route};
