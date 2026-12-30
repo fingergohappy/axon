@@ -1571,6 +1571,56 @@ mod agy_background_done_tests {
         Ok(())
     }
 
+    /// The same if its hook is the first one, or if agy still uses tools then.
+    #[tokio::test]
+    async fn agy_may_end_its_turn_right_after_the_last_subagent() -> Result<()> {
+        use SessionStatus::{Idle, Running};
+        for has_tool in [false, true] {
+            let mut agy = Agy::new()?;
+            agy.hook("a", "SessionStart", json!({}))?;
+            agy.stop("a", true)?;
+            if has_tool {
+                let tool = json!({"toolCall": {"name": "run_command"}});
+                agy.hook("main", "PostToolUse", tool)?;
+                agy.hook("main", "PreInvocation", json!({"initialNumSteps": 8}))?;
+            }
+            agy.stop("main", false)?;
+            assert_eq!(agy.state().await?, (Running, 0));
+            agy.passes(6, "a", Some(BackgroundTaskStatus::Done))?;
+            assert_eq!(agy.state().await?, (Idle, 1));
+            assert_eq!(agy.state().await?, (Idle, 1));
+            assert_eq!(agy.told()?, ["idle", "running", "done"], "{has_tool}");
+        }
+        Ok(())
+    }
+
+    /// Then its steps are counted from there again. The hook of the end is lost.
+    #[tokio::test]
+    async fn a_reply_after_a_rewind_ends_the_turn() -> Result<()> {
+        let mut agy = Agy::new()?;
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 10}))?;
+        agy.stop("main", true)?;
+        agy.says(8, "read late")?;
+        assert_eq!(agy.state().await?, (SessionStatus::Idle, 1));
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 5}))?;
+        agy.says(5, "again")?;
+        assert_eq!(agy.record()?.session.status, SessionStatus::Idle);
+        let done = count_pane_done_events(&agy.mesh.store, &agy.pane.pane_key.to_string());
+        assert_eq!(done, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hook_of_a_subagent_without_an_id_is_ignored() -> Result<()> {
+        let agy = Agy::new()?;
+        let before = agy.record()?;
+        for event in ["SessionStart", "PreInvocation", "Stop"] {
+            agy.hook("", event, json!({}))?;
+        }
+        assert_eq!(agy.record()?, before);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_failed_or_cancelled_subagent_of_agy_has_ended() -> Result<()> {
         use BackgroundTaskStatus::{Done, Error};

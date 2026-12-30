@@ -36,7 +36,8 @@ pub(super) fn is_of_subagent(hook: &Value) -> bool {
 
 /// See `AgentProvider::subagent_report`.
 pub(super) fn report(hook: &Value) -> Option<crate::SubagentReport> {
-    if !is_of_subagent(hook) {
+    let id = string(&hook["conversationId"]);
+    if !is_of_subagent(hook) || id.is_empty() {
         return None;
     }
     let reason = string(&hook["terminationReason"]);
@@ -50,7 +51,7 @@ pub(super) fn report(hook: &Value) -> Option<crate::SubagentReport> {
         _ => None,
     };
     Some(crate::SubagentReport {
-        id: string(&hook["conversationId"]).into(),
+        id: id.into(),
         root: string(&hook["rootConversationId"]).into(),
         ended,
     })

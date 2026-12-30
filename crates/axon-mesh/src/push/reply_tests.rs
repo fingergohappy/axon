@@ -593,6 +593,55 @@ async fn a_reply_that_does_not_come_is_not_told_later() -> Result<()> {
     .await
 }
 
+/// Agy was woken again, and that turn has ended before the reply of the last one is read.
+#[tokio::test]
+async fn a_reply_that_is_read_after_the_next_turn_is_no_end() -> Result<()> {
+    let late = |has_prompt: bool, is_seen: bool| async move {
+        let tmp = TempDir::new()?;
+        with(tmp.path(), "agy", |mesh, agent, _, mut phone| async move {
+            let what = format!("{has_prompt} {is_seen}");
+            let state = || -> Result<_> {
+                let key = &agent.pane.pane_key;
+                let sessions = SessionService::new(mesh.store.clone());
+                let session = sessions.by_instance(agent.pane.instance_id.as_str())?;
+                let read = axon_dispatch::ReadStateService::new(mesh.store.clone());
+                Ok((session.unwrap().session.status, read.get(key)?.done_rev))
+            };
+            agent.write(agent.user("One"));
+            agent.prompted().await?;
+            let mut late = agent.reply("One more");
+            if has_prompt {
+                late.extend(agent.user("And this?"));
+            }
+            agent.prompted().await?;
+            let last = agent.reply("All done");
+            agent.stopped(None).await?;
+            if is_seen {
+                read(&mesh, &agent)?;
+            }
+            agent.write(late);
+            sleep(Duration::from_millis(600)).await;
+            assert_eq!(state()?, (SessionStatus::Idle, 1), "{what}");
+            agent.write(last);
+            assert_eq!(phone.body().await, "All done", "{what}");
+            shows(&mesh, &agent, "All done").await?;
+            if !is_seen {
+                assert_eq!(state()?, (SessionStatus::Idle, 1), "{what}");
+            }
+            // Longer than a notice waits for its hook.
+            phone.is_quiet(5500).await
+        })
+        .await
+    };
+    tokio::try_join!(
+        late(false, false),
+        late(false, true),
+        late(true, false),
+        late(true, true)
+    )?;
+    Ok(())
+}
+
 async fn is_interrupted(provider: &'static str) -> Result<()> {
     let tmp = TempDir::new()?;
     with(

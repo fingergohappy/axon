@@ -106,6 +106,12 @@ impl Turn {
         self.unhooked = None;
     }
 
+    /// Whether the model was called again after this step, which is read late. Its prompt also comes
+    /// before a call. After a rewind the last call is at an earlier step again.
+    fn has_gone_on(&self, step: Option<i64>) -> bool {
+        matches!((step, self.call), (Some(step), Some((from, _))) if step < from)
+    }
+
     fn call(&mut self, step: i64) {
         // The conversation can have gone back to an earlier step.
         self.rows.retain(|(at, _), _| *at < step);
@@ -324,13 +330,17 @@ impl Turns {
         self.with(record, |turn| {
             let step = step(entry);
             turn.read = turn.read.max(step.unwrap_or_default());
+            let is_old = turn.has_gone_on(step);
             let end = match entry.role.as_str() {
                 "background" => {
                     turn.begin();
                     return None;
                 }
                 "user" if starts_turn(entry) => {
-                    turn.begin();
+                    // The hook of the call has told that already, and the end may be known.
+                    if !is_old {
+                        turn.begin();
+                    }
                     if let Some(step) = step {
                         turn.row(step, Row::Start, "");
                     }
@@ -356,7 +366,7 @@ impl Turns {
                 }
                 _ => true,
             };
-            if !is_new || turn.repeats(step, &end) {
+            if !is_new || turn.repeats(step, &end) || is_old {
                 return None;
             }
             turn.end = Some(end.clone());
@@ -374,12 +384,9 @@ impl Turns {
         })
     }
 
-    /// Whether the model was called again after this entry, which is read late.
+    /// See `Turn::has_gone_on`.
     pub(super) fn has_gone_on(&self, record: &SessionRecord, entry: &ChatEntry) -> bool {
-        self.with(record, |turn| {
-            let call = turn.call.filter(|(_, ends)| *ends == 0);
-            matches!((step(entry), call), (Some(step), Some((from, _))) if step < from)
-        })
+        self.with(record, |turn| turn.has_gone_on(step(entry)))
     }
 
     /// An end that was put off is told now.

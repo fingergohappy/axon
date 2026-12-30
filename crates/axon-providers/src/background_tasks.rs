@@ -219,19 +219,19 @@ impl BackgroundTaskTracker {
             match s.report {
                 Some(Report::Ended(_)) => passed(s.seen) >= WAKES_SECONDS,
                 Some(Report::Works) => passed(s.seen) >= LOST_SECONDS,
-                None => {
-                    has_waited.is_some_and(|since| passed(since.max(s.seen)) >= UNHEARD_SECONDS)
-                }
+                None => match has_waited {
+                    Some(since) => passed(since.max(s.seen)) >= UNHEARD_SECONDS,
+                    None => passed(s.seen) >= LOST_SECONDS,
+                },
             }
         };
         self.end_subagents(now, is_over) && has_waited.is_some() && !self.has_subagent()
     }
 
-    /// The agent itself reports something. `is_over`: that nothing goes on any more.
-    pub fn agent_reports(&mut self, is_over: bool, now: Time) {
-        self.end_subagents(now, |s| {
-            is_over || matches!(s.report, Some(Report::Ended(_)))
-        });
+    /// Ends the subagents that have reported their end, without a delay. `all`: also the others,
+    /// because the agent says that nothing goes on any more.
+    pub fn end_reported(&mut self, all: bool, now: Time) {
+        self.end_subagents(now, |s| all || matches!(s.report, Some(Report::Ended(_))));
     }
 
     fn has_subagent(&self) -> bool {
@@ -1011,6 +1011,20 @@ mod tests {
         // It has stopped it, and says so.
         t.apply(&subagent("kill_all_subagents"), time(11));
         assert_eq!(status(&t), Done);
+    }
+
+    /// As after a restart of the daemon.
+    #[test]
+    fn a_subagent_that_never_reports_does_not_run_for_ever() {
+        for (has_waited, limit) in [(Some(time(0)), UNHEARD_SECONDS), (None, LOST_SECONDS)] {
+            let mut t = BackgroundTaskTracker::new();
+            t.seed(&[running("a", Subagent, String::new())], time(5));
+            t.settle_subagents(has_waited, time(limit + 4));
+            assert_eq!(t.items()[0].status, Running);
+            let is_due = t.settle_subagents(has_waited, time(limit + 5));
+            assert_eq!(is_due, has_waited.is_some());
+            assert_eq!(t.items()[0].status, Done);
+        }
     }
 
     #[test]

@@ -465,10 +465,13 @@ impl Mesh {
                                 d.reported();
                             }
                         })?;
-                        saw_activity_or_bg_finish = true;
-                        completed = false;
-                        (has_end, found) = (false, None);
-                        session.status = SessionStatus::Running;
+                        // Otherwise the turn that it has begun may be over.
+                        if !is_old {
+                            saw_activity_or_bg_finish = true;
+                            completed = false;
+                            (has_end, found) = (false, None);
+                            session.status = SessionStatus::Running;
+                        }
                     }
                     "tool" | "thinking" | "tool_result" => {
                         saw_activity_or_bg_finish = true;
