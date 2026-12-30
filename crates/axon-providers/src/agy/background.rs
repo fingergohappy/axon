@@ -34,6 +34,28 @@ pub(super) fn is_of_subagent(hook: &Value) -> bool {
     !root.is_empty() && root != string(&hook["conversationId"])
 }
 
+/// See `AgentProvider::subagent_report`.
+pub(super) fn report(hook: &Value) -> Option<crate::SubagentReport> {
+    if !is_of_subagent(hook) {
+        return None;
+    }
+    let reason = string(&hook["terminationReason"]);
+    let is = |reasons: &[&str]| reasons.iter().any(|r| reason.eq_ignore_ascii_case(r));
+    let ended = match string(&hook["hookEventName"]) {
+        "Stop" if !string(&hook["error"]).is_empty() || is(&["ERROR"]) => Some(Error),
+        "Stop" if is(&["USER_CANCELED", "USER_CANCELLED"]) => Some(Done),
+        // It also ends its turn to wait for a command of its own.
+        "Stop" if hook["fullyIdle"] == false => None,
+        "Stop" => Some(Done),
+        _ => None,
+    };
+    Some(crate::SubagentReport {
+        id: string(&hook["conversationId"]).into(),
+        root: string(&hook["rootConversationId"]).into(),
+        ended,
+    })
+}
+
 fn unquote(v: &Value) -> String {
     let s = string(v);
     serde_json::from_str::<String>(s).unwrap_or_else(|_| s.into())
@@ -336,6 +358,7 @@ pub(super) fn system(text: &str, ts: &str, exit: &Regex) -> Vec<Event> {
                 status: Some(Done),
                 detail: clip_line(detail, 80),
                 only_known: true,
+                is_guess: true,
                 ..event("finish", Subagent, id, ts)
             });
         }

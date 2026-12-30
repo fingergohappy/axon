@@ -178,6 +178,10 @@ impl AgentProvider for AgyProvider {
         background::is_of_subagent(raw).then(|| string(&raw["conversationId"]).into())
     }
 
+    fn subagent_report(&self, raw: &Value) -> Option<crate::SubagentReport> {
+        background::report(raw)
+    }
+
     fn normalize_hook(&self, raw: &Value) -> Option<NormalizedHookEvent> {
         if self.subagent(raw).is_some() {
             return None;

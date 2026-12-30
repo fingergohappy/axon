@@ -498,9 +498,10 @@ impl Mesh {
                 let id = provider(record.session.provider).as_str();
                 update_usage(&mut record, &screen, id);
                 let now = Utc::now();
+                let is_due = m.providers.settle_subagents(&mut record, now);
                 done = super::resolve_turn_completion(
                     &mut record,
-                    false,
+                    is_due,
                     super::CompletionHint::Observed,
                     now.timestamp(),
                 );

@@ -498,6 +498,7 @@ pub(super) async fn upload(m: &Mesh, record: SessionRecord, req: Request) -> Res
         && let Some(result) =
             crate::interaction::earlier_result(m, &record, &message_id, &delivery).await?
     {
+        let result = crate::interaction::as_told(m, result).await;
         return Ok((StatusCode::CREATED, Json(result)).into_response());
     }
     let atts = save(m, record.session.id.clone(), "inbox", files).await?;
@@ -517,6 +518,7 @@ pub(super) async fn upload(m: &Mesh, record: SessionRecord, req: Request) -> Res
     } else {
         json!({"session":record.session,"deliveryApplied":"uploaded_only","item":null,"queuedItem":null})
     };
+    result = crate::interaction::as_told(m, result).await;
     if result.get("item").is_none() {
         result["item"] = serde_json::Value::Null;
     }

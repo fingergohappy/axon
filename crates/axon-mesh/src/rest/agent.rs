@@ -228,7 +228,7 @@ pub(super) async fn run(m: &Mesh, req: Request, send: bool) -> Result<Response> 
             let service = SessionService::new(m.store.clone());
             if !send {
                 service.edit(&r, edits, None)?;
-                return Ok(json!({"ok":true,"session":r.session}));
+                return Ok(json!({"ok":true,"session":service.as_told(r.session)?}));
             }
             let mut markdown = input.text.trim().to_owned();
             if markdown.is_empty() {
@@ -254,7 +254,7 @@ pub(super) async fn run(m: &Mesh, req: Request, send: bool) -> Result<Response> 
                 m.enqueue(&r, crate::push::Notice::Message(&item.id, seq));
             }
             Ok(json!({
-                "ok":true, "sessionId":id, "session":r.session,
+                "ok":true, "sessionId":id, "session":service.as_told(r.session)?,
                 "item":item, "attachments":item.attachments
             }))
         })

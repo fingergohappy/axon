@@ -374,6 +374,14 @@ impl Turns {
         })
     }
 
+    /// Whether the model was called again after this entry, which is read late.
+    pub(super) fn has_gone_on(&self, record: &SessionRecord, entry: &ChatEntry) -> bool {
+        self.with(record, |turn| {
+            let call = turn.call.filter(|(_, ends)| *ends == 0);
+            matches!((step(entry), call), (Some(step), Some((from, _))) if step < from)
+        })
+    }
+
     /// An end that was put off is told now.
     pub(crate) fn told_late(&self, record: &SessionRecord) {
         self.with(record, |turn| {

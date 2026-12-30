@@ -3,7 +3,7 @@
 use crate::{
     BackgroundTaskEvent as Event, BackgroundTaskItem as Item,
     BackgroundTaskKind::{self as Kind, Shell, Subagent},
-    BackgroundTaskStatus::{Done, Error, Running},
+    BackgroundTaskStatus::{self as Status, Done, Error, Running},
     clip_line,
     usage::{ScreenBackgroundShell, ScreenBackgroundSnapshot},
 };
@@ -19,6 +19,12 @@ const RETAIN_FINISHED: usize = 32;
 const MAX_PENDING: usize = 64;
 const GRACE_SECONDS: i64 = 15;
 const ZERO_FRAMES: u8 = 2;
+/// How long the agent may take to go on after a subagent has ended.
+const WAKES_SECONDS: i64 = 5;
+/// After this time without a report a subagent is given up. It can wait for a long command.
+const LOST_SECONDS: i64 = 2 * 60 * 60;
+/// The same if it has not reported at all since the daemon was started.
+const UNHEARD_SECONDS: i64 = 10 * 60;
 type Time = DateTime<Utc>;
 
 fn string(s: &str) -> Option<String> {
@@ -56,6 +62,15 @@ struct State {
     seen: Time,
     zero_frames: u8,
     placeholder: bool,
+    report: Option<Report>,
+}
+
+/// What a subagent has told last by its own hooks. The log of the agent is read late, and a message
+/// of a subagent need not be its last word, so nothing else changes the state of such a one.
+#[derive(Clone, Copy)]
+enum Report {
+    Works,
+    Ended(Status),
 }
 
 impl State {
@@ -101,6 +116,7 @@ impl BackgroundTaskTracker {
                 seen: now,
                 zero_frames: 0,
                 placeholder,
+                report: None,
             },
         );
     }
@@ -167,6 +183,75 @@ impl BackgroundTaskTracker {
                 mine.item.detail = state.item.detail;
             }
         }
+    }
+
+    /// A subagent reports that it works, or how it has `ended`. It counts as running for a moment
+    /// after that, see `settle_subagents`.
+    pub fn report_subagent(&mut self, id: &str, ended: Option<Status>, now: Time) {
+        let is_known = self.states.contains_key(id);
+        if !is_known {
+            self.insert(running(id, Subagent, stamp("", now)), now, false);
+        }
+        self.sequence += 1;
+        let order = self.sequence;
+        let Some(state) = self.states.get_mut(id) else {
+            return;
+        };
+        if state.item.kind != Subagent {
+            return;
+        }
+        state.seen = now;
+        state.report = Some(ended.map_or(Report::Works, Report::Ended));
+        if ended.is_none() && !state.live() {
+            state.order = order;
+            state.item.status = Running;
+            state.item.started_at = Some(stamp("", now));
+            state.item.finished_at = None;
+            state.item.detail = None;
+        }
+    }
+
+    /// Ends the subagents that are over. `has_waited`: since when the agent has waited for them, if
+    /// it does. Returns whether it waits for none any more, because of this.
+    pub fn settle_subagents(&mut self, has_waited: Option<Time>, now: Time) -> bool {
+        let is_over = |s: &State| {
+            let passed = |since: Time| (now - since).num_seconds();
+            match s.report {
+                Some(Report::Ended(_)) => passed(s.seen) >= WAKES_SECONDS,
+                Some(Report::Works) => passed(s.seen) >= LOST_SECONDS,
+                None => {
+                    has_waited.is_some_and(|since| passed(since.max(s.seen)) >= UNHEARD_SECONDS)
+                }
+            }
+        };
+        self.end_subagents(now, is_over) && has_waited.is_some() && !self.has_subagent()
+    }
+
+    /// The agent itself reports something. `is_over`: that nothing goes on any more.
+    pub fn agent_reports(&mut self, is_over: bool, now: Time) {
+        self.end_subagents(now, |s| {
+            is_over || matches!(s.report, Some(Report::Ended(_)))
+        });
+    }
+
+    fn has_subagent(&self) -> bool {
+        let mut states = self.states.values();
+        states.any(|s| s.live() && s.item.kind == Subagent)
+    }
+
+    fn end_subagents(&mut self, now: Time, is_over: impl Fn(&State) -> bool) -> bool {
+        let mut any = false;
+        for state in self.states.values_mut() {
+            if state.live() && state.item.kind == Subagent && is_over(state) {
+                state.finish(&stamp("", now), None);
+                if let Some(Report::Ended(status)) = state.report {
+                    state.item.status = status;
+                }
+                any = true;
+            }
+        }
+        self.prune();
+        any
     }
 
     pub fn apply(&mut self, event: &Event, now: Time) -> bool {
@@ -256,6 +341,12 @@ impl BackgroundTaskTracker {
                         self.promote(&existing, id);
                         id.to_owned()
                     }
+                    Some(existing) if event.is_guess && self.reports(&existing) => {
+                        if let Some(state) = self.states.get_mut(&existing) {
+                            state.item.detail = string(&event.detail);
+                        }
+                        return;
+                    }
                     Some(existing) => existing,
                     None => {
                         let key = if id.is_empty() { alias } else { id };
@@ -290,6 +381,7 @@ impl BackgroundTaskTracker {
                     && let Some(state) = self.states.get_mut(&key)
                     && state.item.kind == Subagent
                     && !state.placeholder
+                    && state.report.is_none()
                 {
                     let was_running = state.live();
                     self.sequence += 1;
@@ -324,6 +416,10 @@ impl BackgroundTaskTracker {
             _ => return,
         }
         self.prune();
+    }
+
+    fn reports(&self, id: &str) -> bool {
+        self.states.get(id).is_some_and(|s| s.report.is_some())
     }
 
     fn resolve(&self, id: &str) -> Option<String> {
@@ -373,6 +469,11 @@ impl BackgroundTaskTracker {
         item.log_path = log;
         item.detail = string(&event.detail);
         if let Some(existing) = self.states.get_mut(id) {
+            if existing.report.is_some() {
+                item.status = existing.item.status;
+                item.finished_at.clone_from(&existing.item.finished_at);
+                item.detail.clone_from(&existing.item.detail);
+            }
             existing.item = item;
             existing.zero_frames = 0;
             existing.placeholder = false;
@@ -416,6 +517,10 @@ impl BackgroundTaskTracker {
                 }
                 item.subtitle = item.subtitle.or_else(|| old.subtitle.clone());
                 item.started_at = item.started_at.or_else(|| old.started_at.clone());
+                if state.report.is_some() {
+                    item.status = old.status;
+                    item.finished_at.clone_from(&old.finished_at);
+                }
                 item.log_path = old.log_path.clone().or(item.log_path);
                 item.detail = item.detail.or_else(|| old.detail.clone());
                 item.finished_at = item.finished_at.or_else(|| old.finished_at.clone());
@@ -440,6 +545,7 @@ impl BackgroundTaskTracker {
             .states
             .values_mut()
             .filter(|s| s.live() && s.item.kind == Subagent && !ids.contains(s.item.id.as_str()))
+            .filter(|s| s.report.is_none())
         {
             s.finish(&ts, None);
         }
@@ -868,6 +974,43 @@ mod tests {
             time(19)
         ));
         assert!(t.items().iter().all(|i| i.status == Done));
+    }
+
+    #[test]
+    fn what_a_subagent_reports_counts_more_than_the_log() {
+        let subagent = |action: &str| Event {
+            kind: Some(Subagent),
+            is_guess: action == "finish",
+            detail: "from the log".into(),
+            ..event(action, "a", "")
+        };
+        let mut t = BackgroundTaskTracker::new();
+        let status = |t: &BackgroundTaskTracker| t.items()[0].status;
+        t.apply(&subagent("start"), time(0));
+        t.report_subagent("a", None, time(1));
+        t.apply(&subagent("finish"), time(2));
+        assert_eq!(status(&t), Running);
+        t.report_subagent("a", Some(Error), time(3));
+        assert!(!t.settle_subagents(Some(time(0)), time(7)));
+        assert_eq!(status(&t), Running);
+        assert!(t.settle_subagents(Some(time(0)), time(8)));
+        assert!(!t.settle_subagents(Some(time(0)), time(9)));
+        for action in ["start", "resume_subagent", "finish"] {
+            t.apply(&subagent(action), time(9));
+            assert_eq!(status(&t), Error, "{action}");
+        }
+        let list = Event {
+            snapshot: vec![running("a", Subagent, String::new())],
+            ..subagent("snapshot_subagents")
+        };
+        t.apply(&list, time(9));
+        assert_eq!(status(&t), Error);
+        // The agent has given it something else to do.
+        t.report_subagent("a", None, time(10));
+        assert_eq!(status(&t), Running);
+        // It has stopped it, and says so.
+        t.apply(&subagent("kill_all_subagents"), time(11));
+        assert_eq!(status(&t), Done);
     }
 
     #[test]

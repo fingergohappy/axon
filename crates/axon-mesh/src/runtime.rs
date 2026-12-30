@@ -16,14 +16,16 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use axon_dispatch::{ReadStateService, SessionRecord, SessionService, tree::PaneInstance};
+use axon_dispatch::{
+    ReadStateService, SessionRecord, SessionService, subagents, tree::PaneInstance,
+};
 use axon_proto::{
     address::PaneKey,
     topology::{AgentProvider, AgentState, PaneStateEvent},
     v1::{AgentSession, BackgroundTaskStatus, ProviderId, SessionStatus},
 };
 use axon_providers::{BackgroundTaskTracker, EnvMap, Registry, default_registry};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::Mesh;
@@ -197,7 +199,9 @@ pub(crate) fn resolve_turn_completion(
         return true;
     }
 
+    // How long it waits for subagents depends on what they report. See `settle_subagents`.
     if let Some(since) = record.deferred_done_at
+        && !subagents::is_working(&record.session)
         && now_ts.saturating_sub(since) >= AGY_BG_DONE_FALLBACK_SECS
     {
         record.deferred_done_at = None;
@@ -257,6 +261,23 @@ impl Providers {
                 background_tasks: vec![],
             },
         })
+    }
+
+    /// Ends the subagents of agy that are over. Returns whether the turn, whose end was put off, has
+    /// ended with the last of them: nothing else would tell that.
+    fn settle_subagents(&self, record: &mut SessionRecord, now: DateTime<Utc>) -> bool {
+        if record.session.provider != ProviderId::Agy || !subagents::is_working(&record.session) {
+            return false;
+        }
+        let is_idle = record.active && record.session.status == SessionStatus::Idle;
+        let has_waited = (record.deferred_done_at)
+            .filter(|_| is_idle)
+            .and_then(|at| DateTime::from_timestamp(at, 0));
+        let mut is_due = false;
+        self.track_tasks(record, |tasks| {
+            is_due = tasks.settle_subagents(has_waited, now);
+        });
+        is_due
     }
 
     fn track_tasks(
@@ -1325,6 +1346,40 @@ mod agy_background_done_tests {
             self.hook(id, "Stop", more)
         }
 
+        fn log(&self, action: &str, id: &str) -> Result<()> {
+            let entry = ChatEntry {
+                role: "bg_event".into(),
+                background_events: vec![BackgroundTaskEvent {
+                    action: action.into(),
+                    id: id.into(),
+                    kind: Some(BackgroundTaskKind::Subagent),
+                    title: id.into(),
+                    only_known: action == "finish",
+                    is_guess: action == "finish",
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            self.mesh.ingest_for_test(&self.record()?, entry)
+        }
+
+        fn says(&self, step: i64, text: &str) -> Result<()> {
+            let entry = ChatEntry {
+                source_id: format!("s{step}:0"),
+                role: "assistant".into(),
+                text: text.into(),
+                is_final: Some(true),
+                ..Default::default()
+            };
+            self.mesh.ingest_for_test(&self.record()?, entry)
+        }
+
+        /// What clients see.
+        fn status(&self) -> Result<SessionStatus> {
+            let sessions = SessionService::new(self.mesh.store.clone());
+            Ok(sessions.as_told(self.record()?.session)?.status)
+        }
+
         fn record(&self) -> Result<SessionRecord> {
             let sessions = SessionService::new(self.mesh.store.clone());
             Ok(sessions
@@ -1343,19 +1398,92 @@ mod agy_background_done_tests {
                 )
                 .await
         }
+
+        /// The status after a look at the screen, and how often the user was told of an end.
+        async fn state(&mut self) -> Result<(SessionStatus, usize)> {
+            self.look().await?;
+            let done = count_pane_done_events(&self.mesh.store, &self.pane.pane_key.to_string());
+            assert_eq!(
+                self.push.drain_done_pushes(),
+                usize::from(done > 0 && self.is_new(done))
+            );
+            Ok((self.status()?, done))
+        }
+
+        /// Each end is pushed once: when it is seen first.
+        fn is_new(&self, done: usize) -> bool {
+            let seen = self._dir.path().join(format!("done-{done}"));
+            !seen.exists() && std::fs::write(seen, "").is_ok()
+        }
+
+        /// All that clients were told of its status, in order.
+        fn told(&self) -> Result<Vec<String>> {
+            let store = &self.mesh.store;
+            let first = store.events_after(0, 1)?.min_retained_seq;
+            let epoch = store.cursor()?.log_epoch;
+            let events = store.events_since(store.owner(), epoch, first.max(1) - 1, 500)?;
+            let mut told: Vec<_> = (events.events.into_iter())
+                .filter(|e| e.event_type == "pane.state")
+                .map(|e| e.payload["state"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            told.dedup();
+            Ok(told)
+        }
+
+        fn subagents(&self) -> Result<Vec<BackgroundTaskStatus>> {
+            let tasks = self.record()?.session.background_tasks;
+            Ok(tasks.iter().map(|t| t.status).collect())
+        }
+
+        /// Its turn has ended, and the subagent has reported last, so long ago.
+        fn passes(
+            &self,
+            seconds: i64,
+            id: &str,
+            ended: Option<BackgroundTaskStatus>,
+        ) -> Result<()> {
+            let mut record = self.record()?;
+            let at = Utc::now() - chrono::Duration::seconds(seconds);
+            record.deferred_done_at = record.deferred_done_at.map(|_| at.timestamp());
+            if !id.is_empty() {
+                self.mesh.providers.track_tasks(&mut record, |tasks| {
+                    tasks.report_subagent(id, ended, at);
+                });
+            }
+            Ok(SessionService::new(self.mesh.store.clone()).upsert(&record)?)
+        }
+
+        fn restart(self) -> Result<Self> {
+            let Self { mesh, _dir, .. } = self;
+            drop(mesh);
+            let (mesh, push, pane) = mesh_at(&_dir.path().join("axon.db"), _dir.path())?;
+            Ok(Self {
+                mesh,
+                push,
+                pane,
+                _dir,
+            })
+        }
     }
 
     #[tokio::test]
     async fn agy_keeps_its_conversation_while_subagents_begin_and_end() -> Result<()> {
         let agy = Agy::new()?;
-        let before = agy.record()?;
+        // Only the list of its tasks changes.
+        let rest = |agy: &Agy| -> Result<SessionRecord> {
+            let mut record = agy.record()?;
+            record.session.background_tasks.clear();
+            record.session.updated_at = Default::default();
+            Ok(record)
+        };
+        let before = rest(&agy)?;
         assert_eq!(before.native_session_id, "main");
         for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"] {
             agy.hook("sub", event, json!({"toolCall": {"name": "run_command"}}))?;
-            assert_eq!(agy.record()?, before, "{event}");
+            assert_eq!(rest(&agy)?, before, "{event}");
         }
         agy.stop("sub", true)?;
-        assert_eq!(agy.record()?, before);
+        assert_eq!(rest(&agy)?, before);
 
         // `/new`, `/fork` and `/resume`: that conversation has no other root.
         agy.hook_of("next", "next", "SessionStart", json!({}))?;
@@ -1369,47 +1497,249 @@ mod agy_background_done_tests {
         Ok(())
     }
 
-    /// While it waits for its subagents, the end of its turn is put off for ten minutes.
     #[tokio::test]
-    async fn agy_is_not_told_to_have_ended_while_its_subagents_report() -> Result<()> {
-        let passes = |agy: &Agy| -> Result<()> {
-            let mut record = agy.record()?;
-            let since = record.deferred_done_at.context("not put off")?;
-            record.deferred_done_at = Some(since - AGY_BG_DONE_FALLBACK_SECS);
-            SessionService::new(agy.mesh.store.clone()).upsert(&record)?;
-            Ok(())
-        };
-        for event in [
-            "SessionStart",
-            "PreInvocation",
-            "PreToolUse",
+    async fn agy_runs_until_its_subagents_have_ended_and_tells_it_once() -> Result<()> {
+        use SessionStatus::{Idle, Running};
+        let mut agy = Agy::new()?;
+        for id in ["a", "b"] {
+            agy.hook(id, "SessionStart", json!({}))?;
+            agy.log("start", id)?;
+        }
+        // It waits for both, then for the second one.
+        agy.stop("main", false)?;
+        assert_eq!(agy.record()?.session.status, Idle, "its own turn is over");
+        assert_eq!(agy.state().await?, (Running, 0));
+        agy.says(4, "waiting")?;
+        assert_eq!(agy.state().await?, (Running, 0));
+        // One waits for its own command.
+        agy.stop("a", false)?;
+        assert_eq!(agy.subagents()?, [BackgroundTaskStatus::Running; 2]);
+        agy.log("finish", "a")?;
+        agy.stop("a", true)?;
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 8}))?;
+        agy.stop("main", false)?;
+        agy.says(8, "one more")?;
+        assert_eq!(agy.state().await?, (Running, 0));
+
+        agy.log("finish", "b")?;
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 10}))?;
+        agy.stop("b", true)?;
+        agy.stop("main", true)?;
+        agy.says(10, "all done")?;
+        assert_eq!(agy.state().await?, (Idle, 1));
+        assert_eq!(agy.state().await?, (Idle, 1));
+        assert_eq!(agy.told()?, ["idle", "running", "done"]);
+        Ok(())
+    }
+
+    /// The last turn of the agent ends before that of the subagent, and no hook tells that all is over.
+    #[tokio::test]
+    async fn the_last_subagent_may_end_after_agy() -> Result<()> {
+        use SessionStatus::{Idle, Running};
+        let mut agy = Agy::new()?;
+        agy.hook("a", "SessionStart", json!({}))?;
+        agy.log("start", "a")?;
+        agy.stop("main", false)?;
+        agy.log("finish", "a")?;
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 8}))?;
+        agy.stop("main", false)?;
+        agy.says(8, "all done")?;
+        agy.hook(
+            "a",
             "PostToolUse",
-            "Stop",
+            json!({"toolCall": {"name": "send_message"}}),
+        )?;
+        assert_eq!(agy.state().await?, (Running, 0));
+        agy.stop("a", true)?;
+        // It can still wake the agent.
+        assert_eq!(agy.state().await?, (Running, 0));
+        agy.passes(6, "a", Some(BackgroundTaskStatus::Done))?;
+        assert_eq!(agy.state().await?, (Idle, 1));
+        assert_eq!(agy.state().await?, (Idle, 1));
+        assert_eq!(agy.told()?, ["idle", "running", "done"]);
+
+        // It says nothing about later turns, in which something else goes on.
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 20}))?;
+        agy.stop("main", false)?;
+        for seconds in [0, 594, 596, 599] {
+            agy.passes(seconds, "", None)?;
+            assert_eq!(agy.status()?, Idle, "{seconds}");
+        }
+        assert_eq!(agy.state().await?, (Idle, 1));
+        agy.passes(AGY_BG_DONE_FALLBACK_SECS, "", None)?;
+        assert_eq!(agy.state().await?, (Idle, 2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_cancelled_subagent_of_agy_has_ended() -> Result<()> {
+        use BackgroundTaskStatus::{Done, Error};
+        for (more, status) in [
+            (json!({"error": "no quota"}), Error),
+            (json!({"terminationReason": "ERROR"}), Error),
+            (json!({"terminationReason": "USER_CANCELED"}), Done),
+            (json!({"terminationReason": "USER_CANCELLED"}), Done),
         ] {
             let mut agy = Agy::new()?;
-            agy.hook("sub", "SessionStart", json!({}))?;
+            agy.hook("a", "SessionStart", json!({}))?;
             agy.stop("main", false)?;
-            passes(&agy)?;
-            let before = agy.record()?;
-            agy.hook("sub", event, json!({"fullyIdle": false}))?;
-            let mut after = agy.record()?;
-            assert!(after.deferred_done_at > before.deferred_done_at, "{event}");
-            after.deferred_done_at = before.deferred_done_at;
-            assert_eq!(after, before, "{event}");
-            agy.look().await?;
-            assert_eq!(agy.push.drain_done_pushes(), 0, "{event}");
-
-            // One that another conversation has left behind does not count.
-            passes(&agy)?;
-            agy.hook_of("last", "old", event, json!({"fullyIdle": false}))?;
-            for _ in 0..2 {
-                agy.look().await?;
-            }
-            assert_eq!(agy.push.drain_done_pushes(), 1, "{event}");
-            // Its own end is not put off again.
-            agy.hook("sub", event, json!({"fullyIdle": false}))?;
-            assert_eq!(agy.record()?.deferred_done_at, None, "{event}");
+            let mut stop = more.clone();
+            stop["fullyIdle"] = false.into();
+            agy.hook("a", "Stop", stop)?;
+            assert_eq!(agy.state().await?, (SessionStatus::Running, 0));
+            agy.passes(6, "a", Some(status))?;
+            assert_eq!(agy.state().await?, (SessionStatus::Idle, 1), "{more}");
+            assert_eq!(agy.subagents()?, [status], "{more}");
         }
+        Ok(())
+    }
+
+    /// It sends word of its progress, and works on while the agent answers that.
+    #[tokio::test]
+    async fn a_message_of_a_subagent_need_not_be_its_last() -> Result<()> {
+        let mut agy = Agy::new()?;
+        agy.hook("a", "SessionStart", json!({}))?;
+        agy.log("start", "a")?;
+        agy.stop("main", false)?;
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 8}))?;
+        agy.log("finish", "a")?;
+        agy.hook("a", "PreInvocation", json!({}))?;
+        agy.stop("main", false)?;
+        agy.says(8, "go on")?;
+        assert_eq!(agy.subagents()?, [BackgroundTaskStatus::Running]);
+        // The command that it waits for takes long.
+        agy.passes(2 * AGY_BG_DONE_FALLBACK_SECS, "a", None)?;
+        assert_eq!(agy.state().await?, (SessionStatus::Running, 0));
+        assert_eq!(agy.told()?, ["idle", "running"]);
+        Ok(())
+    }
+
+    /// The log, which names the subagents, is read up to two seconds after their hooks.
+    #[tokio::test]
+    async fn the_log_may_name_a_subagent_late() -> Result<()> {
+        use SessionStatus::{Idle, Running};
+        let mut agy = Agy::new()?;
+        agy.hook("a", "SessionStart", json!({}))?;
+        agy.stop("main", false)?;
+        assert_eq!(agy.state().await?, (Running, 0));
+        agy.log("start", "a")?;
+        assert_eq!(agy.record()?.session.background_tasks[0].title, "a");
+        assert_eq!(agy.state().await?, (Running, 0));
+
+        // By then the next one has ended.
+        agy.hook("b", "SessionStart", json!({}))?;
+        agy.stop("b", true)?;
+        agy.stop("a", true)?;
+        agy.passes(6, "a", Some(BackgroundTaskStatus::Done))?;
+        agy.passes(6, "b", Some(BackgroundTaskStatus::Done))?;
+        assert_eq!(agy.state().await?, (Idle, 1));
+        agy.log("start", "b")?;
+        assert_eq!(agy.subagents()?, [BackgroundTaskStatus::Done; 2]);
+        assert_eq!(agy.state().await?, (Idle, 1));
+        assert_eq!(agy.told()?, ["idle", "running", "done"]);
+        Ok(())
+    }
+
+    /// No hook of theirs tells that they have ended.
+    #[tokio::test]
+    async fn lost_subagents_of_agy_do_not_run_for_ever() -> Result<()> {
+        use SessionStatus::{Idle, Running};
+        let waits = || -> Result<Agy> {
+            let agy = Agy::new()?;
+            agy.hook("a", "SessionStart", json!({}))?;
+            agy.log("start", "a")?;
+            agy.stop("main", false)?;
+            Ok(agy)
+        };
+        // The agent says that nothing goes on.
+        let mut agy = waits()?;
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 8}))?;
+        agy.stop("main", true)?;
+        assert_eq!(agy.state().await?, (Idle, 1));
+        assert_eq!(agy.subagents()?, [BackgroundTaskStatus::Done]);
+
+        // Nothing was heard for two hours.
+        let mut agy = waits()?;
+        agy.passes(2 * 60 * 60 - 60, "a", None)?;
+        assert_eq!(agy.state().await?, (Running, 0));
+        agy.passes(2 * 60 * 60, "a", None)?;
+        assert_eq!(agy.state().await?, (Idle, 1));
+        assert_eq!(agy.subagents()?, [BackgroundTaskStatus::Done]);
+
+        // It may have ended while the daemon was away.
+        for is_heard in [false, true] {
+            let mut agy = waits()?.restart()?;
+            assert_eq!(agy.state().await?, (Running, 0));
+            let at = Utc::now() - chrono::Duration::seconds(AGY_BG_DONE_FALLBACK_SECS);
+            let mut record = agy.record()?;
+            record.deferred_done_at = Some(at.timestamp());
+            // The daemon was started at that time.
+            let mut tracker = BackgroundTaskTracker::new();
+            tracker.seed(&record.session.background_tasks, at);
+            let run = record.run_id.clone();
+            (agy.mesh.providers.trackers.lock().unwrap()).insert(run, tracker);
+            SessionService::new(agy.mesh.store.clone()).upsert(&record)?;
+            if is_heard {
+                agy.hook("a", "PostToolUse", json!({}))?;
+                assert_eq!(agy.state().await?, (Running, 0));
+                continue;
+            }
+            // Since then the events have started anew.
+            assert_eq!(agy.state().await?, (Idle, 1));
+            assert_eq!(agy.subagents()?, [BackgroundTaskStatus::Done]);
+        }
+        Ok(())
+    }
+
+    /// The message of the next one is there before it has ended its turn. Then no hook tells of an end.
+    #[tokio::test]
+    async fn agy_goes_on_at_once_with_the_message_of_the_next_subagent() -> Result<()> {
+        use SessionStatus::{Idle, Running};
+        for is_read_late in [false, true] {
+            let mut agy = Agy::new()?;
+            for id in ["a", "b"] {
+                agy.hook(id, "SessionStart", json!({}))?;
+                agy.log("start", id)?;
+            }
+            agy.stop("main", false)?;
+            agy.log("finish", "a")?;
+            agy.hook("main", "PreInvocation", json!({"initialNumSteps": 8}))?;
+            agy.stop("a", true)?;
+            agy.log("finish", "b")?;
+            if !is_read_late {
+                agy.says(8, "one more")?;
+                assert_eq!(agy.state().await?, (Running, 0));
+            }
+            agy.hook("main", "PreInvocation", json!({"initialNumSteps": 10}))?;
+            agy.stop("b", true)?;
+            if is_read_late {
+                agy.passes(6, "b", Some(BackgroundTaskStatus::Done))?;
+                agy.says(8, "one more")?;
+            }
+            assert_eq!(agy.state().await?, (Running, 0));
+            agy.stop("main", true)?;
+            agy.says(10, "all done")?;
+            assert_eq!(agy.state().await?, (Idle, 1));
+            assert_eq!(agy.told()?, ["idle", "running", "done"]);
+        }
+        Ok(())
+    }
+
+    /// One of the subagents may send something to the user.
+    #[tokio::test]
+    async fn the_live_activity_goes_on_while_agy_waits_for_subagents() -> Result<()> {
+        let mut agy = Agy::new()?;
+        agy.log("start", "a")?;
+        agy.stop("main", false)?;
+        let live = |agy: &mut Agy| -> Result<_> {
+            let notice = crate::push::Notice::Message("m-1", agy.mesh.store.cursor()?.seq);
+            agy.mesh.enqueue(&agy.record()?, notice);
+            agy.push.drain_live().pop().context("a notice")
+        };
+        assert_eq!(live(&mut agy)?, ("running".into(), "update".into()));
+        agy.log("finish", "a")?;
+        agy.stop("main", true)?;
+        assert_eq!(live(&mut agy)?, ("idle".into(), "end".into()));
         Ok(())
     }
 }

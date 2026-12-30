@@ -14,6 +14,7 @@ use crate::{
     dispatch::waits,
     prompts, referrals,
     store::{cursor, emit_session},
+    subagents,
 };
 
 pub(crate) const SCHEMA: &str = "
@@ -208,6 +209,15 @@ fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
     })
 }
 
+/// What clients are told of a session that waits for a lead or for subagents.
+fn tell(tx: &Transaction<'_>, session: &mut AgentSession) -> Result<()> {
+    referrals::tell(tx, session)?;
+    if subagents::told_as_running(tx, session)? {
+        session.status = SessionStatus::Running;
+    }
+    Ok(())
+}
+
 /// Tells of the session as it is.
 pub(crate) fn tell_active(tx: &Transaction<'_>, pane: &str) -> Result<()> {
     match records(tx, "pane_key=? AND active=1", [pane], 1)?.pop() {
@@ -220,7 +230,7 @@ pub(crate) fn emit_upsert(tx: &Transaction<'_>, session: &AgentSession) -> Resul
     // Whoever changed it may have read it a while ago.
     let mut session = session.clone();
     waits::fill(tx, &mut session)?;
-    referrals::tell(tx, &mut session)?;
+    tell(tx, &mut session)?;
     emit_session(
         tx,
         "session.upsert",
@@ -334,36 +344,19 @@ impl SessionService {
         self.0.read(|tx| records(tx, "active=1", [], -1))
     }
 
-    /// The same as clients are told of it, see `referrals::as_told`.
+    /// The same as clients are told of it, see `tell`.
     pub fn list_as_told(&self) -> Result<Vec<SessionRecord>> {
         self.0.read(|tx| {
             let mut all = records(tx, "active=1", [], -1)?;
             for record in &mut all {
-                referrals::tell(tx, &mut record.session)?;
+                tell(tx, &mut record.session)?;
             }
             Ok(all)
         })
     }
 
-    /// Counts the time that the end of a turn may be put off from now on, if it is put off. Nothing
-    /// that clients know has changed.
-    pub fn put_off_longer(&self, instance_id: &str, native_session_id: &str) -> Result<()> {
-        self.0.write(|tx| {
-            tx.prepare_cached(
-                "UPDATE sessions SET deferred_done_at=?3 WHERE instance_id=?1
-                 AND native_session_id=?2 AND active=1 AND deferred_done_at<?3",
-            )?
-            .execute(params![
-                instance_id,
-                native_session_id,
-                chrono::Utc::now().timestamp()
-            ])?;
-            Ok(())
-        })
-    }
-
     pub fn as_told(&self, mut session: AgentSession) -> Result<AgentSession> {
-        self.0.read(|tx| referrals::tell(tx, &mut session))?;
+        self.0.read(|tx| tell(tx, &mut session))?;
         Ok(session)
     }
 
@@ -628,6 +621,9 @@ impl SessionService {
             if state.state == AgentState::Waiting
                 && referrals::as_told(tx, id, SessionStatus::Waiting)? != SessionStatus::Waiting
             {
+                state.state = AgentState::Running;
+            }
+            if subagents::told_as_running(tx, &record.session)? {
                 state.state = AgentState::Running;
             }
             emit_session(tx, "pane.state", Some(id), serde_json::to_value(state)?)?;

@@ -57,6 +57,11 @@ pub trait AgentProvider: Send + Sync {
     fn subagent(&self, _raw: &serde_json::Value) -> Option<String> {
         None
     }
+    /// What such a report tells about the subagent, for agents that end their turn while they wait
+    /// for one.
+    fn subagent_report(&self, _raw: &serde_json::Value) -> Option<SubagentReport> {
+        None
+    }
     /// None follows an existing file from its last complete record. Pass a
     /// default cursor to replay from zero. A missing file has no next cursor.
     async fn poll_transcript(
@@ -330,6 +335,15 @@ pub struct DiffSummary {
     pub files: Vec<DiffFile>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentReport {
+    pub id: String,
+    /// The session of the agent.
+    pub root: String,
+    /// How it has ended. None as long as it works.
+    pub ended: Option<BackgroundTaskStatus>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundTaskEvent {
@@ -347,6 +361,8 @@ pub struct BackgroundTaskEvent {
     pub detail: String,
     pub immediate: bool,
     pub only_known: bool,
+    /// It only seems so. A subagent that reports by itself knows better.
+    pub is_guess: bool,
     pub snapshot: Vec<BackgroundTaskItem>,
 }
 

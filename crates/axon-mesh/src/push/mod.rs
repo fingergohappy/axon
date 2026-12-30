@@ -94,6 +94,13 @@ pub(super) struct Worker {
 
 #[cfg(test)]
 impl Worker {
+    /// What the live activity shows after the notices that wait here.
+    pub(crate) fn drain_live(&mut self) -> Vec<(String, String)> {
+        std::iter::from_fn(|| self.jobs.try_recv().ok())
+            .map(|job| (job.live.status, job.live.event))
+            .collect()
+    }
+
     pub(crate) fn drain_done_pushes(&mut self) -> usize {
         let mut count = 0;
         while let Ok(job) = self.jobs.try_recv() {
@@ -246,9 +253,16 @@ impl Mesh {
         n.seq = seq;
         n.category = category.into();
         n.event = event.into();
+        // An idle one may only wait for its subagents, one of which may have sent this.
+        let shown = match s.status {
+            SessionStatus::Idle => SessionService::new(self.store.clone())
+                .as_told(s.clone())
+                .map_or(s.status, |told| told.status),
+            status => status,
+        };
         let live = LiveActivityUpdate {
             session_id: s.id.clone(),
-            status: match s.status {
+            status: match shown {
                 SessionStatus::Running => "running",
                 SessionStatus::Waiting => "waiting",
                 SessionStatus::Idle => "idle",
@@ -257,7 +271,7 @@ impl Mesh {
             step_text: axon_providers::clip_line(&n.body, 80),
             ctx_pct: s.ctx_pct,
             pending_action: action.map(String::from),
-            event: if s.status == SessionStatus::Idle {
+            event: if shown == SessionStatus::Idle {
                 "end"
             } else {
                 "update"
