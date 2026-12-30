@@ -400,3 +400,46 @@ async fn a_session_keeps_its_path_if_its_own_file_is_not_found() -> Result<()> {
     c.f.close().await;
     Ok(())
 }
+
+/// One page before the subagent of agy begins, the next one after that.
+#[tokio::test]
+async fn agy_goes_on_with_its_timeline_when_a_subagent_begins() -> Result<()> {
+    let f = AgentFixture::of("agy").await?;
+    let log = |id: &str, words: &[&str]| -> Result<PathBuf> {
+        let dir = f.dir().join(format!("brain/{id}/.system_generated/logs"));
+        std::fs::create_dir_all(&dir)?;
+        let row = |(i, text): (usize, &&str)| {
+            let row = json!({"step_index": i, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": format!("2026-01-01T00:00:0{i}Z"), "content": text});
+            format!("{row}\n")
+        };
+        let rows: String = words.iter().enumerate().map(row).collect();
+        std::fs::write(dir.join("transcript.jsonl"), &rows)?;
+        std::fs::write(dir.join("transcript_full.jsonl"), &rows)?;
+        Ok(dir.join("transcript_full.jsonl"))
+    };
+    let main = log(MAIN, &["one", "two", "three"])?;
+    let sub = log(SUB, &["other one", "other two"])?;
+    let hook = |event: &str, id: &str, file: &PathBuf| {
+        let raw = json!({"hookEventName": event, "conversationId": id, "rootConversationId": MAIN,
+            "transcriptPath": file, "cwd": "/w", "workspacePaths": ["/w"]});
+        hook_from(&f.mesh, &f.pane, "agy", raw)
+    };
+    let record = || -> Result<SessionRecord> {
+        let sessions = SessionService::new(f.mesh.store.clone());
+        let record = sessions.by_instance(f.pane.instance_id.as_str())?;
+        record.context("a session")
+    };
+    hook("SessionStart", MAIN, &main)?;
+    hook("PreInvocation", MAIN, &main)?;
+    let last = page(&f.mesh, &record()?, "limit=2").await?;
+    hook("SessionStart", SUB, &sub)?;
+    hook("PreInvocation", SUB, &sub)?;
+    let before = format!("limit=9&before={}", last.first().context("no items")?.id);
+    let mut all = page(&f.mesh, &record()?, &before).await?;
+    all.extend(last);
+    let words: Vec<_> = all.iter().map(|i| &*i.markdown).collect();
+    assert_eq!(words, ["one", "two", "three"]);
+    f.close().await;
+    Ok(())
+}

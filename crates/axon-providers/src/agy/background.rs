@@ -27,6 +27,13 @@ fn event(action: &str, kind: Kind, id: &str, ts: &str) -> Event {
     }
 }
 
+/// Whether this hook is of a conversation that a subagent has. After `/new` and `/fork` a conversation
+/// is its own root.
+pub(super) fn is_of_subagent(hook: &Value) -> bool {
+    let root = string(&hook["rootConversationId"]);
+    !root.is_empty() && root != string(&hook["conversationId"])
+}
+
 fn unquote(v: &Value) -> String {
     let s = string(v);
     serde_json::from_str::<String>(s).unwrap_or_else(|_| s.into())
