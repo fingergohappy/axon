@@ -10,6 +10,7 @@ use crate::{
     transcript_io, user_home,
 };
 use async_trait::async_trait;
+use axon_proto::words;
 use serde_json::Value;
 
 mod commands;
@@ -91,14 +92,14 @@ impl AgentProvider for CodexProvider {
             primary(
                 "shift_tab",
                 "S-Tab",
-                "切 Plan/模式",
+                words::KEY_PLAN_MODE,
                 "BTab",
                 "shift-tab shift+tab s-tab btab mode plan",
             ),
             primary(
                 "ctrl_t",
                 "Ctrl+T",
-                "查看完整对话",
+                words::KEY_CONVERSATION,
                 "C-t",
                 "ctrl-t ctrl+t c-t transcript",
             ),
@@ -141,7 +142,10 @@ impl AgentProvider for CodexProvider {
                 } else if event == "PreToolUse" {
                     return None;
                 } else if tool.is_empty() {
-                    (Event::Permission, headline(message, "等待授权"))
+                    (
+                        Event::Permission,
+                        headline(message, words::AWAITS_APPROVAL.get()),
+                    )
                 } else {
                     (
                         Event::Permission,
@@ -162,16 +166,19 @@ impl AgentProvider for CodexProvider {
                     "elicitation_dialog" | "agent_needs_input" => false,
                     "" => {
                         let text = headline(message, "").to_ascii_lowercase();
-                        ["permission", "approve", "allow", "授权", "权限"]
+                        words::known::PERMISSION
                             .iter()
                             .any(|hint| text.contains(hint))
                     }
                     _ => return None,
                 };
                 if permission {
-                    (Event::Permission, headline(message, "等待授权"))
+                    (
+                        Event::Permission,
+                        headline(message, words::AWAITS_APPROVAL.get()),
+                    )
                 } else {
-                    (Event::Waiting, headline(message, "等待输入"))
+                    (Event::Waiting, headline(message, words::AWAITS_INPUT.get()))
                 }
             }
             "SessionEnd" => match field(raw, "reason") {
@@ -183,7 +190,7 @@ impl AgentProvider for CodexProvider {
                 match field(raw, "type") {
                     "agent-turn-complete" => (Event::TurnDone, detail.into()),
                     "agent-turn-failed" | "turn-failed" => {
-                        (Event::Error, headline(detail, "任务执行失败"))
+                        (Event::Error, headline(detail, words::TASK_FAILED.get()))
                     }
                     "agent-turn-aborted" | "turn-aborted" => {
                         (Event::TurnDone, headline(detail, "interrupted"))
@@ -305,7 +312,7 @@ impl AgentProvider for CodexProvider {
 
     fn send_now_capability(&self, _: &EnvMap) -> SendNowInfo {
         SendNowInfo {
-            label: "立即发送".into(),
+            label: words::known::SEND_NOW.into(),
             ..Default::default()
         }
     }

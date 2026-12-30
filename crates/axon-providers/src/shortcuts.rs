@@ -1,11 +1,11 @@
 use crate::Shortcut;
-use std::sync::LazyLock;
+use axon_proto::words::{self, Word};
 
 fn shortcut(
     group: &str,
     id: &str,
     label: &str,
-    description: &str,
+    description: Word,
     key: &str,
     aliases: &str,
 ) -> Shortcut {
@@ -19,18 +19,25 @@ fn shortcut(
     }
 }
 
-pub static COMMON_NAV_SHORTCUTS: LazyLock<Vec<Shortcut>> = LazyLock::new(|| {
-    vec![
-        shortcut("nav", "up", "↑", "上移选项", "Up", "up"),
-        shortcut("nav", "down", "↓", "下移选项", "Down", "down"),
-        shortcut("nav", "enter", "↵", "确认", "Enter", "enter return ret cr"),
+fn common_nav() -> [Shortcut; 3] {
+    [
+        shortcut("nav", "up", "↑", words::KEY_UP, "Up", "up"),
+        shortcut("nav", "down", "↓", words::KEY_DOWN, "Down", "down"),
+        shortcut(
+            "nav",
+            "enter",
+            "↵",
+            words::KEY_CONFIRM,
+            "Enter",
+            "enter return ret cr",
+        ),
     ]
-});
+}
 
 pub(crate) fn primary(
     id: &str,
     label: &str,
-    description: &str,
+    description: Word,
     key: &str,
     aliases: &str,
 ) -> Shortcut {
@@ -41,7 +48,7 @@ pub(crate) fn with_controls(middle: impl IntoIterator<Item = Shortcut>) -> Vec<S
     let mut shortcuts = vec![primary(
         "esc",
         "Esc",
-        "中断生成",
+        words::KEY_STOP,
         "Escape",
         "esc escape stop",
     )];
@@ -49,11 +56,11 @@ pub(crate) fn with_controls(middle: impl IntoIterator<Item = Shortcut>) -> Vec<S
     shortcuts.push(primary(
         "ctrl_c",
         "Ctrl+C",
-        "强制中断",
+        words::KEY_FORCE_STOP,
         "C-c",
         "ctrl-c ctrl+c c-c",
     ));
-    shortcuts.extend(COMMON_NAV_SHORTCUTS.iter().cloned());
+    shortcuts.extend(common_nav());
     shortcuts
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use axon_dispatch::dispatch::WriteOutcome;
-use axon_proto::v2::DispatchDeliveryMode;
+use axon_proto::{v2::DispatchDeliveryMode, words};
 use axon_providers::ModelStateSnapshot;
 
 pub(super) async fn commands(m: &Mesh, r: SessionRecord) -> Result<Value> {
@@ -17,7 +17,7 @@ pub(super) async fn commands(m: &Mesh, r: SessionRecord) -> Result<Value> {
             .collect::<Vec<_>>();
         let cap = p.send_now_capability(&env);
         let label = if cap.label.is_empty() {
-            "立即发送"
+            words::known::SEND_NOW
         } else {
             &cap.label
         };

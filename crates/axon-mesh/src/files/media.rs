@@ -322,7 +322,7 @@ pub(crate) fn injected_text(text: &str, attachments: &[Attachment]) -> String {
 
 /// The same from an older version. Conversations and queues still have it.
 pub(crate) fn old_injected_text(text: &str, attachments: &[Attachment]) -> String {
-    told_as(["图片在", "文件在"], text, attachments)
+    told_as(axon_proto::words::known::FILE_LINES, text, attachments)
 }
 
 fn told_as([image, file]: [&str; 2], text: &str, attachments: &[Attachment]) -> String {

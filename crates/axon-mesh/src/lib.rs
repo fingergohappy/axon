@@ -23,6 +23,7 @@ mod history;
 mod input_box;
 mod interaction;
 mod invoke;
+pub mod language;
 mod listen;
 mod mailbox;
 #[cfg(test)]
@@ -1509,6 +1510,7 @@ impl Mesh {
                     get(|State(m): State<Mesh>| async move { Json(m.config.node_id.clone()) }),
                 )
                 .route("/internal/listeners", get(listen::list))
+                .route("/internal/language", get(language::show))
                 .route("/internal/hook", post(runtime::hook))
                 .route("/internal/approval", post(asker::wait))
                 .route("/internal/referral", post(referral::request))

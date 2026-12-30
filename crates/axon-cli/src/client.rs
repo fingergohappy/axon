@@ -3,6 +3,7 @@ use crate::{Create, attach::AttachEndpoint, field};
 use anyhow::{Context, Result, bail, ensure};
 use axon_proto::{
     address::{PaneKey, validate_node_name},
+    language::Language,
     layout::SplitAxis,
     topology::TopologyResponse,
     v2::{InvokeError, InvokeOutcome, InvokeRequest},
@@ -353,6 +354,12 @@ impl ApiClient {
             Some(format!("Axon is not listening on {address}: {problem}"))
         };
         crate::rows(&listeners).filter_map(text).collect()
+    }
+
+    /// Of the texts for the user. None of an older daemon.
+    async fn language(&self) -> Option<Language> {
+        let asked = tokio::time::timeout(Duration::from_secs(3), self.get("/internal/language"));
+        serde_json::from_value(asked.await.ok()?.ok()?).ok()
     }
 
     fn no_answer(&self, error: reqwest::Error) -> anyhow::Error {
@@ -748,9 +755,10 @@ fn fallback_token_for_socket(socket: &str) -> Option<String> {
     })
 }
 
-/// What keeps other machines out of a running daemon, for the user.
-pub(crate) fn listener_problems(socket: &str) -> Vec<String> {
-    let ask = || -> Result<Vec<String>> {
+/// What keeps other machines out of a running daemon, for the user, and the language
+/// that it uses.
+pub(crate) fn state_of_daemon(socket: &str) -> (Vec<String>, Option<Language>) {
+    let ask = || -> Result<_> {
         let api = ApiClient::new(Endpoint::Local {
             socket: socket.to_owned(),
             fallback_token: None,
@@ -758,7 +766,7 @@ pub(crate) fn listener_problems(socket: &str) -> Vec<String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(runtime.block_on(api.listener_problems()))
+        Ok(runtime.block_on(async { (api.listener_problems().await, api.language().await) }))
     };
     ask().unwrap_or_default()
 }

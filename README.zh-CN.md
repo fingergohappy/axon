@@ -392,6 +392,16 @@ push_relay_url = "https://push.example.com"  # 换成自己的，口令写在 pu
 
 配了自己的 APNs 密钥（`apns_*`）或 Bark（`bark_url`）时不走这个中转，除非用 `push_relay_url` 写明一个。
 
+## 语言
+
+推送、命令和模型的说明，以及 Axon 写给你看的其他文字，有中文和英文两种。默认跟随系统：`LC_ALL`、`LC_MESSAGES`、`LANG` 里第一个设了值的以 `zh` 开头就用中文；Mac 上三个都没有时，看系统语言列表的第一项是不是中文；其他情况用英文。想自己指定，就在 `~/.config/axon/config.toml` 顶部加上这一行，再运行 `axon service restart`：
+
+```toml
+language = "zh"   # 或 "en"
+```
+
+`axon service status` 会显示正在用哪一种。每台机器各自设置，已经写出去的文字不会变。Axon 0.3.0 和更早的版本不认识这一行，带着它不能启动，所以退回旧版之前先删掉它。
+
 ## Workspace 模块结构
 
 | Crate | 职责 |

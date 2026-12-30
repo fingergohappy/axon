@@ -7,6 +7,7 @@ use crate::{
     clip_line,
     usage::{ScreenBackgroundShell, ScreenBackgroundSnapshot},
 };
+use axon_proto::words::{self, Word};
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::{
     cmp::Reverse,
@@ -31,11 +32,11 @@ fn parse(ts: &Option<String>) -> Option<Time> {
     ts.as_deref()?.parse().ok()
 }
 
-fn title(kind: Kind) -> &'static str {
+fn title(kind: Kind) -> Word {
     if kind == Shell {
-        "后台 Shell"
+        words::BACKGROUND_SHELL
     } else {
-        "子代理"
+        words::SUBAGENT
     }
 }
 
@@ -249,7 +250,7 @@ impl BackgroundTaskTracker {
                 {
                     state.finish(
                         &ts,
-                        Some(string(&event.detail).unwrap_or_else(|| "已停止".into())),
+                        Some(string(&event.detail).unwrap_or_else(|| words::STOPPED.into())),
                     );
                 }
             }
@@ -491,7 +492,10 @@ impl BackgroundTaskTracker {
             if explicit_zero || s.zero_frames >= ZERO_FRAMES {
                 s.finish(
                     &stamp("", now),
-                    s.item.detail.is_none().then(|| "已在终端结束".into()),
+                    s.item
+                        .detail
+                        .is_none()
+                        .then(|| words::ENDED_IN_TERMINAL.into()),
                 );
             }
         }
@@ -520,16 +524,18 @@ impl BackgroundTaskTracker {
         });
         for n in 1..=want {
             let id = format!("{prefix}{n}");
-            let mut subtitle = "来自终端状态栏".to_string();
+            let mut subtitle = words::FROM_STATUS_BAR.to_string();
             let label = if let Some(line) = lines.get(n - 1) {
                 if !line.clock.is_empty() {
                     subtitle.push_str(&format!(" · {}", line.clock));
                 }
                 clip_line(&line.command, 80)
             } else if generic {
-                "后台任务运行中".into()
+                words::BACKGROUND_TASK_RUNNING.into()
+            } else if kind == Shell {
+                words::BACKGROUND_SHELL_RUNNING.into()
             } else {
-                format!("{}运行中", title(kind))
+                words::SUBAGENT_RUNNING.into()
             };
             if let Some(state) = self.states.get_mut(&id) {
                 if state.placeholder {
@@ -814,7 +820,7 @@ mod tests {
             },
             time(6)
         ));
-        assert_eq!(t.items()[0].title, "后台任务运行中");
+        assert_eq!(t.items()[0].title, "Background task running");
     }
 
     #[test]

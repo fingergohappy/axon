@@ -317,7 +317,7 @@ pub(super) fn run(owner: &Node, gateway: &Node) {
         "custom note falls back to chat, then comes the message",
         || {
             fs::read(&input).unwrap().ends_with(
-            "\x1b\x1b[200~关于刚才的问题，我的选择：1) Pick → one（补充：note；next）\x1b[201~\r\x1b[200~never-interleave\x1b[201~\r"
+            "\x1b\x1b[200~About your question, my choice: 1) Pick → one (also: note; next)\x1b[201~\r\x1b[200~never-interleave\x1b[201~\r"
                 .as_bytes(),
         )
         },

@@ -1,6 +1,9 @@
 use super::ansi::{Color, colored_text};
 use super::tail_lines;
-use axon_proto::v1::QuotaWindow;
+use axon_proto::{
+    v1::QuotaWindow,
+    words::known::{QUOTA_LEFT, QUOTA_USED},
+};
 use regex::{Captures, Regex};
 use std::sync::LazyLock;
 
@@ -34,7 +37,7 @@ pub struct Snapshot {
 const BARS: &str = "█▓▒░⣿⣾⣽⣻⢿⡿⣟⣯";
 static METRIC: LazyLock<Regex> = LazyLock::new(|| {
     let separator = format!(r"[\s:{BARS}]*");
-    let label = r"used|usage|已用|用|left|remaining|rem|available|avail|剩余|剩";
+    let label = [&QUOTA_USED[..], &QUOTA_LEFT].concat().join("|");
     let suffix = format!(r"{label}|\([^)]+\)|/\s*[0-9a-z<>.]+");
     Regex::new(&format!(
         r"(?ix)(?:^|[^a-z0-9_-])
@@ -122,10 +125,8 @@ impl<'a> Reading<'a> {
         {
             let value = token.as_str().trim_matches(['(', ')', '/']).trim();
             let label = match value.to_ascii_lowercase().as_str() {
-                "used" | "usage" | "已用" | "用" => Polarity::Used,
-                "left" | "remaining" | "rem" | "available" | "avail" | "剩余" | "剩" => {
-                    Polarity::Remaining
-                }
+                word if QUOTA_USED.contains(&word) => Polarity::Used,
+                word if QUOTA_LEFT.contains(&word) => Polarity::Remaining,
                 _ => {
                     if detail.is_empty() {
                         detail = value;

@@ -1482,10 +1482,7 @@ fn a_request_and_who_is_asked_about_it_are_stored_together() -> Result<()> {
     let item = &event["payload"]["item"];
     assert_eq!(item["id"], "item-d");
     let summary = item["approval"]["summary"].as_str().unwrap();
-    assert!(
-        summary.ends_with("补充，它的判断：I would allow it"),
-        "{summary}"
-    );
+    assert!(summary.ends_with("adds: I would allow it"), "{summary}");
     end("d")?;
     approvals.resolve("node:s", "run", "d", ApprovalStatus::Approved)?;
 

@@ -1,6 +1,7 @@
 //! Tool requests describe intended edits. Counts include changes beyond the
 //! preview limits, and do not imply the agent successfully wrote the files.
 use crate::{ChatEntry, DiffFile, DiffHunk, DiffLine, DiffSummary};
+use axon_proto::words;
 use regex::Regex;
 use std::{collections::HashSet, path::Path, sync::LazyLock};
 
@@ -398,7 +399,7 @@ impl TurnDiffAccumulator {
             .to_owned();
         let file_count = self.paths.len();
         if file_count > 1 {
-            summary.push_str(&format!(" 等 {file_count} 个文件"));
+            summary = words::files_changed(summary, file_count);
         }
         Some(DiffSummary {
             summary,
@@ -558,7 +559,7 @@ mod tests {
         reply.is_final = None;
         acc.push(&mut reply, "/work");
         let summary = reply.diff_summary.unwrap();
-        assert_eq!(summary.summary, "a.rs 等 14 个文件");
+        assert_eq!(summary.summary, "a.rs (14 files)");
         assert_eq!(
             (summary.file_count, summary.additions, summary.files.len()),
             (14, 173, 12)

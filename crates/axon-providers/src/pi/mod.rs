@@ -7,6 +7,7 @@ pub(crate) use sessions::root as session_root;
 #[cfg(test)]
 mod tests;
 
+use axon_proto::words;
 use std::{
     fs::{self, File},
     io::{BufReader, Read},
@@ -131,7 +132,7 @@ fn scan(commands: &mut CommandList, dir: &Path, skills: bool) {
                     format!("/skill:{name}"),
                     &path,
                     "skill",
-                    "Pi Skill 快捷命令",
+                    words::PI_SKILL.get(),
                 );
             }
         } else if let Some(stem) = name.strip_suffix(".md")
@@ -142,7 +143,7 @@ fn scan(commands: &mut CommandList, dir: &Path, skills: bool) {
                 format!("/{stem}"),
                 &entry.path(),
                 "prompt",
-                "Pi Prompt 模板",
+                words::PI_PROMPT.get(),
             );
         }
     }
@@ -162,14 +163,14 @@ impl AgentProvider for PiProvider {
             primary(
                 "shift_tab",
                 "S-Tab",
-                "切思考强度",
+                words::KEY_THINKING,
                 "BTab",
                 "shift-tab shift+tab s-tab btab thinking",
             ),
             primary(
                 "ctrl_o",
                 "Ctrl+O",
-                "展开/折叠工具",
+                words::KEY_TOOLS,
                 "C-o",
                 "ctrl-o ctrl+o c-o tools",
             ),
@@ -177,35 +178,7 @@ impl AgentProvider for PiProvider {
     }
 
     fn builtin_commands(&self) -> Vec<SlashCommand> {
-        [
-            ("/compact", "压缩当前上下文，释放窗口空间"),
-            ("/new", "开启新会话"),
-            ("/clear", "清空当前对话上下文"),
-            ("/model", "切换模型与服务商"),
-            ("/thinking", "切换思考强度档位"),
-            ("/resume", "打开历史会话选择器"),
-            ("/session", "查看当前会话信息、Token 与费用统计"),
-            ("/name", "为当前会话设置名称"),
-            ("/tree", "浏览与切换会话分支树"),
-            ("/fork", "从历史消息分叉出新会话"),
-            ("/clone", "复制当前分支到新会话"),
-            ("/reload", "热重载扩展、Skills、模板与配置"),
-            ("/settings", "打开 Pi 设置菜单"),
-            ("/scoped-models", "配置 Ctrl+P 轮换模型范围"),
-            ("/mcp", "管理 MCP 服务器连接与状态"),
-            ("/export", "导出当前会话为 HTML/Markdown"),
-            ("/copy", "复制最后一条助手回复"),
-            ("/login", "登录或刷新账号认证"),
-            ("/hotkeys", "查看当前生效的快捷键列表"),
-            ("/help", "查看全部可用命令"),
-        ]
-        .into_iter()
-        .map(|(cmd, description)| SlashCommand {
-            cmd: cmd.into(),
-            description: description.into(),
-            group: "builtin".into(),
-        })
-        .collect()
+        crate::commands::builtins(words::PI_COMMANDS)
     }
 
     fn discover_commands(&self, cwd: &str, transcript: &str, env: &EnvMap) -> Vec<SlashCommand> {
@@ -326,7 +299,7 @@ impl AgentProvider for PiProvider {
 
     fn send_now_capability(&self, _: &EnvMap) -> SendNowInfo {
         SendNowInfo {
-            label: "立即发送".into(),
+            label: words::known::SEND_NOW.into(),
             ..Default::default()
         }
     }

@@ -7,6 +7,7 @@ use crate::{
     ChatEntry, DiffFile, clip_line,
     turn_diff::{EditReplacement, build_edit_diff_file, build_write_diff_file},
 };
+use axon_proto::words;
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -91,7 +92,12 @@ pub(super) fn call(block: &Value, ts: &str) -> ChatEntry {
             title = first_line(field(input, if shell { "command" } else { "prompt" }), 80)
         }
         if title.is_empty() {
-            title = if shell { "后台 Shell" } else { "子代理" }.into()
+            title = if shell {
+                words::BACKGROUND_SHELL
+            } else {
+                words::SUBAGENT
+            }
+            .into()
         }
         let mut subtitle = first_line(
             field(input, if shell { "command" } else { "subagent_type" }),
@@ -176,7 +182,7 @@ pub(super) fn result(block: &Value, ts: &str) -> Option<ChatEntry> {
         .find(|s| !s.is_empty() && !synthetic(s))
     {
         Some(s) => clip_line(s, 100),
-        None if is_error => "执行失败".into(),
+        None if is_error => words::TOOL_FAILED.into(),
         None if event.is_some() => String::new(),
         None => return None,
     };
@@ -239,7 +245,7 @@ pub(super) fn notification(raw: &str, ts: &str) -> ChatEntry {
         let sub = lower.starts_with("agent ") || lower.starts_with("subagent ");
         let detail = match state.as_str() {
             _ if !title.is_empty() => title.clone(),
-            "killed" | "stopped" | "cancelled" | "canceled" => "已停止".into(),
+            "killed" | "stopped" | "cancelled" | "canceled" => words::STOPPED.into(),
             _ => state.clone(),
         };
         item.background_events.push(Event {
@@ -260,14 +266,15 @@ pub(super) fn notification(raw: &str, ts: &str) -> ChatEntry {
         })
     }
     item.text = if summaries.is_empty() {
-        match (capture(&TASK, raw), capture(&STATE, raw)) {
-            (Some(id), Some(state)) => format!("后台任务 {id} ({state})"),
-            (Some(id), None) => format!("后台任务 {id}"),
-            (None, Some(state)) => format!("后台任务 ({state})"),
-            _ => "后台任务通知".into(),
-        }
+        item.tool_label = match (capture(&TASK, raw), capture(&STATE, raw)) {
+            (Some(id), Some(state)) => words::background_task_is(id, state),
+            (Some(id), None) => words::background_task(id),
+            (None, Some(state)) => format!("{} ({state})", words::BACKGROUND_TASK),
+            _ => words::BACKGROUND_TASK_NEWS.into(),
+        };
+        item.tool_label.clone()
     } else {
-        clip_line(&summaries.join("；"), 180)
+        clip_line(&summaries.join(words::SEMICOLON.get()), 180)
     };
     item
 }

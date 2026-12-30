@@ -24,6 +24,7 @@ use axon_proto::{
     config::Approvals,
     v1::{PendingApproval, PendingQuestion, ProviderId, SessionStatus},
     v2::DispatchRequest,
+    words,
 };
 use axum::{
     Extension, Json,
@@ -289,7 +290,7 @@ fn clip(text: &str, max: usize) -> String {
         return text.to_owned();
     }
     let start: String = text.chars().take(max).collect();
-    format!("{start}\n……（还有 {} 个字符没有显示）", count - max)
+    words::more_characters(start, count - max)
 }
 
 /// What the user is to see of a request before allowing it. Most tools show

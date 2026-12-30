@@ -32,7 +32,7 @@ pub use launch::*;
 pub use plain::plain_line;
 pub use questions::parse_ask_questions;
 pub use registry::{Registry, default_registry};
-pub use shortcuts::{COMMON_NAV_SHORTCUTS, default_shortcuts};
+pub use shortcuts::default_shortcuts;
 pub use transcript_io::StreamCursor;
 pub use turn_diff::TurnDiffAccumulator;
 pub use types::*;

@@ -11,6 +11,7 @@ use std::{
 };
 
 use axon_dispatch::SessionRecord;
+use axon_proto::words;
 use axon_providers::{
     ChatEntry, HistoryCursor, NormalizedHookEvent, NormalizedHookEventType as Event, clip_line,
 };
@@ -22,8 +23,6 @@ use super::transcript::starts_turn;
 const ENDS: usize = 16;
 const ROWS: usize = 64;
 const LENGTH: usize = 1000;
-
-const DONE: &str = "已完成";
 
 fn head(text: &str) -> String {
     text.trim().chars().take(LENGTH).collect()
@@ -148,15 +147,25 @@ impl Turn {
     /// None if they are not known yet.
     fn words(&self, end: &End) -> Option<String> {
         let words = match end {
+            End::Interrupted => words::INTERRUPTED.get(),
+            _ => self.said(end)?.unwrap_or(words::DONE.get()),
+        };
+        Some(words.to_owned())
+    }
+
+    /// What the agent said. The inner one is None if that was nothing, the outer one
+    /// if it is not known yet.
+    fn said<'a>(&'a self, end: &'a End) -> Option<Option<&'a str>> {
+        let said = match end {
             End::Said(text) => text.as_deref(),
             End::Step { from, skip } => self.reply(*from, *skip)?.map(|(_, text)| text),
-            End::Interrupted => Some("已中断"),
+            End::Interrupted => None,
         };
-        Some(words.filter(|w| !w.is_empty()).unwrap_or(DONE).to_owned())
+        Some(said.filter(|w| !w.is_empty()))
     }
 
     fn is_same(&self, a: &End, b: &End) -> bool {
-        let line = |end| self.words(end).map(|w| clip_line(&w, 160));
+        let line = |end| Some(self.said(end)?.map(|said| clip_line(said, 160)));
         a == b
             || !matches!((a, b), (End::Interrupted, _) | (_, End::Interrupted))
                 && line(a).is_some_and(|a| line(b) == Some(a))
@@ -394,7 +403,7 @@ impl Turns {
     pub(super) fn preview(&self, record: &SessionRecord) -> Option<String> {
         self.with(record, |turn| {
             let end = turn.end.as_ref()?;
-            Some(turn.words(end).unwrap_or(DONE.into()))
+            Some(turn.words(end).unwrap_or(words::DONE.into()))
         })
     }
 
@@ -422,7 +431,7 @@ impl Turns {
         };
         match wait {
             Wait::Reply(end) => match turn.words(end) {
-                None if is_late => Some(Some(DONE.into())),
+                None if is_late => Some(Some(words::DONE.into())),
                 None => None,
                 words => Some(words),
             },
@@ -448,4 +457,25 @@ pub(super) fn is_interruption(summary: &str) -> bool {
     ["interrupted", "USER_CANCELED", "USER_CANCELLED"]
         .iter()
         .any(|s| summary.eq_ignore_ascii_case(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axon_proto::language::{Language, with};
+
+    /// A reply can be the very word that stands for none, in either language.
+    #[test]
+    fn a_reply_of_one_word_is_not_an_end_without_words() {
+        let turn = Turn::default();
+        let said = |text: &str| End::Said(Some(text.into()));
+        for (language, word) in [(Language::En, "Done"), (Language::Zh, "已完成")] {
+            with(language, || {
+                assert_eq!(turn.words(&said(word)).unwrap(), word);
+                assert_eq!(turn.words(&End::Said(None)).unwrap(), word);
+                assert!(!turn.is_same(&said(word), &End::Said(None)), "{word}");
+                assert!(turn.is_same(&said(word), &said(&format!(" {word}\n"))));
+            });
+        }
+    }
 }

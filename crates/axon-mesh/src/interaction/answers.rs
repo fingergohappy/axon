@@ -1,6 +1,7 @@
 use super::*;
 use crate::{asker::Reply, referral::one_line, way_out::EscKey};
 use axon_dispatch::{ApprovalService, PromptState, QuestionService, Referral, ReferralService};
+use axon_proto::words;
 use axon_providers::NormalizedHookEventType as Event;
 use axon_providers::usage::{ScreenActivity, detect_screen_activity, strip_ansi};
 use serde_json::Map;
@@ -9,10 +10,20 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
+/// What a request is called if the agent does not tell more. One can be from before
+/// the language was changed.
+fn says_nothing(text: &str) -> bool {
+    [
+        words::AWAITS_APPROVAL,
+        words::AWAITS_INPUT,
+        words::AWAITS_CONFIRMATION,
+    ]
+    .iter()
+    .any(|word| word.is(text.trim()))
+}
+
 fn distinctive_tokens(text: &str) -> Vec<String> {
     const GENERIC: &[&str] = &[
-        "等待授权",
-        "等待输入",
         "permission",
         "approval",
         "approve",
@@ -44,6 +55,9 @@ fn distinctive_tokens(text: &str) -> Vec<String> {
         "codex",
     ];
     let mut out = Vec::new();
+    if says_nothing(text) {
+        return out;
+    }
     for raw in text.split(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -448,8 +462,6 @@ fn displayed_command_for_approval(
 
 fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
     const GENERIC_EXACT: &[&str] = &[
-        "等待授权",
-        "等待输入",
         "permission",
         "approval",
         "approve",
@@ -493,6 +505,7 @@ fn approval_matches_screen(clean: &str, approval: &PendingApproval) -> bool {
         .map_or(raw_cmd, |(_, rest)| rest.trim());
     let cmd_norm = normalize_ws_preserve_case(stripped_cmd);
     if cmd_norm.chars().count() < 2
+        || says_nothing(&cmd_norm)
         || GENERIC_EXACT.contains(&cmd_norm.to_ascii_lowercase().as_str())
     {
         return false;
@@ -752,8 +765,8 @@ pub(super) struct Lead<'a> {
 
 impl Lead<'_> {
     /// The user can see on the card that it was not them.
-    fn title(&self, what: &str) -> String {
-        axon_providers::clip_line(&format!("派单的「{}」{what}", self.name), 300)
+    fn title(text: String) -> String {
+        axon_providers::clip_line(&text, 300)
     }
 
     /// What it says to its agent. That has to hear why somebody else than the user
@@ -877,7 +890,7 @@ pub(super) async fn approve(
     ensure!(!(allow && by_lead), "only the user can allow this");
     let from = lead;
     let lead = from.map(|lead| {
-        let title = lead.title(&format!("拒绝了：{}", lead.words));
+        let title = Lead::title(words::lead_refused(lead.name, lead.words));
         let says = lead.says(
             &format!("The sender of your task refuses this one call: {}", lead.words),
             "The reason is newer than the task document, so follow it where the two differ. If it names another way, take that way now and go on with the task. If it does not, leave this step out, do the others, and report it. Do not get the same effect in a way that the reason does not name.",
@@ -997,7 +1010,7 @@ pub(super) async fn approve(
                 ApprovalStatus::ResolvedTerminal,
             )?;
             if r.session.status == SessionStatus::Waiting {
-                resolved(m, r, false, "审批发送失败，请检查终端".into())?;
+                resolved(m, r, false, words::APPROVAL_NOT_SENT.into())?;
             }
             return Err(err);
         }
@@ -1020,13 +1033,13 @@ pub(super) async fn approve(
             .get(&r.session.id, &r.run_id, &id)?
             .ok_or(axon_dispatch::Error::NotFound)?;
         let preview = if allow {
-            "已允许执行："
+            words::allowed(asked_for)
         } else if by_lead {
-            "派单的 agent 已拒绝："
+            words::denied_by_lead(asked_for)
         } else {
-            "已拒绝执行："
+            words::denied(asked_for)
         };
-        let session = resolved(m, r, running, format!("{preview}{asked_for}"))?;
+        let session = resolved(m, r, running, preview)?;
         Ok(json!({"session":session,"approval":approval}))
     })
     .await
@@ -1122,7 +1135,7 @@ pub(super) async fn answer(
             "So this is the answer to your question: go on with it as if it stood in the task document. If you report who has answered, name the sender of the task.",
         );
         let what = format!("the answer to your question: {}", lines.join(" / "));
-        (lead.title("回答了"), words.join(" / "), says, what)
+        (Lead::title(words::lead_answered(lead.name)), words.join(" / "), says, what)
     });
     if let (Some(from), Some((_, _, says, what))) = (&from, &lead) {
         from.note(m, &instance, what, says).await;
@@ -1190,23 +1203,23 @@ pub(super) async fn answer(
                 q.cancel(&r.session.id, &r.run_id, id)?;
             }
             if r.session.status == SessionStatus::Waiting {
-                resolved(m, r, false, "作答发送失败，请检查终端".into())?;
+                resolved(m, r, false, words::ANSWER_NOT_SENT.into())?;
             }
             return Err(err);
         }
         let preview = if req.cancel {
             q.cancel(&r.session.id, &r.run_id, id)?;
-            "已取消问题作答"
+            words::QUESTION_CANCELLED
         } else {
             let key = [&r.session.id, &r.run_id, id].map(String::as_str);
             match &lead {
                 Some((title, words, ..)) => {
                     q.answered_by_lead(key, title, req.answers, words)?;
-                    "派单的 agent 已回答，继续执行中"
+                    words::ANSWERED_BY_LEAD
                 }
                 None => {
                     q.answer(&r.session.id, &r.run_id, id, req.answers)?;
-                    "已提交方案选择，继续执行中"
+                    words::ANSWERED
                 }
             }
         };
@@ -1243,7 +1256,7 @@ fn flatten(text: &str) -> String {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("；")
+        .join(words::SEMICOLON.get())
         .replace(
             |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
             "",
@@ -1305,10 +1318,10 @@ fn plan(
                 cur = idx;
                 labels.push(flatten(&p.options[idx].label));
             }
-            let mut answer = labels.join("、");
+            let mut answer = labels.join(words::COMMA.get());
             if !custom.is_empty() {
                 use_chat = true;
-                answer.push_str(&format!("（补充：{custom}）"))
+                answer = words::with_addition(answer, &custom)
             }
             answer
         };
@@ -1317,8 +1330,8 @@ fn plan(
         native.push(Step { keys, custom });
     }
     let chat = match custom_only {
-        Some(custom) => format!("关于刚才的问题，我的回答：{custom}"),
-        None => format!("关于刚才的问题，我的选择：{}", parts.join("；")),
+        Some(custom) => words::my_answer(custom),
+        None => words::my_choice(parts.join(words::SEMICOLON.get())),
     };
     if use_chat {
         native.clear()
@@ -1350,7 +1363,7 @@ fn replies(q: &PendingQuestion, answers: &QuestionAnswers) -> Map<String, Value>
             chosen.extend((!custom.is_empty()).then_some(custom));
             chosen.join(", ")
         } else {
-            format!("{}（补充：{custom}）", chosen.join(", "))
+            words::with_addition(chosen.join(", "), custom)
         };
         all.insert(p.question.clone(), answer.into());
     }
@@ -1539,7 +1552,7 @@ mod tests {
         a.custom_text = "more\r\n\x1b[201~text".into();
         let p = plan(ProviderId::Claude, &q, &answers, false).unwrap();
         assert!(p.native.is_empty());
-        assert!(p.chat.contains("a、c（补充：more；"));
+        assert!(p.chat.contains("a, c (also: more; "));
         assert!(!p.chat.contains(char::is_control));
         answers
             .get_mut("pick")
@@ -1576,6 +1589,26 @@ mod tests {
         assert!(!approval_matches_screen(screen_b, &approval_a));
         assert!(approval_matches_screen(screen_b, &approval_b));
         assert!(!approval_matches_screen(screen_b, &generic));
+        // Nor may the words in it match a screen that happens to have them.
+        for summary in [
+            "Waiting for approval",
+            "Waiting for input",
+            "Waiting for confirmation",
+            "等待授权",
+            "等待输入",
+            "等待确认",
+        ] {
+            let nameless = PendingApproval {
+                summary: summary.into(),
+                command: summary.into(),
+                ..generic.clone()
+            };
+            let screen = format!(
+                "Do you want to proceed?\nBash({summary} of confirmation)\n1. Yes\n2. No\n"
+            );
+            assert!(!approval_matches_screen(&screen, &nameless), "{summary}");
+            assert!(distinctive_tokens(summary).is_empty(), "{summary}");
+        }
 
         // Shared command prefix (`cargo test -p foo` vs `cargo test -p bar`) must NOT match.
         let shared_a = PendingApproval {

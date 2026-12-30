@@ -1,6 +1,7 @@
 use axon_proto::{
     address::validate_id,
     v2::{ChannelAppendKind, ChannelAppendRequest},
+    words::known::REPORT_HEADINGS,
 };
 
 use super::check_size;
@@ -15,7 +16,7 @@ fn heading(line: &str, tag: &str) -> bool {
 }
 
 fn is_report(line: &str) -> bool {
-    heading(line, "## Report") || heading(line, "## 回报")
+    REPORT_HEADINGS.iter().any(|tag| heading(line, tag))
 }
 
 fn one_line(text: &str) -> String {
@@ -197,7 +198,7 @@ fn validate_request(req: &ChannelAppendRequest) -> Result<()> {
 /// Also used by the offline outbox so an undeliverable report is never queued.
 pub(crate) fn validate_report(req: &ChannelAppendRequest) -> Result<String> {
     if req.kind != ChannelAppendKind::Report || !is_report(&req.heading) {
-        return Err(Error::Invalid("expected ## Report or ## 回报"));
+        return Err(Error::Invalid("expected ## Report"));
     }
     validate_request(req)?;
     headline(

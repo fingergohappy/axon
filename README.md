@@ -392,6 +392,16 @@ push_relay_url = "https://push.example.com"  # your own, with push_relay_token a
 
 With your own APNs key (`apns_*`) or Bark (`bark_url`), the relay is not used unless `push_relay_url` names one.
 
+## Language
+
+Notifications, the descriptions of commands and models, and the other texts that Axon writes for you are in English or Chinese. Axon takes the language of the system: Chinese if the first of `LC_ALL`, `LC_MESSAGES` and `LANG` that is set starts with `zh`, or on a Mac without these if Chinese is the first of its languages, and English otherwise. To choose it yourself, put this at the top of `~/.config/axon/config.toml` and run `axon service restart`:
+
+```toml
+language = "zh"   # or "en"
+```
+
+`axon service status` shows which one is in use. Each machine has its own, and what is written already stays as it is. Axon 0.3.0 and older do not start with this line, so take it out before you go back to one of them.
+
 ## Workspace Crates
 
 | Crate | Responsibility |

@@ -1706,7 +1706,11 @@ async fn held_back_dispatch_says_why_and_arrives_by_itself() -> Result<()> {
     assert_eq!(notice("state-unknown"), None);
     pass(600);
     assert!(!mesh.deliver_pane(key, &[]).await?);
-    assert!(notice("state-unknown").unwrap().contains("没有上报过状态"));
+    assert!(
+        notice("state-unknown")
+            .unwrap()
+            .contains(axon_proto::words::WAITS_FOR_STATE.get())
+    );
 
     // 2. It is idle, but the user is typing.
     f.report(SessionStatus::Idle)?;
@@ -1725,7 +1729,11 @@ async fn held_back_dispatch_says_why_and_arrives_by_itself() -> Result<()> {
     assert_eq!(notice("draft-deferred"), None);
     pass(300);
     assert!(!mesh.deliver_pane(key, &[]).await?);
-    assert!(notice("draft-deferred").unwrap().contains("没发出的字"));
+    assert!(
+        notice("draft-deferred")
+            .unwrap()
+            .contains(axon_proto::words::WAITS_FOR_DRAFT.get())
+    );
     assert_eq!(f.received().await?, "");
 
     mesh.prune_defer_tracking_to_panes(&std::collections::HashSet::new());

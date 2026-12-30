@@ -5,6 +5,7 @@ use axon_dispatch::{SessionRecord, SessionService, TimelineService, WorkspaceTre
 use axon_proto::{
     v1::{SessionStatus, StepItem, StepKind, TimelineItem, TimelineItemType},
     v2::PaneLifecycleState,
+    words::{self, Word},
 };
 use axon_providers::{
     ChatEntry, HistoryCursor, TranscriptRef, TranscriptWatcher, clip_line,
@@ -309,9 +310,9 @@ impl Mesh {
             record.state_known = true;
             let end = self.providers.turns.entry(&run, &entry);
             match entry.role.as_str() {
-                "user" if starts_turn(&entry) => said = Some("已完成".to_owned()),
+                "user" if starts_turn(&entry) => said = Some(words::DONE.into()),
                 "assistant" if !entry.text.trim().is_empty() => said = Some(entry.text.clone()),
-                axon_providers::INTERRUPT => said = Some("已中断".into()),
+                axon_providers::INTERRUPT => said = Some(words::INTERRUPTED.into()),
                 _ => {}
             }
             if entry.role == axon_providers::INTERRUPT {
@@ -442,7 +443,7 @@ impl Mesh {
                 preview
             } else {
                 let words = self.providers.turns.preview(&record).or(said);
-                clip_line(words.as_deref().unwrap_or("已完成"), 160)
+                clip_line(words.as_deref().unwrap_or(words::DONE.get()), 160)
             };
         }
         let (rev, seq) = self.publish_session_ephemeral(&mut record, completed, &timeline)?;
@@ -599,6 +600,16 @@ pub(crate) fn timeline_item(
     timeline_item_at(session_id, conv_tag, entry, Utc::now())
 }
 
+/// The label of a step: its own if it has one, or else what kind of step it is with
+/// what it is about.
+fn named(kind: Word, own: &str, about: &str) -> String {
+    match (own.trim(), about.trim()) {
+        ("", "") => kind.into(),
+        ("", about) => clip_line(&words::with_detail(kind, about), 100),
+        (own, _) => clip_line(own, 100),
+    }
+}
+
 pub(crate) fn timeline_item_at(
     session_id: &str,
     conv_tag: &str,
@@ -640,31 +651,13 @@ pub(crate) fn timeline_item_at(
                         .map(|q| q.question.trim())
                         .filter(|q| !q.is_empty())
                         .collect::<Vec<_>>()
-                        .join("；");
+                        .join(words::SEMICOLON.get());
                     let detail = if entry.text.trim().is_empty() {
-                        fallback.clone()
+                        fallback
                     } else {
                         entry.text
                     };
-                    let raw = if !entry.tool_label.trim().is_empty() {
-                        entry.tool_label.trim()
-                    } else if !detail.trim().is_empty() {
-                        detail.trim()
-                    } else {
-                        fallback.trim()
-                    };
-                    let label = if raw.is_empty() {
-                        "提问".into()
-                    } else if raw.starts_with("提问")
-                        || raw.starts_with("Question")
-                        || raw.starts_with("AskUserQuestion")
-                        || raw.starts_with("ask_question")
-                    {
-                        clip_line(raw, 100)
-                    } else {
-                        clip_line(&format!("提问：{raw}"), 100)
-                    };
-                    (label, detail)
+                    (named(words::QUESTION, &entry.tool_label, &detail), detail)
                 }
                 "background" | "bg_event" => {
                     let fallback = entry
@@ -676,9 +669,9 @@ pub(crate) fn timeline_item_at(
                             let action = ev.action.trim();
                             let id = ev.id.trim();
                             if !title.is_empty() && !detail.is_empty() {
-                                Some(format!("{title}：{detail}"))
+                                Some(words::with_detail(title, detail))
                             } else if !title.is_empty() && !action.is_empty() {
-                                Some(format!("{title}（{action}）"))
+                                Some(words::with_remark(title, action))
                             } else if !title.is_empty() {
                                 Some(title.to_owned())
                             } else if !detail.is_empty() {
@@ -692,26 +685,13 @@ pub(crate) fn timeline_item_at(
                             }
                         })
                         .collect::<Vec<_>>()
-                        .join("；");
+                        .join(words::SEMICOLON.get());
                     let detail = if entry.text.trim().is_empty() {
-                        fallback.clone()
+                        fallback
                     } else {
                         entry.text
                     };
-                    let raw = if !entry.tool_label.trim().is_empty() {
-                        entry.tool_label.trim()
-                    } else if !detail.trim().is_empty() {
-                        detail.trim()
-                    } else {
-                        fallback.trim()
-                    };
-                    let label = if raw.is_empty() {
-                        "后台任务".into()
-                    } else if raw.starts_with("后台任务") || raw.starts_with("定时任务") {
-                        clip_line(raw, 100)
-                    } else {
-                        clip_line(&format!("后台任务：{raw}"), 100)
-                    };
+                    let label = named(words::BACKGROUND_TASK, &entry.tool_label, &detail);
                     (label, detail)
                 }
                 _ => {
@@ -896,7 +876,8 @@ mod tests {
             },
             ChatEntry {
                 role: "background".into(),
-                text: "定时任务：每小时巡检".into(),
+                tool_label: "Scheduled task: look around every hour".into(),
+                text: "Scheduled task: look around every hour".into(),
                 source_id: "s5".into(),
                 ..Default::default()
             },
@@ -938,7 +919,12 @@ mod tests {
         // Question entry preserves question context in label/detail and structured `questions`.
         let q = &wires[3].1;
         assert_eq!(q["items"][0]["kind"], "tool");
-        assert!(q["items"][0]["label"].as_str().unwrap().contains("提问"));
+        assert!(
+            q["items"][0]["label"]
+                .as_str()
+                .unwrap()
+                .contains("Question")
+        );
         assert!(
             q["items"][0]["detail"]
                 .as_str()
@@ -950,11 +936,9 @@ mod tests {
         // Background & bg_event entries map to tool_result and preserve task info.
         let bg = &wires[4].1;
         assert_eq!(bg["items"][0]["kind"], "tool_result");
-        assert!(
-            bg["items"][0]["label"]
-                .as_str()
-                .unwrap()
-                .contains("定时任务")
+        assert_eq!(
+            bg["items"][0]["label"],
+            "Scheduled task: look around every hour"
         );
         let bg_ev = &wires[5].1;
         assert_eq!(bg_ev["items"][0]["kind"], "tool_result");
@@ -962,7 +946,7 @@ mod tests {
             bg_ev["items"][0]["label"]
                 .as_str()
                 .unwrap()
-                .contains("后台任务")
+                .contains("Background task")
         );
         assert!(
             bg_ev["items"][0]["detail"]
@@ -971,6 +955,44 @@ mod tests {
                 .contains("cargo test")
         );
         assert_eq!(bg_ev["backgroundEvents"][0]["title"], "cargo test");
+    }
+
+    /// What it says does not decide what kind of step it is called.
+    #[test]
+    fn the_label_of_a_step_follows_its_kind_and_the_language() {
+        use axon_proto::language::{Language, with};
+        let label = |role: &str, own: &str, text: &str| {
+            let entry = ChatEntry {
+                role: role.into(),
+                tool_label: own.into(),
+                text: text.into(),
+                source_id: "s1".into(),
+                ..Default::default()
+            };
+            let item = timeline_item("node:s1", "0123456789ab", entry).unwrap();
+            json!(item)["items"][0]["label"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        for (language, asked, question, task) in [
+            (
+                Language::En,
+                "Question: Which one?",
+                "Question",
+                "Background task: ls",
+            ),
+            (Language::Zh, "提问：Which one?", "提问", "后台任务：ls"),
+        ] {
+            with(language, || {
+                assert_eq!(label("question", "", "Which one?"), asked);
+                assert_eq!(label("question", "", ""), question);
+                assert_eq!(label("background", "", "ls"), task);
+                assert_eq!(label("background", "后台 Shell", "ls"), "后台 Shell");
+                let words = label("question", "", "提问 Question");
+                assert_ne!(words, "提问 Question", "{words}");
+            });
+        }
     }
 
     #[test]

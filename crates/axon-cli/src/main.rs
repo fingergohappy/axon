@@ -531,6 +531,8 @@ async fn run(cli: Cli) -> Result<()> {
             axon_mesh::load_config(cli.config.as_deref())
         })
         .await??;
+        let configured = cfg.language;
+        tokio::task::spawn_blocking(move || axon_mesh::language::settle(configured)).await?;
         let stop = asked_to_stop()?;
         tokio::spawn(setup::keep_installed(cfg.db_path.clone().into()));
         return axon_mesh::serve(cfg, peers, None, async move {

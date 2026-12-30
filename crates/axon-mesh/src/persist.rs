@@ -1043,7 +1043,11 @@ mod tests {
                 _ => None,
             })
             .expect("sender must receive restore_failed notification");
-        assert!(notice.headline.contains("目标持久化 agent 恢复失败"));
+        assert!(
+            notice
+                .headline
+                .contains("the persisted agent could not be restored (")
+        );
 
         // Subsequent same-boot daemon restart must NOT loop retrying restore_failed=1.
         let rep_again = persist.reconcile_startup(&current_boot, &[], &[], &[])?;

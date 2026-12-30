@@ -498,7 +498,7 @@ async fn three_turns(provider: &'static str, late: u64, is_read: bool) -> Result
                 }
                 sleep(Duration::from_millis(100)).await;
             }
-            for expected in ["Reply one", "已完成", "Reply three"] {
+            for expected in ["Reply one", "Done", "Reply three"] {
                 assert_eq!(phone.body().await, expected, "{provider} {late} {is_read}");
             }
             if is_read {
@@ -582,7 +582,7 @@ async fn a_reply_that_does_not_come_is_not_told_later() -> Result<()> {
         let reply = agent.reply("Reply one");
         let began = Instant::now();
         agent.stopped(None).await?;
-        assert_eq!(phone.body().await, "已完成");
+        assert_eq!(phone.body().await, "Done");
         let waited = began.elapsed().as_millis();
         assert!((4900..6500).contains(&waited), "{waited}");
         read(&mesh, &agent)?;
@@ -611,9 +611,9 @@ async fn is_interrupted(provider: &'static str) -> Result<()> {
             agent.used_a_tool().await?;
             let began = Instant::now();
             agent.interrupted().await?;
-            assert_eq!(phone.body().await, "已中断", "{provider}");
+            assert_eq!(phone.body().await, "Interrupted", "{provider}");
             assert!(began.elapsed() < Duration::from_secs(1), "{provider}");
-            shows(&mesh, &agent, "已中断").await?;
+            shows(&mesh, &agent, "Interrupted").await?;
             phone.is_quiet(500).await
         },
     )
@@ -734,7 +734,7 @@ async fn a_new_conversation_forgets_the_reply() -> Result<()> {
             agent.prompted().await?;
             agent.used_a_tool().await?;
             agent.stopped(None).await?;
-            assert_eq!(phone.body().await, "已完成");
+            assert_eq!(phone.body().await, "Done");
             Ok(())
         },
     )
@@ -760,7 +760,7 @@ async fn after_a_restart_of_the_daemon_no_old_reply_is_told() -> Result<()> {
         with(tmp.path(), provider, |_, agent, _, mut phone| async move {
             agent.stopped(Some("Reply two")).await?;
             let expected = if provider == "agy" {
-                "已完成"
+                "Done"
             } else {
                 "Reply two"
             };
@@ -800,7 +800,7 @@ async fn nobody_waits_for_the_reply_of_another() -> Result<()> {
             agent.user("Two");
             agent.prompted().await?;
             agent.hook(ask("Really?")).await?;
-            assert_eq!(phone.body().await, "已完成");
+            assert_eq!(phone.body().await, "Done");
             assert_eq!(phone.next().await["category"], "SILIGO_QUESTION");
             assert!(began.elapsed() < Duration::from_secs(2));
             Ok(())
@@ -833,10 +833,10 @@ async fn an_error_tells_the_reason() -> Result<()> {
                 .await?;
             let notice = phone.next().await;
             assert_eq!(notice["category"], "SILIGO_ERROR");
-            assert_eq!(notice["body"], "API 失败（rate_limit）：Try again at 9pm");
+            assert_eq!(notice["body"], "API error (rate_limit): Try again at 9pm");
             agent.write(tool);
             sleep(Duration::from_millis(400)).await;
-            assert!(preview(&mesh, &agent)?.starts_with("API 失败"));
+            assert!(preview(&mesh, &agent)?.starts_with("API error"));
             phone.is_quiet(300).await
         },
     )
@@ -899,7 +899,7 @@ async fn the_wait_does_not_read_a_long_session_file() -> Result<()> {
             sleep(Duration::from_millis(1200)).await;
             reads.push(count() - before);
         }
-        assert_eq!(phone.body().await, "已完成");
+        assert_eq!(phone.body().await, "Done");
         println!("read {reads:?} bytes without and with a wait, of a file of 100 MiB");
         assert!(reads[1] < reads[0] + (4 << 20), "{reads:?}");
         Ok(())

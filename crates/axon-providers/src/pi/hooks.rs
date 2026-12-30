@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use axon_proto::words;
 use chrono::{SecondsFormat, Utc};
 use serde_json::Value;
 
@@ -38,13 +39,16 @@ pub(super) fn normalize(raw: &Value) -> Option<NormalizedHookEvent> {
         ),
         "ui_prompt_start" => {
             let (event, fallback) = match string(&raw["kind"]).to_ascii_lowercase().as_str() {
-                "confirm" => (Event::Permission, "等待确认"),
-                "select" | "input" | "editor" | "custom" => (Event::Waiting, "等待输入"),
+                "confirm" => (Event::Permission, words::AWAITS_CONFIRMATION),
+                "select" | "input" | "editor" | "custom" => (Event::Waiting, words::AWAITS_INPUT),
                 _ => return None,
             };
             (
                 event,
-                string(&raw["title"]).lines().next().unwrap_or(fallback),
+                string(&raw["title"])
+                    .lines()
+                    .next()
+                    .unwrap_or(fallback.get()),
             )
         }
         "error" => (
@@ -52,7 +56,7 @@ pub(super) fn normalize(raw: &Value) -> Option<NormalizedHookEvent> {
             first(raw, &["message", "error"])
                 .lines()
                 .next()
-                .unwrap_or("任务执行失败"),
+                .unwrap_or(words::TASK_FAILED.get()),
         ),
         "session_shutdown" => {
             let reason = string(&raw["reason"]);

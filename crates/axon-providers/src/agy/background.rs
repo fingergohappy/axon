@@ -9,6 +9,7 @@ use crate::{
     BackgroundTaskStatus::{Done, Error, Running},
     clip_line,
 };
+use axon_proto::words;
 use regex::Regex;
 use serde_json::Value;
 
@@ -55,7 +56,7 @@ pub(super) fn call(name: &str, args: &Value, ts: &str) -> Vec<Event> {
         }
         "manage_subagents" => match unquote(&args["Action"]).to_ascii_lowercase().as_str() {
             "kill_all" => out.push(Event {
-                detail: "已停止".into(),
+                detail: words::STOPPED.into(),
                 ..event("kill_all_subagents", Subagent, "", ts)
             }),
             "kill" => {
@@ -65,7 +66,7 @@ pub(super) fn call(name: &str, args: &Value, ts: &str) -> Vec<Event> {
                     for id in ids.iter().map(unquote).filter(|s| !s.is_empty()) {
                         out.push(Event {
                             status: Some(Done),
-                            detail: "已停止".into(),
+                            detail: words::STOPPED.into(),
                             only_known: true,
                             ..event("finish", Subagent, &id, ts)
                         });
@@ -227,7 +228,7 @@ pub(super) fn system(text: &str, ts: &str, exit: &Regex) -> Vec<Event> {
                         .lines()
                         .find(|line| !line.trim().is_empty())
                 })
-                .unwrap_or("已完成");
+                .unwrap_or(words::DONE.get());
             out.push(Event {
                 status: Some(Done),
                 detail: clip_line(detail, 80),
@@ -263,7 +264,7 @@ mod tests {
     #[test]
     fn completion_strips_closing_tag_before_trailing_whitespace() {
         let exit = Regex::new(r"Command exited with code (\d+)").unwrap();
-        for (content, expected) in [("All done", "All done"), ("  ", "已完成")] {
+        for (content, expected) in [("All done", "All done"), ("  ", "Done")] {
             let message = format!(
                 "<SYSTEM_MESSAGE>[Message] sender={ID} content=\n \n{content}</SYSTEM_MESSAGE> \r\n"
             );

@@ -227,6 +227,7 @@ dependencies = [
  "hex",
  "hmac",
  "hostname",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sha2",

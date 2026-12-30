@@ -1,5 +1,6 @@
 use super::field;
 use crate::{ModelFamilyOption as Family, ModelStateSnapshot as Snapshot, clip_line};
+use axon_proto::words;
 use regex::Regex;
 use serde_json::Value;
 use std::{collections::HashSet, fs, path::Path, sync::LazyLock};
@@ -86,7 +87,7 @@ fn catalog(dir: &Path) -> Vec<Family> {
             .find_map(|e| effort(e).filter(|s| efforts.contains(s)))
             .unwrap_or_else(|| efforts[0].clone());
         let description = match field(model, "description") {
-            "" => format!("档位：{}", efforts.join(" / ")),
+            "" => words::model_efforts(efforts.join(" / ")),
             s => clip_line(s, 100),
         };
         let family = Family {
@@ -155,7 +156,7 @@ pub(super) fn inspect(screen: &str, dir: Option<&Path>) -> Snapshot {
         models.push(Family {
             id: model.clone(),
             label: model.clone(),
-            description: "来自 config.toml 默认模型".into(),
+            description: words::MODEL_FROM_CODEX_CONFIG.into(),
             efforts,
             default_effort: if level.is_empty() {
                 "medium".into()

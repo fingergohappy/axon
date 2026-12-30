@@ -21,6 +21,11 @@ cluster_secret = ""
 # Where a phone reaches this machine if that is not `listen`, as behind a proxy.
 # public_url = "https://axon.example.com"
 
+# The language of notifications, descriptions of commands and other texts for you:
+# "en" or "zh". Without it Axon takes that of the system. Take it out before going
+# back to Axon 0.3.0 or older, which would not start with it.
+# language = "en"
+
 # Notifications go through the relay of the project, which can read their title
 # and text. "off" for none.
 # push_relay_url = "off"

@@ -432,7 +432,7 @@ async fn silent_tool_results_keep_lifecycle_without_empty_bubbles() {
     );
     assert_eq!(history[1].background_events[0].alias_id, "bg");
     assert_eq!(history[2].background_events[0].alias_id, "ordinary");
-    assert_eq!(history[3].text, "执行失败");
+    assert_eq!(history[3].text, "Failed");
     assert_eq!(history[4].text, "done");
     let mut tracker = crate::BackgroundTaskTracker::new();
     for event in history.iter().flat_map(|e| &e.background_events) {

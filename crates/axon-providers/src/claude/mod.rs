@@ -8,6 +8,7 @@ use crate::{
     parse_ask_questions, transcript_io,
 };
 use async_trait::async_trait;
+use axon_proto::words;
 use serde_json::Value;
 
 mod commands;
@@ -106,7 +107,7 @@ impl AgentProvider for ClaudeProvider {
                     (false, false) => first_line(&format!("{tool}: {detail}"), 120),
                     (false, true) => first_line(tool, 120),
                     (true, false) => first_line(detail, 120),
-                    (true, true) => "等待授权".into(),
+                    (true, true) => words::AWAITS_APPROVAL.into(),
                 };
                 Event::Permission
             }
@@ -125,18 +126,17 @@ impl AgentProvider for ClaudeProvider {
                 Event::TurnDone
             }
             "StopFailure" => {
-                summary = "API 失败".into();
+                summary = words::API_FAILED.into();
                 let kind = field(raw, "error");
                 if !kind.is_empty() {
-                    summary.push_str(&format!("（{kind}）"))
+                    summary = words::with_remark(summary, kind)
                 }
                 if let Some(detail) = ["error_details", "last_assistant_message"]
                     .iter()
                     .map(|key| field(raw, key))
                     .find(|d| !d.is_empty())
                 {
-                    summary.push('：');
-                    summary.push_str(&first_line(detail, 120))
+                    summary = words::with_detail(summary, first_line(detail, 120))
                 }
                 Event::Error
             }
@@ -151,7 +151,7 @@ impl AgentProvider for ClaudeProvider {
                     "elicitation_dialog" | "agent_needs_input" => false,
                     "" => {
                         let msg = summary.to_ascii_lowercase();
-                        ["permission", "approve", "allow", "授权", "权限"]
+                        words::known::PERMISSION
                             .iter()
                             .any(|hint| msg.contains(hint))
                     }
@@ -159,9 +159,9 @@ impl AgentProvider for ClaudeProvider {
                 };
                 if summary.is_empty() {
                     summary = if permission {
-                        "等待授权"
+                        words::AWAITS_APPROVAL
                     } else {
-                        "等待输入"
+                        words::AWAITS_INPUT
                     }
                     .into()
                 }
@@ -304,7 +304,7 @@ impl AgentProvider for ClaudeProvider {
 
     fn send_now_capability(&self, _env: &EnvMap) -> SendNowInfo {
         SendNowInfo {
-            label: "立即发送".into(),
+            label: words::known::SEND_NOW.into(),
             ..Default::default()
         }
     }

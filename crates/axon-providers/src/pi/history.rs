@@ -1,3 +1,4 @@
+use axon_proto::words;
 use chrono::{DateTime, SecondsFormat};
 use serde_json::Value;
 
@@ -135,7 +136,7 @@ fn parse_indexed(lines: &[transcript_io::RawLine]) -> Vec<ChatEntry> {
                     let detail = match exit {
                         Some(n) if !output.is_empty() => format!("exit {n} · {output}"),
                         Some(n) => format!("exit {n}"),
-                        None if cancelled => "已取消".into(),
+                        None if cancelled => words::CANCELLED.into(),
                         None => output.into(),
                     };
                     line_out.push(ChatEntry {
@@ -147,11 +148,11 @@ fn parse_indexed(lines: &[transcript_io::RawLine]) -> Vec<ChatEntry> {
             "toolResult" => {
                 let is_error = msg["isError"] == true;
                 let content = text(&msg["content"], true);
-                let detail =
-                    content
-                        .lines()
-                        .next()
-                        .unwrap_or(if is_error { "执行失败" } else { "" });
+                let detail = content.lines().next().unwrap_or(if is_error {
+                    words::TOOL_FAILED.get()
+                } else {
+                    ""
+                });
                 let alias = string(&msg["toolCallId"]);
                 let role = if detail.is_empty() {
                     if alias.is_empty() {
@@ -267,7 +268,7 @@ fn assistant(msg: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
     }
     if report_error {
         let detail = if error.is_empty() {
-            "请求出错"
+            words::REQUEST_FAILED.get()
         } else {
             error
         };

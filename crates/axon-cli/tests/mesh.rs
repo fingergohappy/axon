@@ -13,6 +13,8 @@ mod headless;
 mod interaction;
 #[path = "mesh/invoke.rs"]
 mod invoke;
+#[path = "mesh/language.rs"]
+mod language;
 #[path = "mesh/leads.rs"]
 mod leads;
 #[path = "mesh/nekox.rs"]
@@ -132,6 +134,7 @@ cluster_secret = "{SECRET}"
 allowed_workspaces = [{dir:?}]
 db_path = "{}/axon.db"
 unix_socket = "{}/axon.sock"
+language = "en"
 "#,
                 dir.display(),
                 dir.display()

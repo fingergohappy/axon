@@ -1,8 +1,19 @@
+use axon_proto::words::{self, Word};
 use std::{fs::File, io::Read, path::Path};
 
 /// Whether this is one of these commands. With an argument they ask nothing.
 pub(crate) fn is_one_of(command: &str, names: &[&str]) -> bool {
     names.contains(&command.trim())
+}
+
+/// Those that an agent has from the start, with what they do.
+pub(crate) fn builtins(list: &[(&str, Word)]) -> Vec<crate::SlashCommand> {
+    let command = |(cmd, about): &(&str, Word)| crate::SlashCommand {
+        cmd: (*cmd).into(),
+        description: (*about).into(),
+        group: "builtin".into(),
+    };
+    list.iter().map(command).collect()
 }
 
 /// Stands for the pictures in a message. Older versions wrote `[图片]` and
@@ -102,7 +113,7 @@ impl CommandList {
             };
             let file = entry.path().join("SKILL.md");
             if !name.starts_with('.') && !name.contains(char::is_control) && file.is_file() {
-                self.add(format!("/{name}"), &file, "skill", "Skill 快捷命令");
+                self.add(format!("/{name}"), &file, "skill", words::SKILL.get());
             }
         }
     }

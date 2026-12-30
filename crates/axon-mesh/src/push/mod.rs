@@ -17,6 +17,7 @@ use axon_proto::{
     address::PaneKey,
     config::NodeConfig,
     v1::{DeviceRecord, SessionStatus},
+    words,
 };
 use axon_providers::plain_line;
 use chrono::Utc;
@@ -160,12 +161,8 @@ impl Mesh {
             ..Default::default()
         };
         if let Some((name, note)) = from {
-            n.title = format!(
-                "{} 转来 · {}",
-                axon_providers::clip_line(name, 64),
-                s.machine_id
-            );
-            n.body = format!("它的判断：{note}");
+            n.title = words::from_lead(axon_providers::clip_line(name, 64), &s.machine_id);
+            n.body = words::lead_says(note);
         }
         let mut wait = None;
         let (category, event, key, action, seq, kind) = match notice {
@@ -175,7 +172,7 @@ impl Mesh {
                     "SILIGO_APPROVAL",
                     "approval.requested",
                     format!("approval:{id}"),
-                    Some("需要授权"),
+                    Some(words::NEEDS_APPROVAL),
                     seq,
                     PushKind::Approval(id.into()),
                 )
@@ -186,7 +183,7 @@ impl Mesh {
                     "SILIGO_QUESTION",
                     "question.requested",
                     format!("question:{id}"),
-                    Some("等待选择"),
+                    Some(words::NEEDS_CHOICE),
                     seq,
                     PushKind::Question(id.into()),
                 )
@@ -259,7 +256,7 @@ impl Mesh {
             .into(),
             step_text: axon_providers::clip_line(&n.body, 80),
             ctx_pct: s.ctx_pct,
-            pending_action: action.map(str::to_owned),
+            pending_action: action.map(String::from),
             event: if s.status == SessionStatus::Idle {
                 "end"
             } else {
@@ -339,9 +336,12 @@ impl Mesh {
                     continue;
                 }
                 if let Some(words) = job.words.take() {
-                    let line = |limit| Some(plain_line(&words, limit)).filter(|l| !l.is_empty());
-                    job.notification.body = line(160).unwrap_or("已完成".into());
-                    job.live.step_text = line(80).unwrap_or("已完成".into());
+                    let line = |limit| {
+                        let line = Some(plain_line(&words, limit)).filter(|l| !l.is_empty());
+                        line.unwrap_or_else(|| words::DONE.into())
+                    };
+                    job.notification.body = line(160);
+                    job.live.step_text = line(80);
                 }
                 if self.deliver_push(&worker.client, &job).await.is_err() {
                     tracing::warn!("push dispatch failed");

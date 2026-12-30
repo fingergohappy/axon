@@ -8,6 +8,7 @@
 use axon_proto::{
     address::{InstanceId, PaneKey},
     v1::{AgentSession, PendingApproval, PendingQuestion, SessionStatus},
+    words,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -358,7 +359,7 @@ impl ReferralService {
             // It has to be plain whose words these are, and what is asked.
             let add = |title: &mut String| {
                 if let Some(note) = note {
-                    *title = format!("{title} · 派单的「{}」转来，它的判断：{note}", r.lead_name);
+                    *title = words::passed_on(&*title, &r.lead_name, note);
                 }
             };
             match r.is_question {
@@ -388,7 +389,7 @@ impl ReferralService {
             r.note = note.into();
             store(tx, state, &r)?;
             let add = |title: &mut String| {
-                *title = format!("{title} · 派单的「{}」补充，它的判断：{note}", r.lead_name);
+                *title = words::passed_on_later(&*title, &r.lead_name, note);
             };
             match r.is_question {
                 true => {

@@ -17,6 +17,7 @@ use crate::{
         AddressError, PaneKey, normalized_node_name, sanitize_node_name, validate_id,
         validate_node_name,
     },
+    language::Language,
     v1::ProviderId,
 };
 
@@ -311,6 +312,11 @@ pub struct NodeConfig {
     /// Read again for every request, so a change needs no restart.
     #[serde(default)]
     pub approvals: Approvals,
+    /// Of the texts for the user, as in notifications. None: that of the system.
+    /// Older versions do not start with a key that they do not know, so nothing
+    /// but the user writes this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
 }
 
 /// Which agents are asked before the user, when an agent that they gave a task
@@ -405,6 +411,7 @@ impl Default for NodeConfig {
             max_headless_workers: DEFAULT_MAX_HEADLESS_WORKERS,
             worker_profiles: BTreeMap::new(),
             approvals: Approvals::default(),
+            language: None,
         }
     }
 }
@@ -1085,6 +1092,17 @@ openai_api_key = "oai-secret-test-value"
     }
 
     #[test]
+    fn a_language_is_only_there_if_somebody_has_set_it() {
+        let read = |text: &str| text.parse::<NodeConfig>().unwrap();
+        let old = read("node_id = 'a'");
+        assert_eq!(old.language, None);
+        // An older version would not start with the key.
+        assert!(!toml::to_string(&old).unwrap().contains("language"));
+        assert_eq!(read("language = 'en'").language, Some(Language::En));
+        assert_eq!(read("language = 'zh'").language, Some(Language::Zh));
+    }
+
+    #[test]
     fn a_wrong_file_is_explained_without_its_values() {
         let explain = |text: &str| {
             let error = text.parse::<NodeConfig>().unwrap_err();
@@ -1107,6 +1125,11 @@ openai_api_key = "oai-secret-test-value"
                 "cpu_priority = 'hunter2'",
                 1,
                 "line 1: `cpu_priority` must be a boolean",
+            ),
+            (
+                "language = 'fr'",
+                1,
+                "line 1: `language` must be `en` or `zh`",
             ),
             (
                 "# x\nauth_token = 7420",

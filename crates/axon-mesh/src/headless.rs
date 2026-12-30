@@ -6,6 +6,7 @@ mod steps;
 mod tests;
 mod text;
 
+use axon_proto::words;
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
@@ -699,25 +700,24 @@ impl Mesh {
         }
         reminded.insert(kind);
         let doing = match (kind, stream.parser.open_tool()) {
-            ("exit", _) => "已经给出结果，但进程还没退出".to_owned(),
-            (_, Some((tool, ""))) => format!("正在跑 {tool}"),
+            ("exit", _) => words::WORKER_DOES_NOT_EXIT.to_string(),
+            (_, Some((tool, ""))) => words::worker_runs(tool),
             (_, Some((tool, what))) => {
-                format!(
-                    "正在跑 {tool}: {}",
-                    redact_line(what).chars().take(80).collect::<String>()
-                )
+                let what: String = redact_line(what).chars().take(80).collect();
+                words::worker_runs(format_args!("{tool}: {what}"))
             }
-            _ => "正在等模型回复".to_owned(),
+            _ => words::WORKER_AWAITS_MODEL.to_string(),
         };
         let silent = if limit.as_secs() >= 60 {
-            format!("{} 分钟", limit.as_secs() / 60)
+            words::minutes(limit.as_secs() / 60)
         } else {
-            format!("{} 秒", limit.as_secs())
+            words::seconds(limit.as_secs())
         };
         let target = &turn.request.target;
         let headline = format!(
-            "WAIT: [worker] quiet dispatch={} target={target} | {doing}，已 {silent}没有输出。只是提醒，没有结束它：看步骤 axon peek {target}，停掉 axon kill {target}",
-            turn.request.dispatch_id
+            "WAIT: [worker] quiet dispatch={} target={target} | {}",
+            turn.request.dispatch_id,
+            words::worker_is_quiet(doing, silent, target)
         );
         let (mesh, request) = (self.clone(), turn.request.clone());
         // A sleeping host answers late. Following the turn must not wait for it.
@@ -1007,23 +1007,23 @@ fn exited(child: Option<&mut Child>, process: &TurnProcess) -> Option<String> {
     if let Some(child) = child {
         return match child.try_wait() {
             Ok(status) => status.map(describe),
-            Err(error) => Some(format!("无法取得退出状态：{error}")),
+            Err(error) => Some(words::worker_exit_unknown(error)),
         };
     }
     // Not our child: a previous daemon started it.
     if process.boot_id != axon_mux::boot_id() {
-        return Some("机器重启过".into());
+        return Some(words::WORKER_MACHINE_RESTARTED.into());
     }
     (!axon_mux::is_running(process.pid, process.start_time))
-        .then(|| "期间 axon daemon 重启过，拿不到退出码".into())
+        .then(|| words::WORKER_LOST_EXIT_CODE.into())
 }
 
 fn describe(status: ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
-        (Some(code), _) => format!("退出码 {code}"),
-        (None, Some(signal)) => format!("被信号 {signal} 结束"),
-        _ => "原因未知".into(),
+        (Some(code), _) => words::worker_exit_code(code),
+        (None, Some(signal)) => words::worker_signal(signal),
+        _ => words::WORKER_UNKNOWN_END.into(),
     }
 }
 

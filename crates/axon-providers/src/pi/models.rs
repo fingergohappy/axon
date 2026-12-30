@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axon_proto::words;
 use regex::Regex;
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex, time::timeout};
 
@@ -232,7 +233,7 @@ fn parse(raw: &str, dir: &Path) -> Vec<ModelFamilyOption> {
             desc.push(*ctx)
         }
         if efforts.is_empty() {
-            desc.push("非思考模型")
+            desc.push(words::MODEL_DOES_NOT_THINK.get())
         }
         models.push(ModelFamilyOption {
             id: full,
@@ -268,7 +269,7 @@ fn fallback(dir: &Path) -> Option<ModelFamilyOption> {
     Some(ModelFamilyOption {
         id: format!("{provider}/{id}"),
         label: id.into(),
-        description: format!("{provider} · settings.json 默认模型"),
+        description: words::model_from_pi_settings(provider),
         efforts: LEVELS.map(String::from).into(),
         default_effort: if LEVELS.contains(&level) {
             level

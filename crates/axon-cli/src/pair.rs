@@ -620,7 +620,7 @@ fn get_running(node: &NodeConfig, is_new: bool, config: Option<PathBuf>) -> Resu
     }
     let limit = if is_new { RESTART } else { Duration::ZERO };
     if !answers(&node.listen, limit) {
-        let problems = crate::client::listener_problems(&node.unix_socket);
+        let (problems, _) = crate::client::state_of_daemon(&node.unix_socket);
         for problem in &problems {
             eprintln!("warning: {problem}");
         }

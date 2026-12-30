@@ -6,6 +6,7 @@ pub(crate) use history::requests;
 #[cfg(test)]
 mod tests;
 
+use axon_proto::words;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -104,14 +105,14 @@ impl AgentProvider for AgyProvider {
             primary(
                 "alt_m",
                 "Alt+M",
-                "立即发送/切排队",
+                words::KEY_SEND_OR_QUEUE,
                 "M-m",
                 "alt-m alt+m m-m immediate send-now",
             ),
             primary(
                 "shift_tab",
                 "S-Tab",
-                "切模式",
+                words::KEY_MODE,
                 "BTab",
                 "shift-tab shift+tab s-tab btab mode",
             ),
@@ -119,36 +120,7 @@ impl AgentProvider for AgyProvider {
     }
 
     fn builtin_commands(&self) -> Vec<SlashCommand> {
-        [
-            ("/browser", "启动浏览器控制、网页搜索与 Web 交互"),
-            ("/compact", "压缩上下文，释放窗口空间"),
-            ("/new", "开启新对话，清空当前上下文"),
-            ("/plan", "切换规划模式"),
-            ("/model", "切换模型与思考强度"),
-            ("/resume", "恢复历史对话"),
-            ("/btw", "发起旁白追问，不打断主线"),
-            ("/boost", "深度思考与严谨验证模式"),
-            ("/goal", "长程自主目标模式"),
-            ("/grill-me", "交互式访谈对齐方案细节"),
-            ("/learn", "总结经验并持久化规则"),
-            ("/schedule", "设置定时任务或提醒"),
-            ("/teamwork", "启动多智能体协作"),
-            ("/swarm", "启动多智能体并行协同"),
-            ("/artifact", "查看或审阅生成的 Artifact"),
-            ("/rewind", "回退对话到上一步"),
-            ("/status", "查看当前会话与配额状态"),
-            ("/clear", "清空当前屏幕输出"),
-            ("/mcp", "查看与管理 MCP 服务器"),
-            ("/skills", "查看已加载的 Skills 列表"),
-            ("/help", "查看全部可用斜杠命令"),
-        ]
-        .into_iter()
-        .map(|(cmd, description)| SlashCommand {
-            cmd: cmd.into(),
-            description: description.into(),
-            group: "builtin".into(),
-        })
-        .collect()
+        crate::commands::builtins(words::AGY_COMMANDS)
     }
 
     fn discover_commands(&self, cwd: &str, _: &str, env: &EnvMap) -> Vec<SlashCommand> {
@@ -215,7 +187,9 @@ impl AgentProvider for AgyProvider {
             }
             "PostToolUse" => (Event::ToolUse, tool, None),
             "Stop" if !error.is_empty() => (Event::Error, error, None),
-            "Stop" if reason.eq_ignore_ascii_case("ERROR") => (Event::Error, "任务执行失败", None),
+            "Stop" if reason.eq_ignore_ascii_case("ERROR") => {
+                (Event::Error, words::TASK_FAILED.get(), None)
+            }
             "Stop"
                 if reason.eq_ignore_ascii_case("USER_CANCELED")
                     || reason.eq_ignore_ascii_case("USER_CANCELLED") =>
@@ -338,7 +312,7 @@ impl AgentProvider for AgyProvider {
             } else {
                 vec![]
             },
-            label: "立即发送".into(),
+            label: words::known::SEND_NOW.into(),
         }
     }
 

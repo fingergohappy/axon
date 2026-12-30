@@ -89,7 +89,13 @@ fn root() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
 }
 
-fn node(root: &Path, id: &'static str, addr: SocketAddr, peers: &str, extra: &str) -> Node {
+pub(super) fn node(
+    root: &Path,
+    id: &'static str,
+    addr: SocketAddr,
+    peers: &str,
+    extra: &str,
+) -> Node {
     let node = Node::configure(root, id, addr, peers);
     fs::create_dir_all(node.dir.join("bin")).unwrap();
     fs::create_dir_all(node.dir.join("calls")).unwrap();
@@ -105,27 +111,33 @@ fn node(root: &Path, id: &'static str, addr: SocketAddr, peers: &str, extra: &st
 }
 
 fn start(node: &mut Node) {
+    start_with(node, &[]);
+}
+
+pub(super) fn start_with(node: &mut Node, more: &[(&str, &str)]) {
     let path = format!(
         "{}:{}",
         node.dir.join("bin").display(),
         std::env::var("PATH").unwrap()
     );
-    node.start_with(&[
-        ("PATH", &path),
+    let mut env = vec![
+        ("PATH", &*path),
         ("FAKE_AXON", AXON),
         ("CLAUDE_CONFIG_DIR", "/account/of/the/daemon"),
         ("ANTHROPIC_API_KEY", "key-of-the-daemon"),
         ("AXON_WORKER_TOOL_QUIET_SECS", "1"),
-    ]);
+    ];
+    env.extend(more);
+    node.start_with(&env);
 }
 
-fn document(node: &Node, name: &str, task: &str) -> String {
+pub(super) fn document(node: &Node, name: &str, task: &str) -> String {
     let path = node.dir.join(format!("docs/axon-channel/{name}.md"));
     fs::write(&path, format!("# {name}\n\n## Task\n\n{task}\n")).unwrap();
     path.to_str().unwrap().to_owned()
 }
 
-fn spawn(node: &Node, lead: Option<&PaneKey>, doc: &str, options: &[&str]) -> PaneKey {
+pub(super) fn spawn(node: &Node, lead: Option<&PaneKey>, doc: &str, options: &[&str]) -> PaneKey {
     let mut args = vec!["worker", "spawn", doc, "go"];
     args.extend(options);
     node.cli(lead, &args).parse().unwrap()
@@ -155,7 +167,7 @@ fn reports(doc: &str) -> usize {
         .count()
 }
 
-fn await_report(doc: &str, count: usize) -> String {
+pub(super) fn await_report(doc: &str, count: usize) -> String {
     eventually("worker report", || reports(doc) == count);
     fs::read_to_string(doc).unwrap()
 }
@@ -333,7 +345,7 @@ env = { CLAUDE_CONFIG_DIR = "~/.claude-gone" }
     let key = spawn(&a, Some(&lead), &doc, &["--profile", "one"]);
     let text = await_report(&doc, 1);
     assert!(
-        text.contains("BLOCKED: [worker]") && text.contains("退出码 3"),
+        text.contains("BLOCKED: [worker]") && text.contains("exit code 3"),
         "{text}"
     );
     assert!(
@@ -425,7 +437,7 @@ fn headless_turns_queue_survive_restarts_and_can_be_ended() {
     assert_eq!(state(&a, &first), "running");
     assert!(calls(&a, &second).is_empty(), "only one slot");
     // Silence is reported, not punished.
-    screen.expect("正在跑 Bash: cargo test");
+    screen.expect("running Bash: cargo test");
     let (pid, started) = worker_pid(&a, &first).unwrap();
     for force in [false, true] {
         a.stop(force);
@@ -450,7 +462,7 @@ fn headless_turns_queue_survive_restarts_and_can_be_ended() {
         &doc,
         &["--provider", "claude", "--timeout", "1"],
     );
-    assert!(await_report(&doc, 1).contains("BLOCKED: [worker] 超过 --timeout 1 秒"));
+    assert!(await_report(&doc, 1).contains("BLOCKED: [worker] it took longer than --timeout 1 s"));
     eventually("ended worker", || state(&a, &limited) == "failed");
 
     let doc = document(&a, "kill", "RUN=hold");

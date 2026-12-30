@@ -280,6 +280,17 @@ allowed_workspaces = []              # 可选：限制本地 POST /v1/channels �
 cpu_priority = true                  # 机器忙时先保证打字：面板里的命令让着终端（Linux 需由 systemd 启动；macOS 改完用 axon service restart 生效）
 ```
 
+用户会看到的文字（推送、审批与提问的结果、命令和模型的说明、`WAIT:` / `BLOCKED:` 通知、headless 报告）有中英两种：
+
+```toml
+language = "zh"                      # "en" | "zh"；不写时按系统语言，以 zh 开头用中文，其他用英文
+```
+
+- 系统语言依次看 `LC_ALL`、`LC_MESSAGES`、`LANG` 里第一个非空的；macOS 上三个都没有时看 `AppleLanguages` 的第一项。daemon 启动时定下来，日志写一行，`axon service status` 会显示。
+- 每台机器用自己的设置，发出去的是写好的文字，接口没有字段说明语言。
+- 文字集中在 `crates/axon-proto/src/words.rs` 和 `words/commands.rs`，其他地方出现中文串测试就会失败。代码不按这些文字判断逻辑；只认不写的词（旧记录、agent 自己的输出）在 `words/known.rs`。
+- 0.3.0 和更早的版本不认识 `language`，带着它不能启动，退回之前要先删掉。
+
 无头 worker 的账号与并发也写在 `config.toml` 里，daemon 启动时读取，改完要重启：
 
 ```toml

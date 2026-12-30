@@ -12,6 +12,7 @@ use axon_proto::{
         ChannelAppendRequest, ChannelMeta, DispatchDeliveryMode, DispatchReceipt, DispatchRequest,
         DispatchStatus as Status, WatchdogPushEvent,
     },
+    words,
 };
 use axum::{
     Extension, Json,
@@ -641,8 +642,10 @@ impl Mesh {
             channel_id: req.channel_id.clone(),
             doc_path: None,
             headline: format!(
-                "BLOCKED: [dispatch] unknown delivery dispatch={} target={} | it may not have arrived: look at the pane, and dispatch again if it did not",
-                req.dispatch_id, req.target
+                "BLOCKED: [dispatch] unknown delivery dispatch={} target={} | {}",
+                req.dispatch_id,
+                req.target,
+                words::MAY_NOT_HAVE_ARRIVED
             ),
             delivery_mode: DispatchDeliveryMode::Queue,
             stall_timeout_sec: 300,
@@ -681,8 +684,10 @@ impl Mesh {
             channel_id: req.channel_id.clone(),
             doc_path: None,
             headline: format!(
-                "BLOCKED: [dispatch] peer_offline dispatch={} target={} | peer confirmed dispatch never arrived; safe to retry",
-                req.dispatch_id, req.target
+                "BLOCKED: [dispatch] peer_offline dispatch={} target={} | {}",
+                req.dispatch_id,
+                req.target,
+                words::HAS_NOT_ARRIVED
             ),
             delivery_mode: DispatchDeliveryMode::Queue,
             stall_timeout_sec: 300,
@@ -719,22 +724,28 @@ impl Mesh {
             crate::workers::gate::DeferBlockKind::Draft => (
                 format!("draft-deferred:{}", req.dispatch_id),
                 format!(
-                    "WAIT: [dispatch] draft_deferred dispatch={} target={} | 对方输入框里有没发出的字、开着菜单，或刚按 Esc 打断；等对方发送、清空或关掉菜单后自动投递",
-                    req.dispatch_id, req.target
+                    "WAIT: [dispatch] draft_deferred dispatch={} target={} | {}",
+                    req.dispatch_id,
+                    req.target,
+                    words::WAITS_FOR_DRAFT
                 ),
             ),
             crate::workers::gate::DeferBlockKind::StateUnknown => (
                 format!("state-unknown:{}", req.dispatch_id),
                 format!(
-                    "WAIT: [dispatch] state_unknown dispatch={} target={} | 对方还没有上报过状态（刚启动或没装 hook）；一上报空闲就自动投递",
-                    req.dispatch_id, req.target
+                    "WAIT: [dispatch] state_unknown dispatch={} target={} | {}",
+                    req.dispatch_id,
+                    req.target,
+                    words::WAITS_FOR_STATE
                 ),
             ),
             crate::workers::gate::DeferBlockKind::RunningQuiet => (
                 format!("running-quiet:{}", req.dispatch_id),
                 format!(
-                    "WAIT: [dispatch] running_quiet dispatch={} target={} | 对方在运行但一直没有输出；这一轮结束后自动投递",
-                    req.dispatch_id, req.target
+                    "WAIT: [dispatch] running_quiet dispatch={} target={} | {}",
+                    req.dispatch_id,
+                    req.target,
+                    words::WAITS_FOR_TURN
                 ),
             ),
         };
@@ -814,8 +825,10 @@ impl Mesh {
             .take(120)
             .collect();
         let headline = format!(
-            "BLOCKED: [dispatch] restore_failed dispatch={} target={} | 目标持久化 agent 恢复失败（{}），排队派单已取消",
-            req.dispatch_id, req.target, brief
+            "BLOCKED: [dispatch] restore_failed dispatch={} target={} | {}",
+            req.dispatch_id,
+            req.target,
+            words::restore_failed(brief)
         );
         if sender.node_id() == self.store.owner() {
             let notice = DispatchRequest {
@@ -895,8 +908,10 @@ impl Mesh {
             channel_id: req.channel_id.clone(),
             doc_path: None,
             headline: format!(
-                "BLOCKED: [dispatch] unconfirmed dispatch={} target={} | 对端没有这条记录，可能没送达，也可能已做完并清理，重派前先确认",
-                req.dispatch_id, req.target
+                "BLOCKED: [dispatch] unconfirmed dispatch={} target={} | {}",
+                req.dispatch_id,
+                req.target,
+                words::NOT_CONFIRMED
             ),
             delivery_mode: DispatchDeliveryMode::Queue,
             stall_timeout_sec: 300,
@@ -1091,8 +1106,9 @@ impl Mesh {
             item.channel_id, item.report.section_id
         ));
         let headline = format!(
-            "BLOCKED: [channel] external edit conflict channel={} | review disk changes then run: axon channel accept {}",
-            item.channel_id, item.channel_id
+            "BLOCKED: [channel] external edit conflict channel={} | {}",
+            item.channel_id,
+            words::conflict_in_channel(&item.channel_id)
         );
         if sender.node_id() == self.store.owner() {
             let notice = DispatchRequest {
@@ -2229,9 +2245,7 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
             _ => None,
         })
         .expect("expected cautious unconfirmed notice for pruned dispatch");
-    assert!(
-        pruned_headline.contains("对端没有这条记录，可能没送达，也可能已做完并清理，重派前先确认")
-    );
+    assert!(pruned_headline.contains(words::NOT_CONFIRMED.get()));
     assert!(!pruned_headline.contains("safe to retry"));
     assert!(
         svc.receipt(&format!(

@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use axon_proto::words;
 use regex::Regex;
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -150,7 +151,7 @@ fn parse_models(raw: &str) -> Vec<ModelFamilyOption> {
             families.push(ModelFamilyOption {
                 id: id.into(),
                 label: label.into(),
-                description: "固定推理预算".into(),
+                description: words::MODEL_FIXED_EFFORT.into(),
                 variant_ids: [("default".into(), id.into())].into(),
                 ..Default::default()
             });
@@ -164,7 +165,7 @@ fn parse_models(raw: &str) -> Vec<ModelFamilyOption> {
             .find(|&e| f.variant_ids.contains_key(e))
             .unwrap_or(&f.efforts[0])
             .into();
-        f.description = format!("档位：{}", f.efforts.join(" / "));
+        f.description = words::model_efforts(f.efforts.join(" / "));
     }
     families
 }

@@ -10,6 +10,7 @@ use crate::{
     user_home,
 };
 use async_trait::async_trait;
+use axon_proto::words;
 use regex::Regex;
 use std::{fs, path::Path, sync::LazyLock};
 
@@ -34,7 +35,12 @@ fn discover(root: &Path, commands: &mut CommandList) {
                 && !stem.contains(char::is_control)
                 && path.is_file()
             {
-                commands.add(format!("/{stem}"), &path, "prompt", "自定义命令");
+                commands.add(
+                    format!("/{stem}"),
+                    &path,
+                    "prompt",
+                    words::CUSTOM_COMMAND.get(),
+                );
             }
         }
     }
@@ -50,26 +56,10 @@ impl AgentProvider for OpenCodeProvider {
         "OpenCode"
     }
     fn shortcuts(&self) -> Vec<Shortcut> {
-        with_controls([primary("tab", "Tab", "切换代理", "Tab", "tab agent")])
+        with_controls([primary("tab", "Tab", words::KEY_AGENT, "Tab", "tab agent")])
     }
     fn builtin_commands(&self) -> Vec<SlashCommand> {
-        [
-            ("/new", "新建会话"),
-            ("/sessions", "切换会话"),
-            ("/models", "选择模型"),
-            ("/compact", "压缩上下文"),
-            ("/init", "初始化项目说明"),
-            ("/undo", "撤回上一条消息"),
-            ("/redo", "重做撤回的消息"),
-            ("/help", "显示帮助"),
-        ]
-        .into_iter()
-        .map(|(cmd, description)| SlashCommand {
-            cmd: cmd.into(),
-            description: description.into(),
-            group: "builtin".into(),
-        })
-        .collect()
+        crate::commands::builtins(words::OPENCODE_COMMANDS)
     }
     fn discover_commands(&self, cwd: &str, _: &str, env: &EnvMap) -> Vec<SlashCommand> {
         let mut commands = CommandList::default();

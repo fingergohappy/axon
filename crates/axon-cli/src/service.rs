@@ -232,8 +232,16 @@ pub(super) fn run(action: Action, config: Option<PathBuf>) -> Result<()> {
         Action::Status => {
             match settings {
                 Ok(settings) => {
-                    for problem in crate::client::listener_problems(&settings.unix_socket) {
+                    let (problems, language) =
+                        crate::client::state_of_daemon(&settings.unix_socket);
+                    for problem in problems {
                         eprintln!("warning: {problem}");
+                    }
+                    if let Some(language) = language {
+                        println!(
+                            "Language of notifications and other texts for you: {}. To change it: `language` in config.toml, \"en\" or \"zh\"",
+                            language.code()
+                        );
                     }
                 }
                 Err(error) => eprintln!("warning: {error:#}"),

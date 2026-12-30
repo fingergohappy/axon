@@ -6,7 +6,10 @@ use axon_dispatch::{
     headless::{Turn, Worker, fed_digest},
     watchdog::redact,
 };
-use axon_proto::headless::{WorkerState, WorkerSummary};
+use axon_proto::{
+    headless::{WorkerState, WorkerSummary},
+    words,
+};
 use axon_providers::headless::{TurnResult, provider_name};
 
 const MAX_BODY: usize = 200_000;
@@ -107,14 +110,14 @@ pub(super) fn verdict(
         if !result.final_text.trim().is_empty() {
             return answered(&result.final_text);
         }
-        return failed("这一轮正常结束，但没有任何输出", &[], "");
+        return failed(words::WORKER_WITHOUT_OUTPUT.get(), &[], "");
     }
     let reason = match (result, ended) {
-        (Some(result), _) => format!("运行出错：{}", result.error),
-        (None, Ended::Exited(how)) => format!("进程没有给出结果就退出了（{how}）"),
-        (None, Ended::TimedOut(secs)) => format!("超过 --timeout {secs} 秒，进程已结束"),
-        (None, Ended::Stopped) => "worker 已被 axon kill 停止".into(),
-        (None, Ended::NotStarted(why)) => format!("没能启动：{why}"),
+        (Some(result), _) => words::worker_failed(&result.error),
+        (None, Ended::Exited(how)) => words::worker_without_result(how),
+        (None, Ended::TimedOut(secs)) => words::worker_timed_out(secs),
+        (None, Ended::Stopped) => words::WORKER_KILLED.into(),
+        (None, Ended::NotStarted(why)) => words::worker_not_started(why),
     };
     let mut lines: Vec<String> = Vec::new();
     for text in [hint, stderr] {
@@ -133,12 +136,13 @@ fn failed(reason: &str, lines: &[String], partial: &str) -> Verdict {
     let mut body = format!("{reason}\n");
     if !lines.is_empty() {
         // Four backticks, so that a fence in the output cannot end the block.
-        let _ = write!(body, "\n最后的报错输出：\n\n````text\n{}\n````\n", {
-            lines.join("\n").replace("````", "'```")
-        });
+        let title = words::WORKER_LAST_ERRORS;
+        let lines = lines.join("\n").replace("````", "'```");
+        let _ = write!(body, "\n{title}\n\n````text\n{lines}\n````\n");
     }
     if !partial.trim().is_empty() {
-        let _ = write!(body, "\n出错前的输出：\n\n{}", embed(clip(partial)));
+        let title = words::WORKER_OUTPUT_BEFORE;
+        let _ = write!(body, "\n{title}\n\n{}", embed(clip(partial)));
     }
     Verdict {
         status: format!("BLOCKED: [worker] {reason}"),
@@ -155,13 +159,10 @@ fn answered(text: &str) -> Verdict {
             .into_iter()
             .map(|line| one_line(line).trim_start_matches(['#', ' ']).to_owned())
             .find(|line| !line.is_empty())
-            .unwrap_or_else(|| "已结束".into());
+            .unwrap_or_else(|| words::ENDED.into());
         return Verdict {
             status: format!("DONE: {first}"),
-            body: format!(
-                "{}\n（最终输出没有写 DONE/BLOCKED/QUESTION，按 DONE 处理，请自行确认。）\n",
-                embed(text)
-            ),
+            body: format!("{}\n{}\n", embed(text), words::WORKER_WITHOUT_STATUS),
             state: WorkerState::IdleCold,
             error: String::new(),
         };
@@ -228,7 +229,7 @@ fn status_line<'a>(
             .iter()
             .map(|line| one_line(line))
             .find(|line| !line.is_empty())
-            .unwrap_or_else(|| "（没有说明）".into());
+            .unwrap_or_else(|| words::WORKER_WITHOUT_REASON.into());
     }
     Some((kind, format!("{kind}: {summary}"), line))
 }
@@ -244,7 +245,7 @@ pub(super) fn state_of(status: &str) -> WorkerState {
 /// Stands in for a report that the channel refuses. The turn has to end, or it
 /// would be concluded again and again.
 pub(super) fn refused(why: &str) -> Verdict {
-    failed(&format!("最终输出没能写进文档：{why}"), &[], "")
+    failed(&words::worker_not_written(why), &[], "")
 }
 
 /// How the footer starts. It marks a section as this worker's own, which is
@@ -266,12 +267,8 @@ pub(super) fn footer(worker: &Worker, usage: &str, seconds: i64) -> String {
     if !usage.is_empty() {
         facts.push(usage.to_owned());
     }
-    format!(
-        "{}。继续：`axon channel append {} \"...\"`，再 `axon dispatch {} <文档路径> \"...\"`。\n",
-        facts.join(" · "),
-        info.channel_id,
-        info.worker_key
-    )
+    let facts = facts.join(" · ");
+    words::worker_goes_on(facts, &info.channel_id, &info.worker_key) + "\n"
 }
 
 /// Drops control characters like the channel does, so that a line which is

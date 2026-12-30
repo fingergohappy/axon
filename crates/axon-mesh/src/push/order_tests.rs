@@ -285,7 +285,7 @@ async fn each_end_is_told_once(provider: &'static str) -> Result<()> {
                 .unwrap();
             let words = |name| format!("Reply {name} of {}", session.id);
             let second = match (provider, lost) {
-                ("agy", Some(Last)) => "已完成".into(),
+                ("agy", Some(Last)) => "Done".into(),
                 _ => words("B"),
             };
             let told = told.remove(&record.session.id).unwrap_or_default();

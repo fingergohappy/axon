@@ -4,6 +4,7 @@ use super::{field, first_line, tools};
 use crate::{
     COMMAND_DONE, ChatEntry, INTERRUPT, clip_line, commands::picture_mark, parse_ask_questions,
 };
+use axon_proto::words;
 use regex::Regex;
 use serde_json::Value;
 
@@ -61,7 +62,7 @@ fn given_answers(result: &Value) -> Option<String> {
     let questions = result["questions"].as_array()?.iter();
     let answer = |q: &Value| result["answers"][q["question"].as_str()?].as_str();
     let answers: Vec<_> = questions.filter_map(answer).collect();
-    (!answers.is_empty()).then(|| clip_line(&answers.join("；"), 100))
+    (!answers.is_empty()).then(|| clip_line(&answers.join(words::SEMICOLON.get()), 100))
 }
 
 fn user(rec: &Value, content: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
@@ -92,11 +93,14 @@ fn user(rec: &Value, content: &Value, ts: &str, out: &mut Vec<ChatEntry>) {
     if turn == "scheduled" {
         let line = first_line(&REMINDER.replace_all(&texts.join("\n"), ""), 140);
         let text = if line.is_empty() {
-            "定时任务".into()
+            words::SCHEDULED_TASK.into()
         } else {
-            format!("定时任务：{line}")
+            words::with_detail(words::SCHEDULED_TASK, line)
         };
-        out.push(entry("background", text, ts));
+        out.push(ChatEntry {
+            tool_label: text.clone(),
+            ..entry("background", text, ts)
+        });
         return;
     }
     if rec["isMeta"] == true {
@@ -320,7 +324,7 @@ fn answers_are_in_the_order_of_the_questions() {
         "questions": [{"question": "Which?"}, {"question": "What?"}, {"question": "Skipped?"}],
         "answers": {"What?": "b", "Which?": "a"},
     });
-    assert_eq!(given_answers(&result).unwrap(), "a；b");
+    assert_eq!(given_answers(&result).unwrap(), "a; b");
     assert_eq!(
         given_answers(&serde_json::json!({"questions": [], "answers": {}})),
         None

@@ -55,7 +55,7 @@ fn done(text: &str) -> Verdict {
         final_text: text.into(),
         ..TurnResult::default()
     };
-    verdict(Some(&result), &Ended::Exited("退出码 0".into()), "", "")
+    verdict(Some(&result), &Ended::Exited("exit code 0".into()), "", "")
 }
 
 const DOC: &str = "# t\n\n## Task\n\nBUILD IT\n";
@@ -142,7 +142,7 @@ fn the_status_is_found_on_any_line_outside_code() {
         );
         assert!(verdict.error.is_empty());
     }
-    assert!(done("All good").body.contains("按 DONE 处理"));
+    assert!(done("All good").body.contains("counts as DONE"));
     assert!(!done("DONE: ok\nproof").body.contains("DONE: ok"));
 }
 
@@ -154,7 +154,7 @@ fn every_verdict_is_a_valid_report() {
         error: "quota\nused up".into(),
         ..TurnResult::default()
     };
-    let exited = Ended::Exited("退出码 3".into());
+    let exited = Ended::Exited("exit code 3".into());
     let cases = [
         done("DONE: a\n\n## Files\n```rust\nfn x() {}"),
         done("   "),
@@ -181,16 +181,19 @@ fn every_verdict_is_a_valid_report() {
         assert!(case.status.starts_with("BLOCKED: [worker] "), "{case:?}");
         assert_eq!(case.state, WorkerState::Failed);
     }
-    assert_eq!(cases[2].status, "BLOCKED: [worker] 运行出错：quota used up");
+    assert_eq!(
+        cases[2].status,
+        "BLOCKED: [worker] it failed: quota used up"
+    );
     assert!(cases[2].body.contains("### half"));
-    assert!(cases[3].status.contains("退出码 3"));
+    assert!(cases[3].status.contains("exit code 3"));
     assert_eq!(cases[3].body.matches("not signed in").count(), 1);
 }
 
 #[test]
 fn captured_errors_are_masked() {
     let secret = "api_key=sk-ant-REDACTED";
-    let case = verdict(None, &Ended::Exited("退出码 1".into()), "", secret);
+    let case = verdict(None, &Ended::Exited("exit code 1".into()), "", secret);
     assert!(!case.body.contains("aaaabbbbccccdddd"), "{}", case.body);
 }
 

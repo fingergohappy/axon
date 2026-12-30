@@ -8,10 +8,10 @@ use reqwest::Method;
 
 /// A program that Axon takes for Claude. It runs its hooks and commands, and
 /// takes messages past its input box.
-struct FakeClaude<'a> {
+pub(super) struct FakeClaude<'a> {
     node: &'a Node,
     dir: PathBuf,
-    key: PaneKey,
+    pub(super) key: PaneKey,
 }
 
 impl<'a> FakeClaude<'a> {
@@ -82,7 +82,7 @@ impl<'a> FakeClaude<'a> {
         ));
     }
 
-    fn asks(&self, command: &str) {
+    pub(super) fn asks(&self, command: &str) {
         self.hook(
             command,
             json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "cwd": self.dir,
@@ -113,7 +113,7 @@ impl<'a> FakeClaude<'a> {
     }
 
     /// Runs `axon` as this agent would.
-    fn axon(&self, args: &str) -> String {
+    pub(super) fn axon(&self, args: &str) -> String {
         let name = format!("do-{}", Uuid::new_v4());
         fs::write(self.dir.join(&name), format!("'{AXON}' {args}")).unwrap();
         self.order(&format!(
@@ -151,7 +151,7 @@ impl<'a> FakeClaude<'a> {
     }
 
     /// The ID of the last request that this agent was asked about, of so many.
-    fn told(&self, count: usize) -> String {
+    pub(super) fn told(&self, count: usize) -> String {
         const ASKS: &str = "axon approval show ";
         eventually("the lead hears of it", || {
             self.inbox().matches(ASKS).count() >= count
@@ -162,7 +162,7 @@ impl<'a> FakeClaude<'a> {
     }
 }
 
-fn set_leads(owner: &Node, ask: &[&PaneKey], wait: u64) {
+pub(super) fn set_leads(owner: &Node, ask: &[&PaneKey], wait: u64) {
     let path = owner.dir.join("config.toml");
     let text = fs::read_to_string(&path).unwrap();
     let text = text.split("\n[approvals]").next().unwrap();
@@ -172,7 +172,7 @@ fn set_leads(owner: &Node, ask: &[&PaneKey], wait: u64) {
 }
 
 /// An agent on `owner` that works on a task, and the one on `lead` that gave it.
-fn with_a_task<'a>(
+pub(super) fn with_a_task<'a>(
     owner: &'a Node,
     lead: &'a Node,
     name: &str,
@@ -225,7 +225,7 @@ impl Rig {
 }
 
 /// What the user can see and answer.
-fn card(node: &Node, text: &str) -> Option<Value> {
+pub(super) fn card(node: &Node, text: &str) -> Option<Value> {
     let boot = ok(request(node, Method::GET, "bootstrap", Value::Null));
     let all = boot["pendingApprovals"].as_array().unwrap().iter();
     let mut found = all.filter(|a| a["command"].as_str().unwrap().contains(text));
@@ -237,14 +237,14 @@ fn rang(node: &Node, text: &str) -> bool {
     node.logged("approval.requested", |e| e.to_string().contains(text))
 }
 
-fn session(node: &Node, agent: &FakeClaude) -> Value {
+pub(super) fn session(node: &Node, agent: &FakeClaude) -> Value {
     let boot = ok(request(node, Method::GET, "bootstrap", Value::Null));
     let mut all = boot["sessions"].as_array().unwrap().iter();
     let found = all.find(|s| agent.key.pane_id() == s["paneId"].as_str().unwrap());
     found.unwrap().clone()
 }
 
-fn decide(node: &Node, card: &Value, decision: &str) {
+pub(super) fn decide(node: &Node, card: &Value, decision: &str) {
     let path = format!("sessions/{}/approve", card["sessionId"].as_str().unwrap());
     let body = json!({"permId": card["permId"], "decision": decision});
     ok(request(node, Method::POST, &path, body));
@@ -363,8 +363,8 @@ fn through_the_lead(owner: &Node, lead: &Node, gateway: &Node) {
     eventually("the user is told", || rang("two"));
     let found = card("two").unwrap();
     let summary = found["summary"].as_str().unwrap();
-    assert!(summary.contains("派单的「"), "{summary}");
-    assert!(summary.ends_with("判断：Deletes a copy. Nothing is lost. I would allow it."));
+    assert!(summary.contains("passed on by “"), "{summary}");
+    assert!(summary.ends_with("says: Deletes a copy. Nothing is lost. I would allow it."));
     decide(gateway, &found, "allow");
     assert_eq!(worker.decision(&n("two")), json!({"behavior": "allow"}));
     worker.ran(&n("two"));
@@ -395,7 +395,12 @@ fn through_the_lead(owner: &Node, lead: &Node, gateway: &Node) {
     sleep(Duration::from_secs(6));
     assert!(!rang("late"));
     eventually("the user is told in the end", || rang("late"));
-    assert!(!card("late").unwrap().to_string().contains("派单"));
+    assert!(
+        !card("late")
+            .unwrap()
+            .to_string()
+            .contains("who gave the task")
+    );
     // It can still refuse it, as long as the user has not decided.
     lead.axon(&format!("approval show {id}"));
     lead.axon(&format!("approval deny {id} --reason later"));
@@ -545,7 +550,7 @@ fn the_user_sees_what_a_lead_decides_about_and_can_be_quicker() {
         found["summary"]
             .as_str()
             .unwrap()
-            .ends_with("判断：too late, but fine")
+            .ends_with("adds: too late, but fine")
     );
     assert!(node.logged("timeline.append", |e| {
         e.to_string().contains("too late, but fine")
@@ -580,7 +585,7 @@ fn the_user_sees_what_a_lead_decides_about_and_can_be_quicker() {
                 && a["summary"]
                     .as_str()
                     .unwrap()
-                    .contains("拒绝了：not that one")
+                    .contains("refused: not that one")
         })
     });
     worker.hook("pre", question("PreToolUse", "ask"));
@@ -592,7 +597,7 @@ fn the_user_sees_what_a_lead_decides_about_and_can_be_quicker() {
     eventually("the card says so", || {
         node.logged("question.resolved", |e| {
             let q = &e["payload"]["question"];
-            q["status"] == "submitted" && q["title"].as_str().unwrap().contains("回答了")
+            q["status"] == "submitted" && q["title"].as_str().unwrap().contains("answered")
         })
     });
 }
@@ -699,14 +704,17 @@ fn the_card_says_what_a_tool_would_do() {
     let command = card["command"].as_str().unwrap();
     assert!(command.starts_with("file_path: /w/a\n"), "{command}");
     assert!(command.contains("first line"), "{command}");
-    assert!(command.contains("还有 4024 个字符没有显示"), "{command}");
+    assert!(
+        command.contains("4024 more characters are not shown"),
+        "{command}"
+    );
     let summary = card["summary"].as_str().unwrap();
-    assert!(summary.starts_with("Write · 派单的「"), "{summary}");
+    assert!(summary.starts_with("Write · passed on by “"), "{summary}");
 
     // Not all of it where the session is listed.
     eventually("it goes on", || {
         rig.node.logged("session.upsert", |e| {
-            e["payload"]["session"]["preview"] == "已允许执行：/w/a"
+            e["payload"]["session"]["preview"] == "Allowed: /w/a"
         })
     });
 

@@ -191,7 +191,7 @@ fn hook_questions_permissions_errors_and_session_end() {
     }
     let err=p.normalize_hook(&json!({"hook_event_name":"StopFailure","error":"sample","error_details":"failed\nhidden"})).unwrap();
     assert_eq!(err.event_type, Event::Error);
-    assert_eq!(err.summary, "API 失败（sample）：failed");
+    assert_eq!(err.summary, "API error (sample): failed");
 
     let bash_perm = p
         .normalize_hook(&json!({

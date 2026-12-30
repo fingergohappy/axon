@@ -11,6 +11,7 @@ use super::{
     session::{config_for, sorted_paths},
 };
 use crate::{EnvMap, ModelFamilyOption as Family, ModelStateSnapshot as Snapshot};
+use axon_proto::words;
 use regex::Regex;
 use serde_json::Value;
 
@@ -61,11 +62,12 @@ fn from_settings(settings: &Value) -> Vec<Family> {
         .into_iter()
         .map(|(id, (_, label))| {
             let haiku = id == "haiku";
+            let about = |text| words::with_remark(text, format_args!("/model {id}"));
             let description = match id.as_str() {
-                "opus" => "深度架构与复杂推理（/model opus）".into(),
-                "sonnet" => "均衡速度与质量（/model sonnet）".into(),
-                "haiku" => "轻量极速（/model haiku）".into(),
-                "fable" => "高难度挑战任务（/model fable）".into(),
+                "opus" => about(words::MODEL_OPUS.get()),
+                "sonnet" => about(words::MODEL_SONNET.get()),
+                "haiku" => about(words::MODEL_HAIKU.get()),
+                "fable" => about(words::MODEL_FABLE.get()),
                 _ => format!("/model {id}"),
             };
             let mut efforts = efforts();
@@ -155,7 +157,7 @@ fn catalog(dir: &Path) -> Option<Vec<Family>> {
                 };
                 let description = match field(m, "description") {
                     "" => format!("/model {id}"),
-                    d => format!("{d}（/model {id}）"),
+                    d => words::with_remark(d, format_args!("/model {id}")),
                 };
                 let levels: Vec<_> = runtime["effort_levels"]
                     .as_array()
@@ -265,9 +267,9 @@ pub(super) fn inspect(screen: &str, transcript: &str, env: &EnvMap) -> Snapshot 
         .unwrap_or_else(|| from_settings(&settings));
     models.push(Family {
         id: "default".into(),
-        label: "Default（账号默认）".into(),
+        label: words::MODEL_DEFAULT.into(),
         short_label: "Default".into(),
-        description: "恢复账号默认模型（/model default）".into(),
+        description: words::with_remark(words::MODEL_RESET, "/model default"),
         efforts: efforts(),
         default_effort: "high".into(),
         ..Default::default()
