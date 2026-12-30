@@ -29,6 +29,8 @@ pub(crate) struct Boxed {
     pub(crate) entered_at: Option<Instant>,
     /// Something was pressed that may have come before Enter or after it.
     is_disturbed: bool,
+    /// The report of what was sent before it may still come.
+    follows_another: bool,
 }
 
 /// What stood in the box before a message.
@@ -52,11 +54,13 @@ impl DraftState {
     pub(crate) fn prompt_reported(&mut self, prompt: &str) {
         let prompt = without_space(prompt);
         let is_this = |message: &mut Boxed| {
-            // With what was in the box before it, it is longer. The same words
-            // alone are those of another message.
+            // With what was in the box before it, it is longer. If it is the same,
+            // the box was empty, whatever the keys made of it, or this is the
+            // report of an earlier message with the same words.
             message.entered_at.is_some()
-                && prompt.len() > message.text.len()
+                && !message.text.is_empty()
                 && prompt.ends_with(&message.text)
+                && (prompt != message.text || !message.follows_another)
         };
         let Some(message) = self.boxed.take_if(is_this) else {
             return;
@@ -162,6 +166,9 @@ impl Mesh {
         instance: &InstanceId,
         text: &str,
     ) -> Option<(u64, Before)> {
+        // Nobody knows what was sent before the daemon started.
+        let last_sent = self.last_sent.lock().unwrap().get(instance).copied();
+        let since = chrono::Utc::now() - last_sent.unwrap_or(self.started);
         let mut drafts = self.drafts.lock().unwrap();
         let draft = drafts.get_mut(instance)?;
         let before = match &draft.tracker {
@@ -175,6 +182,7 @@ impl Mesh {
             text: without_space(text),
             entered_at: None,
             is_disturbed: self.has_keys_under_way(instance) || !draft.tracker.is_between_keys(),
+            follows_another: since.to_std().unwrap_or_default() < REPORTED_WITHIN,
         });
         Some((id, before))
     }
