@@ -1315,3 +1315,92 @@ async fn subreaper_reaps_adopted_orphans_without_stealing_root_exit_status() {
     let report = b.kill_pane_tree("p", &h.instance_id, SHORT).await.unwrap();
     assert!(report.root_wait_status.is_some());
 }
+
+/// How long it takes until nothing is left of these processes.
+#[cfg(target_os = "linux")]
+async fn gone_after(pids: &[u32]) -> Duration {
+    let start = std::time::Instant::now();
+    timeout(WAIT, async {
+        while pids
+            .iter()
+            .any(|pid| Path::new(&format!("/proc/{pid}")).exists())
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    start.elapsed()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn orphans_that_end_together_are_all_waited_for_at_once() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    // They all end when the pipe closes, so most of their signals are lost.
+    let cmd = "mkfifo gate
+        for i in $(seq 40); do (sh -c 'echo $$ >> pids; read x < gate' &); done
+        while [ $(wc -l < pids) -lt 40 ]; do sleep 0.02; done
+        printf READY; read x; exec 9<> gate; exec 9>&-; sleep 30";
+    let h = t.start(&b, cmd).await;
+    let pids = fs::read_to_string(t.path().join("pids")).unwrap();
+    let pids: Vec<u32> = pids.lines().map(|l| l.parse().unwrap()).collect();
+    assert_eq!(pids.len(), 40);
+    b.write_control_input("p", &h.instance_id, b"\r")
+        .await
+        .unwrap();
+    // Less than the time between two looks without a signal.
+    let time = gone_after(&pids).await;
+    assert!(time < Duration::from_millis(1500), "{time:?}");
+    b.kill_pane_tree("p", &h.instance_id, SHORT).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_end_is_noticed_at_once_and_a_quiet_shim_sleeps() {
+    let t = Sandbox::new();
+    let b = t.backend();
+    let h = t
+        .start(&b, "printf READY; read x; printf LAST; exit 7")
+        .await;
+    // Not right after a look without a signal, which comes every 3 seconds.
+    sleep(Duration::from_millis(300)).await;
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", h.child_pid)).unwrap();
+        let shim = stat.rsplit(") ").next().unwrap().split(' ').nth(1).unwrap();
+        let switches = || {
+            let status = fs::read_to_string(format!("/proc/{shim}/status")).unwrap();
+            let line = status.lines().find(|l| l.starts_with("voluntary_ctxt"));
+            let count = line.unwrap().split_whitespace().last().unwrap();
+            count.parse::<u32>().unwrap()
+        };
+        let before = switches();
+        sleep(Duration::from_secs(1)).await;
+        assert!(switches() - before < 6, "it wakes up for nothing");
+    }
+    let mut stream = attach(&b, false, 80).await;
+    b.write_control_input("p", &h.instance_id, b"\r")
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let mut last = Vec::new();
+    loop {
+        match next(&mut stream).await.frame.payload {
+            Payload::Output(bytes) => last.extend_from_slice(&bytes),
+            Payload::StreamState(state) if state.state != StreamStatus::Connected => break,
+            _ => {}
+        }
+    }
+    assert!(start.elapsed() < Duration::from_millis(1500));
+    assert!(String::from_utf8_lossy(&last).contains("LAST"));
+    let exited = timeout(WAIT, async {
+        loop {
+            if let Some(record) = b.reconcile_shims().await.unwrap().exits.pop() {
+                return record;
+            }
+            sleep(SHORT).await;
+        }
+    });
+    assert_eq!(exited.await.unwrap().exit_code, Some(7));
+}
