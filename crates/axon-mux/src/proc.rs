@@ -2,7 +2,7 @@
 //! when sending a signal. Its PID can already refer to a different process.
 
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 use std::process::Command;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -233,9 +233,10 @@ fn parse_stat(stat: &[u8]) -> Option<Identity> {
     })
 }
 
-/// What `ps` shows of a process, if this is its terminal.
+/// What `ps` shows of a process, without its command line, and the device
+/// number of its terminal, which is 0 if there is none.
 #[cfg(target_os = "linux")]
-fn parse_row(pid: u32, stat: &[u8], tty: u64) -> Option<ProcessInfo> {
+fn parse_row(pid: u32, stat: &[u8]) -> Option<(u64, ProcessInfo)> {
     let begin = stat.iter().position(|&b| b == b'(')?;
     let end = stat.iter().rposition(|&b| b == b')')?;
     let comm = String::from_utf8_lossy(stat.get(begin + 1..end)?);
@@ -248,9 +249,6 @@ fn parse_row(pid: u32, stat: &[u8], tty: u64) -> Option<ProcessInfo> {
     // The kernel packs major and minor into 32 bits.
     let dev = field(7)? as u32;
     let (major, minor) = ((dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & 0xfff00));
-    if libc::makedev(major, minor) != tty {
-        return None;
-    }
     let (pgid, nice) = (field(5)?, field(19)?);
     let mut state = fields.first()?.to_string();
     for (flag, is_set) in [
@@ -264,7 +262,7 @@ fn parse_row(pid: u32, stat: &[u8], tty: u64) -> Option<ProcessInfo> {
             state.push(flag);
         }
     }
-    Some(ProcessInfo {
+    let info = ProcessInfo {
         pid,
         ppid: field(4)?.try_into().ok()?,
         pgid: pgid.try_into().ok()?,
@@ -276,7 +274,77 @@ fn parse_row(pid: u32, stat: &[u8], tty: u64) -> Option<ProcessInfo> {
         holds_tty: None,
         tty_raw: None,
         modes: None,
-    })
+    };
+    Some((libc::makedev(major, minor), info))
+}
+
+/// As in the `tty` column of `ps`.
+#[cfg(target_os = "linux")]
+fn terminal_name(device: u64) -> String {
+    let (major, minor) = (libc::major(device), libc::minor(device));
+    match major {
+        0 => "?".into(),
+        136..=143 => format!("pts/{}", (major - 136) * 256 + minor),
+        // Consoles and serial lines are few, and hardly any has a pane.
+        _ => std::fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/uevent"))
+            .ok()
+            .and_then(|text| {
+                Some(
+                    text.lines()
+                        .find_map(|l| l.strip_prefix("DEVNAME="))?
+                        .into(),
+                )
+            })
+            .unwrap_or_else(|| "?".into()),
+    }
+}
+
+/// `ps` leaves no control characters either: a line of the terminal is made of
+/// them, and nobody may write into it by the name of a process.
+#[cfg(target_os = "linux")]
+fn shown_args(comm: &str, argv: &[String]) -> String {
+    match argv.is_empty() {
+        true => format!("[{comm}]"),
+        false => argv.join(" ").replace(char::is_control, "?"),
+    }
+}
+
+/// The processes of a pane by its program, whose terminal is named by the
+/// system. Nothing if the program has ended, or another one has its number.
+#[cfg(target_os = "linux")]
+pub(crate) fn inspect_program(
+    pid: u32,
+    start_time: u64,
+    with_terminal: bool,
+) -> io::Result<Vec<ProcessInfo>> {
+    let is_it = || read_start_time(pid) == Some(start_time);
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let Some((device, _)) = parse_row(pid, &stat).filter(|_| is_it()) else {
+        return Ok(Vec::new());
+    };
+    let tty = terminal_name(device);
+    let mut rows = inspect_pane_processes(pid, &tty)?;
+    if !is_it() {
+        return Ok(Vec::new());
+    }
+    if with_terminal && let Some(root) = rows.first_mut() {
+        root.tty_raw = is_terminal_raw(&tty);
+    }
+    Ok(rows)
+}
+
+/// The same as `is_pty_raw` says of the other end.
+#[cfg(target_os = "linux")]
+fn is_terminal_raw(tty: &str) -> Option<bool> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    // Only terminals of panes: opening a serial line can do something.
+    let path = tty.starts_with("pts/").then(|| format!("/dev/{tty}"))?;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    is_pty_raw(file.as_raw_fd())
 }
 
 #[cfg(target_os = "macos")]
@@ -597,8 +665,6 @@ fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
 
 /// Names of the character devices in `/dev`, keyed by device number.
 ///
-/// Without a device database `devname_r` walks `/dev` on each call and stats
-/// nodes until one matches. One walk per snapshot serves all its processes.
 /// Device number 0 is left out: it is `/dev/console`, but on a process it means
 /// no terminal.
 #[cfg(target_os = "macos")]
@@ -615,6 +681,120 @@ fn macos_device_names() -> HashMap<u32, String> {
     }
     names.remove(&0);
     names
+}
+
+/// The names of terminals. Without a device database `devname_r` walks `/dev` on
+/// each call and stats nodes until one matches. A number always means the same
+/// device, so one walk serves until there is a number that it did not find.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct Terminals {
+    names: HashMap<u32, String>,
+    /// Those that have no name, and when that was found.
+    nameless: HashMap<u32, Instant>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Terminals {
+    fn name(&mut self, device: u32, walk: impl Fn() -> HashMap<u32, String>) -> Option<&str> {
+        // Those of no terminal are by far the most.
+        if device == 0 || device == u32::MAX {
+            return None;
+        }
+        let is_nameless = |at: &Instant| at.elapsed() < Duration::from_secs(10);
+        if !self.names.contains_key(&device) && !self.nameless.get(&device).is_some_and(is_nameless)
+        {
+            self.names.extend(walk());
+            self.nameless.remove(&device);
+            if !self.names.contains_key(&device) {
+                self.nameless.insert(device, Instant::now());
+            }
+        }
+        self.names.get(&device).map(String::as_str)
+    }
+}
+
+/// Command lines that were read before. To read one, the system has to map the
+/// memory of the process, which is most of the work of a snapshot.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct CommandLines(HashMap<u32, CommandLine>);
+
+#[cfg(any(target_os = "macos", test))]
+struct CommandLine {
+    version: ProgramVersion,
+    /// A program may write its own one, mostly as it starts.
+    first_seen: Instant,
+    read_at: Instant,
+    argv: Vec<String>,
+}
+
+/// The process, and a number that changes with each program that it runs.
+#[cfg(any(target_os = "macos", test))]
+type ProgramVersion = (u64, u32);
+
+#[cfg(any(target_os = "macos", test))]
+impl CommandLines {
+    const SETTLED: Duration = Duration::from_secs(10);
+
+    fn get(
+        &mut self,
+        pid: u32,
+        version: Option<ProgramVersion>,
+        read: impl FnOnce() -> Option<Vec<String>>,
+    ) -> Option<Vec<String>> {
+        let Some(version) = version else {
+            return read();
+        };
+        let known = self.0.get(&pid).filter(|line| line.version == version);
+        if let Some(line) = known
+            && line.read_at.duration_since(line.first_seen) >= Self::SETTLED
+            && line.read_at.elapsed() < Self::SETTLED * 3
+        {
+            return Some(line.argv.clone());
+        }
+        let now = Instant::now();
+        let first_seen = known.map_or(now, |line| line.first_seen);
+        let argv = read()?;
+        let line = CommandLine {
+            version,
+            first_seen,
+            read_at: now,
+            argv: argv.clone(),
+        };
+        self.0.insert(pid, line);
+        Some(argv)
+    }
+}
+
+/// Another program in the same process has another version. None if it cannot be
+/// told, and then nothing is kept.
+#[cfg(target_os = "macos")]
+fn macos_program_version(pid: libc::c_int) -> Option<ProgramVersion> {
+    const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+    /// `struct proc_uniqidentifierinfo`.
+    #[repr(C)]
+    struct UniqueInfo {
+        uuid: [u8; 16],
+        unique_id: u64,
+        parent_unique_id: u64,
+        id_version: i32,
+        rest: [u32; 5],
+    }
+    let size = size_of::<UniqueInfo>() as libc::c_int;
+    let mut buf = std::mem::MaybeUninit::<UniqueInfo>::uninit();
+    // SAFETY: the buffer is as large as we say, and read only if it was filled.
+    let info = unsafe {
+        let filled = libc::proc_pidinfo(
+            pid,
+            PROC_PIDUNIQIDENTIFIERINFO,
+            0,
+            buf.as_mut_ptr().cast(),
+            size,
+        );
+        (filled == size).then(|| buf.assume_init())?
+    };
+    Some((info.unique_id, info.id_version as u32))
 }
 
 #[cfg(target_os = "macos")]
@@ -710,7 +890,9 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
         return Err(io::Error::last_os_error());
     }
     let n = (filled as usize).min(pids.len());
-    let device_names = macos_device_names();
+    static KEPT: Mutex<Option<(Terminals, CommandLines)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let (terminals, lines) = kept.get_or_insert_default();
     let mut snapshot = ProcessSnapshot::default();
     let bsd_size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
     for &raw_pid in &pids[..n] {
@@ -731,10 +913,10 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
         };
         if rc == bsd_size {
             let info = unsafe { buf.assume_init() };
-            let tty = device_names
-                .get(&info.e_tdev)
-                .cloned()
-                .unwrap_or_else(|| "??".into());
+            let tty = terminals
+                .name(info.e_tdev, macos_device_names)
+                .unwrap_or("??")
+                .to_owned();
             let has_tty = tty != "??";
             let mut stat = String::with_capacity(2);
             stat.push(match info.pbi_status {
@@ -758,7 +940,8 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
             // makes `/bin/ps -axww` slow on macOS; non-TTY pane descendants
             // populate `args` lazily in `pane_processes()`.
             let (argv, args) = if has_tty {
-                match macos_proc_argv(pid) {
+                let version = macos_program_version(raw_pid);
+                match lines.get(pid, version, || macos_proc_argv(pid)) {
                     Some(parts) => {
                         let joined = parts.join(" ");
                         (parts, joined)
@@ -808,6 +991,7 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
             }
         }
     }
+    lines.0.retain(|pid, _| snapshot.by_pid.contains_key(pid));
     Ok(snapshot)
 }
 
@@ -847,28 +1031,37 @@ impl ProcessSnapshot {
         }
         #[cfg(target_os = "linux")]
         {
-            let args = ["-eww", "-o", "pid=,ppid=,pgid=,stat=,tty=,comm=,args="];
-            Self::capture_args(&args)
+            Self::capture_linux()
         }
     }
 
+    /// Command lines are read when a pane is asked for: most processes belong
+    /// to none.
     #[cfg(target_os = "linux")]
-    pub fn capture_tty(tty: &str) -> io::Result<Self> {
-        let short = safe_tty_arg(tty)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid tty"))?;
-        let args = [
-            "-ww",
-            "-t",
-            short,
-            "-o",
-            "pid=,ppid=,pgid=,stat=,tty=,comm=,args=",
-        ];
-        Self::capture_args(&args)
+    fn capture_linux() -> io::Result<Self> {
+        let mut snapshot = Self::default();
+        let mut names = HashMap::new();
+        for entry in std::fs::read_dir("/proc")?.flatten() {
+            let pid = (entry.file_name().to_str()).and_then(|name| name.parse().ok());
+            let Some(pid) = pid else { continue };
+            // It may have ended since.
+            let stat = std::fs::read(format!("/proc/{pid}/stat"));
+            let Some((device, mut info)) = stat.ok().and_then(|stat| parse_row(pid, &stat)) else {
+                continue;
+            };
+            let name = names.entry(device).or_insert_with(|| terminal_name(device));
+            info.tty.clone_from(name);
+            snapshot.children.entry(info.ppid).or_default().push(pid);
+            snapshot.by_pid.insert(pid, info);
+        }
+        match snapshot.by_pid.is_empty() {
+            true => Err(io::Error::other("/proc lists no processes")),
+            false => Ok(snapshot),
+        }
     }
 
     /// The processes of the session of `root` on its terminal, which belongs to
-    /// one session only. `ps -t` finds the same ones, but reads all about every
-    /// process of the system first. None if the root is not what it should be.
+    /// one session only. None if the root is not what it should be.
     #[cfg(target_os = "linux")]
     fn capture_session(root: u32, short: &str) -> Option<Self> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -887,38 +1080,20 @@ impl ProcessSnapshot {
                 continue;
             };
             let stat = std::fs::read(format!("/proc/{pid}/stat"));
-            let Some(mut info) = stat.ok().and_then(|stat| parse_row(pid, &stat, tty)) else {
+            let row = stat.ok().and_then(|stat| parse_row(pid, &stat));
+            let Some((_, mut info)) = row.filter(|(device, _)| *device == tty) else {
                 continue;
             };
             info.tty = short.to_owned();
             info.argv = linux_proc_argv(pid).unwrap_or_default();
-            info.args = match info.argv.is_empty() {
-                true => format!("[{}]", info.comm),
-                false => info.argv.join(" ").replace(char::is_control, "?"),
-            };
+            info.args = shown_args(&info.comm, &info.argv);
             snapshot.children.entry(info.ppid).or_default().push(pid);
             snapshot.by_pid.insert(pid, info);
         }
         snapshot.by_pid.contains_key(&root).then_some(snapshot)
     }
 
-    #[cfg(target_os = "linux")]
-    fn capture_args(args: &[&str]) -> io::Result<Self> {
-        let output = Command::new("/bin/ps")
-            .args(args)
-            .env_clear()
-            .env("LC_ALL", "C")
-            .output()?;
-        if !output.status.success() {
-            return Err(io::Error::other(format!(
-                "ps failed with {}",
-                output.status
-            )));
-        }
-        Self::parse(&String::from_utf8_lossy(&output.stdout))
-    }
-
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     fn parse(raw: &str) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ps output");
         let mut snapshot = Self::default();
@@ -1010,14 +1185,11 @@ impl ProcessSnapshot {
         }
         #[cfg(target_os = "linux")]
         for row in &mut rows {
-            if row.argv.is_empty()
-                && !row.stat.starts_with('Z')
-                && let Some(parts) = linux_proc_argv(row.pid)
-            {
-                if row.args.is_empty() {
-                    row.args = parts.join(" ");
-                }
-                row.argv = parts;
+            if row.argv.is_empty() && !row.stat.starts_with('Z') {
+                row.argv = linux_proc_argv(row.pid).unwrap_or_default();
+            }
+            if row.args.is_empty() {
+                row.args = shown_args(&row.comm, &row.argv);
             }
         }
         fill_foreground_tty_fds(&mut rows);
@@ -1082,16 +1254,10 @@ fn safe_tty_arg(tty: &str) -> Option<&str> {
 
 pub fn inspect_pane_processes(root_pid: u32, tty: &str) -> io::Result<Vec<ProcessInfo>> {
     #[cfg(target_os = "linux")]
-    if let Some(short) = safe_tty_arg(tty) {
-        if let Some(snapshot) = ProcessSnapshot::capture_session(root_pid, short) {
-            return Ok(snapshot.pane_processes(root_pid, tty));
-        }
-        if let Ok(snapshot) = ProcessSnapshot::capture_tty(short) {
-            let rows = snapshot.pane_processes(root_pid, tty);
-            if !rows.is_empty() {
-                return Ok(rows);
-            }
-        }
+    if let Some(short) = safe_tty_arg(tty)
+        && let Some(snapshot) = ProcessSnapshot::capture_session(root_pid, short)
+    {
+        return Ok(snapshot.pane_processes(root_pid, tty));
     }
     Ok(ProcessSnapshot::capture()?.pane_processes(root_pid, tty))
 }
@@ -1634,6 +1800,185 @@ mod tests {
     /// A shell with jobs in the foreground and the background, a stopped one,
     /// one that has left the session, and one that was given to another parent.
     #[cfg(target_os = "linux")]
+    fn from_ps(which: &[&str]) -> ProcessSnapshot {
+        let output = Command::new("/bin/ps")
+            .arg("-ww")
+            .args(which)
+            .args(["-o", "pid=,ppid=,pgid=,stat=,tty=,comm=,args="])
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        ProcessSnapshot::parse(&String::from_utf8_lossy(&output.stdout)).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn all_processes_are_the_same_as_with_ps() {
+        // Some begin and end in between, and some change their state.
+        let look = || {
+            let before = from_ps(&["-e"]);
+            let ours = ProcessSnapshot::capture().unwrap();
+            (before, ours, from_ps(&["-e"]))
+        };
+        // `ps` cuts the names of kernel threads, and one with a space does not
+        // survive being read from its line.
+        let name = |p: &ProcessInfo| {
+            let first = p.comm.split(' ').next().map(str::to_owned);
+            first.filter(|_| p.ppid != 2)
+        };
+        let same = |a: &ProcessInfo, b: &ProcessInfo| {
+            (a.ppid, a.pgid, &a.tty, name(a)) == (b.ppid, b.pgid, &b.tty, name(b))
+        };
+        let flags = |p: &ProcessInfo| p.stat[1..].replace('L', "");
+        let (before, ours, after) = look();
+        let mut compared = 0;
+        for (pid, first) in &before.by_pid {
+            let Some(last) = after.get(*pid).filter(|last| same(first, last)) else {
+                continue;
+            };
+            let row = ours
+                .get(*pid)
+                .expect("a process that was there all the time");
+            assert!(same(first, row), "{first:?} {row:?}");
+            if flags(first) == flags(last) {
+                assert_eq!(flags(first), flags(row), "{first:?} {row:?}");
+            }
+            compared += 1;
+        }
+        assert!(compared > 5);
+        let me = std::process::id();
+        assert!(ours.children[&identity(me).unwrap().ppid].contains(&me));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_is_inspected_only_while_it_is_the_same() {
+        let pty = portable_pty::native_pty_system()
+            .openpty(crate::layout::size(80, 24).unwrap())
+            .unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "stty raw -echo; echo READY; exec sleep 41"]);
+        let mut child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+        let pid = child.process_id().unwrap();
+        let start = read_start_time(pid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut rows = inspect_program(pid, start, true).unwrap();
+        while rows[0].comm != "sleep" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            rows = inspect_program(pid, start, true).unwrap();
+        }
+        let master = is_pty_raw(pty.master.as_raw_fd().unwrap());
+        // Another process has the number.
+        let other = inspect_program(pid, start + 1, true).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((rows[0].pid, &*rows[0].args), (pid, "sleep 41"));
+        assert_eq!((rows[0].tty_raw, master), (Some(true), Some(true)));
+        assert!(rows[0].modes.is_none(), "only a shim knows them");
+        assert!(other.is_empty());
+        assert!(inspect_program(pid, start, true).unwrap().is_empty());
+        assert_eq!(is_terminal_raw("console"), None);
+    }
+
+    #[test]
+    fn dev_is_walked_again_only_for_a_new_number() {
+        let walks = std::cell::Cell::new(0);
+        let found = std::cell::RefCell::new(HashMap::from([(7, "ttys001".to_owned())]));
+        let walk = || {
+            walks.set(walks.get() + 1);
+            found.borrow().clone()
+        };
+        let mut terminals = Terminals::default();
+        for none in [0, u32::MAX] {
+            assert_eq!(terminals.name(none, walk), None);
+        }
+        assert_eq!(walks.get(), 0);
+        for _ in 0..3 {
+            assert_eq!(terminals.name(7, walk), Some("ttys001"));
+        }
+        assert_eq!(walks.get(), 1);
+        found.borrow_mut().insert(8, "ttys002".into());
+        assert_eq!(terminals.name(8, walk), Some("ttys002"));
+        assert_eq!(walks.get(), 2);
+        // One without a name does not make each snapshot walk again.
+        for _ in 0..3 {
+            assert_eq!(terminals.name(9, walk), None);
+        }
+        assert_eq!(walks.get(), 3);
+        // It gets its name later.
+        found.borrow_mut().insert(9, "ttys003".into());
+        terminals.nameless.clear();
+        assert_eq!(terminals.name(9, walk), Some("ttys003"));
+    }
+
+    #[test]
+    fn a_command_line_is_read_again_for_another_program() {
+        let mut lines = CommandLines::default();
+        let line = |name: &str| Some(vec![name.to_owned()]);
+        let never = || panic!("it is known");
+        let v = |process, program| Some((process, program));
+        let pass = |lines: &mut CommandLines, time| {
+            let line = lines.0.get_mut(&5).unwrap();
+            line.first_seen -= time;
+            line.read_at -= time;
+        };
+        assert_eq!(lines.get(5, v(1, 1), || line("node")), line("node"));
+        // A program that has just started may still give itself another name.
+        assert_eq!(lines.get(5, v(1, 1), || line("claude")), line("claude"));
+        pass(&mut lines, CommandLines::SETTLED);
+        assert_eq!(lines.get(5, v(1, 1), || line("codex")), line("codex"));
+        assert_eq!(lines.get(5, v(1, 1), never), line("codex"));
+        pass(&mut lines, CommandLines::SETTLED * 3);
+        assert_eq!(lines.get(5, v(1, 1), || line("agy")), line("agy"));
+        assert_eq!(lines.get(5, v(1, 1), never), line("agy"));
+        // It has become another program, however old the process is, and that
+        // one starts now.
+        assert_eq!(lines.get(5, v(1, 2), || line("sh")), line("sh"));
+        assert_eq!(lines.get(5, v(1, 2), || line("pi")), line("pi"));
+        // Another process with the same numbers.
+        assert_eq!(lines.get(5, v(2, 2), || line("vim")), line("vim"));
+        // What cannot be read or told apart is not kept.
+        assert_eq!(lines.get(7, v(4, 4), || None), None);
+        assert_eq!(lines.get(8, None, || line("vim")), line("vim"));
+        assert_eq!(lines.0.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_snapshot_shows_the_program_that_a_process_has_become() {
+        let pty = portable_pty::native_pty_system()
+            .openpty(crate::layout::size(80, 24).unwrap())
+            .unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "read x; exec /bin/sleep 41"]);
+        let mut child = pty.slave.spawn_command(cmd).unwrap();
+        let pid = child.process_id().unwrap();
+        let args = || {
+            let all = ProcessSnapshot::capture().unwrap();
+            all.get(pid).map(|p| p.args.clone()).unwrap_or_default()
+        };
+        let wait = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !args().contains(text) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            args()
+        };
+        let before = wait("read x");
+        let version = macos_program_version(pid as i32);
+        use std::io::Write as _;
+        pty.master.take_writer().unwrap().write_all(b"\n").unwrap();
+        let after = wait("sleep 41");
+        let later = macos_program_version(pid as i32);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(before.contains("read x"), "{before}");
+        assert_eq!(after, "/bin/sleep 41");
+        assert!(version.is_some() && later.is_some() && version != later);
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_pane_is_read_without_ps_and_looks_the_same() {
         let pty = portable_pty::native_pty_system()
@@ -1663,7 +2008,7 @@ mod tests {
                 rows
             };
             ours = ProcessSnapshot::capture_session(pid, short).map_or(Vec::new(), rows);
-            theirs = ProcessSnapshot::capture_tty(short).map_or(Vec::new(), rows);
+            theirs = rows(from_ps(&["-t", short.trim_start_matches('/')]));
             let args = |text| ours.iter().any(|r| r.args.contains(text));
             if ours.len() == 5 && ours == theirs && args("(name)") && args("sleep 43") {
                 break;

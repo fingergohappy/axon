@@ -1254,6 +1254,16 @@ async fn legacy_v1_shim_negotiates_v1_and_disables_multiline_paste() {
     );
     assert!(b.supports_multiline_paste("p"));
     assert!(!b.supports_multiline_paste("v1"));
+    #[cfg(target_os = "linux")]
+    {
+        // It hears of none of this: `fake` takes only one connection.
+        let rows = b.inspect_pane_processes("v1").await.unwrap();
+        assert_eq!((rows[0].pid, &*rows[0].args), (dummy_pid, "/bin/sleep 30"));
+        assert_eq!(rows[0].modes, None);
+        let rows = b.inspect_pane_processes("p").await.unwrap();
+        assert_eq!(rows[0].tty_raw, Some(true));
+        assert!(rows[0].modes.is_some());
+    }
 
     b.kill_pane_tree("p", &h.instance_id, SHORT).await.unwrap();
     serve.abort();

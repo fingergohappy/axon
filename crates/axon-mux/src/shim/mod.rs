@@ -571,6 +571,11 @@ impl Pane {
                 }
                 send(&mut s, &rows).await
             }
+            Action::Terminal => {
+                let raw = proc::is_pty_raw(self.fd.get_ref().as_raw_fd());
+                let modes = self.term.borrow().modes();
+                send(&mut s, &(raw, modes)).await
+            }
             Action::Kill(id, grace) => {
                 if id != self.hello.instance_id
                     || grace > Duration::from_secs(60)

@@ -50,6 +50,9 @@ pub enum Action {
     Capture(usize, bool),
     Inspect,
     Kill(InstanceId, std::time::Duration),
+    /// From `SHIM_PROTOCOL_TERMINAL` on: whether the terminal is raw, and
+    /// `TermModes`. Without them `Inspect` would read all processes, too.
+    Terminal,
 }
 #[derive(Serialize, Deserialize)]
 pub enum Barrier {
