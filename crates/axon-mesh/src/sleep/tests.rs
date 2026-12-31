@@ -755,7 +755,7 @@ async fn a_reply_from_an_agent_that_was_woken_is_taken() -> Result<()> {
     // Only its own machine can say so.
     assert!(says("other", "woken")?.await.is_err());
     assert_eq!(service.receipt("d-woken")?.status, DispatchStatus::Queued);
-    says("owner", "woken")?.await.map_err(|e| e.0)?;
+    let _ = says("owner", "woken")?.await.map_err(|e| e.0)?;
     let now = service.receipt("d-woken")?;
     assert_eq!(now.status, DispatchStatus::Delivered);
     assert_eq!(now.target_instance_id, Some("woken".parse()?));
