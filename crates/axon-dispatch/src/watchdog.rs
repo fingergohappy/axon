@@ -380,7 +380,7 @@ impl Task {
             }
             _ => {
                 state.ran |= gate == TargetState::Gate(GateState::Running);
-                let silent_since = self.last_activity + self.unknown;
+                let silent_since = self.last_activity.saturating_add(self.unknown);
                 if elapsed(silent_since, self.request.stall_timeout_sec) {
                     alerts.push(Kind::Stalled);
                 }
@@ -567,15 +567,12 @@ impl WatchdogService {
 
     /// Notes the time of an observation that is not worth a write.
     fn looked(&self, id: &str, look: Look) -> Result<()> {
-        let mut looks = self.last_looks()?;
-        if looks.get(id).is_none_or(|last| last.at <= look.at) {
-            looks.insert(id.to_owned(), look);
-        }
+        self.last_looks()?.insert(id.to_owned(), look);
         Ok(())
     }
 
     fn record(&self, id: &str, observation: &TargetObservation<'_>) -> Result<Vec<WatchdogAlert>> {
-        let (alerts, look) = self.store.write(|tx| {
+        let write = |tx: &Transaction<'_>| {
             let Some(mut task) = self.observed_task(tx, id, observation)? else {
                 return Ok((Vec::new(), None));
             };
@@ -612,11 +609,12 @@ impl WatchdogService {
                 }
             }
             Ok((alerts, Some(look)))
-        })?;
+        };
         // Not before it is written, which can fail.
-        if let Some(look) = look {
-            self.looked(id, look)?;
-        }
+        let (alerts, _) = self.store.write_then(write, |(_, look)| match look {
+            Some(look) => self.looked(id, *look),
+            None => Ok(()),
+        })?;
         Ok(alerts)
     }
 
@@ -694,7 +692,7 @@ impl WatchdogService {
         // The first one says that the task is being watched.
         let is_first = before.last_observed.is_none();
         before.last_observed = task.state.last_observed;
-        let unsaved = task.last_activity - task.saved_activity;
+        let unsaved = task.last_activity.saturating_sub(task.saved_activity);
         if is_first || before != task.state || unsaved >= task.unsaved_limit() {
             return Ok(Some((News::Change, look)));
         }
