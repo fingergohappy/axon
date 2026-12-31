@@ -188,6 +188,9 @@ pub struct Notes {
     pub dir: PathBuf,
 }
 
+/// The old version, beside the database, until the new one has answered.
+pub const BACKUP: &str = ".axon-update-backup";
+
 /// While this lives, no other update can start.
 pub struct Lock(fs::File);
 
@@ -224,6 +227,11 @@ impl Notes {
                 }
             }
         }
+    }
+
+    /// Whether an update runs that may still put the database back as it was.
+    pub(crate) fn may_go_back(&self) -> bool {
+        self.dir.join(BACKUP).is_dir() && matches!(self.try_lock(), Ok(None))
     }
 
     fn try_lock(&self) -> Result<Option<Lock>> {

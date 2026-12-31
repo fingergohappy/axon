@@ -1322,3 +1322,37 @@ async fn nobody_who_is_awake_waits_for_the_database() -> Result<()> {
     nap.end().await;
     Ok(())
 }
+
+/// As long as an update can put the database back, nothing happens that this one would
+/// not know of.
+#[tokio::test]
+async fn an_update_that_may_go_back_comes_first() -> Result<()> {
+    let nap = Nap::new().await?;
+    let mesh = &nap.f.mesh;
+    let notes = crate::update::Notes::beside(&mesh.config.db_path);
+    let backup = notes.dir.join(crate::update::BACKUP);
+    let a_while = Duration::from_millis(600);
+    // One that was cut off has left this. Nobody goes back now.
+    std::fs::create_dir(&backup)?;
+    nap.sleep_now().await?;
+
+    nap.install("0")?;
+    let lock = notes.lock()?.context("no lock")?;
+    assert!(tokio::time::timeout(a_while, nap.wake()).await.is_err());
+    assert_eq!(nap.state().await?, Some(SleepState::Asleep));
+    drop(lock);
+    // It goes on by itself, although nobody waits for it any more.
+    nap.until(None).await?;
+
+    mesh.sleep.used.lock().unwrap().clear();
+    let lock = notes.lock()?.context("no lock")?;
+    let asked = tokio::time::timeout(a_while, nap.sleep_now()).await;
+    assert!(asked.is_err());
+    assert_eq!(nap.state().await?, None);
+    // The new version has answered.
+    std::fs::remove_dir(&backup)?;
+    assert!(tokio::time::timeout(LONG, nap.sleep_now()).await.is_ok());
+    drop(lock);
+    nap.end().await;
+    Ok(())
+}

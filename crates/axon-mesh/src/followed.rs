@@ -631,9 +631,32 @@ mod tests {
         pair.record.session.status = SessionStatus::Idle;
         SessionService::new(pair.owner.store.clone()).upsert(&pair.record)?;
         let key: PaneKey = pair.record.pane_key.parse()?;
+        // A client that only follows the events, here and there, knows it as well.
+        let told = |store: &axon_dispatch::Store| -> Result<Value> {
+            let mut last = Value::Null;
+            for event in store.events_after(0, 1000)?.events {
+                match event.event_type.as_str() {
+                    "pane.sleep" => last = event.payload["sleep"].clone(),
+                    "topology.delta" => {
+                        for pane in event.payload["upsertedPanes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                        {
+                            last = pane["sleep"].clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(last)
+        };
         let state = async || -> Result<Option<String>> {
             let panes = pair.seen().await?;
             assert_eq!(panes.len(), 1);
+            for store in [&pair.owner.store, &pair.gateway.store] {
+                assert_eq!(told(store)?, json!(panes[0].sleep));
+            }
             Ok(panes[0].sleep.as_ref().map(|sleep| sleep.state.clone()))
         };
         let bed = Bedtime {
@@ -673,6 +696,24 @@ mod tests {
         sleep.fail(&key, &pane.instance_id, "no")?;
         pair.compare("it cannot").await?;
         assert_eq!(state().await?.as_deref(), Some("failed"));
+        let (_, pane) = sleep.wake(&key)?.context("it does not sleep")?;
+        let pid = pair.program.id();
+        tree.mark_live(&ShimHandshake {
+            min_protocol_version: SHIM_PROTOCOL_VERSION,
+            max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+            boot_id: axon_mux::boot_id(),
+            pane_id: "p".into(),
+            instance_id: pane.instance_id.clone(),
+            child_pid: pid,
+            child_start_time: axon_mux::proc::read_start_time(pid).context("no start time")?,
+            control_gen: 1,
+            output_offset: 0,
+        })?;
+        pair.compare("it is there").await?;
+        assert_eq!(state().await?.as_deref(), Some("waking"));
+        assert!(sleep.is_up(&key, &pane.instance_id)?);
+        pair.compare("it is awake").await?;
+        assert_eq!(state().await?, None);
         Ok(())
     }
 

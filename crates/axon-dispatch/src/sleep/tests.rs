@@ -939,3 +939,52 @@ fn agents_that_are_awake_pay_nothing() -> Result<()> {
     assert!(sleep.may_be("owner:p"));
     Ok(())
 }
+
+/// A version from before all this takes one that sleeps for one that has ended, and
+/// throws away what waits for it.
+#[test]
+fn a_version_that_does_not_know_of_sleep_stays_out() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("a.db");
+    let f = Fixture::open(Store::open(&file, "owner")?)?;
+    let version = |f: &Fixture| -> Result<usize> {
+        let sql = "PRAGMA user_version";
+        f.store.read(|tx| Ok(tx.query_row(sql, [], |r| r.get(0))?))
+    };
+    // It opens what is not above this.
+    let known = version(&f)?;
+    assert!(known < WITH_SLEEPERS);
+    f.begin()?.unwrap();
+    assert_eq!(version(&f)?, known + WITH_SLEEPERS);
+    assert_eq!(
+        f.sleep.stay(&f.pane.pane_key, &f.pane.instance_id)?,
+        Stay::Stays
+    );
+    assert_eq!(version(&f)?, known);
+    f.asleep()?;
+    let pane = f.pane.clone();
+    drop(f);
+
+    // This one knows of it, and a restart changes nothing.
+    let store = Store::open(&file, "owner")?;
+    let f = Fixture {
+        tree: WorkspaceTreeService::new(store.clone()),
+        sleep: SleepService::new(store.clone()),
+        store,
+        pane,
+    };
+    assert_eq!(f.state()?, Some(SleepState::Asleep));
+    assert_eq!(version(&f)?, known + WITH_SLEEPERS);
+    let (_, next) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.tree.mark_live(&hello(&next))?;
+    assert_eq!(version(&f)?, known + WITH_SLEEPERS);
+    assert!(f.sleep.is_up(&f.pane.pane_key, &next.instance_id)?);
+    assert_eq!(version(&f)?, known);
+
+    let f = Fixture::new()?;
+    f.asleep()?;
+    f.tree.close_window("w", 1)?;
+    assert_eq!(f.state()?, None);
+    assert_eq!(version(&f)?, known);
+    Ok(())
+}

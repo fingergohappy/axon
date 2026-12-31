@@ -20,6 +20,7 @@ use serde_json::json;
 use crate::{
     Error, Result, Store, emit,
     persist::parse_provider,
+    store::WITH_SLEEPERS,
     tree::{self, PaneInstance},
 };
 
@@ -374,6 +375,7 @@ impl SleepService {
             )?;
             // Whoever comes from here on asks the database, and waits for the end of this.
             note(&self.0, &pane.pane_key, pane.instance_id.as_str());
+            mark(tx)?;
             tell(tx, &pane.pane_key)?;
             let row = load(tx, &pane.pane_key)?.ok_or(Error::NotFound)?;
             Ok(Ok(row))
@@ -422,6 +424,7 @@ impl SleepService {
                         "DELETE FROM sleeping_agents WHERE pane_key=?",
                         [key.to_string()],
                     )?;
+                    mark(tx)?;
                     tell(tx, key)?;
                     Stay::Stays
                 }
@@ -728,6 +731,7 @@ impl SleepService {
                 params![key.to_string(), instance.as_str()],
             )?;
             if gone > 0 {
+                mark(tx)?;
                 // From here on its end is an ordinary one.
                 tx.execute(
                     "UPDATE persisted_agents SET updated_at=unixepoch(),boot_id=coalesce(
@@ -912,6 +916,19 @@ fn may_be(store: &Store, name: &str) -> bool {
 fn note(store: &Store, key: &PaneKey, instance: &str) {
     let mut asleep = store.asleep.lock().unwrap();
     asleep.names.extend([key.to_string(), instance.to_owned()]);
+}
+
+/// Keeps versions that do not know of sleep from a database in which an agent sleeps.
+/// After every change of whether there is one.
+pub(crate) fn mark(tx: &Transaction<'_>) -> Result<()> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM sleeping_agents)";
+    let sleeps: bool = tx.query_row(sql, [], |r| r.get(0))?;
+    let found: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let wanted = found % WITH_SLEEPERS + usize::from(sleeps) * WITH_SLEEPERS;
+    if wanted != found {
+        tx.pragma_update(None, "user_version", wanted)?;
+    }
+    Ok(())
 }
 
 /// Nobody writes a row as long as this has the connection.
@@ -1288,6 +1305,7 @@ pub(crate) fn forget(tx: &Transaction<'_>, pane_id: &str) -> Result<bool> {
     // The names stay with the process for a while, which only costs a question.
     let key = sleeper.pane_key.to_string();
     tx.execute("DELETE FROM sleeping_agents WHERE pane_key=?", [&key])?;
+    mark(tx)?;
     let instance: InstanceId = sleeper.instance_id.parse()?;
     if tree::is_there(tx, &instance)? {
         return Ok(false);

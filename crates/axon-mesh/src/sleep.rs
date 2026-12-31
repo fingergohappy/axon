@@ -901,8 +901,20 @@ impl Mesh {
         ))
     }
 
+    /// If the new version does not work, the database comes back as it was before the
+    /// update. It would know nothing of an agent that has ended since then, and would
+    /// start one again that runs already. This takes as long as the new version needs
+    /// for its first answer.
+    async fn update_is_over(&self) {
+        let notes = crate::update::Notes::beside(&self.config.db_path);
+        while notes.may_go_back() {
+            sleep(LOOK).await;
+        }
+    }
+
     /// Ends the agent if nothing speaks against it.
     pub(crate) async fn sleep_now(&self, key: &PaneKey, wish: Wish) -> Result<()> {
+        self.update_is_over().await;
         let pane = match self.live_pane(key).await {
             Ok(pane) => pane,
             Err(_) if self.sleeper(key).await?.is_some() => return Ok(()),
@@ -1279,6 +1291,7 @@ impl Mesh {
     }
 
     async fn wake_it(&self, key: &PaneKey, insists: bool) -> Result<Option<SleepState>> {
+        self.update_is_over().await;
         let limit = Instant::now() + 2 * GRACE;
         let kept = loop {
             match self.kept(key).await? {

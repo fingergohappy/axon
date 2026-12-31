@@ -86,6 +86,11 @@ const INDEXES: &[&str] = &[
     crate::sleep::SCHEMA,
 ];
 
+/// Is added to `user_version` as long as an agent sleeps. A version that knows nothing of
+/// that would take it for one that has ended, and throw away what waits for it. So it must
+/// not open the database before all are awake.
+pub(crate) const WITH_SLEEPERS: usize = 1000;
+
 /// The events are a queue to the clients and peers that are connected, not a
 /// record: what agents say is in their own files, the state of everything else
 /// in the other tables. So they stay in memory. Who has missed some, also
@@ -226,10 +231,12 @@ impl Store {
         conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > MIGRATIONS.len() {
+        let found = version;
+        let version = found % WITH_SLEEPERS;
+        if version > MIGRATIONS.len() || found >= 2 * WITH_SLEEPERS {
             return Err(Error::Newer {
                 path: path.display().to_string(),
-                found: version,
+                found,
                 known: MIGRATIONS.len(),
             });
         }
@@ -242,6 +249,7 @@ impl Store {
         for sql in INDEXES {
             tx.execute_batch(sql)?;
         }
+        crate::sleep::mark(&tx)?;
         if version == 0 {
             // Seed new files independently of OS boot, so replacing a lost
             // database does not routinely reuse the previous epoch.

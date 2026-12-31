@@ -531,13 +531,18 @@ impl Agent<'_> {
     }
 
     fn hook(&self, event: &str) {
+        let payload = json!({"hook_event_name": event, "prompt": "work"});
+        self.report("codex", payload);
+    }
+
+    fn report(&self, provider: &str, payload: Value) {
         let client = Client::builder().no_proxy().timeout(WAIT);
         let client = client.unix_socket(self.machine.socket()).build().unwrap();
         let body = json!({
-            "provider": "codex",
+            "provider": provider,
             "paneId": self.key.split_once(':').unwrap().1,
             "instanceId": self.row().unwrap().0,
-            "payload": {"hook_event_name": event, "prompt": "work"},
+            "payload": payload,
         });
         let answer = client.post("http://localhost/internal/hook").json(&body);
         let answer: Value = answer.send().unwrap().json().unwrap();
@@ -706,17 +711,20 @@ fn an_update_keeps_the_windows_and_the_messages() {
     assert_eq!(machine.pid(), pid);
 }
 
-#[test]
-fn a_version_that_does_not_start_goes_and_takes_nothing_with_it() {
-    let releases = Releases::new();
-    // It says who it is, ruins the database and ends.
-    let ruin = format!(
+/// It says who it is, ruins the database and ends.
+fn ruin() -> String {
+    format!(
         "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo axon {NEW}; exit; }}\n\
          cd \"$HOME/.local/state/axon\" || exit\n\
          rm -f axon.db-shm\necho ruined > axon.db\necho ruined > axon.db-wal\n\
          echo ran >> \"$HOME/ran\"\nexit 1\n"
-    );
-    releases.publish(NEW, ruin.as_bytes());
+    )
+}
+
+#[test]
+fn a_version_that_does_not_start_goes_and_takes_nothing_with_it() {
+    let releases = Releases::new();
+    releases.publish(NEW, ruin().as_bytes());
     let machine = Machine::new("studio", &releases);
     let agent = machine.busy_agent();
     let before = agent.row().unwrap();
@@ -752,6 +760,160 @@ fn a_version_that_does_not_start_goes_and_takes_nothing_with_it() {
         let shown = machine.said(&["peek", &agent.key]);
         shown.contains("message-0").then_some(())
     });
+}
+
+/// An agent that is put to sleep, and what tells of it.
+struct Sleeper<'a>(Agent<'a>);
+
+impl<'a> Sleeper<'a> {
+    fn new(machine: &'a Machine) -> Self {
+        let pi = machine.path("pi");
+        write_program(&pi, &fs::read("/bin/cat").unwrap());
+        if cfg!(target_os = "macos") {
+            let sign = ["--force", "--sign", "-"];
+            let done = Command::new("codesign").args(sign).arg(&pi).output();
+            assert!(done.unwrap().status.success());
+        }
+        fs::write(machine.path("talk.jsonl"), "{}\n").unwrap();
+        let command = "stty raw -echo; exec $HOME/pi";
+        let agent = Agent {
+            machine,
+            key: machine.said(&["new", "--name", "sleeper", "--cmd", command]),
+        };
+        let sleeper = Self(agent);
+        eventually("the agent", || {
+            sleeper.0.row().filter(|_| sleeper.runs() == 1)
+        });
+        sleeper.tells();
+        // The next launch finds this one, which does not take the options for files.
+        fs::create_dir(machine.path("real")).unwrap();
+        fs::rename(&pi, machine.path("real/pi")).unwrap();
+        let next = "#!/bin/sh\nstty raw -echo; printf '\\033[?2004h'; exec \"$HOME/real/pi\"\n";
+        write_program(&pi, next.as_bytes());
+        eventually("sleep", || {
+            let out = machine.axon(&["sleep", &sleeper.0.key]);
+            out.status.success().then_some(())
+        });
+        assert_eq!(sleeper.runs(), 0);
+        sleeper.sleeps();
+        sleeper
+    }
+
+    /// How many processes of the agent there are.
+    fn runs(&self) -> usize {
+        let mut all = processes_of(self.0.machine.home.path());
+        // Not whoever starts it.
+        all.retain(|process| {
+            let words: Vec<_> = process.split_whitespace().collect();
+            matches!(words[..], [_, program] if program.ends_with("/pi"))
+        });
+        all.len()
+    }
+
+    fn state(&self) -> Option<String> {
+        let sql = "SELECT state FROM sleeping_agents WHERE pane_key=?";
+        let db = self.0.machine.db();
+        db.query_row(sql, [&self.0.key], |r| r.get(0)).ok()
+    }
+
+    #[track_caller]
+    fn sleeps(&self) {
+        assert_eq!(self.state().as_deref(), Some("asleep"));
+        let sql = "PRAGMA user_version";
+        let version = |r: &rusqlite::Row| r.get::<_, u32>(0);
+        let version = self.0.machine.db().query_row(sql, [], version);
+        // Older versions stay out.
+        assert!(version.unwrap() > 1000);
+    }
+
+    fn tells(&self) {
+        let talk = self.0.machine.path("talk.jsonl");
+        self.0.report(
+            "pi",
+            json!({"hook_event_name": "session_start", "sessionId": "talk", "transcript_path": talk}),
+        );
+    }
+
+    /// A message arrives in the same conversation, and only one process has it.
+    #[track_caller]
+    fn wakes_up(&self) {
+        let machine = self.0.machine;
+        let message = machine.dispatch(&self.0, "good-morning");
+        eventually("the next launch", || (self.runs() == 1).then_some(()));
+        self.tells();
+        eventually("the agent to be awake", || {
+            self.state().is_none().then_some(())
+        });
+        eventually("the message", || {
+            let shown = machine.said(&["peek", &self.0.key]);
+            shown.contains("good-morning").then_some(())
+        });
+        assert_eq!(machine.status_of(&message), "delivered");
+        assert_eq!(self.runs(), 1);
+    }
+}
+
+#[test]
+fn who_sleeps_still_does_after_an_update_and_wakes_up() {
+    let releases = Releases::new();
+    releases.publish(NEW, new_version());
+    let machine = Machine::new("studio", &releases);
+    let sleeper = Sleeper::new(&machine);
+    assert_eq!(machine.update("studio")["update"]["stage"], "done");
+    machine.answers(NEW);
+    machine.is_tidy();
+    sleeper.sleeps();
+    sleeper.wakes_up();
+}
+
+#[test]
+fn who_sleeps_still_does_after_the_old_version_is_back() {
+    let releases = Releases::new();
+    releases.publish(NEW, ruin().as_bytes());
+    let machine = Machine::new("studio", &releases);
+    let sleeper = Sleeper::new(&machine);
+    let end = machine.update("studio");
+    assert!(machine.path("ran").exists());
+    assert_eq!(end["update"]["reason"], "start", "{end}");
+    machine.answers(OLD);
+    sleeper.sleeps();
+    sleeper.wakes_up();
+}
+
+/// The new version works for a while on the same database, but is not taken for what
+/// it should be. Somebody wants the agent just then.
+#[test]
+fn nobody_wakes_up_for_a_version_that_goes_again() {
+    const OTHER: &str = "98.0.0";
+    let releases = Releases::new();
+    let odd = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo axon {NEW}; exit; }}\nexec \"$HOME/other/axon\" \"$@\"\n"
+    );
+    releases.publish(NEW, odd.as_bytes());
+    let machine = Machine::new("studio", &releases);
+    fs::create_dir(machine.path("other")).unwrap();
+    write_program(&machine.path("other/axon"), &program(OTHER));
+    let sleeper = Sleeper::new(&machine);
+    let (status, begun) = machine.update_of("studio", true).unwrap();
+    assert_eq!(status, 200, "{begun}");
+    machine.answers(OTHER);
+    let url = format!("http://{}/v1/panes/{}/wake", machine.addr, sleeper.0.key);
+    let wake = machine.http.post(url).bearer_auth(TOKEN).json(&json!({}));
+    let asked = std::thread::spawn(move || wake.send().is_ok_and(|a| a.status().is_success()));
+    let end = eventually("the old version", || {
+        assert_eq!(
+            sleeper.runs(),
+            0,
+            "it runs without the old version knowing of it"
+        );
+        let (_, now) = machine.update_of("studio", false)?;
+        (now["update"]["stage"] == "failed").then_some(now)
+    });
+    assert_eq!(end["update"]["reason"], "start", "{end}");
+    machine.answers(OLD);
+    assert!(!asked.join().unwrap());
+    sleeper.sleeps();
+    sleeper.wakes_up();
 }
 
 /// The new program is there, but nothing has started it.

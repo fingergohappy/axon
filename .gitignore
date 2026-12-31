@@ -6,3 +6,5 @@
 .env
 .env.local
 /dist
+# What a program leaves that has crashed.
+core.[0-9]*

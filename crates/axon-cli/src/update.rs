@@ -601,7 +601,7 @@ impl Backup {
         Self {
             program: program.with_file_name(".axon-old"),
             place: program.into(),
-            dir: db.with_file_name(".axon-update-backup"),
+            dir: db.with_file_name(update::BACKUP),
             db: db.into(),
         }
     }
