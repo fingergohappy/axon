@@ -44,20 +44,34 @@ impl Service {
         Uninterrupted::begin()
     }
 
-    /// Returns when no daemon has the database any more.
-    pub(crate) fn stop(&self) -> Result<()> {
+    /// Returns when no daemon has the database any more, and none can have it
+    /// before the answer is dropped, whoever starts the service.
+    pub(crate) fn stop(&self) -> Result<Stopped> {
         match self.manager {
             Manager::Systemd => systemctl(&["stop", UNIT])?,
             Manager::Launchd(uid, _) => {
                 let target = format!("gui/{uid}/com.axon.daemon");
-                launchctl(&["bootout", &target])?;
+                let mut asked = launchctl(&["bootout", &target]);
                 // It answers before it has removed the job.
-                let is_gone = || Ok(!launchctl(&["print", &target])?);
+                let is_gone = || {
+                    if !launchctl(&["print", &target])? {
+                        return Ok(true);
+                    }
+                    if asked.is_err() {
+                        asked = launchctl(&["bootout", &target]);
+                    }
+                    Ok(false)
+                };
                 wait(is_gone).context("launchd does not end the daemon")?;
             }
         }
-        let is_free = || is_free(&self.settings.unix_socket);
-        wait(is_free).context("another Axon daemon runs, which is not the service")
+        let mut stopped = None;
+        let is_free = || {
+            stopped = Stopped::take(&self.settings.unix_socket)?;
+            Ok(stopped.is_some())
+        };
+        wait(is_free).context("another Axon daemon runs, which is not the service")?;
+        stopped.context("no lock")
     }
 
     pub(crate) fn start(&self) -> Result<()> {
@@ -69,13 +83,15 @@ impl Service {
             }
             Manager::Launchd(uid, _) => {
                 let domain = format!("gui/{uid}");
+                let target = format!("{domain}/com.axon.daemon");
                 let file = self.file.to_str().context("invalid LaunchAgent path")?;
                 let mut why = anyhow!("there is no {domain}");
                 let start = || match launchctl(&["bootstrap", &domain, file]) {
                     Ok(is_done) => Ok(is_done),
                     Err(error) => {
                         why = error;
-                        Ok(false)
+                        // Somebody else was faster.
+                        launchctl(&["print", &target])
                     }
                 };
                 wait(start).map_err(|_| why.context("launchd does not start the daemon"))
@@ -84,17 +100,23 @@ impl Service {
     }
 }
 
-/// A daemon holds this lock as long as it runs.
-fn is_free(socket: &str) -> Result<bool> {
-    let dir = Path::new(socket).parent().context("no socket directory")?;
-    match fs::File::open(dir) {
-        Ok(dir) => match dir.try_lock() {
-            Ok(()) => Ok(true),
-            Err(fs::TryLockError::WouldBlock) => Ok(false),
-            Err(fs::TryLockError::Error(error)) => Err(error.into()),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
+/// A daemon holds this lock as long as it runs, and takes it before it opens
+/// the database.
+pub(crate) struct Stopped(#[allow(dead_code)] Option<fs::File>);
+
+impl Stopped {
+    /// None while a daemon runs.
+    fn take(socket: &str) -> Result<Option<Self>> {
+        let dir = Path::new(socket).parent().context("no socket directory")?;
+        match fs::File::open(dir) {
+            Ok(dir) => match dir.try_lock() {
+                Ok(()) => Ok(Some(Self(Some(dir)))),
+                Err(fs::TryLockError::WouldBlock) => Ok(None),
+                Err(fs::TryLockError::Error(error)) => Err(error.into()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(Self(None))),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

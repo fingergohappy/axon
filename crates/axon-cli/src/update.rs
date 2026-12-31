@@ -13,10 +13,13 @@ use source::{Source, Version};
 use std::{
     env, fs, io,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::{
+        fd::RawFd,
+        unix::fs::{DirBuilderExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::{Command, ExitStatus, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// A new version may have to change the database first.
@@ -27,9 +30,9 @@ const POLL: Duration = Duration::from_millis(100);
 
 #[derive(clap::Args)]
 pub(crate) struct Options {
-    /// Started by the daemon, for a client.
-    #[arg(long, hide = true)]
-    unattended: bool,
+    /// Started by the daemon, for a client. The number is its lock.
+    #[arg(long, hide = true, value_name = "FD")]
+    unattended: Option<RawFd>,
 }
 
 /// Where the program of the daemon is, and whether it can replace it itself.
@@ -45,6 +48,18 @@ pub(crate) fn introduce_daemon() {
     update::runs_from(exe, kind);
 }
 
+/// The daemon ends and starts several times while an update runs, and nobody else
+/// may do that then.
+pub(crate) fn ensure_none_runs(config: Option<&Path>) -> Result<()> {
+    let Ok(Some(service)) = Service::installed(config) else {
+        return Ok(());
+    };
+    let notes = Notes::beside(&service.settings.db_path);
+    let is_busy = notes.dir.is_dir() && notes.lock()?.is_none();
+    ensure!(!is_busy, "Axon is being updated. Try again after that");
+    Ok(())
+}
+
 impl Options {
     pub(crate) fn run(self, config: Option<PathBuf>) -> Result<()> {
         let is_worker = env::var("AXON_PANE_KEY")
@@ -56,7 +71,7 @@ impl Options {
         let exe = env::current_exe()?;
         let kind = update::kind_of(&exe, &home);
         ensure!(
-            kind == Kind::Own || !self.unattended && kind != Kind::Other,
+            kind == Kind::Own || self.unattended.is_none() && kind != Kind::Other,
             "this program is {}. Update it the way it was installed",
             exe.display()
         );
@@ -70,7 +85,14 @@ impl Options {
             .recursive(true)
             .mode(0o700)
             .create(&notes.dir)?;
-        let _lock = notes.lock()?.context("another update runs")?;
+        let _lock = match self.unattended {
+            Some(fd) => notes.take_over(fd)?,
+            None => {
+                let lock = notes.lock()?.context("another update runs")?;
+                notes.forget_log();
+                lock
+            }
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -153,9 +175,8 @@ impl Update {
         }
         self.note(Stage::Installing, None);
         let _whole = Service::uninterrupted();
-        let stopped = service.stop();
-        service.start()?;
-        stopped?;
+        let stopped = service.stop().map(drop);
+        started_after(stopped, service)?;
         self.wait_for(service, &self.version)
     }
 
@@ -179,18 +200,19 @@ impl Update {
 
         // From here on something is missing until the end.
         let _whole = Service::uninterrupted();
-        let backup = service.stop().and_then(|()| {
-            let backup = Backup::new(&self.exe, &self.db)?;
-            new.persist(&self.exe)?;
+        let is_well = self.running(service).is_some();
+        let backup = service.stop().and_then(|_stopped| {
+            let backup = Backup::new(&self.exe, &self.db, is_well)?;
+            if let Err(error) = new.persist(&self.exe) {
+                backup.remove();
+                return Err(error.into());
+            }
             sync(bin);
             Ok(backup)
         });
         let backup = match backup {
             Ok(backup) => backup,
-            Err(error) => {
-                service.start()?;
-                return Err(error);
-            }
+            Err(error) => return started_after(Err(error), service),
         };
         let started = service.start();
         let started = started.and_then(|()| self.wait_for(service, &version.to_string()));
@@ -201,15 +223,13 @@ impl Update {
         let error = error.context(Reason::Start);
         eprintln!("{error:#}\nThe old version comes back");
         // While the new one still runs, its database must not be touched.
-        let back = service.stop().and_then(|()| backup.put_back());
-        let back = back.and_then(|()| {
-            service.start()?;
-            self.wait_for(service, update::version())
-        });
+        let back = service.stop().and_then(|_stopped| backup.put_back());
+        let back =
+            started_after(back, service).and_then(|()| self.wait_for(service, update::version()));
         match back {
             Ok(()) => Err(error),
             Err(back) => Err(error.context(format!(
-                "THE OLD VERSION IS NOT BACK EITHER: {back:#}. What it needs is in {} and {}",
+                "THE OLD VERSION IS NOT BACK EITHER: {back:#}. If they are still there, {} and {} are what it had",
                 backup.program.display(),
                 backup.dir.display()
             ))),
@@ -218,37 +238,41 @@ impl Update {
 
     fn install_package(&self, version: Version) -> Result<()> {
         let version_text = version.to_string();
+        let arch = match (self.kind, env::consts::ARCH) {
+            (Kind::Deb, "x86_64") => "amd64",
+            (Kind::Deb, "aarch64") => "arm64",
+            (_, arch) => arch,
+        };
         let is_wanted = |name: &str| match self.kind {
-            Kind::Deb => {
-                let arch = match env::consts::ARCH {
-                    "aarch64" => "arm64",
-                    _ => "amd64",
-                };
-                name == format!("axon_{version_text}_{arch}.deb")
-            }
+            Kind::Deb => name == format!("axon_{version_text}_{arch}.deb"),
             _ => {
                 name.starts_with(&format!("axon-{version_text}-"))
-                    && name.ends_with(&format!(".{}.rpm", env::consts::ARCH))
+                    && name.ends_with(&format!(".{arch}.rpm"))
             }
         };
         let package = self.source.package(version, is_wanted);
         let (name, package) = self.runtime.block_on(package)?;
         let dir = tempfile::Builder::new().prefix("axon-update-").tempdir()?;
-        let file = dir.path().join(name);
-        fs::write(&file, package)?;
-        let (query, installer): (&[&str], &[&str]) = match self.kind {
+        let file = dir.path().join(&name);
+        fs::write(&file, &package)?;
+        let (query, installer): (&[&str], &str) = match self.kind {
             Kind::Deb => (
                 &[
                     "dpkg-deb",
                     "--show",
                     "--showformat",
-                    "${Package} ${Version}",
+                    "${Package} ${Version} ${Architecture} 1",
                 ],
-                &["apt", "install"],
+                "apt",
             ),
             _ => (
-                &["rpm", "-qp", "--qf", "%{NAME} %{VERSION}"],
-                &["dnf", "install"],
+                &[
+                    "rpm",
+                    "-qp",
+                    "--qf",
+                    "%{NAME} %{VERSION} %{ARCH} %{RELEASE}",
+                ],
+                "dnf",
             ),
         };
         let shown = Command::new(query[0])
@@ -256,22 +280,22 @@ impl Update {
             .arg(&file)
             .output()?;
         let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+        // The release of a test version begins with 0, and its version is the same.
+        let release = shown.strip_prefix(&format!("axon {version} {arch} "));
         ensure!(
-            shown == format!("axon {version}"),
+            release.is_some_and(|release| !release.starts_with("0.")),
             anyhow!("the package calls itself {shown:?}").context(Reason::Signature)
         );
         self.note(Stage::Installing, None);
         // SAFETY: geteuid takes no arguments and has no preconditions.
         let is_root = unsafe { libc::geteuid() } == 0;
-        let words = ["sudo"].iter().filter(|_| !is_root).chain(installer);
-        let words: Vec<&str> = words.copied().collect();
-        println!("$ {} {}", words.join(" "), file.display());
-        let status = Command::new(words[0])
-            .args(&words[1..])
-            .arg(&file)
-            .status()?;
-        ensure!(status.success(), "{} has failed: {status}", words.join(" "));
-        // Whoever says no is asked nothing more, and the installer calls it a success.
+        let sudo = if is_root { "" } else { "sudo " };
+        println!("$ {sudo}{installer} install -y {name}");
+        let status = install_as_root(is_root, installer, &name, &package)?;
+        ensure!(
+            status.success(),
+            "{sudo}{installer} install has failed: {status}"
+        );
         ensure_version(&self.exe, version).context("the package is not installed")
     }
 
@@ -302,6 +326,49 @@ impl Update {
         match last {
             Some(other) => bail!("the daemon that runs is {other}, not {version}"),
             None => bail!("Axon {version} does not answer after {} s", limit.as_secs()),
+        }
+    }
+}
+
+/// What was checked goes to root through a pipe. A file could be another one by
+/// the time that the user has typed the password.
+fn install_as_root(
+    is_root: bool,
+    installer: &str,
+    name: &str,
+    package: &[u8],
+) -> Result<ExitStatus> {
+    const SCRIPT: &str = r#"set -eu
+dir=$(mktemp -d)
+trap 'rm -r "$dir"' EXIT
+chmod 755 "$dir"
+cat > "$dir/$2"
+chmod 644 "$dir/$2"
+"$1" install -y "$dir/$2""#;
+    let mut command = Command::new(if is_root { "sh" } else { "sudo" });
+    if !is_root {
+        command.arg("sh");
+    }
+    let mut child = command
+        .args(["-c", SCRIPT, "axon-update", installer, name])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    // Without the password nobody reads it. The status says so.
+    let sent = child.stdin.take().context("no input")?.write_all(package);
+    let status = child.wait()?;
+    if status.success() {
+        sent?;
+    }
+    Ok(status)
+}
+
+/// The service runs again, whatever has happened, and that is what is told.
+fn started_after(what: Result<()>, service: &Service) -> Result<()> {
+    match (what, service.start()) {
+        (Ok(()), started) => started,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(start)) => {
+            Err(error.context(format!("the daemon does not start either: {start:#}")))
         }
     }
 }
@@ -416,7 +483,8 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 impl Backup {
-    fn new(program: &Path, db: &Path) -> Result<Self> {
+    /// `is_well` if the daemon has answered until now.
+    fn new(program: &Path, db: &Path, is_well: bool) -> Result<Self> {
         let parent = db.parent().context("no database folder")?;
         let backup = Self {
             program: program.with_file_name(".axon-old"),
@@ -424,8 +492,12 @@ impl Backup {
             dir: parent.join("update-backup"),
             db: db.into(),
         };
-        // Those of an update that was cut off.
-        backup.remove();
+        // Those of an update that was cut off. If no daemon runs since then, they
+        // can be the last ones that are whole.
+        match is_well {
+            true => backup.remove(),
+            false => backup.set_aside(),
+        }
         let taken = backup.take();
         if taken.is_err() {
             backup.remove();
@@ -443,12 +515,18 @@ impl Backup {
             match fs::copy(&file, self.copy_of(suffix)) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 copied => {
-                    copied.with_context(|| format!("cannot copy {}", file.display()))?;
+                    copied
+                        .and_then(|_| fs::File::open(self.copy_of(suffix))?.sync_all())
+                        .with_context(|| format!("cannot copy {}", file.display()))?;
                 }
             }
         }
+        sync(&self.dir);
         // The same file, so that it takes no room.
         fs::hard_link(&self.place, &self.program)?;
+        for file in [&self.dir, &self.program] {
+            sync(file.parent().unwrap_or(Path::new("/")));
+        }
         Ok(())
     }
 
@@ -456,28 +534,53 @@ impl Backup {
         self.dir.join(format!("db{suffix}"))
     }
 
-    /// Only while no daemon runs.
+    /// Only while no daemon runs. First the database: the new program can read
+    /// an old one, but not the other way round.
     fn put_back(&self) -> Result<()> {
+        let is_done = |result: io::Result<()>| match result {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+        let copy = self.copy_of("");
+        let has_copy = copy.exists();
+        if has_copy {
+            // This also makes one file of the two.
+            let whole = axon_dispatch::Store::begin_epoch(&copy);
+            if let Err(error) = whole.and_then(|()| Ok(fs::File::open(&copy)?.sync_all()?)) {
+                // Better a database that others have to read twice than none.
+                eprintln!("warning: the events keep their old numbers: {error}");
+            }
+        }
+        // These do not fit to the file of the other version.
+        for suffix in ["-shm", "-wal"] {
+            is_done(fs::remove_file(with_suffix(&self.db, suffix)))?;
+        }
+        is_done(fs::rename(
+            self.copy_of("-wal"),
+            with_suffix(&self.db, "-wal"),
+        ))?;
+        match has_copy {
+            true => fs::rename(&copy, &self.db)?,
+            false => is_done(fs::remove_file(&self.db))?,
+        }
+        sync(self.db.parent().unwrap_or(Path::new("/")));
         fs::rename(&self.program, &self.place)?;
         sync(self.place.parent().unwrap_or(Path::new("/")));
-        // None of these files fits to one of the other version.
-        for suffix in ["-shm", "-wal", ""] {
-            match fs::remove_file(with_suffix(&self.db, suffix)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
-            }
-        }
-        for suffix in DB_FILES {
-            match fs::rename(self.copy_of(suffix), with_suffix(&self.db, suffix)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
-            }
-        }
-        let _ = fs::remove_dir(&self.dir);
-        if self.db.exists() {
-            axon_dispatch::Store::begin_epoch(&self.db)?;
-        }
+        let _ = fs::remove_dir_all(&self.dir);
         Ok(())
+    }
+
+    fn set_aside(&self) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let suffix = format!("-{}", now.unwrap_or_default().as_secs());
+        for path in [&self.program, &self.dir] {
+            if fs::rename(path, with_suffix(path, &suffix)).is_ok() {
+                eprintln!(
+                    "kept from an earlier update: {}",
+                    with_suffix(path, &suffix).display()
+                );
+            }
+        }
     }
 
     fn remove(&self) {
@@ -499,4 +602,112 @@ fn reason_of(error: &anyhow::Error) -> Reason {
     };
     let mut causes = error.chain().filter_map(|cause| cause.downcast_ref());
     causes.find_map(of_io).unwrap_or(Reason::Other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    struct Place {
+        home: tempfile::TempDir,
+        program: PathBuf,
+        db: PathBuf,
+    }
+
+    impl Place {
+        /// With a database whose last words are only in the second file.
+        fn new() -> (Self, Connection) {
+            let home = tempfile::tempdir().unwrap();
+            let (program, db) = (home.path().join("bin/axon"), home.path().join("db/axon.db"));
+            for file in [&program, &db] {
+                fs::create_dir(file.parent().unwrap()).unwrap();
+            }
+            fs::write(&program, "old").unwrap();
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE meta(log_epoch INTEGER); INSERT INTO meta VALUES(7);
+                 CREATE TABLE words(word TEXT); INSERT INTO words VALUES('old');",
+            )
+            .unwrap();
+            (Self { home, program, db }, conn)
+        }
+
+        /// The new version has made something else of both.
+        fn change(&self) {
+            fs::remove_file(&self.program).unwrap();
+            fs::write(&self.program, "new").unwrap();
+            for suffix in ["", "-wal", "-shm"] {
+                fs::write(with_suffix(&self.db, suffix), "what is this").unwrap();
+            }
+        }
+
+        fn names(&self, dir: &str) -> Vec<String> {
+            let names = fs::read_dir(self.home.path().join(dir)).unwrap();
+            let mut names: Vec<_> = names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        fn word_and_epoch(&self) -> (String, i64) {
+            let conn = Connection::open(&self.db).unwrap();
+            conn.query_row("SELECT word,log_epoch FROM words,meta", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_backup_brings_back_what_was_not_in_the_first_file_yet() {
+        let (place, conn) = Place::new();
+        assert!(fs::metadata(with_suffix(&place.db, "-wal")).unwrap().len() > 0);
+        let backup = Backup::new(&place.program, &place.db, true).unwrap();
+        drop(conn);
+        place.change();
+        backup.put_back().unwrap();
+        assert_eq!(fs::read(&place.program).unwrap(), b"old");
+        assert_eq!(place.names("bin"), ["axon"]);
+        assert_eq!(place.names("db"), ["axon.db"]);
+        let (word, epoch) = place.word_and_epoch();
+        assert_eq!(word, "old");
+        assert!(epoch > 1_000_000_000_000, "{epoch}");
+    }
+
+    /// Without a new epoch it is still the old database, and the old program.
+    #[test]
+    fn a_backup_comes_back_even_if_it_cannot_be_changed() {
+        let (place, conn) = Place::new();
+        conn.execute_batch("ALTER TABLE meta RENAME TO other")
+            .unwrap();
+        let backup = Backup::new(&place.program, &place.db, true).unwrap();
+        drop(conn);
+        place.change();
+        backup.put_back().unwrap();
+        assert_eq!(fs::read(&place.program).unwrap(), b"old");
+        assert_eq!(place.names("db").first().unwrap(), "axon.db");
+        let conn = Connection::open(&place.db).unwrap();
+        let word: String = conn
+            .query_row("SELECT word FROM words", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(word, "old");
+    }
+
+    #[test]
+    fn the_last_whole_backup_is_not_thrown_away() {
+        let (place, _conn) = Place::new();
+        Backup::new(&place.program, &place.db, true).unwrap();
+        // The daemon is well, so nobody needs that one.
+        Backup::new(&place.program, &place.db, true).unwrap();
+        assert_eq!(place.names("bin").len(), 2);
+        Backup::new(&place.program, &place.db, false).unwrap();
+        let kept = |names: Vec<String>, prefix: &str| {
+            names.iter().filter(|name| name.starts_with(prefix)).count()
+        };
+        assert_eq!(kept(place.names("bin"), ".axon-old"), 2);
+        assert_eq!(kept(place.names("db"), "update-backup"), 2);
+    }
 }

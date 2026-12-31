@@ -7,7 +7,7 @@ use crate::{
     auth::Sender,
     headless::{Caller, explain_peer},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use axon_dispatch::Error;
 use axon_providers::hook_fs::atomic_write;
 use axum::{
@@ -18,18 +18,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs, io,
-    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 #[cfg(all(feature = "update-test", not(debug_assertions)))]
 compile_error!("update-test takes the address and the key of updates from the environment");
 
-/// Until the process has shown that it works.
-const START_LIMIT: Duration = Duration::from_secs(5);
 /// Whoever looks whether an update runs holds the lock for a moment.
 const LOCK_LIMIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(25);
@@ -179,7 +183,7 @@ pub struct Notes {
 }
 
 /// While this lives, no other update can start.
-pub struct Lock(#[allow(dead_code)] fs::File);
+pub struct Lock(fs::File);
 
 impl Notes {
     pub fn beside(db_path: &str) -> Self {
@@ -209,7 +213,7 @@ impl Notes {
     }
 
     fn try_lock(&self) -> Result<Option<Lock>> {
-        let path = self.dir.join("update.lock");
+        let path = self.lock_file();
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -225,13 +229,43 @@ impl Notes {
         }
     }
 
+    /// The lock of the daemon that has started this process, so that nobody else
+    /// gets it in between.
+    pub fn take_over(&self, fd: RawFd) -> Result<Lock> {
+        // SAFETY: fcntl looks at the number and changes one flag.
+        let is_open = fd > 2 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != -1;
+        ensure!(is_open, "there is no lock {fd}");
+        // SAFETY: it is open, and only this process knows it by this number.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let (given, wanted) = (file.metadata()?, fs::metadata(self.lock_file())?);
+        ensure!(
+            (given.dev(), given.ino()) == (wanted.dev(), wanted.ino()),
+            "{fd} is another file"
+        );
+        file.try_lock()?;
+        Ok(Lock(file))
+    }
+
+    fn lock_file(&self) -> PathBuf {
+        self.dir.join("update.lock")
+    }
+
     pub fn write(&self, progress: &Progress) -> Result<()> {
         let text = serde_json::to_vec(progress)?;
         atomic_write(&self.progress_file(), &text, 0o600, true)
     }
 
-    pub fn clear(&self) {
-        let _ = fs::remove_file(self.progress_file());
+    /// For an update in a terminal, which shows itself what happens.
+    pub fn forget_log(&self) {
+        let _ = fs::remove_file(self.log_file());
+    }
+
+    /// The last words of an update that has ended without its notes.
+    fn last_words(&self) -> String {
+        let log = fs::read(self.log_file()).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log[log.len().saturating_sub(4096)..]).into_owned();
+        let mut lines = log.lines().map(str::trim).filter(|line| !line.is_empty());
+        lines.next_back().unwrap_or_default().into()
     }
 
     pub fn read(&self) -> Option<Progress> {
@@ -241,6 +275,7 @@ impl Notes {
         if is_running && matches!(self.try_lock(), Ok(Some(_))) {
             progress.stage = Stage::Failed;
             progress.reason = Some(Reason::Interrupted);
+            progress.error = self.last_words();
         }
         Some(progress)
     }
@@ -293,7 +328,13 @@ pub(crate) async fn start(
     peer: Peer,
     caller: Caller,
     UrlPath(host): UrlPath<String>,
+    // A web page cannot send JSON to another place without asking there first.
+    Json(_): Json<serde_json::Value>,
 ) -> Api<Installed> {
+    // Without a token anybody on this machine gets here, above all a worker.
+    if m.config.auth_token.is_empty() && caller.is_none() && peer.is_none() {
+        return Err(Error::Forbidden.into());
+    }
     m.refuse_worker(caller, None).await?;
     if m.remote_host(peer, &host)? {
         let answer = m.post(&host, &route(&host), &json!({})).await;
@@ -301,17 +342,14 @@ pub(crate) async fn start(
             answer.map_err(|error| explain_peer(&host, "updates", error))?,
         ));
     }
-    // Until the process of the first request holds the lock.
-    static STARTS: Mutex<()> = Mutex::new(());
     let installed = tokio::task::spawn_blocking(move || -> Result<_> {
-        let _one = STARTS.lock().unwrap();
         let notes = Notes::beside(&m.config.db_path);
         let Some(program) = PROGRAM.get().filter(|program| program.kind == Kind::Own) else {
             return Err(Error::Conflict("Axon cannot replace this program by itself").into());
         };
         // A second click changes nothing.
-        if notes.lock()?.is_some() {
-            begin(program, &notes)?;
+        if let Some(lock) = notes.lock()? {
+            begin(program, &notes, lock)?;
         }
         Ok(installed(&m))
     })
@@ -319,7 +357,7 @@ pub(crate) async fn start(
     Ok(Json(installed))
 }
 
-fn begin(program: &Program, notes: &Notes) -> Result<()> {
+fn begin(program: &Program, notes: &Notes, lock: Lock) -> Result<()> {
     let log = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -328,35 +366,33 @@ fn begin(program: &Program, notes: &Notes) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(notes.log_file())?;
     // What the last one said is not about this one.
-    notes.clear();
+    notes.write(&Progress {
+        stage: Stage::Downloading,
+        version: String::new(),
+        reason: None,
+        error: String::new(),
+    })?;
+    let fd = lock.0.as_raw_fd();
     let mut command = Command::new(&program.exe);
     command
-        .args(["update", "--unattended"])
+        .args(["update", "--unattended", &fd.to_string()])
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe and touches no shared state. This
-    // process ends the daemon, and must not end with it.
+    // SAFETY: both are async-signal-safe and touch no shared state. This process
+    // ends the daemon and must not end with it, and it keeps the lock.
     unsafe {
-        command.pre_exec(|| match libc::setsid() {
-            -1 => Err(io::Error::last_os_error()),
-            _ => Ok(()),
+        command.pre_exec(move || {
+            match libc::setsid() == -1 || libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                true => Err(io::Error::last_os_error()),
+                false => Ok(()),
+            }
         });
     }
     let mut child = command
         .spawn()
         .with_context(|| format!("cannot run {}", program.exe.display()))?;
-    let start = Instant::now();
-    while start.elapsed() < START_LIMIT {
-        if child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        if notes.read().is_some() {
-            break;
-        }
-        std::thread::sleep(POLL);
-    }
     std::thread::spawn(move || child.wait());
     Ok(())
 }
@@ -390,6 +426,28 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_goes_from_the_daemon_to_the_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = Notes {
+            dir: dir.path().to_owned(),
+        };
+        let lock = notes.lock().unwrap().unwrap();
+        // As the process that is started has it.
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(lock.0.try_clone().unwrap());
+        let taken = notes.take_over(fd).unwrap();
+        drop(lock);
+        assert!(notes.lock().unwrap().is_none(), "it was free in between");
+        drop(taken);
+        assert!(notes.lock().unwrap().is_some());
+
+        let other = fs::File::create(dir.path().join("other")).unwrap();
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(other);
+        for fd in [-1, 0, 2, 9999, fd] {
+            assert!(notes.take_over(fd).is_err(), "{fd}");
+        }
+    }
+
+    #[test]
     fn an_update_that_has_ended_without_a_word_has_failed() {
         let dir = tempfile::tempdir().unwrap();
         let notes = Notes {
@@ -407,11 +465,13 @@ mod tests {
         notes.write(&progress).unwrap();
         assert_eq!(notes.read(), Some(progress.clone()));
         drop(lock);
+        fs::write(notes.log_file(), "Axon 1 → 2\nError: no luck\n\n").unwrap();
         let after = notes.read().unwrap();
         assert_eq!(
             (after.stage, after.reason),
             (Stage::Failed, Some(Reason::Interrupted))
         );
+        assert_eq!(after.error, "Error: no luck");
         let done = Progress {
             stage: Stage::Done,
             ..progress

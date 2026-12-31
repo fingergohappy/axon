@@ -438,6 +438,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Command::Service(action) = cli.command {
+        if !matches!(action, service::Action::Status) {
+            update::ensure_none_runs(cli.config.as_deref())?;
+        }
         return service::run(action, cli.config);
     }
     if let Command::Update(options) = cli.command {

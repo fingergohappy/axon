@@ -93,7 +93,8 @@ pub(super) async fn list(State(m): State<Mesh>) -> Api<Value> {
     peers.retain(|p| m.peers.contains_key(&p.id));
     let peers = peers.iter().map(|peer| {
         let mut row = json!(peer);
-        row["version"] = json!(versions.get(&peer.id));
+        let version = versions.get(&peer.id).filter(|version| !version.is_empty());
+        row["version"] = json!(version);
         row
     });
     Ok(Json(peers.collect()))

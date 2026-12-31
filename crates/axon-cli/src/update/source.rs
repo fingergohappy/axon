@@ -85,7 +85,8 @@ impl Source {
     fn client(&self, redirects: Policy) -> Result<Client> {
         // Of these addresses only the one of a test is without TLS.
         let is_encrypted = self.base.starts_with("https://");
-        let client = axon_mesh::http_client_builder()?
+        // Not that of the mesh, which can trust an authority of its own.
+        let client = Client::builder()
             .user_agent("axon")
             .https_only(is_encrypted)
             .redirect(redirects)
@@ -108,9 +109,11 @@ impl Source {
         let answer = Self::get(&client, &url).await?;
         let place = answer.headers().get(reqwest::header::LOCATION);
         let place = place.and_then(|place| place.to_str().ok());
-        let version = place
-            .and_then(|place| Url::parse(&url).ok()?.join(place).ok())
-            .and_then(|place| Version::parse(place.path().rsplit_once("/tag/v")?.1));
+        let version = place.and_then(|place| {
+            let tag = Url::parse(&format!("{}/releases/tag/v", self.base)).ok()?;
+            let place = tag.join(place).ok()?;
+            Version::parse(place.as_str().strip_prefix(tag.as_str())?)
+        });
         version
             .with_context(|| format!("{url} names no version (HTTP {})", answer.status()))
             .context(Reason::Network)
@@ -337,14 +340,19 @@ mod tests {
             drop(files);
             run(releases.source.latest()).ok().map(|v| v.to_string())
         };
-        assert_eq!(lead("/x/releases/tag/v1.2.3").as_deref(), Some("1.2.3"));
-        assert_eq!(
-            lead("https://example.org/tag/v2.0.1").as_deref(),
-            Some("2.0.1")
-        );
-        // Without any release, and with one that has another kind of name.
-        assert_eq!(lead("/x/releases"), None);
-        assert_eq!(lead("/x/releases/tag/v1.2.3-rc1"), None);
+        assert_eq!(lead("/releases/tag/v1.2.3").as_deref(), Some("1.2.3"));
+        let whole = format!("{}/releases/tag/v2.0.1", releases.source.base);
+        assert_eq!(lead(&whole).as_deref(), Some("2.0.1"));
+        // Without any release, with one that has another kind of name, and
+        // somewhere else.
+        for place in [
+            "/releases",
+            "/releases/tag/v1.2.3-rc1",
+            "/x/releases/tag/v1.2.3",
+            "https://example.org/releases/tag/v1.2.3",
+        ] {
+            assert_eq!(lead(place), None, "{place}");
+        }
     }
 
     #[test]

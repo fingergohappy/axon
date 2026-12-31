@@ -328,7 +328,7 @@ impl Machine {
     fn update_of(&self, host: &str, begin: bool) -> Option<(u16, Value)> {
         let url = format!("http://{}/v1/machines/{host}/update", self.addr);
         let request = match begin {
-            true => self.http.post(url),
+            true => self.http.post(url).json(&json!({})),
             false => self.http.get(url),
         };
         let answer = request.bearer_auth(TOKEN).send().ok()?;
@@ -340,6 +340,11 @@ impl Machine {
     fn update(&self, host: &str) -> Value {
         let (status, begun) = self.update_of(host, true).unwrap();
         assert_eq!(status, 200, "{begun}");
+        self.end_of_update(host)
+    }
+
+    #[track_caller]
+    fn end_of_update(&self, host: &str) -> Value {
         eventually("the end of the update", || {
             let (_, now) = self.update_of(host, false)?;
             let stage = now["update"]["stage"].as_str()?.to_owned();
@@ -507,7 +512,29 @@ fn an_update_keeps_the_windows_and_the_messages() {
 
     let (_, now) = machine.update_of("studio", false).unwrap();
     assert_eq!(now, json!({"version": OLD, "kind": "own"}));
-    let done = machine.update("studio");
+    // Whoever clicks twice or comes from elsewhere gets the same update. It
+    // waits for the server meanwhile.
+    let held = releases.files.lock().unwrap();
+    for _ in 0..3 {
+        let (status, begun) = machine.update_of("studio", true).unwrap();
+        assert_eq!(status, 200, "{begun}");
+        assert_eq!(begun["update"]["stage"], "downloading", "{begun}");
+    }
+    for args in [
+        &["update"][..],
+        &["service", "restart"],
+        &["service", "stop"],
+    ] {
+        let out = machine.axon(args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {said}");
+        assert!(
+            said.contains("another update runs") || said.contains("is being updated"),
+            "{said}"
+        );
+    }
+    drop(held);
+    let done = machine.end_of_update("studio");
     assert_eq!(done["version"], NEW, "{done}");
     assert_eq!(done["update"], json!({"stage": "done", "version": NEW}));
     machine.answers(NEW);
@@ -727,8 +754,12 @@ fn another_machine_can_be_updated_from_here_but_not_through_it() {
     // Nobody without the token, and nobody for a machine that is not known.
     let url = format!("http://{here}/v1/machines/studio/update");
     for request in [studio.http.get(&url), studio.http.post(&url)] {
-        assert_eq!(request.send().unwrap().status(), 401);
+        assert_eq!(request.json(&json!({})).send().unwrap().status(), 401);
     }
+    // A form of a web page, if it knew the token.
+    let form = studio.http.post(&url).bearer_auth(TOKEN);
+    let form = form.header("content-type", "text/plain").body("{}");
+    assert_eq!(form.send().unwrap().status(), 415);
     let (status, _) = studio.update_of("laptop", true).unwrap();
     assert_ne!(status, 200);
     studio.answers(OLD);
@@ -738,6 +769,28 @@ fn another_machine_can_be_updated_from_here_but_not_through_it() {
     let stopped = server.axon(&["service", "stop"]);
     assert!(stopped.status.success());
     knows_server(false, NEW);
+}
+
+/// The setting of a machine that nobody has paired with a phone.
+#[test]
+fn without_a_token_only_the_private_socket_begins_an_update() {
+    let releases = Releases::new();
+    releases.publish(NEW, new_version());
+    let machine = Machine::new("studio", &releases);
+    let config = machine.path(".config/axon/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace(TOKEN, "")).unwrap();
+    machine.said(&["service", "restart"]);
+    machine.answers(OLD);
+
+    let (status, answer) = machine.update_of("studio", true).unwrap();
+    assert_eq!(status, 403, "{answer}");
+    let client = Client::builder().no_proxy().timeout(WAIT);
+    let client = client.unix_socket(machine.socket()).build().unwrap();
+    let url = "http://localhost/internal/cli/machines/studio/update";
+    let begun = client.post(url).json(&json!({})).send().unwrap();
+    assert_eq!(begun.status(), 200);
+    assert_eq!(machine.end_of_update("studio")["version"], NEW);
 }
 
 #[test]

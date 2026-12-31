@@ -169,7 +169,12 @@ impl Store {
             "UPDATE meta SET log_epoch=max(log_epoch+1,?)",
             [Utc::now().timestamp_micros()],
         )?;
-        Ok(())
+        // Nothing is left beside the file, which can then be moved alone.
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        match busy {
+            0 => Ok(()),
+            _ => Err(Error::Conflict("the database is in use")),
+        }
     }
 
     pub fn open(path: impl AsRef<Path>, owner: &str) -> Result<Self> {
