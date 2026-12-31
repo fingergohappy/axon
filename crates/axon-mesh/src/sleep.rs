@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use axon_dispatch::{
     Error, SessionRecord, SessionService, SleepService, WorkspaceTreeService,
-    sleep::{Awake, Bedtime, Launch, SleepState, Sleeper},
+    sleep::{Awake, Bedtime, Kept, Launch, SleepState, Sleeper, Stay, Wish},
     tree::PaneInstance,
 };
 use axon_mux::{Mux, MuxError, ProcessInfo, ProcessSnapshot, SpawnRequest};
@@ -22,7 +22,7 @@ use axon_proto::{
     v1::ERR_CONFLICT,
     v2::{GateObservation, GateState, PaneLifecycleState},
 };
-use axon_providers::{EnvMap, OwnStatus, ProviderId, wake};
+use axon_providers::{EnvMap, OwnStatus, ProviderId, helpers::Helpers, wake};
 use axum::{
     Extension, Json,
     extract::{Path as UrlPath, State},
@@ -44,13 +44,14 @@ mod tests;
 
 /// It may write out what it has in memory.
 const GRACE: Duration = Duration::from_secs(8);
-/// An agent starts its own helpers first. What comes later works for the user.
-const HELPERS_WITHIN: chrono::Duration = chrono::Duration::seconds(15);
-/// Helpers start theirs, `npx` after a download.
+/// Helpers start their own first, `npx` after a download. What comes later, such as a
+/// browser, may be in use.
 const HELPERS_OF_HELPERS_WITHIN: chrono::Duration = chrono::Duration::seconds(60);
 const LOOK: Duration = Duration::from_millis(100);
 /// It has drawn its input box and nothing more for this long.
 const QUIET: Duration = Duration::from_millis(250);
+/// The same after a key that may have opened something, which can take a moment to show.
+const QUIET_AFTER_ENTER: Duration = Duration::from_secs(1);
 /// After that its terminal is shown, whatever is there.
 const SHOWN_AFTER: Duration = Duration::from_secs(20);
 const TIDY: Duration = Duration::from_secs(60);
@@ -59,6 +60,9 @@ const NOT_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// The name that a shell has if it was started here to wake an agent.
 const WAKER: &str = "axon-wake";
 const MOST_AT_ONCE: usize = 256 * 1024;
+/// With this begins why an agent is not woken in another environment. Whoever has read
+/// that and asks again gets it all the same.
+const ENV_CHANGED: &str = "its environment has changed";
 
 /// Settings of agents that are no secrets. They are stored.
 const SETTINGS: &[&str] = &[
@@ -129,6 +133,12 @@ pub(crate) struct Sleep {
     pub(crate) went_on: Mutex<HashMap<InstanceId, chrono::DateTime<Utc>>>,
     /// When an agent was found that has to stay awake.
     refused: Mutex<HashMap<PaneKey, Instant>>,
+    /// When panes were last used. It may still be on its way to the database.
+    used: Mutex<HashMap<PaneKey, i64>>,
+    /// Panes whose agent is just being started again, until somebody follows it.
+    starting: Mutex<HashMap<PaneKey, usize>>,
+    /// Launches that somebody follows until their input box is there.
+    followed: Mutex<HashSet<InstanceId>>,
     /// Somebody is looking for unused agents.
     looks: Arc<tokio::sync::Mutex<()>>,
 }
@@ -150,6 +160,52 @@ impl Drop for Hand {
     fn drop(&mut self) {
         self.0.sleep.let_go(&self.1);
     }
+}
+
+/// An agent is being started again.
+struct Starting(Mesh, PaneKey);
+
+impl Starting {
+    fn new(mesh: &Mesh, key: &PaneKey) -> Self {
+        let mut starting = mesh.sleep.starting.lock().unwrap();
+        *starting.entry(key.clone()).or_default() += 1;
+        Self(mesh.clone(), key.clone())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        let mut starting = self.0.sleep.starting.lock().unwrap();
+        if let Some(count) = starting.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                starting.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// What is known of a launch that is followed until its input box is there.
+struct Follow {
+    begun: Instant,
+    /// Its input box was there once.
+    was_ready: bool,
+}
+
+/// What stands in the terminal of an agent that wakes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum There {
+    /// Its input box. This is its process.
+    Box(u32),
+    /// The same while it works on something, which it takes text for all the same.
+    Works(u32),
+    /// The agent, with something else.
+    Agent,
+    /// The agent with its input box, but the user has begun or opened another conversation.
+    Moved,
+    /// The shell that has started it, and that goes on after it.
+    OnlyShell,
+    Unknown,
 }
 
 impl Sleep {
@@ -216,7 +272,7 @@ pub(crate) async fn put_to_sleep(
     }
     // It goes on if the client leaves.
     let target = key.clone();
-    tokio::spawn(async move { m.sleep_now(&target).await }).await??;
+    tokio::spawn(async move { m.sleep_now(&target, Wish::Asked).await }).await??;
     Ok(Json(json!({"paneKey":key,"sleep":SleepState::Asleep})))
 }
 
@@ -230,8 +286,30 @@ pub(crate) async fn wake_up(
         return Ok(Json(m.post(key.node_id(), &path, &json!({})).await?));
     }
     let target = key.clone();
-    let state = tokio::spawn(async move { m.wake(&target).await }).await??;
+    let state = m.wake_for(&target, true).await?;
     Ok(Json(json!({"paneKey":key,"sleep":state})))
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Seen {
+    at: chrono::DateTime<Utc>,
+}
+
+/// A client has shown the user what may not have arrived.
+pub(crate) async fn unsent_is_seen(
+    State(m): State<Mesh>,
+    peer: Peer,
+    UrlPath(key): UrlPath<PaneKey>,
+    Json(seen): Json<Seen>,
+) -> Api<Value> {
+    if m.remote(peer, &key)? {
+        let path = format!("/peer/v1/panes/{key}/unsent/seen");
+        return Ok(Json(m.post(key.node_id(), &path, &seen).await?));
+    }
+    let target = key.clone();
+    m.db(move |m| Ok(SleepService::new(m.store.clone()).unsent_is_seen(&target, seen.at)?))
+        .await?;
+    Ok(Json(json!({"paneKey":key})))
 }
 
 pub(crate) async fn setting(
@@ -243,10 +321,9 @@ pub(crate) async fn setting(
         let path = format!("/peer/v1/machines/{host}/sleep");
         return Ok(Json(m.get(&host, &path).await?));
     }
-    let after = m
-        .db(|m| Ok(SleepService::new(m.store.clone()).sleeps_after()?))
-        .await?;
-    Ok(Json(Setting { after }))
+    Ok(Json(Setting {
+        after: m.sleeps_after(),
+    }))
 }
 
 pub(crate) async fn set(
@@ -263,10 +340,55 @@ pub(crate) async fn set(
         return Err(Error::Invalid("an agent must be unused for a minute or more").into());
     }
     let after = req.after;
-    m.db(move |m| Ok(SleepService::new(m.store.clone()).set_sleeps_after(after)?))
-        .await?;
+    m.db(move |m| {
+        let sleep = SleepService::new(m.store.clone());
+        if after.is_some() && sleep.sleeps_after().is_none() {
+            // Nobody has watched until now who uses what, so it counts from here on.
+            let panes = WorkspaceTreeService::new(m.store.clone()).snapshot()?;
+            let keys: Vec<_> = (panes.pane_instances.into_iter())
+                .map(|p| p.pane_key)
+                .collect();
+            sleep.note_use(&keys, Utc::now().timestamp())?;
+        }
+        Ok(sleep.set_sleeps_after(after)?)
+    })
+    .await?;
     m.sleep.refused.lock().unwrap().clear();
     Ok(Json(req))
+}
+
+/// All that was found out about an agent that can be put to sleep.
+struct Ready {
+    bed: Bedtime,
+    /// When its hooks have last reported anything.
+    reported: Option<i64>,
+    agent: u32,
+    helpers: Helpers,
+}
+
+/// The processes of a pane as they are now, and not those of an earlier launch.
+async fn processes_of(pane: &PaneInstance) -> Result<Vec<ProcessInfo>> {
+    let (child_pid, start) = (pane.child_pid, pane.child_start_time);
+    tokio::task::spawn_blocking(move || {
+        let pid = child_pid.context("no process")?;
+        let snapshot = ProcessSnapshot::capture()?;
+        ensure!(axon_mux::read_start_time(pid) == start, "another process");
+        let tty = &snapshot.get(pid).context("no process")?.tty;
+        Ok(snapshot.pane_processes(pid, tty))
+    })
+    .await?
+}
+
+/// Whether the agent is still in front, and nothing runs with it but its own helpers.
+fn is_alone(rows: &[ProcessInfo], agent: u32, helpers: &Helpers) -> Result<(), Refused> {
+    if find(rows)?.agent.pid != agent {
+        return Err(Awake::Changed.into());
+    }
+    let started = |pid| Some(axon_mux::proc::started_at(pid)?.into());
+    match child(rows, agent, helpers, started) {
+        Some(child) => Err(Refused::Child(base(&child.comm).into())),
+        None => Ok(()),
+    }
 }
 
 /// How the agent hangs on the process that its pane was started with.
@@ -353,23 +475,37 @@ fn waits_for_messages(row: &ProcessInfo) -> bool {
     }
 }
 
-/// The first process that is neither the agent nor one of the helpers that it has
-/// started with itself.
-fn child(
-    rows: &[ProcessInfo],
+/// Whether this is the agent itself, which a script of its package has started.
+fn is_same(agent: &ProcessInfo, row: &ProcessInfo) -> bool {
+    let name = |word: Option<&String>| word.map(|w| base(w).trim_end_matches(".js").to_owned());
+    row.ppid == agent.pid
+        && agent.argv.len() > 1
+        && !row.argv.is_empty()
+        && name(agent.argv.get(1)) == name(row.argv.first())
+        && agent.argv[2..] == row.argv[1..]
+}
+
+/// The first process that is neither the agent nor certainly one of its own helpers.
+fn child<'a>(
+    rows: &'a [ProcessInfo],
     agent: u32,
+    helpers: &Helpers,
     started: impl Fn(u32) -> Option<chrono::DateTime<Utc>>,
-) -> Option<&ProcessInfo> {
-    let begun = started(agent);
+) -> Option<&'a ProcessInfo> {
+    let own = rows.iter().find(|row| row.pid == agent);
+    let own: Vec<u32> = (rows.iter())
+        .filter(|row| row.pid == agent || own.is_some_and(|own| is_same(own, row)))
+        .map(|row| row.pid)
+        .collect();
     rows.iter().find(|row| {
-        let is_known = row.pid == agent || row.pid == rows[0].pid;
+        let is_known = own.contains(&row.pid) || row.pid == rows[0].pid;
         if is_known || row.stat.starts_with('Z') || waits_for_messages(row) {
             return false;
         }
         // The one that the agent itself has started, which this one belongs to.
         let mut top = *row;
         for _ in 0..rows.len() {
-            if top.ppid == agent {
+            if own.contains(&top.ppid) {
                 break;
             }
             match rows.iter().find(|p| p.pid == top.ppid) {
@@ -377,15 +513,13 @@ fn child(
                 None => return true,
             }
         }
-        let is_command = is_shell(&top.comm)
-            && (top.argv.iter().skip(1)).any(|a| a.starts_with('-') && a.ends_with('c'));
-        let within = |pid, from: Option<chrono::DateTime<Utc>>, limit| {
-            matches!((started(pid), from), (Some(at), Some(from)) if at - from <= limit)
+        let is_early = || {
+            let limit = HELPERS_OF_HELPERS_WITHIN;
+            matches!((started(row.pid), started(top.pid)), (Some(at), Some(from)) if at - from <= limit)
         };
-        let is_helper = top.ppid == agent
-            && !is_command
-            && within(top.pid, begun, HELPERS_WITHIN)
-            && within(row.pid, started(top.pid), HELPERS_OF_HELPERS_WITHIN);
+        let is_helper = own.contains(&top.ppid)
+            && helpers.knows(&top.argv)
+            && (top.pid == row.pid || is_early());
         !is_helper
     })
 }
@@ -476,6 +610,16 @@ const PASTE: (&[u8], &[u8]) = (b"\x1b[200~", b"\x1b[201~");
 /// A single key or an escape sequence, and no text.
 fn is_key(stroke: &[u8]) -> bool {
     (stroke[0] < 0x20 || stroke[0] == 0x7f) && !stroke.starts_with(PASTE.0)
+}
+
+/// Whether something else may be in front after this one, such as a dialog, a menu or no
+/// agent any more. Whoever only moves within the box or takes text from it stays there.
+fn may_switch(stroke: &[u8]) -> bool {
+    let stays: [&[u8]; 12] = [
+        b"\x7f", b"\x08", b"\x01", b"\x05", b"\x0b", b"\x15", b"\x17", b"\x1b[C", b"\x1b[D",
+        b"\x1b[H", b"\x1b[F", b"\x1b[3~",
+    ];
+    is_key(stroke) && !stays.contains(&stroke)
 }
 
 /// Text that arrives at once is taken for a paste, and Enter soon after it for a new
@@ -586,6 +730,11 @@ impl Mesh {
     pub(crate) async fn hand(&self, instance: &InstanceId) -> Result<(Hand, Option<SleepState>)> {
         self.sleep.hold(instance);
         let hand = Hand(self.clone(), instance.clone());
+        // Almost always. Whoever begins to put it to sleep notes that first, and then
+        // looks for this hand.
+        if !SleepService::new(self.store.clone()).may_be(instance.as_str()) {
+            return Ok((hand, None));
+        }
         let id = instance.clone();
         let state = self.db(move |m| Ok(SleepService::new(m.store.clone()).state_of(&id)?));
         Ok((hand, state.await?))
@@ -645,13 +794,20 @@ impl Mesh {
         self.sleep.watched.lock().unwrap().contains_key(instance)
     }
 
+    fn sleeps_after(&self) -> Option<i64> {
+        SleepService::new(self.store.clone()).sleeps_after()
+    }
+
     /// The user has looked at this pane or has written something there.
     pub(crate) fn note_use(&self, key: &PaneKey) {
         let key = key.clone();
-        self.in_background(move |m| {
-            let now = Utc::now().timestamp();
-            Ok(SleepService::new(m.store.clone()).note_use(&[key], now)?)
-        });
+        let now = Utc::now().timestamp();
+        self.sleep.used.lock().unwrap().insert(key.clone(), now);
+        // It counts from the moment when the user sets that.
+        if self.sleeps_after().is_none() {
+            return;
+        }
+        self.in_background(move |m| Ok(SleepService::new(m.store.clone()).note_use(&[key], now)?));
     }
 
     /// One that sleeps takes messages like one that works: they wait, and wake it.
@@ -669,7 +825,7 @@ impl Mesh {
 
     /// The same for the sessions that a phone has open.
     pub(crate) fn note_sessions_shown(&self, open: HashSet<String>) {
-        if open.is_empty() {
+        if open.is_empty() || self.sleeps_after().is_none() {
             return;
         }
         self.in_background(move |m| {
@@ -685,9 +841,23 @@ impl Mesh {
         });
     }
 
+    /// Does not ask the database for a pane whose agent is certainly awake.
     pub(crate) async fn sleeper(&self, key: &PaneKey) -> Result<Option<Sleeper>> {
+        if !SleepService::new(self.store.clone()).may_be(&key.to_string()) {
+            return Ok(None);
+        }
         let key = key.clone();
         self.db(move |m| Ok(SleepService::new(m.store.clone()).get(&key)?))
+            .await
+    }
+
+    /// The same with all that is needed to wake it.
+    async fn kept(&self, key: &PaneKey) -> Result<Option<Kept>> {
+        if self.sleeper(key).await?.is_none() {
+            return Ok(None);
+        }
+        let key = key.clone();
+        self.db(move |m| Ok(SleepService::new(m.store.clone()).kept(&key)?))
             .await
     }
 
@@ -698,14 +868,14 @@ impl Mesh {
         lines: usize,
         ansi: bool,
     ) -> Result<Option<String>> {
-        let row = self.sleeper(key).await?;
-        let Some(row) = row.filter(|row| row.state != SleepState::Waking) else {
+        let kept = self.kept(key).await?;
+        let Some(kept) = kept.filter(|kept| kept.row.state != SleepState::Waking) else {
             return Ok(None);
         };
         let text = if ansi {
-            row.screen
+            kept.screen
         } else {
-            without_colours(&row.screen)
+            without_colours(&kept.screen)
         };
         let skipped = text.lines().count().saturating_sub(lines);
         Ok(Some(
@@ -714,7 +884,7 @@ impl Mesh {
     }
 
     /// Ends the agent if nothing speaks against it.
-    pub(crate) async fn sleep_now(&self, key: &PaneKey) -> Result<()> {
+    pub(crate) async fn sleep_now(&self, key: &PaneKey, wish: Wish) -> Result<()> {
         let pane = match self.live_pane(key).await {
             Ok(pane) => pane,
             Err(_) if self.sleeper(key).await?.is_some() => return Ok(()),
@@ -731,18 +901,35 @@ impl Mesh {
         };
         // From here on whoever comes finds that it sleeps, and whoever was there
         // before is seen by the second look.
-        let (bed, reported) = bed;
+        let Ready {
+            bed,
+            reported,
+            agent,
+            helpers,
+        } = bed;
         let session = bed.session_id.clone();
+        let used = self.sleep.used.lock().unwrap().get(key).copied();
+        let used_key = key.clone();
         let begun = self
             .db(move |m| {
-                let now = Utc::now().timestamp();
-                Ok(SleepService::new(m.store.clone()).begin(&bed, now)?)
+                let sleep = SleepService::new(m.store.clone());
+                if let Some(used) = used {
+                    sleep.note_use(&[used_key], used)?;
+                }
+                Ok(sleep.begin(&bed, Utc::now().timestamp(), wish)?)
             })
             .await?;
         if let Err(why) = begun {
             return Err(Refused::from(why).into());
         }
-        let mut ends = self.last_key(&id) == looked_at && !self.is_used(&id, &session, reported);
+        #[cfg(test)]
+        self.pause("a process before it ends").await;
+        // It may have started something since the first look.
+        let still = processes_of(&pane)
+            .await
+            .is_ok_and(|rows| is_alone(&rows, agent, &helpers).is_ok());
+        let mut ends =
+            still && self.last_key(&id) == looked_at && !self.is_used(&id, &session, reported);
         if ends {
             let pane = pane.clone();
             ends = self
@@ -756,28 +943,29 @@ impl Mesh {
         self.end(&pane).await
     }
 
-    /// False if it has been asked to end already.
-    async fn stay(&self, key: &PaneKey, id: &InstanceId) -> Result<bool> {
+    async fn stay(&self, key: &PaneKey, id: &InstanceId) -> Result<Stay> {
         let (key, id) = (key.clone(), id.clone());
-        let stays = self
+        let stay = self
             .db(move |m| Ok(SleepService::new(m.store.clone()).stay(&key, &id)?))
             .await?;
-        if stays {
+        if stay == Stay::Stays {
             // A message may have come meanwhile.
             self.notify.notify_one();
         }
-        Ok(stays)
+        Ok(stay)
     }
 
     /// The daemon may have stopped before it asked the agent to end. Nobody knows what
-    /// has come since, so it stays. Whoever has been asked has to end.
-    async fn end_or_stay(&self, key: &PaneKey) -> Result<()> {
-        let Ok(pane) = self.live_pane(key).await else {
-            return Ok(());
-        };
-        if self.stay(key, &pane.instance_id).await? {
+    /// has come since, so it stays. Whoever has been asked has to end, but only this
+    /// launch: by now there can be another one.
+    async fn end_or_stay(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
+        if self.stay(key, id).await? != Stay::Asked {
             return Ok(());
         }
+        let launch = id.clone();
+        let pane = self
+            .db(move |m| Ok(WorkspaceTreeService::new(m.store.clone()).instance(&launch)?))
+            .await?;
         self.end(&pane).await
     }
 
@@ -804,11 +992,7 @@ impl Mesh {
     }
 
     /// Everything that has to be known before it ends, or what speaks against it.
-    /// With it comes when the agent has last reported anything.
-    async fn bedtime(
-        &self,
-        pane: &PaneInstance,
-    ) -> Result<Result<(Bedtime, Option<i64>), Refused>> {
+    async fn bedtime(&self, pane: &PaneInstance) -> Result<Result<Ready, Refused>> {
         let (key, id) = (&pane.pane_key, &pane.instance_id);
         let instance = pane.clone();
         let (awake, record) = self
@@ -838,23 +1022,27 @@ impl Mesh {
         if gate.gate.state != GateState::Idle || gate.refusal.is_some() || self.has_dialog(id) {
             return Ok(Err(Awake::Busy.into()));
         }
-        let (child_pid, start) = (pane.child_pid, pane.child_start_time);
-        let rows = tokio::task::spawn_blocking(move || -> Result<Vec<ProcessInfo>> {
-            let pid = child_pid.context("no process")?;
-            let snapshot = ProcessSnapshot::capture()?;
-            ensure!(axon_mux::read_start_time(pid) == start, "another process");
-            let tty = &snapshot.get(pid).context("no process")?.tty;
-            Ok(snapshot.pane_processes(pid, tty))
-        })
-        .await??;
+        let rows = processes_of(pane).await?;
         let found = match find(&rows) {
             Ok(found) if found.provider == record.session.provider => found,
             Ok(_) => return Ok(Err(Awake::NoAgent.into())),
             Err(why) => return Ok(Err(why)),
         };
-        let started = |pid| Some(axon_mux::proc::started_at(pid)?.into());
-        if let Some(child) = child(&rows, found.agent.pid, started) {
-            return Ok(Err(Refused::Child(base(&child.comm).into())));
+        let helpers = {
+            let (provider, pid) = (found.provider, found.agent.pid);
+            let (argv, cwd) = (found.agent.argv.clone(), record.session.cwd.clone());
+            let mut env = self.providers.env.clone();
+            tokio::task::spawn_blocking(move || {
+                // It may have a folder of its own for its settings.
+                let names = axon_providers::config_dir_env_keys(provider);
+                names.iter().for_each(|name| drop(env.remove(*name)));
+                env.extend(axon_mux::read_process_env_keys(pid, names).unwrap_or_default());
+                Helpers::of(provider, &argv, &cwd, &env)
+            })
+            .await?
+        };
+        if let Err(why) = is_alone(&rows, found.agent.pid, &helpers) {
+            return Ok(Err(why));
         }
         if found.provider == ProviderId::Claude {
             // Only this file tells later that its input box is there.
@@ -878,7 +1066,7 @@ impl Mesh {
             .mux
             .peek_capture(key.pane_id(), lines.into(), true)
             .await?;
-        let reported = record.hook_at;
+        let (reported, agent) = (record.hook_at, found.agent.pid);
         let bed = Bedtime {
             pane: pane.clone(),
             session_id: record.session.id,
@@ -889,7 +1077,12 @@ impl Mesh {
             cols,
             rows: lines,
         };
-        Ok(Ok((bed, reported)))
+        Ok(Ok(Ready {
+            bed,
+            reported,
+            agent,
+            helpers,
+        }))
     }
 
     /// The command that brings the same agent back, and its folder.
@@ -929,19 +1122,20 @@ impl Mesh {
         let Some(env) = env else {
             return Ok(Err("its environment cannot be read".into()));
         };
-        let from_daemon = |name: &str| self.providers.env.get(name);
-        let differs = |name: &&&str| env.get(**name) != from_daemon(name);
-        let mut other: Vec<&&str> = COMPARED.iter().filter(differs).collect();
-        if let Root::Shell(shell) = &found.root
-            && !other.is_empty()
-        {
+        // It must get the same again from where the next launch gets it.
+        let shell: &[String] = match &found.root {
+            Root::Agent => &[],
+            Root::Shell(shell) => shell,
+        };
+        let Some(next) = self.env_of_next(shell).await else {
+            return Ok(Err("what its shell sets cannot be read".into()));
+        };
+        let mut other: Vec<&&str> = (COMPARED.iter())
+            .filter(|name| env.get(**name) != next.get(**name))
+            .collect();
+        if !shell.is_empty() {
             // The user may have changed the path since, like everybody does.
             other.retain(|name| **name != "PATH");
-            if !other.is_empty() {
-                let fresh = env_of_shell(shell, &self.providers.env).await;
-                let fresh = fresh.unwrap_or_default();
-                other.retain(|name| env.get(**name) != fresh.get(**name));
-            }
         }
         if let Some(name) = other.first() {
             return Ok(Err(format!("{name} was set for it alone")));
@@ -950,10 +1144,7 @@ impl Mesh {
             .iter()
             .chain(SETTINGS);
         let kept = kept.filter_map(|name| Some(((*name).to_owned(), env.get(*name)?.clone())));
-        let needs = COMPARED.iter().filter(|name| match found.root {
-            Root::Agent => env.contains_key(**name),
-            Root::Shell(_) => false,
-        });
+        let needs = COMPARED.iter().filter(|name| env.contains_key(**name));
         let argv = wake::resumed(
             provider,
             &again,
@@ -1026,27 +1217,68 @@ impl Mesh {
         Ok(Ok((launch, folder)))
     }
 
+    /// What a new launch gets by itself, from the daemon or from a new shell.
+    async fn env_of_next(&self, shell: &[String]) -> Option<HashMap<String, String>> {
+        match shell.is_empty() {
+            true => Some(self.providers.env.clone().into_iter().collect()),
+            false => env_of_shell(shell, &self.providers.env).await,
+        }
+    }
+
+    /// Whether variables have come or gone since it was put to sleep. Their values are
+    /// not kept anywhere, as they can be secrets, so another value is not noticed.
+    async fn env_change(&self, launch: &Launch) -> Option<String> {
+        let now = self.env_of_next(&launch.shell).await?;
+        COMPARED.iter().find_map(|name| {
+            let (before, now) = (
+                launch.needs.iter().any(|needed| needed == name),
+                now.contains_key(*name),
+            );
+            match (before, now) {
+                (true, false) => Some(format!("{ENV_CHANGED}: {name} is not set any more")),
+                (false, true) => Some(format!("{ENV_CHANGED}: {name} is set now")),
+                _ => None,
+            }
+        })
+    }
+
     /// Starts it again, unless that is under way. Returns once its terminal is there,
     /// which is before its input box. None: it does not sleep.
+    ///
+    /// What has begun goes on if whoever asked for it does not wait any longer.
     pub(crate) async fn wake(&self, key: &PaneKey) -> Result<Option<SleepState>> {
+        self.wake_for(key, false).await
+    }
+
+    /// `insists`: the user has asked for just this, and so gets it in another environment,
+    /// too, if he was told of that.
+    async fn wake_for(&self, key: &PaneKey, insists: bool) -> Result<Option<SleepState>> {
+        if !SleepService::new(self.store.clone()).may_be(&key.to_string()) {
+            return Ok(None);
+        }
+        let (mesh, key) = (self.clone(), key.clone());
+        tokio::spawn(async move { mesh.wake_it(&key, insists).await }).await?
+    }
+
+    async fn wake_it(&self, key: &PaneKey, insists: bool) -> Result<Option<SleepState>> {
         let limit = Instant::now() + 2 * GRACE;
-        let row = loop {
-            match self.sleeper(key).await? {
+        let kept = loop {
+            match self.kept(key).await? {
                 None => return Ok(None),
-                Some(row) if row.state != SleepState::Ending => break row,
+                Some(kept) if kept.row.state != SleepState::Ending => break kept,
                 _ if Instant::now() > limit => {
                     return Err(Error::Conflict("the agent has not ended yet").into());
                 }
                 _ => sleep(LOOK).await,
             }
         };
-        if row.state == SleepState::Waking {
-            return Ok(Some(row.state));
+        if kept.row.state == SleepState::Waking {
+            return Ok(Some(kept.row.state));
         }
         // Others wait for the lock, and this can take a moment. Nothing changes any more
         // in the conversation of one that sleeps.
-        let command_of = |row: &Sleeper| {
-            let (provider, launch) = (row.provider, row.launch.clone());
+        let command_of = |kept: &Kept| {
+            let (provider, launch) = (kept.row.provider, kept.launch.clone());
             tokio::task::spawn_blocking(move || {
                 let known = wake::Known {
                     mode_key: launch.mode_key,
@@ -1056,26 +1288,40 @@ impl Mesh {
                 command_now(provider, &launch, known)
             })
         };
-        let launch = row.launch.clone();
-        let mut command = command_of(&row).await?;
+        let launch = kept.launch.clone();
+        let is_told = insists && kept.row.error.starts_with(ENV_CHANGED);
+        let (command, change) = tokio::join!(command_of(&kept), async {
+            match is_told {
+                true => None,
+                false => self.env_change(&launch).await,
+            }
+        });
+        let mut command = command?;
+        if let Some(change) = change {
+            command = Err(change);
+        }
+        // Until somebody follows it, or has noted that it does not start.
+        let _starting = Starting::new(self, key);
         let _guard = self.lifecycle.lock().await;
         let target = key.clone();
         let reserved = self
             .db(move |m| Ok(SleepService::new(m.store.clone()).wake(&target)?))
             .await?;
-        let Some((row, pane)) = reserved else {
+        let Some((kept, pane)) = reserved else {
             // Somebody else was faster.
             return Ok(self.sleeper(key).await?.map(|row| row.state));
         };
-        if row.launch != launch {
+        if kept.launch != launch {
             // It has been awake meanwhile.
-            command = command_of(&row).await?;
+            command = command_of(&kept).await?;
         }
         self.forget_status(&pane.instance_id);
         self.now_wakes(&pane.instance_id);
         self.topology_wake.notify_one();
+        #[cfg(test)]
+        self.pause("before it is started").await;
         let id = pane.instance_id.clone();
-        let started = self.start_again(key, row, pane, command).await;
+        let started = self.start_again(key, kept, pane, command).await;
         if started.is_err() {
             // Whatever has become of it, somebody has to follow it.
             self.bring_up_later(key.clone(), id);
@@ -1086,25 +1332,22 @@ impl Mesh {
     async fn start_again(
         &self,
         key: &PaneKey,
-        row: Sleeper,
+        Kept { row, launch, .. }: Kept,
         pane: PaneInstance,
         command: Result<Vec<String>, String>,
     ) -> Result<Option<SleepState>> {
-        let env = &self.providers.env;
-        let missing = (row.launch.needs.iter()).find(|name| !env.contains_key(name.as_str()));
         let has_folder = Path::new(&row.cwd).is_dir();
-        let was_tried = missing.is_none() && has_folder && command.is_ok();
-        let started = match missing {
-            Some(name) => Err(anyhow::anyhow!("{name} is not set any more")),
-            None if !has_folder => Err(anyhow::anyhow!("its folder {} is not there", row.cwd)),
-            None => match command {
+        let was_tried = has_folder && command.is_ok();
+        let started = match has_folder {
+            false => Err(anyhow::anyhow!("its folder {} is not there", row.cwd)),
+            true => match command {
                 Err(why) => Err(anyhow::anyhow!(why)),
                 Ok(argv) => {
                     let mut request = SpawnRequest::new(key.pane_id(), argv);
                     request.instance_id = pane.instance_id.clone();
                     // A shell gives it to the agent alone.
-                    if row.launch.shell.is_empty() {
-                        request.env = row.launch.env.clone();
+                    if launch.shell.is_empty() {
+                        request.env = launch.env.clone();
                     }
                     request.cwd = Some(row.cwd.clone().into());
                     (request.cols, request.rows) = (row.cols, row.rows);
@@ -1193,12 +1436,17 @@ impl Mesh {
         });
     }
 
+    /// One is enough for each launch.
     fn bring_up_later(&self, key: PaneKey, id: InstanceId) {
         self.now_wakes(&id);
+        if !self.sleep.followed.lock().unwrap().insert(id.clone()) {
+            return;
+        }
         let mesh = self.clone();
         tokio::spawn(async move {
             mesh.bring_up(&key, &id).await;
             mesh.sleep.waking.lock().unwrap().remove(&id);
+            mesh.sleep.followed.lock().unwrap().remove(&id);
             // Messages have waited for it.
             mesh.notify.notify_one();
         });
@@ -1206,7 +1454,10 @@ impl Mesh {
 
     /// Waits for the input box, and then writes what the user has typed meanwhile.
     async fn bring_up(&self, key: &PaneKey, id: &InstanceId) {
-        let begun = Instant::now();
+        let mut follow = Follow {
+            begun: Instant::now(),
+            was_ready: false,
+        };
         let mut stop = self.stop.clone();
         let mut pause = LOOK;
         loop {
@@ -1214,11 +1465,13 @@ impl Mesh {
                 _ = stop.wait_for(|stop| *stop) => return,
                 _ = sleep(pause) => {}
             }
+            let age = follow.begun.elapsed();
             // Nobody else would go on with it, and what is held would stay for ever.
-            pause = match self.look_whether_up(key, id, begun).await {
+            pause = match self.look_whether_up(key, id, &mut follow).await {
                 Ok(true) => return,
                 // It may wait for the user, who sees its terminal.
-                Ok(false) if begun.elapsed() > SHOWN_AFTER => Duration::from_millis(500),
+                Ok(false) if age > 10 * SHOWN_AFTER => Duration::from_secs(2),
+                Ok(false) if age > SHOWN_AFTER => Duration::from_millis(500),
                 Ok(false) => LOOK,
                 Err(error) => {
                     tracing::warn!(pane = %key, %error, "cannot follow an agent that wakes up");
@@ -1233,7 +1486,7 @@ impl Mesh {
         &self,
         key: &PaneKey,
         id: &InstanceId,
-        begun: Instant,
+        follow: &mut Follow,
     ) -> Result<bool> {
         let row = self.sleeper(key).await?;
         let Some(row) =
@@ -1241,53 +1494,175 @@ impl Mesh {
         else {
             return Ok(true);
         };
-        {
-            let is_ready = self.has_input_box(key, id, row.provider).await;
-            if !is_ready && !row.is_shown && begun.elapsed() >= SHOWN_AFTER {
-                let (key, id) = (key.clone(), id.clone());
-                self.db(move |m| Ok(SleepService::new(m.store.clone()).show(&key, &id)?))
-                    .await?;
-                return Ok(false);
+        let there = self.what_is_there(key, id, &row, QUIET).await;
+        let is_up = match there {
+            There::Box(agent) => {
+                follow.was_ready = true;
+                self.write_held(key, id, &row, agent).await? && self.is_up(key, id).await?
             }
-            // Nothing waits for the box of one that the user sees anyway, or its own
-            // keys may be in it by now.
-            if (is_ready || row.is_shown) && self.write_held(key, id, is_ready).await? {
-                let took = begun.elapsed().as_millis() as u64;
-                tracing::info!(pane = %key, took, "an agent is awake again");
-                self.topology_wake.notify_one();
+            // The user has ended it or left the conversation. What is held is not for
+            // what is there now.
+            There::OnlyShell if follow.was_ready => {
+                self.give_back(key, id).await?;
+                self.is_up(key, id).await?
+            }
+            There::Moved if follow.was_ready || row.is_shown => {
+                self.give_back(key, id).await?;
+                self.is_up(key, id).await?
+            }
+            // It did not start. In the shell nobody finds out why it is not there.
+            There::OnlyShell if self.last_key(id).is_none() => {
+                self.give_up(key, id).await?;
                 return Ok(true);
             }
+            // The user sees its terminal, and it has said that it is there. Keys that were
+            // held still wait for its box.
+            There::Agent | There::Works(_) if row.is_shown && self.has_told(id).await? => {
+                self.is_up(key, id).await?
+            }
+            _ => false,
+        };
+        if is_up {
+            let took = follow.begun.elapsed().as_millis() as u64;
+            tracing::info!(pane = %key, took, "an agent is awake again");
+            self.topology_wake.notify_one();
+            return Ok(true);
+        }
+        let has_box = matches!(there, There::Box(_));
+        if !has_box && !row.is_shown && follow.begun.elapsed() >= SHOWN_AFTER {
+            let (key, id) = (key.clone(), id.clone());
+            self.db(move |m| Ok(SleepService::new(m.store.clone()).show(&key, &id)?))
+                .await?;
         }
         Ok(false)
     }
 
-    /// True if nothing is held any more.
-    async fn write_held(&self, key: &PaneKey, id: &InstanceId, is_ready: bool) -> Result<bool> {
+    /// False if keys are still held for it.
+    async fn is_up(&self, key: &PaneKey, id: &InstanceId) -> Result<bool> {
+        let (pane, instance) = (key.clone(), id.clone());
+        let is_up = self
+            .db(move |m| Ok(SleepService::new(m.store.clone()).is_up(&pane, &instance)?))
+            .await?;
+        // Or somebody else has settled it.
+        Ok(is_up || !self.is_waking(key, id).await?)
+    }
+
+    /// Whether this launch has reported anything about its conversation.
+    async fn has_told(&self, id: &InstanceId) -> Result<bool> {
+        let id = id.clone();
+        let record = self
+            .db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(id.as_str())?))
+            .await?;
+        Ok(record.is_some_and(|r| r.active && r.state_known && r.hook_at.is_some()))
+    }
+
+    /// The agent has ended at once, and only its shell is left. That ends, too, and the
+    /// pane sleeps on with all that waits for it, until somebody tries again.
+    async fn give_up(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
+        let screen = self.mux.peek_capture(key.pane_id(), 24, false).await;
+        let screen = screen.unwrap_or_default();
+        let last = screen.lines().map(str::trim).rfind(|line| {
+            // Not the prompt of the shell, if it is there already.
+            line.chars().filter(|c| c.is_alphabetic()).count() > 8
+        });
+        let why = match last {
+            Some(line) => format!(
+                "it has ended at once: {}",
+                axon_providers::clip_line(line, 200)
+            ),
+            None => "it has ended at once".to_owned(),
+        };
+        let launch = id.clone();
+        self.db(move |m| Ok(SleepService::new(m.store.clone()).note_error(&launch, &why)?))
+            .await?;
+        self.mux.kill_pane_tree(key.pane_id(), id, GRACE).await?;
+        let limit = Instant::now() + GRACE;
+        while self.is_waking(key, id).await? && Instant::now() < limit {
+            sleep(LOOK).await;
+        }
+        Ok(())
+    }
+
+    /// Nothing writes what is held any more. The user gets it to look at.
+    async fn give_back(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
+        let (key, id) = (key.clone(), id.clone());
+        self.db(move |m| Ok(SleepService::new(m.store.clone()).give_back(&key, &id)?))
+            .await
+    }
+
+    /// Writes what is held into the input box of this process. True if nothing is left.
+    async fn write_held(
+        &self,
+        key: &PaneKey,
+        id: &InstanceId,
+        row: &Sleeper,
+        agent: u32,
+    ) -> Result<bool> {
+        let mut looked = Instant::now();
+        let mut may_have_switched = false;
         loop {
             let (pane, instance) = (key.clone(), id.clone());
             let held = self
                 .db(move |m| Ok(SleepService::new(m.store.clone()).held_keys(&pane, &instance)?))
                 .await?;
             if held.is_empty() {
-                let (pane, instance) = (key.clone(), id.clone());
-                let is_up = self
-                    .db(move |m| Ok(SleepService::new(m.store.clone()).is_up(&pane, &instance)?))
-                    .await?;
-                match is_up {
-                    true => return Ok(true),
-                    // A key has come in between.
-                    false if self.is_waking(key, id).await? => continue,
-                    false => return Ok(true),
-                }
+                return Ok(true);
             }
-            if !is_ready || !self.may_drain(key, id).await? {
+            if !self.may_drain(key, id).await? {
                 return Ok(false);
             }
             for stroke in strokes(&held) {
-                for part in pieces(stroke) {
-                    self.write_part(key, id, part, is_key(stroke)).await?;
+                let goes_on = if may_have_switched {
+                    self.still_has_box(key, id, row, agent).await
+                } else {
+                    looked.elapsed() < QUIET_AFTER_ENTER || self.is_in_front(key, id, agent).await
+                };
+                if !goes_on {
+                    // It asks something, shows a menu or is gone. Later, this would come
+                    // in the middle of what the user types until then.
+                    self.give_back(key, id).await?;
+                    return Ok(true);
                 }
+                if may_have_switched || looked.elapsed() >= QUIET_AFTER_ENTER {
+                    looked = Instant::now();
+                }
+                for part in pieces(stroke) {
+                    self.write_part(key, id, part).await?;
+                }
+                may_have_switched = may_switch(stroke);
                 sleep(pause_after(stroke)).await;
+            }
+        }
+    }
+
+    /// Whether this process still has the keyboard and asks nothing.
+    async fn is_in_front(&self, key: &PaneKey, id: &InstanceId, agent: u32) -> bool {
+        if self.has_dialog(id) {
+            return false;
+        }
+        let rows = self.mux.inspect_pane_processes(key.pane_id()).await;
+        rows.is_ok_and(|rows| match gate::foreground(&rows) {
+            Foreground::Agent(found) => found.pid == agent,
+            _ => false,
+        })
+    }
+
+    /// After a key that can have begun, opened or ended something: the same process works
+    /// now in the same conversation, or nothing has come up for a while.
+    async fn still_has_box(
+        &self,
+        key: &PaneKey,
+        id: &InstanceId,
+        row: &Sleeper,
+        agent: u32,
+    ) -> bool {
+        let limit = Instant::now() + 3 * QUIET_AFTER_ENTER;
+        loop {
+            match self.what_is_there(key, id, row, QUIET_AFTER_ENTER).await {
+                There::Box(found) | There::Works(found) => return found == agent,
+                There::OnlyShell | There::Moved => return false,
+                _ if Instant::now() > limit => return false,
+                _ => sleep(LOOK).await,
             }
         }
     }
@@ -1315,31 +1690,42 @@ impl Mesh {
         Ok(true)
     }
 
-    /// Text that stands there twice can be seen, so it is dropped once it is written. A
-    /// key that is pressed twice may answer something, so that is dropped before. If
-    /// nobody knows whether the agent has got it, it is not pressed again.
-    async fn write_part(
-        &self,
-        key: &PaneKey,
-        id: &InstanceId,
-        part: &[u8],
-        is_key: bool,
-    ) -> Result<()> {
-        let drop_it = || {
-            let (pane, instance, count) = (key.clone(), id.clone(), part.len());
-            self.db(move |m| {
-                Ok(SleepService::new(m.store.clone()).drop_keys(&pane, &instance, count)?)
+    /// It is noted before that this is being written. If nobody knows then whether it has
+    /// arrived, also because the daemon stops, it is not written again, and nothing that
+    /// follows it is written by itself: the user gets all that to look at.
+    async fn write_part(&self, key: &PaneKey, id: &InstanceId, part: &[u8]) -> Result<()> {
+        let note =
+            |f: fn(&SleepService, &PaneKey, &InstanceId, usize) -> axon_dispatch::Result<bool>| {
+                let (pane, instance, count) = (key.clone(), id.clone(), part.len());
+                self.db(move |m| {
+                    Ok(f(
+                        &SleepService::new(m.store.clone()),
+                        &pane,
+                        &instance,
+                        count,
+                    )?)
+                })
+            };
+        let doubt = || {
+            note(|sleep, key, _, _| {
+                sleep.doubt(key)?;
+                Ok(true)
             })
         };
-        if is_key {
-            drop_it().await?;
+        if !note(SleepService::will_write).await? {
+            // What became of the part before could not be noted.
+            doubt().await?;
+            return Err(Error::Conflict("what was held has changed").into());
         }
+        #[cfg(test)]
+        self.pause("a held key").await;
         let write = self.mux.write_control_input(key.pane_id(), id, part);
-        let written = self.write_keys(id, part, write).await;
-        let Err(error) = written else {
-            if !is_key {
-                drop_it().await?;
-            }
+        let Err(error) = self.write_keys(id, part, write).await else {
+            note(|sleep, key, id, _| {
+                sleep.has_written(key, id, true)?;
+                Ok(true)
+            })
+            .await?;
             return Ok(());
         };
         let has_not_come = match &error {
@@ -1350,55 +1736,100 @@ impl Mesh {
             ),
             _ => false,
         };
-        if is_key && has_not_come {
-            let (pane, part) = (key.clone(), part.to_vec());
-            self.db(move |m| Ok(SleepService::new(m.store.clone()).return_keys(&pane, &part)?))
-                .await?;
+        if has_not_come {
+            note(|sleep, key, id, _| {
+                sleep.has_written(key, id, false)?;
+                Ok(true)
+            })
+            .await?;
+        } else {
+            tracing::warn!(pane = %key, %error, "what was typed may not have arrived");
+            doubt().await?;
         }
         Err(error.into())
     }
 
-    /// Whether it reads single keys, has set its terminal up like at its input box,
-    /// and does not draw. No text on the screen is looked at.
-    async fn has_input_box(&self, key: &PaneKey, id: &InstanceId, provider: ProviderId) -> bool {
+    /// Whether the agent that was started reads single keys, has set its terminal up like
+    /// at its input box, and does not draw. No text on the screen is looked at.
+    async fn what_is_there(
+        &self,
+        key: &PaneKey,
+        id: &InstanceId,
+        row: &Sleeper,
+        quiet: Duration,
+    ) -> There {
         let Ok(rows) = self.mux.inspect_pane_processes(key.pane_id()).await else {
-            return false;
+            return There::Unknown;
         };
-        let Foreground::Agent(agent) = gate::foreground(&rows) else {
-            return false;
+        let agent = match gate::foreground(&rows) {
+            Foreground::Agent(agent) if agent.provider_id == row.provider => agent,
+            // As long as the agent runs, or has not begun, the shell still has its command.
+            Foreground::Shell
+                if rows.len() == 1
+                    && !rows[0].argv.is_empty()
+                    && rows[0].argv.last().is_none_or(|last| last != WAKER)
+                    && plain_shell(&rows[0].argv).is_some() =>
+            {
+                return There::OnlyShell;
+            }
+            _ => return There::Unknown,
         };
-        let Some(root) = rows.first().filter(|r| r.tty_raw != Some(false)) else {
-            return false;
-        };
-        let Ok((_, offset)) = self.mux.capture_with_offset(key.pane_id(), 1, false).await else {
-            return false;
-        };
-        let (_, changed) = self.record_pane_output(id, offset);
-        let Some(program) = self.providers.registry.get(provider) else {
-            return false;
-        };
-        // Claude tells it in its own file, which is read below.
-        let tells = provider == ProviderId::Claude;
-        let has_box = root.modes.is_some_and(|m| {
-            m.bracketed_paste && (tells || program.is_ready_at_start(m.cursor_shown))
-        });
-        if !has_box || changed.elapsed() < QUIET {
-            return false;
-        }
-        let file = {
+        let record = {
             let id = id.clone();
-            let record = self
-                .db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(id.as_str())?));
-            record.await.ok().flatten().map(|r| r.transcript_path)
+            self.db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(id.as_str())?))
+        };
+        let Ok(Some(record)) = record.await else {
+            return There::Unknown;
+        };
+        let Some(program) = self.providers.registry.get(row.provider) else {
+            return There::Unknown;
         };
         let env = &self.providers.env;
         let own = program
-            .own_state(agent.pid, &file.unwrap_or_default(), env)
+            .own_state(agent.pid, &record.transcript_path, env)
             .await;
-        match own {
-            Some(own) => own.status == OwnStatus::Idle,
-            // It writes that file before anybody can type.
-            None => !tells,
+        // It was told which conversation, or tells it itself.
+        let native = row.native_session_id.as_str();
+        let argv = rows.iter().find(|r| r.pid == agent.pid).map(|r| &r.argv);
+        let was_told = argv.is_some_and(|argv| argv.iter().any(|arg| arg.contains(native)));
+        let is_it = match &own {
+            Some(own) => own.session_id == native,
+            None => was_told,
+        };
+        if !is_it && own.is_none() {
+            return There::Unknown;
+        }
+        let Some(root) = rows.first().filter(|r| r.tty_raw != Some(false)) else {
+            return There::Agent;
+        };
+        let Ok((_, offset)) = self.mux.capture_with_offset(key.pane_id(), 1, false).await else {
+            return There::Agent;
+        };
+        let (_, changed) = self.record_pane_output(id, offset);
+        // Claude tells it in its own file, which it writes before anybody can type.
+        let tells = row.provider == ProviderId::Claude;
+        let has_box = root.modes.is_some_and(|m| {
+            m.bracketed_paste && (tells || program.is_ready_at_start(m.cursor_shown))
+        });
+        if !has_box || self.has_dialog(id) {
+            return There::Agent;
+        }
+        let status = own.map(|own| own.status);
+        let is_idle = status.map_or(!tells, |status| status == OwnStatus::Idle);
+        let works = match status {
+            Some(status) => status == OwnStatus::Busy,
+            // Its hooks tell it, and also when it asks something.
+            None => {
+                !tells
+                    && record.state_known
+                    && record.session.status == axon_proto::v1::SessionStatus::Running
+            }
+        };
+        match is_it {
+            true if works => There::Works(agent.pid),
+            true if is_idle && changed.elapsed() >= quiet => There::Box(agent.pid),
+            false if works || is_idle && changed.elapsed() >= quiet => There::Moved,
+            _ => There::Agent,
         }
     }
 
@@ -1448,10 +1879,13 @@ impl Mesh {
             .db(|m| {
                 let tree = WorkspaceTreeService::new(m.store.clone()).snapshot()?;
                 let sleep = SleepService::new(m.store.clone());
-                // Those that were not asked to end go on.
                 for row in &tree.sleepers {
+                    // Those that were not asked to end go on.
                     sleep.stay(&row.pane_key, &row.instance_id.parse()?)?;
+                    // Something may have been on its way to it.
+                    sleep.doubt(&row.pane_key)?;
                 }
+                sleep.prune()?;
                 // Nobody knows how long they have not been used.
                 let keys: Vec<_> = (tree.pane_instances.iter())
                     .map(|p| p.pane_key.clone())
@@ -1485,48 +1919,9 @@ impl Mesh {
             // One change seldom comes alone.
             sleep(Duration::from_millis(50)).await;
             while changes.try_recv().is_ok() {}
-            let rows = self
-                .db(|m| {
-                    let sleep = SleepService::new(m.store.clone());
-                    let rows = sleep.list()?;
-                    if rows.is_empty() {
-                        return Ok((rows, HashSet::new()));
-                    }
-                    let mut wanted: HashSet<PaneKey> = sleep.wanted()?.into_iter().collect();
-                    let alerts = axon_dispatch::WatchdogService::new(m.store.clone()).pending()?;
-                    wanted.extend(alerts.into_iter().filter_map(|a| a.sender_pane_key));
-                    Ok((rows, wanted))
-                })
-                .await;
-            let (rows, wanted) = match rows {
-                Ok(found) => found,
-                Err(error) => {
-                    tracing::warn!(%error, "cannot look after sleeping agents");
-                    continue;
-                }
-            };
-            failing.retain(|_, at| at.elapsed() < GRACE);
-            for row in rows {
-                let key = row.pane_key;
-                if row.state == SleepState::Asleep && wanted.contains(&key) {
-                    let mesh = self.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = mesh.wake(&key).await {
-                            tracing::warn!(pane = %key, %error, "cannot wake an agent");
-                        }
-                    });
-                } else if row.state == SleepState::Ending
-                    && Utc::now().timestamp() - row.slept_at > 2 * GRACE.as_secs() as i64
-                    && !failing.contains_key(&key)
-                {
-                    failing.insert(key.clone(), Instant::now());
-                    let mesh = self.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = mesh.end_or_stay(&key).await {
-                            tracing::warn!(pane = %key, %error, "cannot end an agent");
-                        }
-                    });
-                }
+            // Almost always.
+            if SleepService::new(self.store.clone()).has_any() {
+                self.tend(&mut failing).await;
             }
             if looked.elapsed() >= TIDY {
                 looked = Instant::now();
@@ -1544,7 +1939,75 @@ impl Mesh {
         }
     }
 
+    /// Looks once at all that sleep, end or wake up.
+    async fn tend(&self, failing: &mut HashMap<PaneKey, Instant>) {
+        let rows = self
+            .db(|m| {
+                let sleep = SleepService::new(m.store.clone());
+                let rows = sleep.list()?;
+                if rows.is_empty() {
+                    return Ok((rows, HashSet::new()));
+                }
+                let mut wanted: HashSet<PaneKey> = sleep.wanted()?.into_iter().collect();
+                let alerts = axon_dispatch::WatchdogService::new(m.store.clone()).pending()?;
+                wanted.extend(alerts.into_iter().filter_map(|a| a.sender_pane_key));
+                Ok((rows, wanted))
+            })
+            .await;
+        let (rows, wanted) = match rows {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "cannot look after sleeping agents");
+                return;
+            }
+        };
+        failing.retain(|_, at| at.elapsed() < GRACE);
+        for row in rows {
+            let key = row.pane_key;
+            let Ok(id) = row.instance_id.parse::<InstanceId>() else {
+                continue;
+            };
+            let is_late = Utc::now().timestamp() - row.slept_at > 2 * GRACE.as_secs() as i64;
+            match row.state {
+                SleepState::Asleep if wanted.contains(&key) => {
+                    let mesh = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = mesh.wake(&key).await {
+                            tracing::warn!(pane = %key, %error, "cannot wake an agent");
+                        }
+                    });
+                }
+                SleepState::Ending if is_late && !failing.contains_key(&key) => {
+                    failing.insert(key.clone(), Instant::now());
+                    let mesh = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = mesh.end_or_stay(&key, &id).await {
+                            tracing::warn!(pane = %key, %error, "cannot end an agent");
+                        }
+                    });
+                }
+                // Whoever has started it should follow it. Nobody else would, and all that
+                // waits for it would wait for ever.
+                SleepState::Waking if !self.is_followed(&key, &id) => {
+                    tracing::warn!(pane = %key, "nobody has followed an agent that wakes up");
+                    self.bring_up_later(key, id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_followed(&self, key: &PaneKey, id: &InstanceId) -> bool {
+        // In this order: who starts it lets go only when it is followed.
+        self.sleep.starting.lock().unwrap().contains_key(key)
+            || self.sleep.followed.lock().unwrap().contains(id)
+    }
+
     async fn sleep_unused(&self) -> Result<()> {
+        // Without the setting nothing is counted, either.
+        if self.sleeps_after().is_none() {
+            return Ok(());
+        }
         let shown: HashSet<_> = {
             let watched = self.sleep.watched.lock().unwrap();
             watched.keys().cloned().collect()
@@ -1567,7 +2030,7 @@ impl Mesh {
                 sleep.note_use(&keys(&watched), now)?;
                 sleep.note_first(&keys(&others), now)?;
                 sleep.prune()?;
-                let Some(after) = sleep.sleeps_after()? else {
+                let Some(after) = sleep.sleeps_after() else {
                     return Ok(vec![]);
                 };
                 let used = sleep.last_use()?;
@@ -1583,13 +2046,21 @@ impl Mesh {
                         .unwrap_or(now)
                         .max(session.session.updated_at.timestamp());
                     if now - last >= after {
-                        unused.push(pane.pane_key);
+                        unused.push((pane.pane_key, pane.instance_id));
                     }
                 }
                 Ok(unused)
             })
             .await?;
-        for key in unused {
+        for (key, id) in unused {
+            // Others have taken their time to end.
+            if !self
+                .live_pane(&key)
+                .await
+                .is_ok_and(|p| p.instance_id == id)
+            {
+                continue;
+            }
             {
                 let mut refused = self.sleep.refused.lock().unwrap();
                 refused.retain(|_, at| at.elapsed() < NOT_AGAIN);
@@ -1597,7 +2068,7 @@ impl Mesh {
                     continue;
                 }
             }
-            if let Err(why) = self.sleep_now(&key).await {
+            if let Err(why) = self.sleep_now(&key, Wish::Unused).await {
                 tracing::debug!(pane = %key, %why, "an unused agent stays awake");
                 let mut refused = self.sleep.refused.lock().unwrap();
                 refused.insert(key, Instant::now());

@@ -279,6 +279,14 @@ pub struct DispatchReceipt {
     /// No live state is available for an offline peer or a missing pane.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_gate: Option<GateState>,
+    /// How often the target was woken while this waited for it, each time with another
+    /// launch. Of two answers the one with more of them is the later one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub moves: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

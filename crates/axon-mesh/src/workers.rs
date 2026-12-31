@@ -763,15 +763,18 @@ impl Mesh {
         is_idle: bool,
         kind: Kind,
     ) -> WriteOutcome {
-        // It would take the message for an answer, or refuse it.
-        if self.has_dialog(instance) {
-            return WriteOutcome::ZeroWritten;
-        }
         // One that sleeps would lose it, and what the user has typed for one that
         // wakes up goes first.
         let Ok((_hand, None)) = self.hand(instance).await else {
             return WriteOutcome::ZeroWritten;
         };
+        #[cfg(test)]
+        self.pause("a message in the hand").await;
+        // It would take the message for an answer, or refuse it. Looked at last, as a
+        // dialog can come while this waits.
+        if self.has_dialog(instance) {
+            return WriteOutcome::ZeroWritten;
+        }
         let now = std::time::Instant::now();
         let handed_at = Utc::now();
         let handed_before = {

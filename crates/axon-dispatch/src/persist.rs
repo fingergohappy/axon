@@ -1300,6 +1300,7 @@ mod tests {
                 status: DispatchStatus::Delivered,
                 target_instance_id: Some("i-rem".parse()?),
                 target_gate: Some(GateState::Idle),
+                moves: 0,
             },
             1000,
         )?;

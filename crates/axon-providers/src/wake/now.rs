@@ -61,6 +61,11 @@ impl Command {
         value
     }
 
+    fn last(&self, flags: &[&str]) -> Option<&str> {
+        let is_one = |part: &&Part| flags.contains(&part.flag.as_str());
+        Some(self.parts.iter().rev().find(is_one)?.value.as_str())
+    }
+
     fn add(&mut self, at: usize, words: &[&str]) {
         let part = Part {
             words: words.iter().map(|word| (*word).to_owned()).collect(),
@@ -262,49 +267,92 @@ fn setting(value: &str) -> &str {
     name.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'')
 }
 
-/// Whether this profile is what the sandbox makes by itself. Only the sandbox can be
-/// given back, so any other limit would be gone.
-fn is_of_sandbox(profile: &Value, sandbox: &str, limits: &serde_json::Map<String, Value>) -> bool {
+/// Whether this profile is what the sandbox makes by itself, for a turn in this folder. Only
+/// the sandbox can be given back, so any other limit would be gone, and where it may write
+/// has to be the same to the letter.
+fn is_of_sandbox(turn: &Value, sandbox: &str) -> bool {
+    let (profile, limits) = (&turn["permission_profile"], &turn["sandbox_policy"]);
     let has_only = |value: &Value, names: &[&str]| {
         let all = value.as_object();
         all.is_some_and(|all| all.keys().all(|name| names.contains(&name.as_str())))
     };
     match profile["type"].as_str() {
-        // Older versions have none.
+        // Older versions have none. Then the sandbox is all there is.
         None => profile.is_null(),
         Some("disabled") => sandbox == "danger-full-access" && has_only(profile, &["type"]),
         Some("managed") if sandbox != "danger-full-access" => {
             let files = &profile["file_system"];
-            let is_open = limits.get("network_access") == Some(&Value::Bool(true));
             let has_network = match profile["network"].as_str() {
-                Some("restricted") => !is_open,
-                Some("enabled") => is_open,
+                Some("restricted") => limits["network_access"] != true,
+                Some("enabled") => limits["network_access"] == true,
                 _ => false,
             };
+            let mut writes: Vec<Place> = vec![];
+            if sandbox == "workspace-write" {
+                let roots = limits["writable_roots"].as_array().into_iter().flatten();
+                let folders = std::iter::once(&turn["cwd"]).chain(roots);
+                writes.extend(folders.filter_map(Value::as_str).map(Place::Path));
+                let kinds = [
+                    ("exclude_slash_tmp", "slash_tmp"),
+                    ("exclude_tmpdir_env_var", "tmpdir"),
+                ];
+                let open = kinds.into_iter().filter(|(name, _)| limits[*name] != true);
+                writes.extend(open.map(|(_, kind)| Place::Special(kind)));
+            }
             // It keeps these in a folder where it may write from being written.
-            let kept = ["/.git", "/.agents", "/.codex", "/.aws"];
-            let is_usual = |entry: &Value| {
-                let path = entry["path"]["path"].as_str();
-                match entry["access"].as_str() {
-                    Some("write") => sandbox == "workspace-write",
-                    Some("read") if path.is_none() => entry["path"]["value"]["kind"] == "root",
-                    Some("read") => {
-                        path.is_some_and(|path| kept.iter().any(|name| path.ends_with(name)))
-                    }
-                    _ => false,
-                }
+            let is_kept = |path: &str| {
+                let (folder, name) = path.rsplit_once('/').unwrap_or_default();
+                [".git", ".agents", ".codex", ".aws"].contains(&name)
+                    && writes.contains(&Place::Path(folder))
             };
+            let mut found = vec![];
+            let mut reads_all = false;
             let entries = files["entries"].as_array();
-            let reads_all = |entry: &Value| {
-                entry["access"] == "read" && entry["path"]["value"]["kind"] == "root"
-            };
+            let is_usual = entries.is_some_and(|all| {
+                all.iter().all(|entry| {
+                    let Some(place) = Place::of(&entry["path"]) else {
+                        return false;
+                    };
+                    match (entry["access"].as_str(), place) {
+                        (Some("write"), place) => {
+                            found.push(place);
+                            writes.contains(&place)
+                        }
+                        (Some("read"), Place::Special("root")) => {
+                            reads_all = true;
+                            true
+                        }
+                        (Some("read"), Place::Path(path)) => is_kept(path),
+                        _ => false,
+                    }
+                })
+            });
             has_only(profile, &["type", "file_system", "network"])
                 && has_only(files, &["type", "entries"])
                 && files["type"] == "restricted"
                 && has_network
-                && entries.is_some_and(|all| all.iter().all(is_usual) && all.iter().any(reads_all))
+                && is_usual
+                && reads_all
+                && writes.iter().all(|place| found.contains(place))
         }
         _ => false,
+    }
+}
+
+/// What an entry of a profile is about.
+#[derive(Clone, Copy, PartialEq)]
+enum Place<'a> {
+    Path(&'a str),
+    Special(&'a str),
+}
+
+impl<'a> Place<'a> {
+    fn of(path: &'a Value) -> Option<Self> {
+        match (path["path"].as_str(), path["value"]["kind"].as_str()) {
+            (Some(path), None) => Some(Self::Path(path)),
+            (None, Some(kind)) => Some(Self::Special(kind)),
+            _ => None,
+        }
     }
 }
 
@@ -381,8 +429,24 @@ fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(),
             settings.push((format!("sandbox_workspace_write.{name}"), value.to_string()));
         }
     }
-    if !is_of_sandbox(&turn["permission_profile"], sandbox, limits) {
+    if !is_of_sandbox(turn, sandbox) {
+        return Err("it may do something that is not in its options".into());
+    }
+    let is_config = |part: &Part| ["-c", "--config"].contains(&part.flag.as_str());
+    // These would come on top of the sandbox.
+    let grants = ["permissions", "default_permissions"];
+    if (command.parts.iter()).any(|part| is_config(part) && grants.contains(&setting(&part.value)))
+    {
         return Err(UNKNOWN.into());
+    }
+    if sandbox == "workspace-write" {
+        // It may write in the folder where it starts, so that has to be the same.
+        let folder = command.last(&["-C", "--cd"]);
+        if folder.is_none_or(|folder| turn["cwd"] != folder) {
+            return Err("it works in another folder than it was started in".into());
+        }
+        // They are among those that are given back, unless they were taken from it.
+        command.take(&["--add-dir"]);
     }
     command.take(&["-a", "--ask-for-approval", "-s", "--sandbox"]);
     command.take(&["--yolo", "--dangerously-bypass-approvals-and-sandbox"]);
@@ -402,7 +466,6 @@ fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(),
         gone.push("model_reasoning_effort");
         settings.push(("model_reasoning_effort".into(), effort));
     }
-    let is_config = |part: &Part| ["-c", "--config"].contains(&part.flag.as_str());
     (command.parts).retain(|part| !(is_config(part) && gone.contains(&setting(&part.value))));
     let resume = |part: &Part| part.words == ["resume"];
     let at = command.parts.iter().position(resume).ok_or(UNKNOWN)? + 1;
@@ -684,14 +747,14 @@ mod tests {
     fn codex_keeps_its_last_turn() {
         let turn = |approval: &str, sandbox: Value| {
             json!({"type":"turn_context","timestamp":"2026-12-31T11:00:00.5Z","payload":{
-                "model":"gpt-x","effort":"high","approval_policy":approval,
+                "cwd":"/w","model":"gpt-x","effort":"high","approval_policy":approval,
                 "sandbox_policy":sandbox,"approvals_reviewer":"user"}})
         };
         let woken = |line: &str, turns: &[Value]| now(ProviderId::Codex, line, turns);
         let started = "codex --no-daemon resume --yolo -m old -c model=a -c x=1 \
             -c=approval_policy=never --config=\"sandbox_mode\"=danger-full-access \
             -c sandbox_workspace_write={network_access=true} -c approvals_reviewer=auto_review \
-            -c model_reasoning_effort=low --add-dir -a --search id";
+            -c model_reasoning_effort=low --add-dir -a -C /w --search id";
         let turns = [
             turn("never", json!({"type":"danger-full-access"})),
             turn(
@@ -701,7 +764,7 @@ mod tests {
         ];
         let found = woken(started, &turns).unwrap();
         let (front, back) = found.split_once(" -c x=1 ").unwrap();
-        assert_eq!(back, "--add-dir -a --search id");
+        assert_eq!(back, "-C /w --search id");
         let begin = "codex --no-daemon resume -a on-request -s workspace-write -c ";
         let mut set: Vec<_> = front.strip_prefix(begin).unwrap().split(" -c ").collect();
         set.sort_unstable();
@@ -742,22 +805,62 @@ mod tests {
         assert!(found.contains("model_reasoning_effort=high"), "{found}");
         let root = json!({"path":{"type":"special","value":{"kind":"root"}},"access":"read"});
         let path = |path: &str, access: &str| json!({"path":{"path":path},"access":access});
-        let with_profile = |network: &str, entries: Vec<Value>| {
-            let limits = json!({"type":"workspace-write","writable_roots":["/w x"]});
+        let special =
+            |kind: &str| json!({"path":{"type":"special","value":{"kind":kind}},"access":"write"});
+        let with_profile = |line: &str, network: &str, entries: Vec<Value>| {
+            let limits = json!({"type":"workspace-write","writable_roots":["/w x"],
+                "exclude_slash_tmp":true,"exclude_tmpdir_env_var":false});
             let mut turn = turn("on-request", limits);
             turn["payload"]["permission_profile"] = json!({"type":"managed","network":network,
                 "file_system":{"type":"restricted","entries":entries}});
-            woken("codex resume id", &[turn])
+            woken(line, &[turn])
         };
-        let usual = vec![root.clone(), path("/w", "write"), path("/w/.git", "read")];
-        let found = with_profile("restricted", usual.clone()).unwrap();
+        let line = "codex resume -C /w --add-dir /w2 id";
+        let tmp = special("tmpdir");
+        let usual = [
+            root.clone(),
+            path("/w", "write"),
+            path("/w x", "write"),
+            tmp.clone(),
+            path("/w/.git", "read"),
+        ]
+        .to_vec();
+        let found = with_profile(line, "restricted", usual.clone()).unwrap();
         assert!(found.contains("sandbox_workspace_write.writable_roots=[\"/w x\"]"));
-        assert!(with_profile("enabled", usual.clone()).is_err());
+        assert!(
+            !found.contains("/w2"),
+            "it could write there again: {found}"
+        );
+        assert!(with_profile(line, "enabled", usual.clone()).is_err());
         // None of these limits could be given back.
-        assert!(with_profile("restricted", vec![path("/w", "read")]).is_err());
-        for more in [path("/w/secret", "read"), path("/s", "none")] {
+        for more in [
+            path("/w/secret", "read"),
+            path("/s", "none"),
+            path("/s/.git", "read"),
+            // Or it could write less than before.
+            path("/s", "write"),
+            special("slash_tmp"),
+        ] {
             let entries = [usual.clone(), vec![more]].concat();
-            assert!(with_profile("restricted", entries).is_err());
+            assert!(with_profile(line, "restricted", entries).is_err());
+        }
+        // With any of these missing it could write more than before.
+        for i in 0..4 {
+            let mut entries = usual.clone();
+            entries.remove(i);
+            assert!(with_profile(line, "restricted", entries).is_err(), "{i}");
+        }
+        // Its folder is another one, or there is a grant that the turn does not name.
+        for other in [
+            "codex resume id",
+            "codex resume -C /v id",
+            "codex resume -C /w -c default_permissions=mine id",
+            "codex resume -C /w -c permissions.mine.network=true id",
+        ] {
+            assert!(
+                with_profile(other, "restricted", usual.clone()).is_err(),
+                "{other}"
+            );
         }
         let mut profile = last.clone();
         profile["payload"]["permission_profile"] = json!({"file_system":{"read":["/only"]}});
@@ -773,7 +876,7 @@ mod tests {
                 json!({"type":"workspace-write","writable_roots":[{}]}),
             )],
         ] {
-            assert!(woken("codex resume id", &turns).is_err(), "{turns:?}");
+            assert!(woken("codex resume -C /w id", &turns).is_err(), "{turns:?}");
         }
     }
 }

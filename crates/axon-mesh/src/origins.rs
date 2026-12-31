@@ -301,6 +301,7 @@ fn unknown_and_queued_keep_original_launch_and_boot_across_restart() -> Result<(
         status: Status::Unknown,
         target_instance_id: None,
         target_gate: None,
+        moves: 0,
     };
     {
         let store = Store::open(&db, "origin")?;
@@ -376,6 +377,7 @@ fn signed_exit_after_lost_response_binds_only_the_original_sender() -> Result<()
         status: Status::Unknown,
         target_instance_id: None,
         target_gate: None,
+        moves: 0,
     };
     journal.record(
         &request,

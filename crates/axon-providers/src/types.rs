@@ -22,9 +22,11 @@ pub enum Menus {
 }
 
 /// What an agent notes about itself in a file of its own, hooks or not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnState {
     pub status: OwnStatus,
+    /// The conversation that it is in.
+    pub session_id: String,
     pub since: std::time::SystemTime,
 }
 

@@ -558,7 +558,9 @@ impl SessionService {
         }
         self.0.write(|tx| {
             // To be put to sleep is not to be done, nor to fail.
-            if crate::sleep::is_silent(tx, &record.pane_key, &record.instance_id)? {
+            if crate::sleep::reports(&self.0, tx, &record.instance_id)?
+                == crate::sleep::Reports::AreSilent
+            {
                 return Err(Error::Conflict("the agent is asleep"));
             }
             if let Some(referral) = referral {
@@ -663,7 +665,15 @@ impl SessionService {
         }
         // What an agent says while it is being ended does not count. The user can
         // still give the conversation another name, or mark it as read.
-        let is_silent = crate::sleep::is_silent(tx, &record.pane_key, &record.instance_id)?;
+        let reports = crate::sleep::reports(&self.0, tx, &record.instance_id)?;
+        let is_silent = reports == crate::sleep::Reports::AreSilent;
+        // The shell that it is started in may be in front for a while, or be left if it
+        // does not start. Neither is the end of its conversation, and what waits for it
+        // must not go with that.
+        let wakes_up = reports == crate::sleep::Reports::KeepIt;
+        if wakes_up && !record.active {
+            return Err(Error::Conflict("the agent wakes up"));
+        }
         if is_silent {
             let old = records(tx, "id=?", params![s.id], 1)?.pop();
             let is_same = old.is_some_and(|old| {
@@ -700,6 +710,10 @@ impl SessionService {
             {
                 return Err(Error::Conflict("session identity changed"));
             }
+            let is_same_agent = old.session.id == s.id && old.session.provider == s.provider;
+            if wakes_up && old.active && !is_same_agent {
+                return Err(Error::Conflict("the agent wakes up"));
+            }
             is_new &= old.session.id != s.id;
             let is_replaced = old.is_replaced_by(&record.process);
             if old.session.id != s.id
@@ -708,11 +722,8 @@ impl SessionService {
                 || is_replaced
             {
                 // The same agent with another conversation, as after `/new`.
-                let goes_on = old.active
-                    && record.active
-                    && old.session.id == s.id
-                    && old.session.provider == s.provider
-                    && !is_replaced;
+                let goes_on =
+                    old.active && record.active && is_same_agent && (wakes_up || !is_replaced);
                 if goes_on {
                     let (pane, run) = (&record.pane_key, &record.run_id);
                     crate::dispatch::move_prompts(tx, pane, &record.instance_id, run)?;

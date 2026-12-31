@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::Result;
 use axon_dispatch::{SessionRecord, SessionService, TimelineService, WorkspaceTreeService};
@@ -261,15 +265,15 @@ impl Mesh {
                 let sessions = SessionService::new(m.store.clone());
                 let tree = WorkspaceTreeService::new(m.store.clone());
                 use axon_dispatch::sleep::{SleepService, SleepState};
-                let mut sleepers = SleepService::new(m.store.clone()).list()?;
-                sleepers.retain(|s| s.state != SleepState::Waking);
+                let sleepers = SleepService::new(m.store.clone()).list()?;
+                let sleepers: HashSet<String> = (sleepers.into_iter())
+                    .filter(|s| s.state != SleepState::Waking)
+                    .map(|s| s.instance_id)
+                    .collect();
                 let mut active = Vec::new();
                 for mut record in sessions.list()? {
                     // Its session stays as it is, and nobody writes the transcript.
-                    if sleepers
-                        .iter()
-                        .any(|s| s.instance_id.as_str() == record.instance_id)
-                    {
+                    if sleepers.contains(&record.instance_id) {
                         continue;
                     }
                     let pane = tree.instance(&record.instance_id.parse()?)?;

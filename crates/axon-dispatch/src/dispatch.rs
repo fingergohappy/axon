@@ -196,7 +196,7 @@ impl DispatchService {
             }
             let now = Utc::now().timestamp();
             let gate = gate
-                .map(|g| crate::sleep::seen_now(tx, &req.target, g))
+                .map(|g| crate::sleep::seen_now(&self.0, tx, &req.target, g))
                 .transpose()?;
             let gate = gate.as_ref();
             let state = gate.map(|g| effective_gate(g, now));
@@ -215,6 +215,7 @@ impl DispatchService {
                 status,
                 target_gate: state,
                 target_instance_id: gate.map(|g| g.instance_id.clone()),
+                moves: 0,
             };
             insert(tx, req, &raw, &fingerprint, &receipt, now)?;
             if let (Status::Queued, Some(g)) = (status, gate) {
@@ -282,11 +283,16 @@ impl DispatchService {
         let fingerprint = sha256_hex(&raw);
         self.0.write(|tx| {
             if let Some(old) = cached(tx, &req.dispatch_id, Some(&fingerprint))? {
+                // An answer from before the target was woken, that came late.
+                if receipt.moves < old.moves {
+                    return Ok(old);
+                }
                 let is_moved = matches!(
                     (&old.target_instance_id, &receipt.target_instance_id),
                     (Some(before), Some(after)) if before != after
                 );
-                if is_moved && !(may_move && old.status == Status::Queued) {
+                let goes_on = receipt.moves > old.moves;
+                if is_moved && !(may_move && goes_on && old.status == Status::Queued) {
                     return Err(Error::Conflict("remote instance changed"));
                 }
                 // A transport failure cannot erase an already pinned launch.
@@ -369,7 +375,7 @@ impl DispatchService {
             {
                 return Ok((Decision::Known, None));
             }
-            let gate = &crate::sleep::seen_now(tx, target, gate)?;
+            let gate = &crate::sleep::seen_now(&self.0, tx, target, gate)?;
             let decision = prompt_decision(
                 prompt.delivery_mode,
                 effective_gate(gate, Utc::now().timestamp()),
@@ -979,6 +985,7 @@ impl DispatchService {
                 status: Status::PeerOffline,
                 target_instance_id: None,
                 target_gate: None,
+                moves: 0,
             };
             tx.execute(
                 "UPDATE dispatches

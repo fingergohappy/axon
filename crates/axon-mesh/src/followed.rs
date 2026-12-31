@@ -625,6 +625,10 @@ mod tests {
         pair.follow().await?;
         let tree = WorkspaceTreeService::new(pair.owner.store.clone());
         let sleep = SleepService::new(pair.owner.store.clone());
+        pair.record.native_session_id = "talk".into();
+        pair.record.state_known = true;
+        pair.record.session.status = SessionStatus::Idle;
+        SessionService::new(pair.owner.store.clone()).upsert(&pair.record)?;
         let key: PaneKey = pair.record.pane_key.parse()?;
         let state = async || -> Result<Option<String>> {
             let panes = pair.seen().await?;
@@ -641,7 +645,8 @@ mod tests {
             cols: 80,
             rows: 24,
         };
-        sleep.begin(&bed, 1000)?.expect("nothing is under way");
+        let slept = sleep.begin(&bed, 1000, axon_dispatch::sleep::Wish::Asked)?;
+        assert!(slept.is_ok(), "{slept:?}");
         pair.compare("it ends").await?;
         assert_eq!(state().await?.as_deref(), Some("ending"));
         tree.record_exit(&ShimExitRecord {

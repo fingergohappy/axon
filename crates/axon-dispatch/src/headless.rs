@@ -273,6 +273,7 @@ impl HeadlessService {
                 status: Status::Queued,
                 target_instance_id: Some(load(tx, &key)?.instance_id),
                 target_gate: None,
+                moves: 0,
             };
             insert(tx, req, &raw, &fingerprint, &receipt, now)?;
             tx.execute(

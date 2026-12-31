@@ -714,11 +714,11 @@ impl Mesh {
                 };
                 // Right after something was sent or pressed, it can be old.
                 let own = own.filter(|_| !self.was_touched(instance, OWN_STATE_LATE));
-                meta.own = own.map(|o| o.status);
-                self.look_after_refused(instance, own, cursor_tells, modes)
+                meta.own = own.as_ref().map(|o| o.status);
+                self.look_after_refused(instance, own.as_ref(), cursor_tells, modes)
                     .await;
                 // Whatever a hook has reported since, the file may not know yet.
-                let is_news = own.is_some_and(|o| {
+                let is_news = own.as_ref().is_some_and(|o| {
                     let since = o.since.duration_since(std::time::UNIX_EPOCH);
                     let since = since.map_or(0, |t| t.as_millis() as i64);
                     record.hook_at.is_none_or(|at| at < since)
@@ -726,7 +726,7 @@ impl Mesh {
                 meta.works = is_news && meta.own == Some(OwnStatus::Busy);
                 meta.rests = is_news
                     && !(meta.dialog_open || meta.dialog_closing)
-                    && own.is_some_and(|o| {
+                    && own.as_ref().is_some_and(|o| {
                         o.status == OwnStatus::Idle
                             && o.since.elapsed().is_ok_and(|t| t >= OWN_STATE_STEADY)
                     })
@@ -807,7 +807,7 @@ impl Mesh {
                     && record.session.status == SessionStatus::Running;
                 meta.maybe_menu = sent && !seen && !cursor_tells;
                 meta.covered = typed || sent && meta.menu_unknown;
-                meta.own_menu = opened.is_some_and(|at| match own {
+                meta.own_menu = opened.is_some_and(|at| match &own {
                     // It must be this menu that Claude waits for, and a request
                     // would have been reported.
                     Some(o) if o.status == OwnStatus::Waiting => {
@@ -904,7 +904,7 @@ impl Mesh {
     async fn look_after_refused(
         &self,
         instance: &InstanceId,
-        own: Option<OwnState>,
+        own: Option<&OwnState>,
         cursor_tells: bool,
         modes: Option<TermModes>,
     ) {

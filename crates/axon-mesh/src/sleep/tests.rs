@@ -112,7 +112,10 @@ impl Nap {
     }
 
     async fn sleep_now(&self) -> Result<()> {
-        self.f.mesh.sleep_now(&self.f.pane.pane_key).await
+        self.f
+            .mesh
+            .sleep_now(&self.f.pane.pane_key, Wish::Asked)
+            .await
     }
 
     async fn wake(&self) -> Result<Option<SleepState>> {
@@ -172,8 +175,8 @@ async fn it_sleeps_and_goes_on_in_the_same_place() -> Result<()> {
         ("asleep", 80, 24)
     );
     assert_eq!(pane.window_name, "target");
-    let row = mesh.sleeper(key).await?.context("no row")?;
-    assert!(without_colours(&row.screen).contains("the last picture"));
+    let kept = mesh.kept(key).await?.context("no row")?;
+    assert!(without_colours(&kept.screen).contains("the last picture"));
 
     nap.install("0.5")?;
     assert_eq!(nap.wake().await?, Some(SleepState::Waking));
@@ -415,38 +418,57 @@ fn row(pid: u32, ppid: u32, argv: &str) -> ProcessInfo {
     }
 }
 
+/// Helpers of a Claude with one MCP server in its settings.
+fn helpers() -> Result<Helpers> {
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{"mcpServers":{"x":{"command":"npx","args":["-y","x-mcp"]}}}"#,
+    )?;
+    let env: EnvMap = [("HOME".to_owned(), home.path().display().to_string())].into();
+    Ok(Helpers::of(ProviderId::Claude, &[], "/w", &env))
+}
+
 #[test]
-fn only_its_own_helpers_do_not_count_as_work() {
+fn only_its_own_helpers_do_not_count_as_work() -> Result<()> {
     let times = |times: &[(u32, i64)]| {
         let times: HashMap<u32, i64> = times.iter().copied().collect();
         move |pid: u32| chrono::DateTime::from_timestamp(*times.get(&pid)?, 0)
     };
+    let known = helpers()?;
     let agent = row(10, 1, "claude");
     let with = |more: Vec<ProcessInfo>| [vec![agent.clone()], more].concat();
-    let found =
-        |rows: &[ProcessInfo], when: &[(u32, i64)]| child(rows, 10, times(when)).map(|p| p.pid);
+    let found = |rows: &[ProcessInfo], when: &[(u32, i64)]| {
+        child(rows, 10, &known, times(when)).map(|p| p.pid)
+    };
     // An MCP server through npx, which has loaded it first.
-    let helpers = with(vec![
-        row(11, 10, "npm exec x"),
-        row(12, 11, "sh -c x"),
-        row(13, 12, "node x"),
+    let mcp = with(vec![
+        row(11, 10, "npm exec x-mcp"),
+        row(12, 11, "sh -c x-mcp"),
+        row(13, 12, "node x-mcp"),
     ]);
-    assert_eq!(
-        found(&helpers, &[(10, 0), (11, 2), (12, 20), (13, 21)]),
-        None
-    );
+    assert_eq!(found(&mcp, &[(10, 0), (11, 2), (12, 20), (13, 21)]), None);
+    // It can have been started again since.
+    let later = [(10, 0), (11, 5000), (12, 5001), (13, 5002)];
+    assert_eq!(found(&mcp, &later), None);
     // A browser that it has opened since.
     assert_eq!(
-        found(&helpers, &[(10, 0), (11, 2), (12, 20), (13, 900)]),
+        found(&mcp, &[(10, 0), (11, 2), (12, 20), (13, 900)]),
         Some(13)
     );
-    let server = with(vec![row(11, 10, "node server")]);
-    assert_eq!(found(&server, &[(10, 0), (11, 60)]), Some(11));
-    // It is not known when it began.
-    assert_eq!(found(&server, &[(10, 0)]), Some(11));
-    // A command, however early.
-    let command = with(vec![row(11, 10, "zsh -c make"), row(12, 11, "make")]);
-    assert_eq!(found(&command, &[(10, 0), (11, 1), (12, 1)]), Some(11));
+    // Anything else is work, however early it began and whoever has started it.
+    for other in [
+        "node server",
+        "python3 -m http.server 8787",
+        "zsh -c make",
+        "npm exec vite",
+        "claude -p work",
+    ] {
+        let rows = with(vec![row(11, 10, other)]);
+        assert_eq!(found(&rows, &[(10, 0), (11, 1)]), Some(11), "{other}");
+    }
+    let below = with(vec![row(11, 10, "make"), row(12, 11, "npm exec x-mcp")]);
+    assert_eq!(found(&below, &[(10, 0), (11, 1), (12, 1)]), Some(11));
     // Axon's own hook waits for messages after each turn, in both ways to start it.
     let mut waiting = with(vec![
         row(11, 10, "/bin/sh /s/axon-hook.sh.wait --provider claude"),
@@ -470,8 +492,22 @@ fn only_its_own_helpers_do_not_count_as_work() {
         assert_eq!(found(&rows, &[(10, 0), (11, 900)]), Some(11), "{other}");
     }
     // Nobody knows who has started this one.
-    let orphan = with(vec![row(20, 1, "node server")]);
+    let orphan = with(vec![row(20, 1, "npm exec x-mcp")]);
     assert_eq!(found(&orphan, &[(10, 0), (20, 1)]), Some(20));
+    // A script of its package has started the agent itself.
+    let script = |more: Vec<ProcessInfo>| {
+        let first = vec![
+            row(10, 1, "node /b/codex resume x"),
+            row(11, 10, "/v/codex resume x"),
+        ];
+        [first, more].concat()
+    };
+    assert_eq!(found(&script(vec![]), &[(10, 0)]), None);
+    let rows = script(vec![row(12, 11, "make")]);
+    assert_eq!(found(&rows, &[(10, 0), (12, 1)]), Some(12));
+    let another = with(vec![row(11, 10, "/v/codex resume y")]);
+    assert_eq!(found(&another, &[(10, 0), (11, 1)]), Some(11));
+    Ok(())
 }
 
 #[test]
@@ -614,14 +650,15 @@ async fn one_that_was_not_asked_to_end_stays() -> Result<()> {
     let pane = mesh.live_pane(key).await?;
     let sleep = SleepService::new(mesh.store.clone());
     for is_asked in [false, true] {
-        let (bed, reported) = mesh.bedtime(&pane).await?.map_err(anyhow::Error::from)?;
-        sleep.begin(&bed, 1)?.map_err(Refused::from)?;
+        let Ready { bed, reported, .. } =
+            mesh.bedtime(&pane).await?.map_err(anyhow::Error::from)?;
+        sleep.begin(&bed, 1, Wish::Asked)?.map_err(Refused::from)?;
         if is_asked {
             assert!(!sleep.ask(&pane, Some(1))?, "a hook has come since");
             assert!(sleep.ask(&pane, reported)?);
-            assert!(!sleep.stay(key, &pane.instance_id)?);
+            assert_eq!(sleep.stay(key, &pane.instance_id)?, Stay::Asked);
         }
-        mesh.end_or_stay(key).await?;
+        mesh.end_or_stay(key, &pane.instance_id).await?;
         if !is_asked {
             assert_eq!(nap.state().await?, None);
             assert_eq!(mesh.live_pane(key).await?.instance_id, pane.instance_id);
@@ -690,8 +727,8 @@ async fn one_whose_program_is_gone_says_so() -> Result<()> {
     let nap = Nap::new().await?;
     let key = &nap.f.pane.pane_key;
     nap.sleep_now().await?;
-    let row = nap.f.mesh.sleeper(key).await?.context("no row")?;
-    let program = &row.launch.argv[0];
+    let kept = nap.f.mesh.kept(key).await?.context("no row")?;
+    let program = &kept.launch.argv[0];
     std::fs::rename(program, format!("{program}.away"))?;
     for _ in 0..2 {
         nap.wake().await?;
@@ -714,7 +751,7 @@ async fn nobody_waits_for_one_that_has_failed() -> Result<()> {
     nap.sleep_now().await?;
     let row = mesh.sleeper(key).await?.context("no row")?;
     let id = row.instance_id.parse()?;
-    let write = mesh.write_held(key, &id, true);
+    let write = mesh.write_held(key, &id, &row, 1);
     assert!(tokio::time::timeout(Duration::from_secs(5), write).await??);
     nap.end().await;
     Ok(())
@@ -739,6 +776,7 @@ async fn a_reply_from_an_agent_that_was_woken_is_taken() -> Result<()> {
             status,
             target_gate: None,
             target_instance_id: Some(instance.parse()?),
+            moves: (instance == "woken").into(),
         })
     };
     let says = |node: &str, instance: &str| -> Result<_> {
@@ -792,5 +830,383 @@ async fn a_key_that_changes_the_mode_is_noted() -> Result<()> {
     assert_eq!(mesh.drafts.lock().unwrap()[id].mode_key, noted);
     mesh.note_input(id, b"\r").await?;
     assert!(mesh.drafts.lock().unwrap()[id].mode_key > noted);
+    Ok(())
+}
+
+impl Nap {
+    fn at(&self, point: &'static str, change: impl Future<Output = ()> + Send + 'static) {
+        let mut pauses = self.f.mesh.pauses.lock().unwrap();
+        pauses.insert(point, Box::pin(change));
+    }
+
+    /// The process of the second launch.
+    async fn pid(&self) -> Result<u32> {
+        let id = self.launch().await?;
+        let tree = WorkspaceTreeService::new(self.f.mesh.store.clone());
+        tree.instance(&id)?.child_pid.context("no process")
+    }
+
+    /// What Claude notes of itself changes.
+    async fn notes(&self, from: &str, to: &str) -> Result<()> {
+        let file = format!("config/sessions/{}.json", self.pid().await?);
+        let file = self.f.dir().join(file);
+        let text = std::fs::read_to_string(&file)?;
+        anyhow::ensure!(text.contains(from), "{from} is not in {text}");
+        Ok(std::fs::write(&file, text.replace(from, to))?)
+    }
+
+    fn written(&self) -> String {
+        std::fs::read_to_string(self.f.dir().join("again")).unwrap_or_default()
+    }
+
+    async fn unsent(&self) -> Result<Option<String>> {
+        let panes = self.f.mesh.local_topology().await?.panes;
+        let pane = panes.into_iter().find(|p| p.key == self.f.pane.pane_key);
+        Ok(pane.context("no pane")?.unsent.map(|u| u.text))
+    }
+
+    /// As if the user had started it from a shell.
+    async fn began_in_a_shell(&self) -> Result<()> {
+        let shell = vec![
+            "/bin/bash".to_owned(),
+            "--norc".into(),
+            "--noprofile".into(),
+        ];
+        let env = env_of_shell(&shell, &self.f.mesh.providers.env).await;
+        let env = env.context("no shell")?;
+        let kept = self.f.mesh.kept(&self.f.pane.pane_key).await?;
+        let mut launch = kept.context("it is awake")?.launch;
+        launch.shell = shell;
+        launch.needs = (COMPARED.iter())
+            .filter(|name| env.contains_key(**name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        self.set_launch(&launch)
+    }
+
+    fn set_launch(&self, launch: &Launch) -> Result<()> {
+        let launch = serde_json::to_string(launch)?;
+        rusqlite_at(&self.f.mesh)?.execute("UPDATE sleeping_agents SET launch=?", [launch])?;
+        Ok(())
+    }
+}
+
+/// Whoever wanted to end the first launch comes late, and finds the next one.
+#[tokio::test]
+async fn whoever_comes_late_does_not_end_the_next_launch() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key, first) = (&nap.f.mesh, &nap.f.pane.pane_key, &nap.f.pane.instance_id);
+    nap.sleep_now().await?;
+    nap.install("0.5")?;
+    nap.wake().await?;
+    let second = nap.launch().await?;
+    mesh.end_or_stay(key, first).await?;
+    assert_eq!(nap.state().await?, Some(SleepState::Waking));
+    nap.until(None).await?;
+    // It sleeps again, and has not been asked to end yet.
+    let pane = mesh.live_pane(key).await?;
+    let sleep = SleepService::new(mesh.store.clone());
+    let bed = mesh.bedtime(&pane).await?.map_err(anyhow::Error::from)?.bed;
+    sleep.begin(&bed, 1, Wish::Asked)?.map_err(Refused::from)?;
+    mesh.end_or_stay(key, first).await?;
+    assert_eq!(nap.state().await?, Some(SleepState::Ending));
+    assert_eq!(nap.launch().await?, second);
+    assert!(axon_mux::read_start_time(nap.pid().await?).is_some());
+    nap.end().await;
+    Ok(())
+}
+
+/// The command that brings it back ends at once, and only the shell is left. That is
+/// not the agent, so nobody writes to it, and nothing that waits is lost.
+#[tokio::test]
+async fn a_shell_without_its_agent_is_not_awake() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    nap.began_in_a_shell().await?;
+    let program = nap.f.dir().join("claude");
+    std::fs::remove_file(&program)?;
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nsleep 0.5\necho 'cannot find that talk'\nexit 1\n",
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+    let request = nap.f.dispatch("d-1", DispatchDeliveryMode::Safe)?;
+    assert_eq!(mesh.submit(&request).await?.status, DispatchStatus::Queued);
+    nap.until(Some(SleepState::Waking)).await?;
+    let id = nap.launch().await?;
+    assert!(mesh.hold_keys(key, &id, b"typed\r").await?);
+    nap.until(Some(SleepState::Failed)).await?;
+    let why = mesh.sleeper(key).await?.context("no row")?.error;
+    assert!(why.contains("cannot find that talk"), "{why}");
+    assert_eq!(
+        DispatchService::new(mesh.store.clone()).pending(key)?.len(),
+        1
+    );
+    let sessions = SessionService::new(mesh.store.clone());
+    let record = sessions.by_pane(&key.to_string())?.context("no session")?;
+    assert_eq!(record.native_session_id, "talk");
+
+    nap.install("0.3")?;
+    nap.wake().await?;
+    nap.until(None).await?;
+    nap.again("dispatch=d-1").await?;
+    nap.again("typed\r").await?;
+    assert_eq!(nap.written().matches("dispatch=d-1").count(), 1);
+    nap.end().await;
+    Ok(())
+}
+
+/// The connection of whoever wakes it breaks off.
+#[tokio::test]
+async fn waking_goes_on_if_nobody_waits_for_it() -> Result<()> {
+    let nap = Nap::new().await?;
+    nap.sleep_now().await?;
+    nap.install("0.3")?;
+    let (at, has_begun) = tokio::sync::oneshot::channel();
+    nap.at("before it is started", async move {
+        let _ = at.send(());
+        sleep(Duration::from_millis(200)).await;
+    });
+    tokio::select! {
+        woken = nap.wake() => anyhow::bail!("too early: {woken:?}"),
+        begun = has_begun => begun?,
+    }
+    assert_eq!(nap.state().await?, Some(SleepState::Waking));
+    nap.until(None).await?;
+    nap.end().await;
+    Ok(())
+}
+
+/// Whoever has started it is gone, and what waits for it must not wait for ever.
+#[tokio::test]
+async fn one_that_nobody_follows_is_followed_again() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    nap.install("0")?;
+    let (kept, pane) = SleepService::new(mesh.store.clone())
+        .wake(key)?
+        .context("it is awake")?;
+    let known = wake::Known {
+        ended_at: Some(kept.launch.transcript_size),
+        ..Default::default()
+    };
+    let argv = command_now(kept.row.provider, &kept.launch, known).map_err(anyhow::Error::msg)?;
+    let mut request = SpawnRequest::new(key.pane_id(), argv);
+    request.instance_id = pane.instance_id.clone();
+    request.env = kept.launch.env.clone();
+    request.cwd = Some(kept.row.cwd.clone().into());
+    (request.cols, request.rows) = (80, 24);
+    let hello = mesh.start(request).await?;
+    WorkspaceTreeService::new(mesh.store.clone()).mark_live(&hello)?;
+    mesh.notify.notify_one();
+    nap.until(None).await?;
+    nap.end().await;
+    Ok(())
+}
+
+/// The daemon stops while a key is on its way. It may have arrived, so neither that nor
+/// what follows is written again. The user gets it to look at.
+#[tokio::test]
+async fn a_key_that_may_have_arrived_is_not_written_again() -> Result<()> {
+    let mut nap = Nap::new().await?;
+    let key = nap.f.pane.pane_key.clone();
+    nap.sleep_now().await?;
+    nap.install("0.3")?;
+    nap.wake().await?;
+    let id = nap.launch().await?;
+    assert!(nap.f.mesh.hold_keys(&key, &id, b"rm it\ryes\r").await?);
+    let (at, is_there) = tokio::sync::oneshot::channel();
+    nap.at("a held key", async move {
+        let _ = at.send(());
+        std::future::pending::<()>().await;
+    });
+    is_there.await?;
+    nap.work.abort();
+    let _ = (&mut nap.work).await;
+    nap.f.restart().await?;
+    nap.f.mesh.resume_sleepers().await?;
+    nap.work = at_work(&nap.f);
+    assert_eq!(nap.unsent().await?.as_deref(), Some("rm it\nyes\n"));
+    nap.until(None).await?;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(nap.written(), "");
+    let at = Utc::now();
+    SleepService::new(nap.f.mesh.store.clone()).unsent_is_seen(&key, at)?;
+    assert_eq!(nap.unsent().await?, None);
+    nap.end().await;
+    Ok(())
+}
+
+/// The first line has begun something. If that is a turn, the next one waits in the box of
+/// the agent. If it is a question or another conversation, it is no answer to that.
+#[tokio::test]
+async fn what_follows_enter_is_only_for_the_box() -> Result<()> {
+    for (from, to, goes_on) in [
+        ("\"idle\"", "\"busy\"", true),
+        ("\"idle\"", "\"waiting\"", false),
+        ("\"talk\"", "\"walk\"", false),
+    ] {
+        let nap = Nap::new().await?;
+        let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+        nap.sleep_now().await?;
+        nap.install("0.3")?;
+        nap.wake().await?;
+        let id = nap.launch().await?;
+        assert!(mesh.hold_keys(key, &id, b"first\r2\r").await?);
+        nap.again("first\r").await?;
+        nap.notes(from, to).await?;
+        nap.until(None).await?;
+        let (written, unsent) = match goes_on {
+            true => ("first\r2\r", None),
+            false => ("first\r", Some("2\n")),
+        };
+        assert_eq!(nap.written(), written, "{to}");
+        assert_eq!(nap.unsent().await?.as_deref(), unsent, "{to}");
+        nap.end().await;
+    }
+    Ok(())
+}
+
+/// Something has changed in its processes since it was looked at.
+#[tokio::test]
+async fn its_processes_are_looked_at_again_before_it_ends() -> Result<()> {
+    let nap = Nap::new().await?;
+    let pid = nap.f.pane.child_pid.context("no process")? as i32;
+    let signal = move |signal| {
+        // SAFETY: the process of this test, which nobody has waited for yet.
+        unsafe { libc::kill(pid, signal) };
+    };
+    nap.at("a process before it ends", async move {
+        signal(libc::SIGSTOP);
+        sleep(Duration::from_millis(100)).await;
+    });
+    let slept = nap.sleep_now().await;
+    signal(libc::SIGCONT);
+    assert!(slept.is_err());
+    assert_eq!(nap.state().await?, None);
+    nap.sleep_now().await?;
+    nap.end().await;
+    Ok(())
+}
+
+/// The note that it was used is still on its way to the database.
+#[tokio::test]
+async fn one_that_was_just_used_is_not_unused() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    let service = SleepService::new(mesh.store.clone());
+    service.set_sleeps_after(Some(3600))?;
+    let long_ago = Utc::now().timestamp() - 2 * 3600;
+    let forget = || -> Result<()> {
+        let file = rusqlite_at(mesh)?;
+        file.execute("DELETE FROM pane_use", [])?;
+        let row = (key.to_string(), long_ago);
+        file.execute("INSERT INTO pane_use VALUES(?,?)", row)?;
+        file.execute(
+            "UPDATE sessions SET session_json=json_set(session_json,'$.updatedAt','2020-01-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    };
+    forget()?;
+    let now = Utc::now().timestamp();
+    mesh.sleep.used.lock().unwrap().insert(key.clone(), now);
+    let why = mesh.sleep_now(key, Wish::Unused).await;
+    assert!(why.expect_err("it sleeps").to_string().contains("used"));
+    assert_eq!(nap.state().await?, None);
+    forget()?;
+    mesh.sleep.used.lock().unwrap().clear();
+    mesh.sleep_now(key, Wish::Unused).await?;
+    assert_eq!(nap.state().await?, Some(SleepState::Asleep));
+    nap.end().await;
+    Ok(())
+}
+
+/// A question comes up while a message is about to be written.
+#[tokio::test]
+async fn a_message_does_not_answer_a_question_that_comes_up() -> Result<()> {
+    use crate::{courier::Route, mailbox::Kind};
+    let nap = Nap::new().await?;
+    let mesh = nap.f.mesh.clone();
+    let id = nap.f.pane.instance_id.clone();
+    let (asked, launch) = (mesh.clone(), id.clone());
+    nap.at("a message in the hand", async move {
+        let request = json!({"tool_name":"Bash","tool_input":{"command":"ls"}});
+        let kind = axon_providers::NormalizedHookEventType::Permission;
+        let mut dialogs = asked.dialogs.lock().unwrap();
+        dialogs.report(&launch, kind, &request);
+    });
+    let _reader = mesh.mailboxes.full_reader(&id);
+    let outcome = mesh.put(&id, &Route::Mailbox, "news", true, Kind::News);
+    assert_eq!(
+        outcome.await,
+        axon_dispatch::dispatch::WriteOutcome::ZeroWritten
+    );
+    assert_eq!(nap.f.received().await?, "");
+    nap.end().await;
+    Ok(())
+}
+
+/// Another account or another path would go on with the conversation elsewhere.
+#[tokio::test]
+async fn another_environment_does_not_wake_it_by_itself() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    nap.install("0")?;
+    let mut launch = mesh.kept(key).await?.context("no row")?.launch;
+    launch.needs.push("ANTHROPIC_API_KEY".into());
+    nap.set_launch(&launch)?;
+    let request = nap.f.dispatch("d-1", DispatchDeliveryMode::Safe)?;
+    assert_eq!(mesh.submit(&request).await?.status, DispatchStatus::Queued);
+    for _ in 0..2 {
+        nap.until(Some(SleepState::Failed)).await?;
+        let why = mesh.sleeper(key).await?.context("no row")?.error;
+        assert!(
+            why.ends_with("ANTHROPIC_API_KEY is not set any more"),
+            "{why}"
+        );
+        nap.wake().await?;
+    }
+    // The user has read that, and wants it.
+    assert_eq!(mesh.wake_for(key, true).await?, Some(SleepState::Waking));
+    nap.again("dispatch=d-1").await?;
+    nap.until(None).await?;
+    nap.end().await;
+    Ok(())
+}
+
+/// Whoever types to an agent that is awake does not wait for the database.
+#[tokio::test]
+async fn nobody_who_is_awake_waits_for_the_database() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key, id) = (&nap.f.mesh, &nap.f.pane.pane_key, &nap.f.pane.instance_id);
+    let (busy, begun) = std::sync::mpsc::channel();
+    let (free, held) = std::sync::mpsc::channel::<()>();
+    let work = mesh.clone();
+    let holder = tokio::spawn(async move {
+        work.db(move |_| {
+            let _ = busy.send(());
+            let _ = held.recv_timeout(Duration::from_secs(20));
+            Ok(())
+        })
+        .await
+    });
+    tokio::task::spawn_blocking(move || begun.recv()).await??;
+    let ask = async {
+        assert_eq!(mesh.hand(id).await?.1, None);
+        assert!(mesh.sleeper(key).await?.is_none());
+        assert_eq!(mesh.last_screen(key, 24, false).await?, None);
+        assert_eq!(mesh.wake(key).await?, None);
+        assert!(!mesh.hold_keys(key, id, b"x").await?);
+        anyhow::Ok(())
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(5), ask).await;
+    let _ = free.send(());
+    holder.await??;
+    asked??;
+    nap.end().await;
     Ok(())
 }

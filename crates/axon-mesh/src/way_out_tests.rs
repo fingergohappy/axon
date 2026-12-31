@@ -186,8 +186,9 @@ async fn started(program: &str) -> Result<AgentFixture> {
     agent(program).await
 }
 
-/// The agent reports nothing more, which is the worst that can happen.
-async fn way(case: Case) -> Result<Way> {
+/// The agent reports nothing more, which is the worst that can happen. So `late` after
+/// Esc its turn is over.
+async fn way(case: Case, late: Duration) -> Result<Way> {
     let mut f = started(case.program).await?;
     if case.own {
         let status = match case.state {
@@ -266,6 +267,7 @@ async fn way(case: Case) -> Result<Way> {
     };
     let react = async {
         esc_arrives(&f, 0).await?;
+        sleep(late).await;
         if let Some(own) = own {
             own.says("idle", 0)?;
         }
@@ -284,10 +286,6 @@ async fn way(case: Case) -> Result<Way> {
             }
         }
     };
-    let pressed = tokio::select! {
-        pressed = press => pressed,
-        failed = react => Err(failed.unwrap_err()),
-    };
     // If the daemon cannot look at the agent in time, as on a busy machine, it
     // says that it does not know the outcome. Then the user can press again.
     // It can also be queued once more, with the reason.
@@ -304,29 +302,51 @@ async fn way(case: Case) -> Result<Way> {
         ];
         error.is_some_and(|e| transient.contains(&&*e))
     };
-    let is_again = unknown(&pressed);
-    let mut pressed = pressed;
-    // What a restart leaves of a command looks like a draft. Then the phone has
-    // to learn that, also from the next look at the queue, and can ask.
-    if pressed
-        .as_ref()
-        .is_err_and(|e| e.to_string() == "the input box holds unsent text")
-    {
-        deliver(&f).await?;
-        let first = record(&f)?.session.queue[0].clone();
-        let is_told = first.takes_draft || first.waits_for == Some(axon_proto::v1::WaitsFor::Draft);
-        ensure!(is_told, "nobody is told: {first:?}");
-        let body = json!({"action": "interrupt"});
-        pressed = phone(&f, "queue", Some(&first.id), body).await;
-    }
-    for n in 3..6 {
-        if !unknown(&pressed) {
-            break;
+    let presses = async {
+        let mut pressed = press.await;
+        let is_again = unknown(&pressed);
+        // What a restart leaves of a command looks like a draft. Then the phone has
+        // to learn that, also from the next look at the queue, and can ask.
+        if pressed
+            .as_ref()
+            .is_err_and(|e| e.to_string() == "the input box holds unsent text")
+        {
+            deliver(&f).await?;
+            let first = record(&f)?.session.queue[0].clone();
+            let is_told =
+                first.takes_draft || first.waits_for == Some(axon_proto::v1::WaitsFor::Draft);
+            ensure!(is_told, "nobody is told: {first:?}");
+            let body = json!({"action": "interrupt"});
+            pressed = phone(&f, "queue", Some(&first.id), body).await;
         }
-        let id = format!("m-{n}");
-        let body = json!({"text": "plain", "messageId": id, "delivery": "interrupt"});
-        pressed = phone(&f, "prompt", None, body).await;
-    }
+        for n in 3..6 {
+            if !unknown(&pressed) {
+                break;
+            }
+            let id = format!("m-{n}");
+            let body = json!({"text": "plain", "messageId": id, "delivery": "interrupt"});
+            pressed = phone(&f, "prompt", None, body).await;
+        }
+        // The agent can also take longer than the phone waits. Then the message goes
+        // as soon as its turn is over, without another press.
+        let end = tokio::time::Instant::now() + LIMIT;
+        let mut is_late = false;
+        while !there().await? && tokio::time::Instant::now() < end {
+            is_late = true;
+            deliver(&f).await?;
+            sleep(Duration::from_millis(100)).await;
+        }
+        let is_over = is_late && there().await?;
+        anyhow::Ok(match is_over {
+            true => (Ok(Value::Null), true),
+            false => (pressed, is_again),
+        })
+    };
+    // However late it is, the agent takes notice of Esc, whichever press has sent it.
+    let (pressed, is_again) = tokio::select! {
+        done = presses => done?,
+        failed = react => return Err(failed.unwrap_err()),
+    };
     let is_there = there().await?;
     let received = f.received_now()?;
     f.close().await;
@@ -374,7 +394,7 @@ async fn every_message_from_the_phone_has_a_way() -> Result<()> {
         }
     }
     let results: Vec<_> = stream::iter(cases)
-        .map(|case| async move { (case, way(case).await) })
+        .map(|case| async move { (case, way(case, Duration::ZERO).await) })
         .buffer_unordered(12)
         .collect()
         .await;
@@ -404,6 +424,32 @@ async fn every_message_from_the_phone_has_a_way() -> Result<()> {
         wrong.len(),
         wrong.join("\n")
     );
+    Ok(())
+}
+
+/// The phone does not wait as long as this agent takes to stop, as on a busy machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_arrives_also_if_the_turn_ends_late() -> Result<()> {
+    let cases = [
+        (State::Waiting, true),
+        (State::Waiting, false),
+        (State::Running, false),
+    ];
+    let ways = cases.map(|(state, restarted)| {
+        let case = Case {
+            program: "claude",
+            state,
+            reported: true,
+            commanded: !restarted,
+            restarted,
+            mailbox: true,
+            own: true,
+        };
+        Box::pin(way(case, Duration::from_secs(12)))
+    });
+    for way in futures_util::future::join_all(ways).await {
+        way?;
+    }
     Ok(())
 }
 
@@ -849,6 +895,7 @@ pub(crate) fn alert_for(
         status: DispatchStatus::Unknown,
         target_instance_id: None,
         target_gate: None,
+        moves: 0,
     };
     let origins = f.mesh.origins();
     let origin = crate::origins::Origin {

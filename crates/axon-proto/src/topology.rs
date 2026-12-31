@@ -185,6 +185,10 @@ pub struct PaneSummary {
     /// The process of its agent was ended to free memory, or is just being started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep: Option<PaneSleep>,
+    /// Typed while its agent woke up, and nobody knows whether that has arrived. The
+    /// user has not seen it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<UnsentText>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +203,14 @@ pub struct PaneSleep {
     pub cols: u16,
     pub rows: u16,
     pub since: DateTime<Utc>,
+}
+
+/// What the user has typed for an agent that woke up, and that may not have arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentText {
+    pub text: String,
+    /// Whoever has shown it names this, so that nothing newer is taken for seen.
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

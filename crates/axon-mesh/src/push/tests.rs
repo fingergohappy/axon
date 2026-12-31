@@ -1078,6 +1078,46 @@ async fn an_agent_of_another_agent_pushes_only_what_it_needs_from_the_user() -> 
     assert!(pushes(&lane, PushKind::Approval("a".into())).await?);
     assert!(pushes(&lane, PushKind::Question("q".into())).await?);
 
+    // A lead that sleeps does not hear of it, so the user has to.
+    let sleep = axon_dispatch::SleepService::new(mesh.store.clone());
+    let pane = tree.snapshot()?.pane_instances.into_iter();
+    let pane = pane
+        .into_iter()
+        .find(|p| p.pane_key.to_string() == lead.pane_key);
+    let pane = anyhow::Context::context(pane, "no lead")?;
+    tree.mark_live(&axon_proto::v2::ShimHandshake {
+        min_protocol_version: axon_proto::v2::SHIM_PROTOCOL_VERSION,
+        max_protocol_version: axon_proto::v2::SHIM_PROTOCOL_MAX_VERSION,
+        boot_id: axon_mux::boot_id(),
+        pane_id: "p-lead".into(),
+        instance_id: pane.instance_id.clone(),
+        child_pid: 1234,
+        child_start_time: 1,
+        control_gen: 1,
+        output_offset: 0,
+    })?;
+    lead.native_session_id = "talk".into();
+    lead.state_known = true;
+    sessions.upsert(&lead)?;
+    let bed = axon_dispatch::sleep::Bedtime {
+        pane: pane.clone(),
+        session_id: lead.session.id.clone(),
+        run_id: lead.run_id.clone(),
+        launch: Default::default(),
+        cwd: "/w".into(),
+        screen: String::new(),
+        cols: 80,
+        rows: 24,
+    };
+    let asked = axon_dispatch::sleep::Wish::Asked;
+    let slept = sleep.begin(&bed, 1, asked)?;
+    assert!(slept.is_ok(), "{slept:?}");
+    for kind in [PushKind::Done, PushKind::Error] {
+        assert!(pushes(&lane, kind).await?);
+    }
+    sleep.stay(&pane.pane_key, &pane.instance_id)?;
+    assert!(!pushes(&lane, PushKind::Done).await?);
+
     // From a shell that the lead opened, on another host, and for a headless one.
     let shell = tree.create_initial_window("s-sh", Some("sh"), "w-sh", "sh", "p-sh", (80, 24))?;
     metas.set_initial_meta(&shell.pane_key, None, Some(lead.pane_key.parse()?))?;

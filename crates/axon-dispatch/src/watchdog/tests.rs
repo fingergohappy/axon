@@ -53,6 +53,7 @@ fn register(store: &Store, req: &DispatchRequest) -> Result<()> {
             target_instance_id: Some("targetInstance".parse()?),
             status: DispatchStatus::Delivered,
             target_gate: Some(Idle),
+            moves: 0,
         },
         START,
     )?;
@@ -448,6 +449,7 @@ fn queued_sender_binding_and_interrupted_claim_survive_restart() -> Result<()> {
                 target_instance_id: Some("targetInstance".parse()?),
                 status: DispatchStatus::Queued,
                 target_gate: Some(Running),
+                moves: 0,
             },
             START - 1,
         )?;
@@ -485,6 +487,7 @@ fn queued_push_is_authenticated_and_advances_receipt_atomically() -> Result<()> 
         status: DispatchStatus::Queued,
         target_instance_id: Some(push.instance_id.clone()),
         target_gate: Some(Running),
+        moves: 0,
     };
     sender.record_remote(&request(), &receipt, START)?;
     let svc = WatchdogService::new(store.clone());
@@ -611,6 +614,7 @@ fn remote_receipts_can_recover_after_an_offline_or_uncertain_send() -> Result<()
                 status: old,
                 target_gate: None,
                 target_instance_id: (old == DispatchStatus::Unknown).then_some(instance.clone()),
+                moves: 0,
             };
             sender.record_remote(&request(), &receipt, START)?;
             receipt.status = next;
@@ -843,6 +847,7 @@ fn resolve_in_flight_and_startup_recovery_unblock_sender_pane() -> Result<()> {
             target_instance_id: Some("targetInstance".parse()?),
             status: DispatchStatus::Queued,
             target_gate: Some(Running),
+            moves: 0,
         },
         START - 1,
     )?;

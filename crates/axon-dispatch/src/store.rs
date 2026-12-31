@@ -124,6 +124,7 @@ pub struct Store {
     /// When the watchdog looked at an open task last and found nothing new. A
     /// time that is only here is lost with a restart, and nothing is wrong then.
     pub(crate) last_looks: Arc<Mutex<HashMap<String, i64>>>,
+    pub(crate) asleep: Arc<Mutex<crate::sleep::Asleep>>,
 }
 
 enum TransactionKind {
@@ -138,6 +139,8 @@ pub struct Snapshot {
     pub workspace: tree::WorkspaceSnapshot,
     pub pane_meta: Vec<read_state::PaneMeta>,
     pub pending_restore_pane_keys: Vec<String>,
+    /// Text for these panes that may not have arrived.
+    pub unsent: std::collections::BTreeMap<String, crate::sleep::Unsent>,
     pub pending_reply_dispatch_ids: Vec<String>,
     /// Pane key and instance of every headless worker that still takes work.
     pub workers: Vec<(String, String)>,
@@ -257,7 +260,7 @@ impl Store {
         } else {
             0
         };
-        Ok(Self {
+        let store = Self {
             owner: owner.into(),
             conn: Arc::new(Mutex::new(conn)),
             wake: broadcast::channel(256).0,
@@ -267,7 +270,10 @@ impl Store {
                 entries: Vec::new(),
             })),
             last_looks: Default::default(),
-        })
+            asleep: Default::default(),
+        };
+        crate::sleep::look_again(&store)?;
+        Ok(store)
     }
 
     pub(crate) fn record_pruned_targets(&self, ids: &[String], now: i64, retention_secs: i64) {
@@ -433,6 +439,7 @@ impl Store {
                 workspace: tree::snapshot(tx)?,
                 pane_meta: read_state::snapshot(tx)?,
                 pending_restore_pane_keys,
+                unsent: crate::sleep::unsent(tx)?,
                 pending_reply_dispatch_ids,
                 workers,
             })

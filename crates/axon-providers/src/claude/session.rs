@@ -222,6 +222,7 @@ pub(super) async fn own_state(pid: u32, transcript: &str, env: &EnvMap) -> Optio
             };
             let since = meta["statusUpdatedAt"].as_u64()?;
             Some(OwnState {
+                session_id: field(&meta, "sessionId").to_owned(),
                 status,
                 since: std::time::UNIX_EPOCH + std::time::Duration::from_millis(since),
             })
@@ -576,7 +577,7 @@ mod tests {
             );
             fs::write(dir.join("sessions/5555.json"), text).unwrap();
             let state = own_state(5555, "", &env).await;
-            assert_eq!(state.map(|s| s.status), expected, "{status}");
+            assert_eq!(state.as_ref().map(|s| s.status), expected, "{status}");
             let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(7);
             assert!(state.is_none_or(|s| s.since == since));
             set_start(1);

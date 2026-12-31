@@ -99,7 +99,7 @@ impl Fixture {
     }
 
     fn begin(&self) -> Result<std::result::Result<Sleeper, Awake>> {
-        self.sleep.begin(&self.bed(), 1000)
+        self.sleep.begin(&self.bed(), 1000, Wish::Asked)
     }
 
     fn asleep(&self) -> Result<()> {
@@ -220,7 +220,10 @@ fn it_stays_awake_while_anything_is_under_way() -> Result<()> {
     let f = Fixture::new()?;
     let mut bed = f.bed();
     bed.run_id = "another".into();
-    assert_eq!(f.sleep.begin(&bed, 1)?.unwrap_err(), Awake::Changed);
+    assert_eq!(
+        f.sleep.begin(&bed, 1, Wish::Asked)?.unwrap_err(),
+        Awake::Changed
+    );
     Ok(())
 }
 
@@ -235,15 +238,16 @@ fn the_pane_keeps_its_place_and_the_conversation() -> Result<()> {
     let snapshot = f.tree.snapshot()?;
     assert_eq!(snapshot.windows, before);
     assert_eq!(snapshot.sleepers.len(), 1);
-    assert_eq!(snapshot.sleepers[0].screen, "last \x1b[1mpicture");
+    let kept = f.sleep.kept(&f.pane.pane_key)?.unwrap();
+    assert_eq!(kept.screen, "last \x1b[1mpicture");
     let sessions = SessionService::new(f.store.clone());
     assert!(sessions.by_pane("owner:p")?.unwrap().active);
     // Peers must not take it for a closed one.
     let known = f.store.snapshot()?.pending_restore_pane_keys;
     assert_eq!(known, ["owner:p"]);
 
-    let (row, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
-    assert_eq!(row.launch, f.bed().launch);
+    let (kept, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    assert_eq!(kept.launch, f.bed().launch);
     assert_eq!((pane.pane_index, pane.window_id.as_str()), (0, "w"));
     assert_ne!(pane.instance_id, f.pane.instance_id);
     // Only one of those who ask starts it.
@@ -278,7 +282,8 @@ fn what_it_says_while_it_ends_changes_nothing() -> Result<()> {
     assert!(!f.sleep.ask(&f.pane, Some(5))?);
     sessions.upsert(&reports)?;
     assert!(f.sleep.ask(&f.pane, Some(5))?);
-    assert!(!f.sleep.stay(&f.pane.pane_key, &f.pane.instance_id)?);
+    let stay = f.sleep.stay(&f.pane.pane_key, &f.pane.instance_id)?;
+    assert_eq!(stay, Stay::Asked);
     for asleep in [false, true] {
         if asleep {
             f.tree.record_exit(&exit(&f.pane, None, "signal 15"))?;
@@ -404,15 +409,22 @@ fn keys_wait_for_the_input_box_whatever_happens() -> Result<()> {
     assert!(f.sleep.hold_keys(key, id, b" two\r")?);
     assert!(!f.sleep.is_up(key, id)?);
     assert_eq!(f.sleep.held_keys(key, id)?, b"one two\r");
-    f.sleep.drop_keys(key, id, 7)?;
+    assert!(!f.sleep.will_write(key, id, 9)?);
+    assert!(f.sleep.will_write(key, id, 7)?);
+    assert!(!f.sleep.will_write(key, id, 1)?, "one after the other");
     f.sleep.hold_keys(key, id, b"three")?;
-    f.sleep.return_keys(key, b"one two")?;
+    f.sleep.has_written(key, id, false)?;
     assert_eq!(f.sleep.held_keys(key, id)?, b"one two\rthree");
+    assert!(f.sleep.will_write(key, id, 7)?);
+    f.sleep.has_written(key, id, true)?;
+    assert_eq!(f.sleep.held_keys(key, id)?, b"\rthree");
     // Now the user sees the terminal and types there.
     assert!(f.sleep.show(key, id)?);
     assert!(!f.sleep.show(key, id)?);
     assert!(!f.sleep.hold_keys(key, id, b"four")?);
-    f.sleep.drop_keys(key, id, 13)?;
+    assert!(f.sleep.will_write(key, id, 6)?);
+    f.sleep.has_written(key, id, true)?;
+    assert!(f.sleep.unsent()?.is_empty());
     assert!(f.sleep.is_up(key, id)?);
     assert!(!f.sleep.hold_keys(key, id, b"five")?);
     Ok(())
@@ -457,7 +469,8 @@ fn a_restart_of_the_daemon_changes_nothing() -> Result<()> {
     f.begin()?.unwrap();
     f.tree
         .reconcile_startup_for_boot("boot", &[hello(&f.pane)], &[])?;
-    assert!(f.sleep.stay(&f.pane.pane_key, &f.pane.instance_id)?);
+    let stay = f.sleep.stay(&f.pane.pane_key, &f.pane.instance_id)?;
+    assert_eq!(stay, Stay::Stays);
     assert_eq!(f.state()?, None);
     assert_eq!(f.tree.snapshot()?.pane_instances.len(), 1);
     Ok(())
@@ -607,5 +620,290 @@ fn a_key_that_changes_the_mode_is_remembered() -> Result<()> {
     bed.asleep()?;
     bed.sleep.prune()?;
     assert_eq!(last(Some(at(10)))?, None);
+    Ok(())
+}
+
+/// Whoever still wants to end an earlier launch must not end the one that has followed.
+#[test]
+fn only_the_launch_that_was_asked_to_end_is_ended() -> Result<()> {
+    let f = Fixture::new()?;
+    let (key, old) = (&f.pane.pane_key, &f.pane.instance_id);
+    assert_eq!(f.sleep.stay(key, old)?, Stay::Gone);
+    f.begin()?.unwrap();
+    assert!(f.sleep.ask(&f.pane, Some(1))?);
+    assert_eq!(f.sleep.stay(key, old)?, Stay::Asked);
+    f.tree.record_exit(&exit(&f.pane, Some(0), "exited"))?;
+    assert_eq!(f.sleep.stay(key, old)?, Stay::Gone);
+    let (_, new) = f.sleep.wake(key)?.unwrap();
+    f.tree.mark_live(&hello(&new))?;
+    for is_up in [false, true] {
+        if is_up {
+            assert!(f.sleep.is_up(key, &new.instance_id)?);
+        }
+        assert_eq!(f.sleep.stay(key, old)?, Stay::Gone);
+        assert_eq!(f.sleep.stay(key, &new.instance_id)?, Stay::Gone);
+    }
+    Ok(())
+}
+
+/// The shell that starts it is in front for a while, or for good if it does not start.
+#[test]
+fn a_shell_in_front_while_it_wakes_up_loses_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    let sessions = SessionService::new(f.store.clone());
+    let dispatches = DispatchService::new(f.store.clone());
+    f.asleep()?;
+    f.sql(&format!(
+        "INSERT INTO delivery_queue(pane_key,instance_id,prompt_json,created_at)
+         VALUES('owner:p','{}','{{\"text\":\"hello\",\"deliveryMode\":\"queue\"}}',1)",
+        f.pane.instance_id
+    ))?;
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.tree.mark_live(&hello(&pane))?;
+    let mut seen = record(&pane)?;
+    seen.active = false;
+    assert!(sessions.upsert(&seen).is_err());
+    assert_eq!(dispatches.pending(&f.pane.pane_key)?.len(), 1);
+    // Another agent there is not this conversation either.
+    let mut other = record(&pane)?;
+    other.session.id = "owner:two".into();
+    assert!(sessions.upsert(&other).is_err());
+    // The shell and then the agent, and the number of the run.
+    for process in ["200:1", "201:1"] {
+        let mut now = record(&pane)?;
+        now.process = process.into();
+        now.run_id = "again".into();
+        sessions.upsert(&now)?;
+        assert_eq!(dispatches.pending(&f.pane.pane_key)?.len(), 1, "{process}");
+    }
+    assert!(f.sleep.is_up(&f.pane.pane_key, &pane.instance_id)?);
+    // From here on it is an ordinary end.
+    seen.run_id = "again".into();
+    sessions.upsert(&seen)?;
+    assert!(dispatches.pending(&f.pane.pane_key)?.is_empty());
+    Ok(())
+}
+
+/// Nobody watches over a notice. It moves with what waits all the same, or a restart
+/// takes it for one to a launch that is gone.
+#[test]
+fn notices_move_to_the_new_launch_too() -> Result<()> {
+    let f = Fixture::new()?;
+    let dispatches = DispatchService::new(f.store.clone());
+    f.asleep()?;
+    let ids = ["reply-1", "notice-1", "d"];
+    for id in ids {
+        let request = serde_json::from_value(json!({"dispatchId":id,"target":"owner:p",
+            "channelId":"o/task","headline":"check","senderNodeId":"o"}))?;
+        let gate = f.gate(&f.pane.instance_id);
+        let receipt = dispatches.submit(&request, Some(&gate))?;
+        assert_eq!(receipt.status, DispatchStatus::Queued);
+        if id != "d" {
+            dispatches.close_watch(id)?;
+        }
+    }
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.tree.mark_live(&hello(&pane))?;
+    f.tree
+        .reconcile_startup_for_boot("boot", &[hello(&pane)], &[])?;
+    dispatches.retire_exited_instances(Utc::now().timestamp())?;
+    for id in ids {
+        let receipt = dispatches.receipt(id)?;
+        assert_eq!(receipt.status, DispatchStatus::Queued, "{id}");
+        assert_eq!(receipt.target_instance_id, Some(pane.instance_id.clone()));
+        assert_eq!(receipt.moves, 1);
+    }
+    let new = f.gate(&pane.instance_id);
+    for _ in ids {
+        let claim = dispatches.claim(&f.pane.pane_key, &new)?.unwrap();
+        let done = crate::dispatch::WriteOutcome::Delivered;
+        dispatches.finish(&claim, done, Utc::now().timestamp())?;
+    }
+    for id in ids {
+        assert_eq!(dispatches.receipt(id)?.status, DispatchStatus::Delivered);
+    }
+    Ok(())
+}
+
+/// It was seen asleep, and is long awake when the message is stored.
+#[test]
+fn what_was_seen_before_it_woke_up_is_for_the_launch_that_it_has_now() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = &f.pane.pane_key;
+    let dispatches = DispatchService::new(f.store.clone());
+    let sessions = SessionService::new(f.store.clone());
+    let old = f.gate(&f.pane.instance_id);
+    f.asleep()?;
+    let mut now = f.pane.clone();
+    // Twice, so that one is followed by one that is followed itself.
+    for n in 0..2 {
+        if n > 0 {
+            let mut record = record(&now)?;
+            record.hook_at = Some(1);
+            sessions.upsert(&record)?;
+            let bed = Bedtime {
+                pane: now.clone(),
+                ..f.bed()
+            };
+            f.sleep.begin(&bed, 1000, Wish::Asked)?.unwrap();
+            f.tree.record_exit(&exit(&now, Some(0), "exited"))?;
+        }
+        now = f.sleep.wake(key)?.unwrap().1;
+        now = f.tree.mark_live(&hello(&now))?;
+        assert!(f.sleep.is_up(key, &now.instance_id)?);
+    }
+    assert!(!f.sleep.has_any());
+    let request = serde_json::from_value(json!({"dispatchId":"d","target":"owner:p",
+        "channelId":"o/task","headline":"check","senderNodeId":"o"}))?;
+    let receipt = dispatches.submit(&request, Some(&old))?;
+    assert_eq!(receipt.status, DispatchStatus::Queued);
+    assert_eq!(receipt.target_instance_id, Some(now.instance_id.clone()));
+    let claim = dispatches.claim(key, &f.gate(&now.instance_id))?;
+    assert!(claim.is_some());
+    // One that has really ended is not followed by anybody.
+    f.tree.record_exit(&exit(&now, Some(0), "exited"))?;
+    let request = serde_json::from_value(json!({"dispatchId":"e","target":"owner:p",
+        "channelId":"o/task","headline":"check","senderNodeId":"o"}))?;
+    let receipt = dispatches.submit(&request, Some(&old))?;
+    assert_eq!(receipt.target_instance_id, Some(old.instance_id));
+    Ok(())
+}
+
+/// The daemon stops while it writes, and nobody knows whether that has arrived.
+#[test]
+fn what_may_have_arrived_is_shown_and_not_written_again() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let f = Fixture::open(Store::open(&path, "owner")?)?;
+    let key = &f.pane.pane_key;
+    f.asleep()?;
+    let (_, pane) = f.sleep.wake(key)?.unwrap();
+    let id = &pane.instance_id;
+    f.tree.mark_live(&hello(&pane))?;
+    f.sleep
+        .hold_keys(key, id, b"sent\x1b[200~rm\x1b[201~ all\r")?;
+    f.sleep.drain(key, id)?;
+    assert!(f.sleep.will_write(key, id, 4)?);
+    f.sleep.has_written(key, id, true)?;
+    assert!(f.sleep.will_write(key, id, 14)?);
+
+    // Another process, with nothing but the file.
+    let store = Store::open(&path, "owner")?;
+    let sleep = SleepService::new(store.clone());
+    sleep.doubt(key)?;
+    assert!(sleep.held_keys(key, id)?.is_empty());
+    let unsent = |sleep: &SleepService| -> Result<Option<String>> {
+        let found = sleep.unsent()?.remove(&key.to_string());
+        Ok(found.map(|unsent| unsent.for_clients().text))
+    };
+    assert_eq!(unsent(&sleep)?.as_deref(), Some("rm all\n"));
+    // What comes before the user has seen that goes the same way.
+    assert!(sleep.hold_keys(key, id, b"y\x1b[A\x7fn\r")?);
+    assert_eq!(unsent(&sleep)?.as_deref(), Some("rm all\nn\n"));
+    assert!(sleep.held_keys(key, id)?.is_empty());
+    assert!(sleep.is_up(key, id)?);
+    // The user hears of it whenever that is.
+    sleep.prune()?;
+    let at = sleep.unsent()?[&key.to_string()].at;
+    sleep.unsent_is_seen(key, at - chrono::Duration::milliseconds(1))?;
+    assert!(unsent(&sleep)?.is_some());
+    sleep.unsent_is_seen(key, at)?;
+    assert_eq!(unsent(&sleep)?, None);
+
+    // The launch ends instead.
+    let f = Fixture::new()?;
+    let key = &f.pane.pane_key;
+    f.asleep()?;
+    let (_, pane) = f.sleep.wake(key)?.unwrap();
+    f.sleep.hold_keys(key, &pane.instance_id, b"one\r")?;
+    f.tree.mark_live(&hello(&pane))?;
+    assert!(f.sleep.will_write(key, &pane.instance_id, 3)?);
+    f.tree.record_exit(&exit(&pane, Some(1), "exited"))?;
+    let (_, again) = f.sleep.wake(key)?.unwrap();
+    assert!(f.sleep.held_keys(key, &again.instance_id)?.is_empty());
+    assert_eq!(f.sleep.unsent()?[&key.to_string()].keys, b"one\r");
+    assert!(f.sleep.hold_keys(key, &again.instance_id, b"two")?);
+    assert_eq!(f.sleep.held_keys(key, &again.instance_id)?, b"two");
+    Ok(())
+}
+
+/// The user moves the pane while everything about it is looked at.
+#[test]
+fn one_that_is_moved_meanwhile_stays_awake() -> Result<()> {
+    let f = Fixture::new()?;
+    f.tree
+        .split_pane("w", 1, "p", "side", SplitAxis::Vertical, 0.5)?;
+    let bed = f.bed();
+    f.tree.break_pane(("w", 2), "p", "w2", "Alone")?;
+    let begun = f.sleep.begin(&bed, 1000, Wish::Asked)?;
+    assert_eq!(begun.unwrap_err(), Awake::Changed);
+    let mut now = bed;
+    now.pane = f.tree.instance(&f.pane.instance_id)?;
+    f.sleep.begin(&now, 1000, Wish::Asked)?.unwrap();
+    f.tree.record_exit(&exit(&f.pane, Some(0), "exited"))?;
+    assert_eq!(f.sleep.wake(&f.pane.pane_key)?.unwrap().1.window_id, "w2");
+    Ok(())
+}
+
+/// Between the look at all of them and its turn a lot can change.
+#[test]
+fn one_that_is_only_unused_must_still_be_so() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = std::slice::from_ref(&f.pane.pane_key);
+    let now = Utc::now().timestamp();
+    let begin = || f.sleep.begin(&f.bed(), now, Wish::Unused);
+    f.sleep.set_sleeps_after(Some(3600))?;
+    // Nobody knows how long.
+    assert_eq!(begin()?.unwrap_err(), Awake::Changed);
+    f.sleep.note_use(key, now - 3599)?;
+    assert_eq!(begin()?.unwrap_err(), Awake::Changed);
+    f.sql("UPDATE pane_use SET used_at=used_at-1")?;
+    f.sleep.set_sleeps_after(None)?;
+    assert_eq!(begin()?.unwrap_err(), Awake::Changed);
+    f.sleep.set_sleeps_after(Some(7200))?;
+    assert_eq!(begin()?.unwrap_err(), Awake::Changed);
+    f.sleep.set_sleeps_after(Some(3600))?;
+    let mut talks = record(&f.pane)?;
+    talks.session.updated_at = Utc::now();
+    let sessions = SessionService::new(f.store.clone());
+    sessions.upsert(&talks)?;
+    assert_eq!(begin()?.unwrap_err(), Awake::Changed);
+    sessions.upsert(&record(&f.pane)?)?;
+    assert!(begin()?.is_ok());
+    Ok(())
+}
+
+/// What is done with agents that are awake does not ask the database for the others.
+#[test]
+fn agents_that_are_awake_pay_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    let (key, id) = (&f.pane.pane_key, &f.pane.instance_id);
+    let may_be = |id: &InstanceId| f.sleep.may_be(id.as_str()) || f.sleep.may_be(&key.to_string());
+    assert!(!f.sleep.has_any() && !may_be(id));
+    f.begin()?.unwrap();
+    assert!(may_be(id));
+    f.sleep.stay(key, id)?;
+    assert!(!f.sleep.has_any());
+    f.asleep()?;
+    let (_, pane) = f.sleep.wake(key)?.unwrap();
+    assert!(may_be(&pane.instance_id));
+    assert!(!f.sleep.may_be("another"));
+    f.tree.mark_live(&hello(&pane))?;
+    f.sleep.is_up(key, &pane.instance_id)?;
+    assert!(!f.sleep.has_any());
+    let plan: String = f.store.read(|tx| {
+        Ok(tx.query_row(
+            "EXPLAIN QUERY PLAN SELECT state FROM sleeping_agents WHERE instance_id='i'",
+            [],
+            |r| r.get(3),
+        )?)
+    })?;
+    assert!(plan.contains("sleeping_by_instance"), "{plan}");
+    // A daemon that starts knows it from the file.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    Fixture::open(Store::open(&path, "owner")?)?.asleep()?;
+    let sleep = SleepService::new(Store::open(&path, "owner")?);
+    assert!(sleep.may_be("owner:p"));
     Ok(())
 }

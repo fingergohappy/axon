@@ -445,6 +445,7 @@ pub(super) async fn dispatch(
                     status: Status::Unknown,
                     target_instance_id: None,
                     target_gate: None,
+                    moves: 0,
                 };
                 m.origins().record(
                     &req,
@@ -545,6 +546,7 @@ pub(super) async fn dispatch(
                         status: Status::PeerOffline,
                         target_instance_id: None,
                         target_gate: None,
+                        moves: 0,
                     }));
                 }
                 DispatchReceipt {
@@ -552,6 +554,7 @@ pub(super) async fn dispatch(
                     status: Status::Unknown,
                     target_instance_id: None,
                     target_gate: None,
+                    moves: 0,
                 }
             }
         }
@@ -1187,7 +1190,7 @@ impl Mesh {
             Err(e) => return Err(e),
         };
         let request = req.clone();
-        let receipt = self
+        let mut receipt = self
             .db(move |m| {
                 let service = DispatchService::new(m.store.clone());
                 let r = service.submit(&request, gate.as_ref())?;
@@ -1208,8 +1211,10 @@ impl Mesh {
             let r = self
                 .db(move |m| Ok(DispatchService::new(m.store.clone()).receipt(&id)?))
                 .await?;
-            if r.status != Status::Queued {
-                return Ok(r);
+            // It may be for another launch by now.
+            receipt = r;
+            if receipt.status != Status::Queued {
+                break;
             }
         }
         Ok(receipt)
@@ -1363,6 +1368,7 @@ pub(super) async fn reply(
         status,
         target_gate: None,
         target_instance_id: None,
+        moves: 0,
     }))
 }
 
@@ -2163,6 +2169,7 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
             status: Status::Unknown,
             target_instance_id: None,
             target_gate: None,
+            moves: 0,
         };
         mesh.origins().record(
             req,
@@ -2184,6 +2191,7 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
             status: Status::Unknown,
             target_instance_id: None,
             target_gate: None,
+            moves: 0,
         },
         Utc::now().timestamp() - 46800,
     )?;
@@ -2196,6 +2204,7 @@ async fn refresh_receipts_reconciles_queued_and_marks_unreached_unknown_peer_off
         status: Status::Queued,
         target_instance_id: Some("inst-peer-1".parse()?),
         target_gate: None,
+        moves: 0,
     };
     let resp_body = serde_json::to_string(&vec![(req_queued.clone(), peer_queued_receipt)])?;
     let server = tokio::spawn(async move {

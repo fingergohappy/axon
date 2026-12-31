@@ -9,8 +9,6 @@ pub use now::{Known, as_it_was};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Again {
     pub argv: Vec<String>,
-    /// It was told to work in another folder than the one it was started in.
-    pub has_folder: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,8 +26,6 @@ enum Then {
     Keep,
     /// It has done its work, or says which conversation it was.
     Drop,
-    /// The folder is given anew.
-    Folder,
     /// It would not be the same agent again.
     Refuse,
 }
@@ -117,7 +113,7 @@ fn option(provider: ProviderId, flag: &str) -> Option<(Takes, Then)> {
             | "--no-daemon" => (Nothing, Keep),
             "--last" | "--all" | "--include-non-interactive" => (Nothing, Drop),
             "-i" | "--image" => (Many, Drop),
-            "-C" | "--cd" => (One, Folder),
+            "-C" | "--cd" => (One, Drop),
             "--remote" | "--remote-auth-token-env" | "--cloud" | "--env" | "--worktree" => {
                 (Nothing, Refuse)
             }
@@ -305,7 +301,6 @@ pub fn again(provider: ProviderId, argv: &[String]) -> Result<Again, String> {
         true => called.clone(),
         false => program(provider).to_owned(),
     }];
-    let mut has_folder = false;
     let mut words = argv[at + 1..].iter().peekable();
     let mut is_first = true;
     while let Some(word) = words.next() {
@@ -354,7 +349,6 @@ pub fn again(provider: ProviderId, argv: &[String]) -> Result<Again, String> {
         match then {
             Refuse => return Err(format!("it was started with {flag}")),
             Drop => {}
-            Folder => has_folder = true,
             Keep => {
                 let given = value.into_iter().chain(values.iter().map(|v| v.as_str()));
                 if given.into_iter().any(|v| may_be_secret(flag, v)) {
@@ -365,10 +359,7 @@ pub fn again(provider: ProviderId, argv: &[String]) -> Result<Again, String> {
             }
         }
     }
-    Ok(Again {
-        argv: kept,
-        has_folder,
-    })
+    Ok(Again { argv: kept })
 }
 
 /// The same agent in this conversation. `file` is its transcript.
@@ -389,9 +380,8 @@ pub fn resumed(
         }
         ProviderId::Codex => {
             argv.insert(1, "resume".into());
-            if again.has_folder {
-                argv.extend(["-C".into(), folder.into()]);
-            }
+            // Where it works is also where it may write.
+            argv.extend(["-C".into(), folder.into()]);
             argv.push(session.into());
         }
         ProviderId::Pi => {
@@ -456,7 +446,7 @@ mod tests {
             (
                 Codex,
                 "codex resume --yolo -c model=x 0199-old",
-                "codex resume --yolo -c model=x id-1",
+                "codex resume --yolo -c model=x -C /w id-1",
             ),
             (
                 Agy,

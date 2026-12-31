@@ -4,11 +4,11 @@
 //! to start again, and what the terminal showed last. Checking that nothing is under
 //! way and noting the row are one transaction, so a message is either seen by the
 //! check or finds the row, and then wakes the agent.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axon_proto::{
     address::{InstanceId, PaneKey},
-    topology::PaneSleep,
+    topology::{PaneSleep, UnsentText},
     v1::ProviderId,
     v2::{GateObservation, GateState, PaneLifecycleState, ShimExitRecord},
 };
@@ -25,6 +25,7 @@ use crate::{
 
 /// More than anybody types while an agent starts.
 const MAX_KEYS: usize = 4 << 20;
+const MAX_MOVED: usize = 4096;
 
 /// Not a migration: an older version does not know of it, and shows the other panes.
 pub(crate) const SCHEMA: &str = "
@@ -46,8 +47,16 @@ CREATE TABLE IF NOT EXISTS sleeping_agents (
     shown INTEGER NOT NULL DEFAULT 0,
     asked INTEGER NOT NULL DEFAULT 0,
     draining INTEGER NOT NULL DEFAULT 0,
+    writing INTEGER NOT NULL DEFAULT 0,
+    doubted INTEGER NOT NULL DEFAULT 0,
     slept_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS sleeping_by_instance ON sleeping_agents(instance_id);
+CREATE TABLE IF NOT EXISTS unsent_keys (
+    pane_key TEXT PRIMARY KEY NOT NULL,
+    keys BLOB NOT NULL,
+    at INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS pane_use (
     pane_key TEXT PRIMARY KEY NOT NULL,
@@ -124,6 +133,7 @@ pub struct Launch {
     pub mode_key: Option<DateTime<Utc>>,
 }
 
+/// What is known of one without reading how to start it and what it showed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sleeper {
     pub pane_key: PaneKey,
@@ -134,9 +144,6 @@ pub struct Sleeper {
     pub provider: ProviderId,
     pub native_session_id: String,
     pub cwd: String,
-    pub launch: Launch,
-    /// What the terminal showed last, with its colours.
-    pub screen: String,
     pub cols: u16,
     pub rows: u16,
     pub error: String,
@@ -145,6 +152,48 @@ pub struct Sleeper {
     /// What was held is being written. New keys come after it.
     pub is_draining: bool,
     pub slept_at: i64,
+}
+
+/// All that is needed to wake it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub row: Sleeper,
+    pub launch: Launch,
+    /// What the terminal showed last, with its colours.
+    pub screen: String,
+}
+
+/// What this process knows of the table without asking for it. Almost all agents are
+/// awake, and nothing that is done with them shall wait for the database because of
+/// those that are not.
+#[derive(Debug, Default)]
+pub(crate) struct Asleep {
+    /// Panes and launches that may have a row. Every row has its names here.
+    names: HashSet<String>,
+    /// Launches that were put to sleep, and the ones that have followed them. Somebody
+    /// may still hold what was seen of an earlier one.
+    moved: HashMap<String, String>,
+    /// The setting, which is asked for whenever somebody uses a pane.
+    after: Option<i64>,
+}
+
+/// What became of the wish to let one go on that was to sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stay {
+    Stays,
+    /// It has been asked to end. There is no way back.
+    Asked,
+    /// It has ended by now, or this is no longer its launch.
+    Gone,
+}
+
+/// How long nobody may have used it if it is put to sleep because of that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wish {
+    /// Somebody has asked for it.
+    Asked,
+    /// It is only unused, as far as was known when all were looked at.
+    Unused,
 }
 
 impl Sleeper {
@@ -223,18 +272,39 @@ impl SleepService {
         self.0.read(|tx| load(tx, key))
     }
 
+    pub fn kept(&self, key: &PaneKey) -> Result<Option<Kept>> {
+        self.0.read(|tx| load_kept(tx, key))
+    }
+
     pub fn list(&self) -> Result<Vec<Sleeper>> {
+        if !self.has_any() {
+            return Ok(vec![]);
+        }
         self.0.read(list)
+    }
+
+    /// False if certainly none sleeps. Does not ask the database.
+    pub fn has_any(&self) -> bool {
+        !self.0.asleep.lock().unwrap().names.is_empty()
+    }
+
+    /// False if this pane or this launch certainly has nothing to do with sleep. Does
+    /// not ask the database.
+    pub fn may_be(&self, name: &str) -> bool {
+        may_be(&self.0, name)
     }
 
     /// What is under way with this launch. None if it is simply awake.
     pub fn state_of(&self, instance: &InstanceId) -> Result<Option<SleepState>> {
-        self.0.read(|tx| {
-            let mut stmt =
-                tx.prepare_cached("SELECT * FROM sleeping_agents WHERE instance_id=?")?;
-            let mut rows = stmt.query([instance.as_str()])?;
-            Ok(rows.next()?.map(row).transpose()?.map(|row| row.state))
-        })
+        if !self.may_be(instance.as_str()) {
+            return Ok(None);
+        }
+        self.0.read(|tx| state_in(tx, instance.as_str()))
+    }
+
+    /// After rows have gone or changed their launch.
+    fn look_again(&self) -> Result<()> {
+        look_again(&self.0)
     }
 
     /// What in the database keeps this launch awake.
@@ -244,10 +314,31 @@ impl SleepService {
 
     /// Note that it is about to end, unless something is under way. From here on a
     /// message for it waits until it has been woken.
-    pub fn begin(&self, bed: &Bedtime, now: i64) -> Result<std::result::Result<Sleeper, Awake>> {
+    pub fn begin(
+        &self,
+        bed: &Bedtime,
+        now: i64,
+        wish: Wish,
+    ) -> Result<std::result::Result<Sleeper, Awake>> {
         self.0.write(|tx| {
             let pane = &bed.pane;
             if load(tx, &pane.pane_key)?.is_some() {
+                return Ok(Err(Awake::Changed));
+            }
+            // It may have been moved since it was looked at, and must be found again
+            // where it is now.
+            let window: Option<String> = tx
+                .query_row(
+                    "SELECT window_id FROM pane_instances WHERE instance_id=?",
+                    [pane.instance_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if window.as_ref() != Some(&pane.window_id) {
+                return Ok(Err(Awake::Changed));
+            }
+            // Others may have taken their time to end before it was the turn of this one.
+            if wish == Wish::Unused && !is_unused(tx, pane, now)? {
                 return Ok(Err(Awake::Changed));
             }
             if let Some(why) = keeps_awake(tx, pane)? {
@@ -281,6 +372,8 @@ impl SleepService {
                     now
                 ],
             )?;
+            // Whoever comes from here on asks the database, and waits for the end of this.
+            note(&self.0, &pane.pane_key, pane.instance_id.as_str());
             let row = load(tx, &pane.pane_key)?.ok_or(Error::NotFound)?;
             Ok(Ok(row))
         })
@@ -309,16 +402,33 @@ impl SleepService {
         })
     }
 
-    /// Goes on as before. False if it has been asked to end already.
-    pub fn stay(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
-        self.0.write(|tx| {
-            let n = tx.execute(
-                "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='ending'
-                   AND asked=0",
-                params![key.to_string(), instance.as_str()],
-            )?;
-            Ok(n > 0)
-        })
+    /// Goes on as before, unless it has been asked to end already.
+    pub fn stay(&self, key: &PaneKey, instance: &InstanceId) -> Result<Stay> {
+        let stay = self.0.write(|tx| {
+            let asked: Option<bool> = tx
+                .query_row(
+                    "SELECT asked FROM sleeping_agents
+                     WHERE pane_key=?1 AND instance_id=?2 AND state='ending'",
+                    params![key.to_string(), instance.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(match asked {
+                None => Stay::Gone,
+                Some(true) => Stay::Asked,
+                Some(false) => {
+                    tx.execute(
+                        "DELETE FROM sleeping_agents WHERE pane_key=?",
+                        [key.to_string()],
+                    )?;
+                    Stay::Stays
+                }
+            })
+        })?;
+        if stay == Stay::Stays {
+            self.look_again()?;
+        }
+        Ok(stay)
     }
 
     /// The daemon has stopped before it could start the new launch. Nothing is wrong
@@ -342,11 +452,13 @@ impl SleepService {
     /// Reserve a new launch in the same place. The conversation, what waits for it
     /// and its record for a restart of the machine belong to that one from now on.
     /// None if there is nothing to wake, or somebody else does it already.
-    pub fn wake(&self, key: &PaneKey) -> Result<Option<(Sleeper, PaneInstance)>> {
-        self.0.write(|tx| {
-            let Some(mut row) = load(tx, key)? else {
+    pub fn wake(&self, key: &PaneKey) -> Result<Option<(Kept, PaneInstance)>> {
+        let mut before = None;
+        let woken = self.0.write(|tx| {
+            let Some(mut kept) = load_kept(tx, key)? else {
                 return Ok(None);
             };
+            let row = &mut kept.row;
             if !matches!(row.state, SleepState::Asleep | SleepState::Failed) {
                 return Ok(None);
             }
@@ -364,16 +476,21 @@ impl SleepService {
                 "UPDATE delivery_queue SET instance_id=?3 WHERE pane_key=?1 AND instance_id=?2",
                 params![name, old, new],
             )?;
+            // Nobody watches over a notice, but it waits here all the same.
             let waiting: Vec<(String, String)> = tx
                 .prepare(
-                    "SELECT dispatch_id,receipt_json FROM dispatches
-                     WHERE target_pane_key=?1 AND target_instance_id=?2 AND watch_closed=0",
+                    "SELECT dispatch_id,receipt_json FROM dispatches d
+                     WHERE target_pane_key=?1 AND target_instance_id=?2
+                       AND (watch_closed=0 OR status='queued' OR EXISTS(
+                           SELECT 1 FROM delivery_queue q WHERE q.dispatch_id=d.dispatch_id))",
                 )?
                 .query_map([&name, &old], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             for (id, raw) in waiting {
                 let mut receipt: serde_json::Value = serde_json::from_str(&raw)?;
                 receipt["targetInstanceId"] = json!(new);
+                // So that its sender can tell which of two answers is the later one.
+                receipt["moves"] = json!(receipt["moves"].as_u64().unwrap_or(0) + 1);
                 tx.execute(
                     "UPDATE dispatches SET target_instance_id=?2,receipt_json=?3,
                      updated_at=unixepoch() WHERE dispatch_id=?1",
@@ -393,10 +510,33 @@ impl SleepService {
                 params![name, old, new],
             )?;
             set_state(tx, key, SleepState::Waking, Some(new), "")?;
+            note(&self.0, key, new);
             row.state = SleepState::Waking;
             row.instance_id = new.to_owned();
             row.error.clear();
-            Ok(Some((row, pane)))
+            before = Some(old);
+            Ok(Some((kept, pane)))
+        })?;
+        if let (Some(old), Some((_, pane))) = (before, &woken) {
+            let mut asleep = self.0.asleep.lock().unwrap();
+            // Only somebody who is just at work can still hold one that old.
+            if asleep.moved.len() >= MAX_MOVED {
+                asleep.moved.clear();
+            }
+            asleep.moved.insert(old, pane.instance_id.to_string());
+        }
+        Ok(woken)
+    }
+
+    /// Why the next end of this launch is no success. It is told instead of the way in
+    /// which it ended.
+    pub fn note_error(&self, instance: &InstanceId, why: &str) -> Result<()> {
+        self.0.write(|tx| {
+            tx.execute(
+                "UPDATE sleeping_agents SET error=?2 WHERE instance_id=?1 AND state='waking'",
+                params![instance.as_str(), why],
+            )?;
+            Ok(())
         })
     }
 
@@ -427,17 +567,24 @@ impl SleepService {
     /// the keys itself.
     pub fn hold_keys(&self, key: &PaneKey, instance: &InstanceId, bytes: &[u8]) -> Result<bool> {
         self.0.write(|tx| {
-            let held: Option<Vec<u8>> = tx
+            let held: Option<(Vec<u8>, bool)> = tx
                 .prepare_cached(
-                    "SELECT keys FROM sleeping_agents
+                    "SELECT keys,doubted FROM sleeping_agents
                      WHERE pane_key=? AND instance_id=? AND state='waking'
                        AND (shown=0 OR draining=1)",
                 )?
-                .query_row([&key.to_string(), instance.as_str()], |r| r.get(0))
+                .query_row([&key.to_string(), instance.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()?;
-            let Some(mut held) = held else {
+            let Some((mut held, is_doubted)) = held else {
                 return Ok(false);
             };
+            if is_doubted {
+                // What comes before it may not be there. The user has not seen that yet.
+                set_aside(tx, key, bytes)?;
+                return Ok(true);
+            }
             if held.len() + bytes.len() > MAX_KEYS {
                 return Err(Error::Invalid("too much text for an agent that wakes up"));
             }
@@ -470,27 +617,69 @@ impl SleepService {
         })
     }
 
-    /// The first `count` of them are written.
-    pub fn drop_keys(&self, key: &PaneKey, instance: &InstanceId, count: usize) -> Result<()> {
+    /// The first `count` of them are about to be written. Whoever finds that later does
+    /// not know whether they have arrived. False if there are not so many.
+    pub fn will_write(&self, key: &PaneKey, instance: &InstanceId, count: usize) -> Result<bool> {
         self.0.write(|tx| {
-            let held: Vec<u8> = tx.query_row(
-                "SELECT keys FROM sleeping_agents WHERE pane_key=? AND instance_id=?",
-                [&key.to_string(), instance.as_str()],
-                |r| r.get(0),
-            )?;
-            set_keys(tx, key, held.get(count..).unwrap_or_default())
+            let n = tx
+                .prepare_cached(
+                    "UPDATE sleeping_agents SET writing=?3
+                     WHERE pane_key=?1 AND instance_id=?2 AND writing=0 AND length(keys)>=?3",
+                )?
+                .execute(params![key.to_string(), instance.as_str(), count as i64])?;
+            Ok(n > 0)
         })
     }
 
-    /// They could not be written.
-    pub fn return_keys(&self, key: &PaneKey, bytes: &[u8]) -> Result<()> {
+    /// They have arrived, or certainly not.
+    pub fn has_written(&self, key: &PaneKey, instance: &InstanceId, arrived: bool) -> Result<()> {
         self.0.write(|tx| {
-            let after: Vec<u8> = tx.query_row(
-                "SELECT keys FROM sleeping_agents WHERE pane_key=?",
-                [key.to_string()],
-                |r| r.get(0),
+            tx.prepare_cached(
+                "UPDATE sleeping_agents
+                 SET keys=CASE WHEN ?3 THEN CAST(substr(keys,writing+1) AS BLOB) ELSE keys END,
+                     writing=0
+                 WHERE pane_key=?1 AND instance_id=?2",
+            )?
+            .execute(params![key.to_string(), instance.as_str(), arrived])?;
+            Ok(())
+        })
+    }
+
+    /// Nobody knows whether what was being written has arrived. That and all after it
+    /// is kept for the user, and is not written by itself any more.
+    pub fn doubt(&self, key: &PaneKey) -> Result<()> {
+        self.0.write(|tx| doubt(tx, key))
+    }
+
+    /// The agent has ended before it could get what is held. That is kept for the user.
+    pub fn give_back(&self, key: &PaneKey, instance: &InstanceId) -> Result<()> {
+        self.0.write(|tx| {
+            // As if all of it was on its way.
+            tx.execute(
+                "UPDATE sleeping_agents SET writing=length(keys)
+                 WHERE pane_key=?1 AND instance_id=?2",
+                params![key.to_string(), instance.as_str()],
             )?;
-            set_keys(tx, key, &[bytes, &after].concat())
+            doubt(tx, key)
+        })
+    }
+
+    /// For the user, who has not seen it yet.
+    pub fn unsent(&self) -> Result<BTreeMap<String, Unsent>> {
+        self.0.read(unsent)
+    }
+
+    /// The user has seen what was there at that time.
+    pub fn unsent_is_seen(&self, key: &PaneKey, at: DateTime<Utc>) -> Result<()> {
+        self.0.write(|tx| {
+            let n = tx.execute(
+                "DELETE FROM unsent_keys WHERE pane_key=?1 AND at<=?2",
+                params![key.to_string(), at.timestamp_millis()],
+            )?;
+            if n > 0 {
+                tell(tx, key)?;
+            }
+            Ok(())
         })
     }
 
@@ -512,16 +701,8 @@ impl SleepService {
 
     /// How long an agent may be unused until it is put to sleep, in seconds. None if
     /// that is not wanted.
-    pub fn sleeps_after(&self) -> Result<Option<i64>> {
-        self.0.read(|tx| {
-            Ok(tx
-                .query_row(
-                    "SELECT value FROM sleep_settings WHERE name='after' AND value>0",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })
+    pub fn sleeps_after(&self) -> Option<i64> {
+        self.0.asleep.lock().unwrap().after
     }
 
     pub fn set_sleeps_after(&self, seconds: Option<i64>) -> Result<()> {
@@ -532,12 +713,13 @@ impl SleepService {
                 [seconds.unwrap_or(0)],
             )?;
             Ok(())
-        })
+        })?;
+        self.look_again()
     }
 
     /// Its input box is there, and no keys are left. False if some have come since.
     pub fn is_up(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
-        self.0.write(|tx| {
+        let is_up = self.0.write(|tx| {
             let gone = tx.execute(
                 "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='waking'
                  AND length(keys)=0",
@@ -555,7 +737,11 @@ impl SleepService {
                 tell(tx, key)?;
             }
             Ok(gone > 0)
-        })
+        })?;
+        if is_up {
+            self.look_again()?;
+        }
+        Ok(is_up)
     }
 
     /// Whether anything waits for one that sleeps. Not for one that has failed:
@@ -646,12 +832,18 @@ impl SleepService {
                  (SELECT instance_id FROM pane_instances WHERE lifecycle_state IN ('creating','live'))",
                 [],
             )?;
-            Ok(tx.execute(
-                "DELETE FROM pane_use WHERE pane_key NOT IN
-                 (SELECT pane_key FROM pane_instances WHERE lifecycle_state<>'exited'
-                  UNION SELECT pane_key FROM sleeping_agents)",
-                [],
-            )?)
+            let mut gone = 0;
+            for table in ["unsent_keys", "pane_use"] {
+                gone = tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE pane_key NOT IN
+                         (SELECT pane_key FROM pane_instances WHERE lifecycle_state<>'exited'
+                          UNION SELECT pane_key FROM sleeping_agents)"
+                    ),
+                    [],
+                )?;
+            }
+            Ok(gone)
         })
     }
 }
@@ -660,6 +852,102 @@ fn set_keys(tx: &Transaction<'_>, key: &PaneKey, keys: &[u8]) -> Result<()> {
     tx.prepare_cached("UPDATE sleeping_agents SET keys=?2 WHERE pane_key=?1")?
         .execute(params![key.to_string(), keys])?;
     Ok(())
+}
+
+/// Keys that may not have arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsent {
+    pub keys: Vec<u8>,
+    pub at: DateTime<Utc>,
+}
+
+/// Behind what is there already.
+fn set_aside(tx: &Transaction<'_>, key: &PaneKey, keys: &[u8]) -> Result<()> {
+    tx.execute(
+        "INSERT INTO unsent_keys VALUES(?1,?2,?3) ON CONFLICT(pane_key) DO UPDATE
+         SET keys=CAST(keys||excluded.keys AS BLOB),at=max(at+1,excluded.at)",
+        params![key.to_string(), keys, Utc::now().timestamp_millis()],
+    )?;
+    Ok(())
+}
+
+fn doubt(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
+    let keys: Option<Vec<u8>> = tx
+        .prepare_cached("SELECT keys FROM sleeping_agents WHERE pane_key=? AND writing>0")?
+        .query_row([key.to_string()], |r| r.get(0))
+        .optional()?;
+    let Some(keys) = keys else {
+        return Ok(());
+    };
+    set_aside(tx, key, &keys)?;
+    tx.execute(
+        "UPDATE sleeping_agents SET keys=x'',writing=0,draining=0,doubted=1 WHERE pane_key=?",
+        [key.to_string()],
+    )?;
+    tell(tx, key)
+}
+
+pub(crate) fn unsent(tx: &Transaction<'_>) -> Result<BTreeMap<String, Unsent>> {
+    let mut stmt = tx.prepare_cached("SELECT pane_key,keys,at FROM unsent_keys")?;
+    let rows = stmt.query_map([], |r| {
+        let at = DateTime::from_timestamp_millis(r.get(2)?).unwrap_or_default();
+        Ok((
+            r.get(0)?,
+            Unsent {
+                keys: r.get(1)?,
+                at,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn may_be(store: &Store, name: &str) -> bool {
+    store.asleep.lock().unwrap().names.contains(name)
+}
+
+/// Within the transaction that writes the row, before anybody can see that.
+fn note(store: &Store, key: &PaneKey, instance: &str) {
+    let mut asleep = store.asleep.lock().unwrap();
+    asleep.names.extend([key.to_string(), instance.to_owned()]);
+}
+
+/// Nobody writes a row as long as this has the connection.
+pub(crate) fn look_again(store: &Store) -> Result<()> {
+    store.read(|tx| {
+        let (names, after) = (names(tx)?, after(tx)?);
+        let mut asleep = store.asleep.lock().unwrap();
+        (asleep.names, asleep.after) = (names, after);
+        Ok(())
+    })
+}
+
+fn after(tx: &Transaction<'_>) -> Result<Option<i64>> {
+    let sql = "SELECT value FROM sleep_settings WHERE name='after' AND value>0";
+    Ok(tx.query_row(sql, [], |r| r.get(0)).optional()?)
+}
+
+fn names(tx: &Transaction<'_>) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    let mut stmt = tx.prepare_cached("SELECT pane_key,instance_id FROM sleeping_agents")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        names.extend([row.get(0)?, row.get(1)?]);
+    }
+    Ok(names)
+}
+
+/// Whether nobody has used it for as long as the setting says that now.
+fn is_unused(tx: &Transaction<'_>, pane: &PaneInstance, now: i64) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT coalesce((
+             SELECT max(u.used_at,unixepoch(s.session_json ->> '$.updatedAt'))+w.value<=?3
+             FROM sleep_settings w, pane_use u, sessions s
+             WHERE w.name='after' AND w.value>0 AND u.pane_key=?1
+               AND s.active=1 AND s.pane_key=?1 AND s.instance_id=?2),0)",
+        params![pane.pane_key.to_string(), pane.instance_id.as_str(), now],
+        |r| r.get(0),
+    )?)
 }
 
 fn used(tx: &Transaction<'_>, key: &PaneKey, now: i64) -> Result<()> {
@@ -680,8 +968,6 @@ fn row(r: &Row<'_>) -> Result<Sleeper> {
         provider: parse_provider(&r.get::<_, String>("provider")?)?,
         native_session_id: r.get("native_session_id")?,
         cwd: r.get("cwd")?,
-        launch: serde_json::from_str(&r.get::<_, String>("launch_json")?)?,
-        screen: r.get("screen")?,
         cols: r.get("cols")?,
         rows: r.get("rows")?,
         error: r.get("error")?,
@@ -691,14 +977,42 @@ fn row(r: &Row<'_>) -> Result<Sleeper> {
     })
 }
 
+/// All that `row` reads. The last screen, the launch and the keys can be long.
+const ROW: &str = "SELECT pane_key,window_id,instance_id,state,provider,native_session_id,cwd,
+    cols,rows,error,shown,draining,slept_at FROM sleeping_agents";
+
 pub(crate) fn load(tx: &Transaction<'_>, key: &PaneKey) -> Result<Option<Sleeper>> {
-    let mut stmt = tx.prepare_cached("SELECT * FROM sleeping_agents WHERE pane_key=?")?;
+    let mut stmt = tx.prepare_cached(&format!("{ROW} WHERE pane_key=?"))?;
     let mut rows = stmt.query([key.to_string()])?;
     rows.next()?.map(row).transpose()
 }
 
+fn load_kept(tx: &Transaction<'_>, key: &PaneKey) -> Result<Option<Kept>> {
+    let Some(row) = load(tx, key)? else {
+        return Ok(None);
+    };
+    let (launch, screen): (String, String) = tx.query_row(
+        "SELECT launch_json,screen FROM sleeping_agents WHERE pane_key=?",
+        [key.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(Some(Kept {
+        row,
+        launch: serde_json::from_str(&launch)?,
+        screen,
+    }))
+}
+
+pub(crate) fn state_in(tx: &Transaction<'_>, instance: &str) -> Result<Option<SleepState>> {
+    let state: Option<String> = tx
+        .prepare_cached("SELECT state FROM sleeping_agents WHERE instance_id=?")?
+        .query_row([instance], |r| r.get(0))
+        .optional()?;
+    state.map(|state| SleepState::parse(&state)).transpose()
+}
+
 pub(crate) fn list(tx: &Transaction<'_>) -> Result<Vec<Sleeper>> {
-    let mut stmt = tx.prepare_cached("SELECT * FROM sleeping_agents ORDER BY pane_key")?;
+    let mut stmt = tx.prepare_cached(&format!("{ROW} ORDER BY pane_key"))?;
     let mut rows = stmt.query([])?;
     let mut all = Vec::new();
     while let Some(next) = rows.next()? {
@@ -793,7 +1107,44 @@ fn keeps_awake(tx: &Transaction<'_>, pane: &PaneInstance) -> Result<Option<Awake
 /// The same as in the list of panes, so that a client need not ask for that.
 fn tell(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
     let sleep = load(tx, key)?.and_then(|row| row.for_clients());
-    emit(tx, "pane.sleep", json!({"paneKey":key,"sleep":sleep}))
+    let unsent = unsent(tx)?.remove(&key.to_string());
+    let unsent = unsent.map(|unsent| unsent.for_clients());
+    emit(
+        tx,
+        "pane.sleep",
+        json!({"paneKey":key,"sleep":sleep,"unsent":unsent}),
+    )
+}
+
+impl Unsent {
+    /// As text that the user can read and copy: Enter is a new line, and what is no text
+    /// is left out.
+    pub fn for_clients(&self) -> UnsentText {
+        let raw = String::from_utf8_lossy(&self.keys);
+        let mut text = String::new();
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => text.push('\n'),
+                '\n' | '\t' => text.push(c),
+                '\x7f' => drop(text.pop()),
+                '\x1b' => match chars.next() {
+                    Some('[') => {
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some('O') => drop(chars.next()),
+                    _ => {}
+                },
+                c if c.is_control() => {}
+                c => text.push(c),
+            }
+        }
+        UnsentText { text, at: self.at }
+    }
 }
 
 fn set_state(
@@ -803,8 +1154,10 @@ fn set_state(
     instance: Option<&str>,
     error: &str,
 ) -> Result<()> {
+    // Whatever was being written went to a launch that is no more.
+    doubt(tx, key)?;
     tx.execute(
-        "UPDATE sleeping_agents SET state=?2,shown=0,asked=0,draining=0,instance_id=coalesce(?3,instance_id),error=?4,
+        "UPDATE sleeping_agents SET state=?2,shown=0,asked=0,draining=0,doubted=0,instance_id=coalesce(?3,instance_id),error=?4,
          updated_at=unixepoch() WHERE pane_key=?1",
         params![key.to_string(), state.as_str(), instance, error],
     )?;
@@ -834,6 +1187,7 @@ pub(crate) fn accept_end(
         }
         SleepState::Waking => {
             let why = match exit.exit_code {
+                _ if !row.error.is_empty() => row.error.clone(),
                 Some(code) => format!("it ended with code {code}"),
                 None => format!("it ended: {}", exit.exit_reason),
             };
@@ -845,27 +1199,42 @@ pub(crate) fn accept_end(
 }
 
 /// What was seen of an agent before this transaction, for the launch that it has now.
-/// It may have been put to sleep since, or woken, and a message for a launch that
-/// has ended would be lost.
+/// It may have been put to sleep since, or woken, or both, and a message for a launch
+/// that has ended would be lost.
 pub(crate) fn seen_now(
+    store: &Store,
     tx: &Transaction<'_>,
     key: &PaneKey,
     gate: &GateObservation,
 ) -> Result<GateObservation> {
-    let instance: Option<String> = tx
-        .prepare_cached("SELECT instance_id FROM sleeping_agents WHERE pane_key=?")?
-        .query_row([key.to_string()], |r| r.get(0))
-        .optional()?;
-    Ok(match instance {
-        Some(instance) => GateObservation {
-            instance_id: instance.parse()?,
-            source: "asleep".into(),
-            state: GateState::Running,
-            run_id: None,
-            observed_at: Utc::now(),
-        },
-        None => gate.clone(),
-    })
+    let of = |instance: InstanceId| GateObservation {
+        instance_id: instance,
+        source: "asleep".into(),
+        state: GateState::Running,
+        run_id: None,
+        observed_at: Utc::now(),
+    };
+    if may_be(store, &key.to_string())
+        && let Some(row) = load(tx, key)?
+    {
+        return Ok(of(row.instance_id.parse()?));
+    }
+    // It has been awake again for a while. The same conversation went from launch to
+    // launch, so what is meant for one of them is for the last.
+    let last = {
+        let moved = &store.asleep.lock().unwrap().moved;
+        let next = |id: &String| moved.get(id);
+        std::iter::successors(next(&gate.instance_id.to_string()), |id| next(id))
+            .last()
+            .cloned()
+    };
+    if let Some(last) = last {
+        let last: InstanceId = last.parse()?;
+        if tree::is_there(tx, &last)? {
+            return Ok(of(last));
+        }
+    }
+    Ok(gate.clone())
 }
 
 /// Whether this launch is ending to sleep, sleeps or wakes up.
@@ -877,26 +1246,44 @@ pub(crate) fn is_of(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<
         .is_some())
 }
 
-/// The same, but not one that wakes up: what it reports counts again.
-pub(crate) fn is_silent(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<bool> {
-    Ok(tx
-        .prepare_cached(
-            "SELECT 1 FROM sleeping_agents WHERE pane_key=? AND instance_id=?
-                 AND (state IN ('asleep','failed') OR state='ending' AND asked=1)",
-        )?
-        .query_row([pane, instance], |_| Ok(()))
-        .optional()?
-        .is_some())
+/// What may be stored of the session of a launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reports {
+    /// It is awake.
+    Count,
+    /// It is ending or has ended. What it says does not count any more.
+    AreSilent,
+    /// It wakes up. Whatever else is in front meanwhile, its conversation goes on.
+    KeepIt,
+}
+
+pub(crate) fn reports(store: &Store, tx: &Transaction<'_>, instance: &str) -> Result<Reports> {
+    if !may_be(store, instance) {
+        return Ok(Reports::Count);
+    }
+    let row: Option<(String, bool)> = tx
+        .prepare_cached("SELECT state,asked FROM sleeping_agents WHERE instance_id=?")?
+        .query_row([instance], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((state, asked)) = row else {
+        return Ok(Reports::Count);
+    };
+    Ok(match SleepState::parse(&state)? {
+        SleepState::Ending if !asked => Reports::Count,
+        SleepState::Ending | SleepState::Asleep | SleepState::Failed => Reports::AreSilent,
+        SleepState::Waking => Reports::KeepIt,
+    })
 }
 
 /// Its pane is closed for good. True if there was no launch to end.
 pub(crate) fn forget(tx: &Transaction<'_>, pane_id: &str) -> Result<bool> {
-    let mut stmt = tx.prepare("SELECT * FROM sleeping_agents WHERE pane_id=?")?;
+    let mut stmt = tx.prepare(&format!("{ROW} WHERE pane_id=?"))?;
     let mut rows = stmt.query([pane_id])?;
     let Some(sleeper) = rows.next()?.map(row).transpose()? else {
         return Ok(false);
     };
     drop(rows);
+    // The names stay with the process for a while, which only costs a question.
     let key = sleeper.pane_key.to_string();
     tx.execute("DELETE FROM sleeping_agents WHERE pane_key=?", [&key])?;
     let instance: InstanceId = sleeper.instance_id.parse()?;

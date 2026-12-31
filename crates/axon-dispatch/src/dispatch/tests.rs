@@ -580,6 +580,7 @@ fn exited_pane_retires_queued_to_pane_not_found_and_drops_unknown_queue_keeping_
                 status,
                 target_gate: Some(GateState::Idle),
                 target_instance_id: Some(live.instance_id.clone()),
+                moves: 0,
             };
             insert(tx, req, &raw, &sha256_hex(&raw), &receipt, now)?;
             let q_status = if status == Status::Queued {
@@ -890,6 +891,7 @@ fn prune_closed_respects_open_panes_pending_restore_outbox_alerts_queue_and_fall
                 status: Status::PaneNotFound,
                 target_gate: None,
                 target_instance_id: Some("i-rem".parse()?),
+                moves: 0,
             },
             old,
         )?;
@@ -931,6 +933,7 @@ fn prune_closed_holds_remote_dispatch_while_peer_reports_pending_reply() -> Resu
             status: Status::Delivered,
             target_gate: Some(GateState::Idle),
             target_instance_id: Some("i-worker".parse()?),
+            moves: 0,
         },
         now,
     )?;
@@ -986,6 +989,7 @@ fn prune_closed_protects_in_flight_and_requires_snapshot_newer_than_dispatch() -
             status: Status::Unknown,
             target_gate: None,
             target_instance_id: None,
+            moves: 0,
         },
         now,
     )?;
@@ -1109,6 +1113,7 @@ fn settled_receipts_narrows_by_ids_and_escapes_underscore_in_node_names() -> Res
         status: Status::Unknown,
         target_instance_id: None,
         target_gate: None,
+        moves: 0,
     };
     sender_svc.record_remote(&to_underscore, &unknown_receipt("d-under"), 1)?;
     sender_svc.record_remote(&to_other, &unknown_receipt("d-other"), 2)?;
@@ -1460,16 +1465,17 @@ fn a_remote_agent_that_was_woken_has_got_it() -> Result<()> {
     req.sender_node_id = "sender".into();
     req.sender_pane_key = Some("sender:p-lead".parse()?);
     req.target = "worker:p-one".parse()?;
-    let receipt = |status, instance: &str| -> Result<DispatchReceipt> {
+    let receipt = |status, instance: &str, moves| -> Result<DispatchReceipt> {
         Ok(DispatchReceipt {
             dispatch_id: req.dispatch_id.clone(),
             status,
             target_gate: Some(GateState::Idle),
             target_instance_id: Some(instance.parse()?),
+            moves,
         })
     };
-    svc.record_remote(&req, &receipt(Status::Queued, "i-1")?, 1)?;
-    let delivered = receipt(Status::Delivered, "i-2")?;
+    svc.record_remote(&req, &receipt(Status::Queued, "i-1", 0)?, 1)?;
+    let delivered = receipt(Status::Delivered, "i-2", 1)?;
     assert!(svc.record_remote(&req, &delivered, 2).is_err());
     // Nobody else may say so, and nothing is kept of what is refused.
     assert!(svc.hear_remote("other", &req, &delivered, 2).is_err());
@@ -1478,13 +1484,29 @@ fn a_remote_agent_that_was_woken_has_got_it() -> Result<()> {
     assert!(svc.hear_remote("worker", &req, &wrong, 2).is_err());
     let now = svc.receipt("d-asleep")?;
     assert_eq!(now.target_instance_id, Some("i-1".parse()?));
-    svc.hear_remote("worker", &req, &receipt(Status::Queued, "i-2")?, 2)?;
+    // It must say that the agent was woken.
+    let unproven = receipt(Status::Queued, "i-2", 0)?;
+    assert!(svc.hear_remote("worker", &req, &unproven, 2).is_err());
+    svc.hear_remote("worker", &req, &receipt(Status::Queued, "i-2", 1)?, 2)?;
+    // Answers from before that come late, on another connection.
+    for status in [Status::Queued, Status::Delivered] {
+        let late = receipt(status, "i-1", 0)?;
+        for now in [
+            svc.hear_remote("worker", &req, &late, 2)?,
+            svc.record_remote(&req, &late, 2)?,
+        ] {
+            assert_eq!(now.target_instance_id, Some("i-2".parse()?));
+            assert_eq!(now.status, Status::Queued);
+        }
+    }
     svc.hear_remote("worker", &req, &delivered, 2)?;
     let now = svc.receipt("d-asleep")?;
     assert_eq!(now.status, Status::Delivered);
     assert_eq!(now.target_instance_id, Some("i-2".parse()?));
+    let late = receipt(Status::Queued, "i-1", 0)?;
+    assert_eq!(svc.hear_remote("worker", &req, &late, 3)?, now);
     // Then it is that launch and no other.
-    let other = receipt(Status::Delivered, "i-3")?;
+    let other = receipt(Status::Delivered, "i-3", 2)?;
     assert!(svc.hear_remote("worker", &req, &other, 3).is_err());
     Ok(())
 }

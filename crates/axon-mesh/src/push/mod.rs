@@ -707,6 +707,7 @@ impl Mesh {
 fn works_for_an_agent(m: &Mesh, pane_key: &str) -> Result<bool> {
     let metas = ReadStateService::new(m.store.clone());
     let sessions = SessionService::new(m.store.clone());
+    let sleep = axon_dispatch::SleepService::new(m.store.clone());
     let mut key: PaneKey = pane_key.parse()?;
     // Parents cannot form a loop on purpose, but nothing checks it.
     for _ in 0..8 {
@@ -714,6 +715,10 @@ fn works_for_an_agent(m: &Mesh, pane_key: &str) -> Result<bool> {
             return Ok(false);
         };
         // Hosts do not know what runs in the panes of others. Shells rarely open any there.
+        // One that sleeps does not hear of it, and nothing wakes it because of that.
+        if sleep.may_be(&parent.to_string()) && sleep.get(&parent)?.is_some() {
+            return Ok(false);
+        }
         if parent.is_worker()
             || parent.node_id() != m.store.owner()
             || sessions

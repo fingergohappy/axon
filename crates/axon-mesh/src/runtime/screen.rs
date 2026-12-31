@@ -481,6 +481,11 @@ impl Mesh {
         // The Esc that has ended the turn.
         stopped: Option<chrono::DateTime<Utc>>,
     ) -> Result<()> {
+        // The shell that starts an agent again is in front before that, and after it if
+        // that did not work. Neither ends the conversation.
+        if !record.active && self.wakes_up(&pane.instance_id) {
+            return Ok(());
+        }
         self.db(move |m| {
             let sessions = SessionService::new(m.store.clone());
             let now = sessions
