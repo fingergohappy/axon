@@ -201,7 +201,9 @@ impl Mesh {
                 Ok(h)
             }) {
             Ok(h) => {
-                self.heard.lock().unwrap().insert(node.into(), start);
+                let mut heard = self.heard.lock().unwrap();
+                heard.insert(node.into(), Instant::now());
+                drop(heard);
                 h
             }
             Err(error) => PeerHealth {
@@ -467,6 +469,9 @@ impl Mesh {
             // One lost packet is no reason, and neither is a network that is
             // changing: then a request can fail at once.
             tokio::time::sleep_until(start + patience).await;
+            if silence() < quiet {
+                continue;
+            }
             let health = self.ask_health(node, patience).await;
             // Something else may have come through in the meantime.
             if health.online || silence() < quiet {
@@ -751,7 +756,7 @@ pub(crate) mod tests {
                 tokio::time::resume();
                 owner
                     .store
-                    .append_event("pane.read", None, json!({"paneKey":"owner:p"}))?;
+                    .append_event("timeline.append", None, json!({}))?;
                 let second = polls.recv().await.unwrap();
                 let Query(query) = Query::<Page>::try_from_uri(&second)?;
                 assert_eq!(query.after_seq, 1);

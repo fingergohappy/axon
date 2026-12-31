@@ -608,11 +608,11 @@ impl Pane {
                 } else {
                     self.reaped.set(Some(report.clone()));
                 }
-                let told = send(&mut s, &report).await;
+                let told = timeout(TIMEOUT, send(&mut s, &report)).await;
                 // The shim may end now. Even if the cleanup has failed: an end
                 // in the meantime was passed over.
                 self.reap_ended.notify_one();
-                told
+                told?
             }
         }
     }

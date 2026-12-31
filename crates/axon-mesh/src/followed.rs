@@ -15,6 +15,7 @@ use axon_proto::{
     v1::{AgentSession, EventEnvelope},
     v2::HostCursor,
 };
+use http::Method;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -29,13 +30,26 @@ pub(crate) struct Followed {
     asked: Option<Instant>,
     /// Clients can know the events up to here.
     told: Option<HostCursor>,
+    /// When the peer last answered a request of this machine to change something.
+    changed: Option<Instant>,
 }
+
+/// What daemons tell each other all the time. It changes no pane.
+const NO_CHANGE: [&str; 3] = [
+    "/peer/v1/desktop-presence",
+    "/peer/v1/devices/sync",
+    "/peer/v1/presence",
+];
 
 impl Mesh {
     /// The panes of a peer, if they are as good as those of a new answer.
     pub(crate) fn followed_topology(&self, node: &str) -> Option<TopologyResponse> {
         let followed = self.followed.lock().unwrap();
-        let asked = followed.get(node)?.asked?;
+        let entry = followed.get(node)?;
+        let asked = entry.asked?;
+        if entry.changed.is_some_and(|changed| changed >= asked) {
+            return None;
+        }
         let views = self.topologies.lock().unwrap();
         let view = views.get(node)?;
         let host = view.hosts.first()?;
@@ -65,6 +79,16 @@ impl Mesh {
         view
     }
 
+    /// To be called when the peer has answered a request. Who asked for a change
+    /// sees it at once, not only when the events of the peer tell of it.
+    pub(crate) fn has_changed(&self, node: &str, method: &Method, path: &str) {
+        let path = path.split('?').next().unwrap_or(path);
+        if *method != Method::GET && !NO_CHANGE.contains(&path) {
+            let mut followed = self.followed.lock().unwrap();
+            followed.entry(node.into()).or_default().changed = Some(Instant::now());
+        }
+    }
+
     /// Until there is another answer.
     pub(crate) fn unfollow(&self, node: &str) {
         if let Some(entry) = self.followed.lock().unwrap().get_mut(node) {
@@ -81,8 +105,23 @@ impl Mesh {
         entry.asked.take()
     }
 
-    /// To be called after that. `events` are all from `after` to `next`, and
-    /// `asked` is what `expect_events` returned.
+    /// Whether these events say all that they mean for the panes of the peer.
+    pub(crate) fn tells_enough(
+        &self,
+        node: &str,
+        after: Option<HostCursor>,
+        next: HostCursor,
+        events: &[EventEnvelope],
+    ) -> bool {
+        let views = self.topologies.lock().unwrap();
+        let view = views.get(node);
+        view.is_some_and(|view| changed(node, view, after, next, events).is_some())
+    }
+
+    /// To be called after that, before this machine reads its own panes again:
+    /// what clients can know of a peer is in its panes, also if it goes away.
+    /// `events` are all from `after` to `next`, and `asked` is what
+    /// `expect_events` returned.
     pub(crate) fn follow_events(
         &self,
         node: &str,
@@ -95,39 +134,47 @@ impl Mesh {
         let Some(entry) = followed.get_mut(node) else {
             return;
         };
-        // An answer that is too old to serve is brought up to date as well: if
-        // the peer goes away, it is all there is.
         let asked = entry.asked.take().or(asked);
         let mut views = self.topologies.lock().unwrap();
-        let Some(shared) = views.get_mut(node) else {
-            return;
-        };
-        let seen = shared.latest_seq;
-        // Between an older answer and these events there are others.
-        let has_gap = after.is_some_and(|c| c.log_epoch == next.log_epoch && c.seq > seen);
-        if shared.hosts[0].log_epoch != next.log_epoch || has_gap {
-            return;
+        if let Some(view) = views.get_mut(node)
+            && let Some(new) = changed(node, view, after, next, events)
+        {
+            *view = new;
+            entry.asked = asked;
         }
-        // Not half of the events, if one of them is not understood.
-        let mut view = shared.clone();
-        let mut new = events.iter().filter(|e| e.seq > seen);
-        if !new.all(|e| show_event(node, &mut view, e).is_some()) {
-            return;
-        }
-        if next.seq > seen {
-            view.latest_seq = next.seq;
-            view.hosts[0].latest_seq = next.seq;
-            view.hosts[0].snapshot_rev = next.seq as u64;
-            view.cursors.insert(node.into(), next);
-        }
-        view.hosts[0].updated_at = chrono::Utc::now();
-        *shared = view;
-        entry.asked = asked;
     }
 }
 
+/// The panes of a peer after these events. None if it has to be asked.
+fn changed(
+    node: &str,
+    view: &TopologyResponse,
+    after: Option<HostCursor>,
+    next: HostCursor,
+    events: &[EventEnvelope],
+) -> Option<TopologyResponse> {
+    let seen = view.latest_seq;
+    // Between an older answer and these events there are others.
+    let has_gap = after.is_some_and(|c| c.log_epoch == next.log_epoch && c.seq > seen);
+    if view.hosts.first()?.log_epoch != next.log_epoch || has_gap {
+        return None;
+    }
+    let mut view = view.clone();
+    for event in events.iter().filter(|e| e.seq > seen) {
+        show_event(node, &mut view, event)?;
+    }
+    if next.seq > seen {
+        view.latest_seq = next.seq;
+        view.hosts[0].latest_seq = next.seq;
+        view.hosts[0].snapshot_rev = next.seq as u64;
+        view.cursors.insert(node.into(), next);
+    }
+    view.hosts[0].updated_at = chrono::Utc::now();
+    Some(view)
+}
+
 /// Whether this tells only of panes that are there, and in the same place.
-pub(crate) fn changes_no_layout(view: &TopologyResponse, delta: &TopologyDeltaEvent) -> bool {
+fn changes_no_layout(view: &TopologyResponse, delta: &TopologyDeltaEvent) -> bool {
     delta.removed_pane_keys.is_empty()
         && delta.upserted_panes.iter().all(|new| {
             let place = |p: &PaneSummary| {
@@ -149,14 +196,19 @@ pub(crate) fn changes_no_layout(view: &TopologyResponse, delta: &TopologyDeltaEv
 /// None if the peer has to be asked what this means for its panes.
 fn show_event(node: &str, view: &mut TopologyResponse, e: &EventEnvelope) -> Option<()> {
     /// They tell of conversations, tasks or machines, not of panes. The end of
-    /// a question is none of them: it can change what a pane is said to do.
-    const OTHERS: [&str; 10] = [
+    /// a question is none of them: it can change what a pane is said to do. Its
+    /// beginning comes with the state of the pane.
+    const OTHERS: [&str; 14] = [
+        "approval.applying",
+        "approval.requested",
         "channel.",
         "device.",
         "dispatch.",
         "host.",
         "media.",
         "presence.",
+        "question.applying",
+        "question.requested",
         "queue.",
         "reply.",
         "timeline.",
@@ -463,6 +515,10 @@ mod tests {
             Ok(serde_json::from_value(json!(view.panes))?)
         }
 
+        async fn owner_panes(&self) -> Result<usize> {
+            Ok(self.owner.local_topology().await?.panes.len())
+        }
+
         /// The clients see what is, and how often the owner was asked for it.
         async fn compare(&self, what: &str) -> Result<usize> {
             // The owner may yet have to tell of its processes.
@@ -542,21 +598,21 @@ mod tests {
         pair.follow().await?;
         // A window that nobody has heard of.
         let tree = WorkspaceTreeService::new(pair.owner.store.clone());
+        let before = pair.asked.load(SeqCst);
         tree.create_window("s", "w2", "two", "p2")?;
         pair.told().await?;
-        assert!(pair.gateway.followed_topology("owner").is_none());
-        let before = pair.asked.load(SeqCst);
-        pair.seen().await?;
         assert!(pair.asked.load(SeqCst) > before);
+        assert_eq!(pair.seen().await?.len(), pair.owner_panes().await?);
 
         // Conversation that ended: the shell has another directory and title.
         let mut pair = Pair::new().await?;
         pair.project();
         pair.follow().await?;
         pair.record.active = false;
+        let before = pair.asked.load(SeqCst);
         SessionService::new(pair.owner.store.clone()).upsert(&pair.record)?;
         pair.told().await?;
-        assert!(pair.gateway.followed_topology("owner").is_none());
+        assert!(pair.asked.load(SeqCst) > before);
         pair.compare("the agent has ended").await?;
         assert_eq!(pair.seen().await?[0].provider, AgentProvider::Shell);
         Ok(())
@@ -751,20 +807,121 @@ mod tests {
     }
 
     /// Nobody asks for the panes, and then the peer goes away.
-    #[tokio::test]
-    async fn the_last_known_panes_of_a_peer_have_all_that_it_told() -> Result<()> {
+    async fn the_last_known_panes(before: impl AsyncFn(&Pair) -> Result<()>) -> Result<()> {
         let mut pair = Pair::new().await?;
         pair.project();
         pair.follow().await?;
         pair.gateway.unfollow("owner");
+        before(&pair).await?;
+        pair.told().await?;
         pair.turn(SessionStatus::Idle, true)?;
         pair.told().await?;
         pair.sleeps.store(true, SeqCst);
+        pair.gateway.unfollow("owner");
         let view = pair.gateway.aggregate_topology().await?;
         let host = view.hosts.iter().find(|h| h.id == "owner");
         assert!(!host.context("no host")?.online);
         let pane = view.panes.iter().find(|p| p.key.node_id() == "owner");
         assert_eq!(pane.context("no pane")?.done_rev, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_last_known_panes_of_a_peer_have_all_that_it_told() -> Result<()> {
+        the_last_known_panes(async |_| Ok(())).await
+    }
+
+    #[tokio::test]
+    async fn events_that_do_not_tell_enough_do_not_stop_the_later_ones() -> Result<()> {
+        the_last_known_panes(async |pair| {
+            let store = &pair.owner.store;
+            for kind in ["something.new", "question.resolved"] {
+                store.append_event(kind, None, json!({}))?;
+                pair.told().await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_panes_change_together_with_the_number() -> Result<()> {
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        pair.gateway.unfollow("owner");
+        let gateway = pair.gateway.clone();
+        let turns = async {
+            for _ in 0..100 {
+                pair.turn(SessionStatus::Idle, true)?;
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            pair.told().await
+        };
+        // What a request does whose peer does not answer.
+        let looks = async {
+            loop {
+                let look = gateway.db(|m| {
+                    let known = m.store.projected_cursor("owner")?.map(|c| c.seq);
+                    Ok((known, m.topologies.lock().unwrap()["owner"].latest_seq))
+                });
+                let (known, seen) = look.await?;
+                assert!(Some(seen) >= known, "{seen} is older than {known:?}");
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = turns => result,
+            result = looks => result,
+        }
+    }
+
+    #[tokio::test]
+    async fn who_changes_something_at_a_peer_sees_it_at_once() -> Result<()> {
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.turn(SessionStatus::Idle, true)?;
+        pair.follow().await?;
+        assert!(pair.seen().await?[0].unread_done);
+        // From now on no event comes in.
+        for task in &pair.tasks[1..] {
+            task.abort();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let asked = Instant::now();
+        let path = format!("/peer/v1/panes/{}/read", pair.record.pane_key);
+        let read = json!({"readThrough": 1});
+        pair.gateway.post::<Value>("owner", &path, &read).await?;
+        let late = pair.gateway.topologies.lock().unwrap()["owner"].clone();
+        let seq = late.latest_seq;
+        // This request was on its way before.
+        pair.gateway.follow_answer("owner", asked, || late, seq);
+        assert!(!pair.seen().await?[0].unread_done);
+
+        // The other way that a request of a client takes to a peer.
+        assert!(pair.gateway.followed_topology("owner").is_some());
+        let request = Request::patch(format!("/sessions/{}", pair.record.session.id))
+            .header("content-type", "application/json")
+            .body(json!({"title": "Another"}).to_string().into())?;
+        let answer = crate::rest::relay(&pair.gateway, "owner", request).await;
+        let answer = answer.map_err(|_| anyhow::anyhow!("not relayed"))?;
+        assert!(answer.status().is_success(), "{}", answer.status());
+        assert_eq!(pair.seen().await?[0].title, "Another");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn what_daemons_tell_each_other_does_not_make_them_ask() -> Result<()> {
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        for path in NO_CHANGE {
+            let path = format!("{path}?bootId=1");
+            pair.gateway.has_changed("owner", &Method::POST, &path);
+        }
+        pair.gateway
+            .has_changed("owner", &Method::GET, "/peer/v1/panes");
+        assert!(pair.gateway.followed_topology("owner").is_some());
         Ok(())
     }
 
@@ -781,9 +938,13 @@ mod tests {
         assert_eq!(command().as_deref(), Some("sh"));
         let mut line = pair.program.stdin.take().context("no input")?;
         writeln!(line, "exec sleep 60")?;
-        let comm = format!("/proc/{}/comm", pair.program.id());
+        let pid = pair.program.id();
         let is_there = async {
-            while std::fs::read_to_string(&comm).is_ok_and(|name| name != "sleep\n") {
+            let command = || {
+                let all = axon_mux::proc::ProcessSnapshot::capture().unwrap();
+                all.get(pid).map(|p| p.comm.clone())
+            };
+            while command().as_deref() != Some("sleep") {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             // A snapshot of the processes is used again for a while.

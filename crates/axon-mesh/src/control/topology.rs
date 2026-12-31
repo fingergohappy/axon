@@ -135,7 +135,8 @@ fn processes_of(panes: &[PaneInstance]) -> std::io::Result<Arc<ProcessSnapshot>>
     let snapshot = ProcessSnapshot::capture_cached(Duration::from_millis(350))?;
     let is_missing = |p: &PaneInstance| {
         let pid = p.child_pid.unwrap_or_default();
-        p.child_start_time.is_some()
+        p.lifecycle_state == PaneLifecycleState::Live
+            && p.child_start_time.is_some()
             && snapshot.get(pid).is_none()
             && read_start_time(pid) == p.child_start_time
     };

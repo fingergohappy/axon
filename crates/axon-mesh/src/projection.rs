@@ -1,6 +1,6 @@
 //! Each gateway tails only the owner logs of its configured peers. Slow
 //! nodes have independent loops. No network request holds a DB transaction.
-use crate::{Mesh, followed::changes_no_layout, peers::MAX_EVENTS_WAIT_MS};
+use crate::{Mesh, peers::MAX_EVENTS_WAIT_MS};
 use anyhow::{Result, ensure};
 use axon_proto::{
     address::PaneKey,
@@ -315,9 +315,12 @@ impl Mesh {
             self.evict_bootstrap(node);
             let owner = node.to_owned();
             let asked = self.expect_events(node, next);
-            self.db(move |m| Ok(m.store.project_peer_snapshot(&owner, expected, next)?))
-                .await?;
-            self.follow_events(node, Some(next), next, &[], asked);
+            self.db(move |m| {
+                m.store.project_peer_snapshot(&owner, expected, next)?;
+                m.follow_events(&owner, Some(next), next, &[], asked);
+                Ok(())
+            })
+            .await?;
             self.evict_bootstrap(node);
             // The events in between are not coming any more, and one of them
             // may have been about a dispatch.
@@ -356,16 +359,6 @@ impl Mesh {
                 .last
                 .as_ref()
                 .is_none_or(|h| !h.online || h.log_epoch == 0)
-    }
-
-    /// Whether the windows and panes of the peer have to be read again.
-    fn changes_layout(&self, node: &str, e: &EventEnvelope) -> bool {
-        e.event_type == "topology.delta"
-            && serde_json::from_value(e.payload.clone()).is_ok_and(|delta| {
-                let views = self.topologies.lock().unwrap();
-                let view = views.get(node);
-                !view.is_some_and(|view| changes_no_layout(view, &delta))
-            })
     }
 
     async fn pull(&self, node: &str, epoch: u64, after: i64) -> Result<EventsResponse> {
@@ -414,7 +407,9 @@ impl Mesh {
         }
         let all = page.events.clone();
         page.events.retain(|e| from_owner(node, e));
-        if page.events.iter().any(|e| self.changes_layout(node, e))
+        // Nobody hears of an event before it is in the panes: if the peer goes
+        // away then, they are all that is left.
+        if !self.tells_enough(node, expected, next, &all)
             && !self.refresh(node, feed, expected, false).await?
         {
             return Ok(feed.backoff());
@@ -428,9 +423,12 @@ impl Mesh {
             let events = page.events;
             let to_project = events.clone();
             let asked = self.expect_events(node, next);
-            self.db(move |m| Ok(m.store.project_peer(&owner, expected, next, &to_project)?))
-                .await?;
-            self.follow_events(node, expected, next, &all, asked);
+            self.db(move |m| {
+                m.store.project_peer(&owner, expected, next, &to_project)?;
+                m.follow_events(&owner, expected, next, &all, asked);
+                Ok(())
+            })
+            .await?;
             self.apply_bootstrap_events(node, next, &events);
         }
         if dispatch_or_exit {
