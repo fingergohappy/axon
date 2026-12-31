@@ -286,6 +286,7 @@ impl Update {
             release.is_some_and(|release| !release.starts_with("0.")),
             anyhow!("the package calls itself {shown:?}").context(Reason::Signature)
         );
+        drop(dir);
         self.note(Stage::Installing, None);
         // SAFETY: geteuid takes no arguments and has no preconditions.
         let is_root = unsafe { libc::geteuid() } == 0;
@@ -339,8 +340,9 @@ fn install_as_root(
     package: &[u8],
 ) -> Result<ExitStatus> {
     const SCRIPT: &str = r#"set -eu
-dir=$(mktemp -d)
+dir=$(mktemp -d /tmp/axon-update.XXXXXXXX)
 trap 'rm -r "$dir"' EXIT
+trap 'exit 1' INT TERM
 chmod 755 "$dir"
 cat > "$dir/$2"
 chmod 644 "$dir/$2"
@@ -496,7 +498,7 @@ impl Backup {
         // can be the last ones that are whole.
         match is_well {
             true => backup.remove(),
-            false => backup.set_aside(),
+            false => backup.set_aside()?,
         }
         let taken = backup.take();
         if taken.is_err() {
@@ -570,17 +572,20 @@ impl Backup {
         Ok(())
     }
 
-    fn set_aside(&self) {
+    fn set_aside(&self) -> Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let suffix = format!("-{}", now.unwrap_or_default().as_secs());
         for path in [&self.program, &self.dir] {
-            if fs::rename(path, with_suffix(path, &suffix)).is_ok() {
-                eprintln!(
-                    "kept from an earlier update: {}",
-                    with_suffix(path, &suffix).display()
-                );
+            let kept = with_suffix(path, &suffix);
+            match fs::rename(path, &kept) {
+                Ok(()) => eprintln!("kept from an earlier update: {}", kept.display()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot keep {}", path.display()));
+                }
             }
         }
+        Ok(())
     }
 
     fn remove(&self) {
