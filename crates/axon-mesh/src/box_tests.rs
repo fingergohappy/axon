@@ -492,3 +492,30 @@ async fn a_command_behind_other_words_is_none() -> Result<()> {
     }
     Ok(())
 }
+
+/// Agents that report no text only tell that a turn has begun. That settles a
+/// message that was alone in the box, and nothing else.
+#[tokio::test]
+async fn a_turn_settles_a_message_that_was_alone_in_the_box() -> Result<()> {
+    let f = resting("agy").await?;
+    let id = &f.pane.instance_id;
+    let is_open = || f.mesh.drafts.lock().unwrap()[id].boxed.is_some();
+    // Seconds since the last one, whether keys came in between, whether it is settled.
+    for (seconds, is_disturbed, settles) in
+        [(31, false, true), (5, false, false), (31, true, false)]
+    {
+        sent_before(&f, seconds);
+        let (number, _) = f.mesh.message_begins(id, "one").expect("a draft");
+        // This is the report of another one.
+        reports(&f, "agy", "")?;
+        assert!(is_open());
+        f.mesh.message_ended(id, number, true);
+        if is_disturbed {
+            f.mesh.settle_input(id, |d| d.disturb())?;
+        }
+        reports(&f, "agy", "")?;
+        assert_eq!(is_open(), !settles, "{seconds} {is_disturbed}");
+    }
+    f.close().await;
+    Ok(())
+}

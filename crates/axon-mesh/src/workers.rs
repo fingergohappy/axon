@@ -621,7 +621,7 @@ impl Mesh {
 
     /// An idle agent starts a turn with the message, but reports that a moment
     /// later. A task that is to wait for its turn must not slip in before.
-    fn is_starting(&self, instance: &InstanceId) -> bool {
+    pub(crate) fn is_starting(&self, instance: &InstanceId) -> bool {
         const START: Duration = Duration::from_secs(15);
         let mut starting = self.starting.lock().unwrap();
         starting.retain(|_, since| since.elapsed() < START);
@@ -763,7 +763,17 @@ impl Mesh {
         if self.has_dialog(instance) {
             return WriteOutcome::ZeroWritten;
         }
+        // One that sleeps would lose it, and what the user has typed for one that
+        // wakes up goes first.
+        let Ok((_hand, None)) = self.hand(instance).await else {
+            return WriteOutcome::ZeroWritten;
+        };
         let now = std::time::Instant::now();
+        let handed_at = Utc::now();
+        let handed_before = {
+            let mut handed = self.sleep.handed.lock().unwrap();
+            handed.insert(instance.clone(), handed_at)
+        };
         if is_idle {
             // Before it has the message: its report may be very quick.
             self.starting.lock().unwrap().insert(instance.clone(), now);
@@ -787,6 +797,14 @@ impl Mesh {
         };
         if outcome == WriteOutcome::ZeroWritten {
             self.courier.unnote(instance, text);
+            let mut handed = self.sleep.handed.lock().unwrap();
+            if handed.get(instance) == Some(&handed_at) {
+                match handed_before {
+                    Some(before) => handed.insert(instance.clone(), before),
+                    None => handed.remove(instance),
+                };
+            }
+            drop(handed);
             // Another message may have begun a turn since.
             let mut starting = self.starting.lock().unwrap();
             if starting.get(instance) == Some(&now) {

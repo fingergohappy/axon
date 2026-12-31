@@ -288,6 +288,25 @@ impl DispatchService {
         })
     }
 
+    /// The agent that a queued dispatch waits for has been put to sleep and woken: it
+    /// is in another launch now. Only for what its own machine has told.
+    pub fn follow_remote(&self, req: &DispatchRequest, to: &InstanceId, now: i64) -> Result<()> {
+        if req.target.node_id() == self.0.owner() {
+            return Err(Error::Forbidden);
+        }
+        let fingerprint = sha256_hex(&serde_json::to_string(req)?);
+        self.0.write(|tx| {
+            if let Some(mut receipt) = cached(tx, &req.dispatch_id, Some(&fingerprint))?
+                && receipt.status == Status::Queued
+                && receipt.target_instance_id.as_ref() != Some(to)
+            {
+                receipt.target_instance_id = Some(to.clone());
+                save_receipt(tx, &receipt, now)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Remove a pre-persisted `unknown` remote dispatch row when every RPC
     /// attempt failed before connecting (or peer returned a 4xx rejection
     /// without accepting). Never removes a row that already advanced or

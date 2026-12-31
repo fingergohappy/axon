@@ -539,7 +539,7 @@ impl Mesh {
                     } else {
                         http::StatusCode::INTERNAL_SERVER_ERROR
                     };
-                    return Err(uncertain(status, e));
+                    Err(uncertain(status, e))
                 }
             }
         }
@@ -672,7 +672,7 @@ pub(crate) async fn close_checked(
                     axon_dispatch::SessionService::new(m.store.clone()).get(&r.session.id)?;
                 if !current.is_some_and(|s| {
                     s.active && s.run_id == r.run_id && s.instance_id == r.instance_id
-                }) || m.lookup(&key)?.instance_id.as_str() != r.instance_id
+                }) || m.place(&key)?.instance_id.as_str() != r.instance_id
                 {
                     return Err(Error::Conflict("session replaced").into());
                 }
@@ -793,7 +793,7 @@ pub(super) async fn read(
     }
     Ok(Json(
         m.db(move |m| {
-            m.lookup(&key)?;
+            m.place(&key)?;
             let service = ReadStateService::new(m.store.clone());
             let through = req.read_through.unwrap_or(service.get(&key)?.done_rev);
             Ok(meta(&service.mark_read(&key, through)?))

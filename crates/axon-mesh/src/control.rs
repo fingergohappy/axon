@@ -348,6 +348,10 @@ async fn patch_pane(
         .transpose()?
         .map(str::to_owned);
     let _guard = m.lifecycle.lock().await;
+    if req.persisted == Some(true) && m.sleeper(&key).await?.is_some() {
+        // How it was started is read from its process.
+        return Err(Error::Conflict("the agent is asleep").into());
+    }
     // If enabling persistence on a freshly opened Agent that hasn't emitted
     // a session record yet (or to capture live whitelisted launch config),
     // inspect the live foreground process outside the DB lock.
@@ -730,17 +734,7 @@ async fn peek(
             .await?,
         ));
     }
-    if let Some(row) = m.sleeper(&key).await?
-        && row.state != axon_dispatch::sleep::SleepState::Waking
-    {
-        // What it showed last. Looking does not wake it.
-        let text = match ansi {
-            1 => row.screen,
-            _ => crate::sleep::without_colours(&row.screen),
-        };
-        let skipped = text.lines().count().saturating_sub(lines);
-        let last: Vec<&str> = text.lines().skip(skipped).collect();
-        let text = last.join("\n");
+    if let Some(text) = m.last_screen(&key, lines, ansi == 1).await? {
         return Ok(Json(PeekResponse { text }));
     }
     let _guard = m.lifecycle.lock().await;

@@ -6,7 +6,9 @@ use crate::{
     rest::error,
 };
 use anyhow::{Context, Result};
-use axon_dispatch::{Error, SessionService, WorkspaceTreeService, tree::WorkspaceSnapshot};
+use axon_dispatch::{
+    Error, SessionService, WorkspaceTreeService, sleep::SleepState, tree::WorkspaceSnapshot,
+};
 use axon_mux::Mux;
 use axon_proto::{
     address::{InstanceId, PaneBackend, PaneKey},
@@ -80,6 +82,9 @@ async fn views(m: &Mesh) -> Result<Vec<Value>> {
 }
 
 async fn capture(m: &Mesh, key: &PaneKey, lines: usize, ansi: bool) -> Result<String> {
+    if let Some(text) = m.last_screen(key, lines, ansi).await? {
+        return Ok(text);
+    }
     let _guard = m.lifecycle.lock().await;
     m.checked_pid(key).await?;
     Ok(m.mux.peek_capture(key.pane_id(), lines, ansi).await?)
@@ -113,9 +118,14 @@ fn line_count(n: usize) -> usize {
 async fn run(m: &Mesh, key: &PaneKey, launch: &InstanceId, action: &Action) -> Result<Value> {
     if !action.command.trim().is_empty() {
         let command = format!("{}\r", action.command.trim());
+        let (_hand, state) = m.hand(launch).await?;
+        if state.is_some() {
+            return Err(bad("its agent sleeps"));
+        }
         let now = chrono::Utc::now();
         m.last_sent.lock().unwrap().insert(launch.clone(), now);
-        interaction::input(m, key, launch, command.as_bytes()).await?;
+        let write = interaction::input(m, key, launch, command.as_bytes());
+        m.write_keys(launch, command.as_bytes(), write).await?;
         let wait = if action.wait_ms == 0 {
             800
         } else {
@@ -169,14 +179,19 @@ async fn close_session(m: Mesh, name: String) -> Result<()> {
             let snapshot = tree.snapshot()?;
             let id = named_session(&snapshot, &name)?.ok_or(Error::NotFound)?;
             let mut panes = vec![];
+            let persist = axon_dispatch::PersistService::new(m.store.clone());
             for window in snapshot
                 .windows
                 .into_iter()
                 .filter(|w| w.summary.session_id == id)
             {
+                for row in &snapshot.sleepers {
+                    if row.window_id == window.summary.window_id {
+                        let _ = persist.clear_for_pane(&row.pane_key);
+                    }
+                }
                 panes.extend(tree.close_window(&window.summary.window_id, window.revision)?);
             }
-            let persist = axon_dispatch::PersistService::new(m.store.clone());
             for pane in &panes {
                 let _ = persist.clear_for_pane(&pane.pane_key);
             }
@@ -252,6 +267,10 @@ pub(crate) async fn handle(
                     }
                     if operation == Some("keys") {
                         let bytes = encode_keys(&args.keys, &args.text)?;
+                        let (_hand, state) = m.hand(&launch).await?;
+                        if state.is_some_and(|state| state != SleepState::Waking) {
+                            return Err(bad("its agent falls asleep"));
+                        }
                         let write = interaction::input(m, &key, &launch, &bytes);
                         m.write_keys(&launch, &bytes, write).await?;
                         json!({"ok":true})

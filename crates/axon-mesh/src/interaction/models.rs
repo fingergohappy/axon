@@ -53,6 +53,10 @@ struct Switch {
 }
 
 pub(super) async fn models(m: &Mesh, mut r: SessionRecord, body: Option<Value>) -> Result<Value> {
+    if body.is_some() {
+        m.awaken(&r.pane_key.parse()?).await?;
+        r = since(m, &r).await?;
+    }
     let p = provider(m, &r)?;
     let s = &mut r.session;
     let screen = m

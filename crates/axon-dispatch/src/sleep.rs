@@ -202,6 +202,16 @@ impl SleepService {
         self.0.read(list)
     }
 
+    /// What is under way with this launch. None if it is simply awake.
+    pub fn state_of(&self, instance: &InstanceId) -> Result<Option<SleepState>> {
+        self.0.read(|tx| {
+            let mut stmt =
+                tx.prepare_cached("SELECT * FROM sleeping_agents WHERE instance_id=?")?;
+            let mut rows = stmt.query([instance.as_str()])?;
+            Ok(rows.next()?.map(row).transpose()?.map(|row| row.state))
+        })
+    }
+
     /// What in the database keeps this launch awake.
     pub fn keeps_awake(&self, pane: &PaneInstance) -> Result<Option<Awake>> {
         self.0.read(|tx| keeps_awake(tx, pane))
@@ -303,6 +313,13 @@ impl SleepService {
                     params![id, new, receipt.to_string()],
                 )?;
             }
+            // What is still to be told of its own dispatches goes to it, too.
+            tx.execute(
+                "UPDATE watchdog_state SET state_json=json_set(state_json,'$.sender_instance',?3)
+                 WHERE state_json ->> '$.sender_instance'=?2
+                   AND dispatch_id IN (SELECT dispatch_id FROM dispatches WHERE sender_pane_key=?1)",
+                params![name, old, new],
+            )?;
             tx.execute(
                 "UPDATE persisted_agents SET instance_id=?3,boot_id='',updated_at=unixepoch()
                  WHERE pane_key=?1 AND instance_id=?2",
@@ -316,8 +333,9 @@ impl SleepService {
         })
     }
 
-    /// It could not even be started.
+    /// It could not even be started. That may have been recorded already.
     pub fn fail(&self, key: &PaneKey, instance: &InstanceId, why: &str) -> Result<()> {
+        let tree = crate::WorkspaceTreeService::new(self.0.clone());
         let end = ShimExitRecord {
             pane_id: key.pane_id().into(),
             instance_id: instance.clone(),
@@ -326,7 +344,9 @@ impl SleepService {
             final_offset: 0,
             exited_at: chrono::Utc::now(),
         };
-        crate::WorkspaceTreeService::new(self.0.clone()).record_exit(&end)?;
+        if tree.instance(instance)?.lifecycle_state != PaneLifecycleState::Exited {
+            tree.record_exit(&end)?;
+        }
         self.0.write(|tx| {
             let row = load(tx, key)?.ok_or(Error::NotFound)?;
             if row.instance_id != instance.as_str() {
@@ -446,6 +466,13 @@ impl SleepService {
                 params![key.to_string(), instance.as_str()],
             )?;
             if gone > 0 {
+                // From here on its end is an ordinary one.
+                tx.execute(
+                    "UPDATE persisted_agents SET updated_at=unixepoch(),boot_id=coalesce(
+                         (SELECT boot_id FROM pane_instances WHERE instance_id=?2),boot_id)
+                     WHERE pane_key=?1 AND instance_id=?2",
+                    params![key.to_string(), instance.as_str()],
+                )?;
                 used(tx, key, chrono::Utc::now().timestamp())?;
                 tell(tx, key)?;
             }
@@ -624,7 +651,9 @@ fn keeps_awake(tx: &Transaction<'_>, pane: &PaneInstance) -> Result<Option<Awake
         "SELECT EXISTS(SELECT 1 FROM delivery_queue WHERE pane_key=?1)
              OR EXISTS(SELECT 1 FROM paused_queues WHERE pane_key=?1)
              OR EXISTS(SELECT 1 FROM reply_outbox
-                       WHERE notify_pane_key=?1 AND status='pending_owner')",
+                       WHERE notify_pane_key=?1 AND status='pending_owner')
+             OR EXISTS(SELECT 1 FROM watchdog_dedup JOIN dispatches USING(dispatch_id)
+                       WHERE sender_pane_key=?1 AND delivery_status='pending_inbox')",
         [&key],
         |r| r.get(0),
     )?;
@@ -682,8 +711,11 @@ pub(crate) fn accept_end(
     }
     match row.state {
         SleepState::Ending => set_state(tx, &row.pane_key, SleepState::Asleep, None, "")?,
-        // Nothing is wrong with the agent if the machine has gone down in between.
-        SleepState::Waking if exit.exit_reason == "host_rebooted" => {
+        // Nothing is wrong with the agent if the machine or the daemon has gone down in
+        // between. Then nobody has got as far as to start it.
+        SleepState::Waking
+            if matches!(exit.exit_reason.as_str(), "host_rebooted" | "spawn_timeout") =>
+        {
             set_state(tx, &row.pane_key, SleepState::Asleep, None, "")?
         }
         SleepState::Waking => {

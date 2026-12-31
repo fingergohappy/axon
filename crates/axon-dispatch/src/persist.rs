@@ -289,6 +289,10 @@ impl PersistService {
             let Some(row) = row else {
                 return Ok(ExitPersistOutcome::NotPersisted);
             };
+            // It sleeps, or did not wake up. Its pane is still there.
+            if crate::sleep::is_of(tx, &row.pane_key.to_string(), &row.instance_id)? {
+                return Ok(ExitPersistOutcome::NotPersisted);
+            }
             if is_fast_restore_failure(&row, exit) {
                 let reason = fast_restore_exit_reason(exit);
                 tx.execute(

@@ -490,10 +490,9 @@ pub(super) async fn dispatch(
         {
             Ok(r) => {
                 m.db(move |m| {
-                    m.origins().record_with_boot(
+                    m.origins().hear(
                         &req,
                         &r.receipt,
-                        None,
                         (!r.boot_id.is_empty()).then_some(r.boot_id.as_str()),
                     )
                 })

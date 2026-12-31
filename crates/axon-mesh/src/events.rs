@@ -165,7 +165,9 @@ pub(super) async fn presence(
             return Err(axon_dispatch::Error::Invalid("invalid device_id").into());
         }
     }
-    let open = focus::parse(source.open.split(',').map(String::from).collect())?;
+    // Those of all clients there, so there can be more than one of them may have.
+    let open = source.open.split(',').filter(|id| !id.is_empty());
+    let open: HashSet<_> = open.map(String::from).collect();
     m.note_sessions_shown(open.clone());
     m.presence.replace(node, source.boot_id, devices, open);
     Ok(Json(json!({"ok":true})))
@@ -374,11 +376,15 @@ impl Client {
     }
 
     pub(crate) fn foreground(&mut self, active: bool) {
-        if self.device.is_empty() || self.foreground == active {
+        if self.foreground == active {
             return;
         }
         self.foreground = active;
         self.show(self.open.clone());
+        // Notices go to devices. One without a name still shows its sessions.
+        if self.device.is_empty() {
+            return;
+        }
         let mut devices = self.presence.local.lock().unwrap();
         self.presence.changed.send_replace(());
         let n = devices.entry(self.device.clone()).or_default();
@@ -606,6 +612,21 @@ async fn serve(ws: WebSocket, m: Mesh, mut client: Client, feed: Feed, after: i6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever a client calls itself, what it shows must not be put to sleep.
+    #[test]
+    fn a_client_without_a_name_shows_its_sessions() {
+        let presence = Presence::default();
+        let mut client = presence.connect(String::new());
+        client.show(HashSet::from(["a:one".to_owned()]));
+        assert!(presence.sessions_shown().contains("a:one"));
+        assert!(!presence.active(None));
+        client.foreground(false);
+        assert!(presence.sessions_shown().is_empty());
+        client.foreground(true);
+        drop(client);
+        assert!(presence.sessions_shown().is_empty());
+    }
 
     #[test]
     fn presence_counts_overlapping_connections_and_cleans_up_on_drop() {

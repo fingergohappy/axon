@@ -1143,6 +1143,9 @@ impl Mesh {
         // written. For others it only means that the message need not wait.
         use DispatchDeliveryMode::{CutIn, Interrupt};
         let instance = &initial.instance_id;
+        let Ok((_hand, None)) = self.hand(instance).await else {
+            return WriteOutcome::ZeroWritten;
+        };
         // What was stored before the daemon started may be in the box, too.
         let _ = self.input_draft(instance).await;
         let mut message = None;

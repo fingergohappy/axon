@@ -557,6 +557,10 @@ impl SessionService {
             return Err(Error::Invalid("observation pane"));
         }
         self.0.write(|tx| {
+            // To be put to sleep is not to be done, nor to fail.
+            if crate::sleep::is_silent(tx, &record.pane_key, &record.instance_id)? {
+                return Err(Error::Conflict("the agent is asleep"));
+            }
             if let Some(referral) = referral {
                 if referral.session_id != *id
                     || referral.run_id != *run

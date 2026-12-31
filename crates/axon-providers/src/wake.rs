@@ -190,6 +190,21 @@ fn option(provider: ProviderId, flag: &str) -> Option<(Takes, Then)> {
 fn may_be_secret(flag: &str, value: &str) -> bool {
     let value = value.trim_start();
     match flag {
+        // A path is none. Of what is given inline, only these are known to be harmless.
+        "--settings" | "-settings" if value.starts_with('{') => {
+            let harmless = [
+                "trustedWorkspaces",
+                "model",
+                "theme",
+                "effortLevel",
+                "outputStyle",
+                "language",
+                "alwaysThinkingEnabled",
+            ];
+            let given: Option<serde_json::Map<String, serde_json::Value>> =
+                serde_json::from_str(value).ok();
+            given.is_none_or(|all| all.keys().any(|key| !harmless.contains(&key.as_str())))
+        }
         "--settings" | "-settings" | "--mcp-config" => value.starts_with(['{', '[']),
         "-c" | "--config" => {
             let name = value.split('=').next().unwrap_or_default();
@@ -267,8 +282,9 @@ pub fn again(provider: ProviderId, argv: &[String]) -> Result<Again, String> {
             words.peek().is_some_and(|next| !next.starts_with('-'))
         };
         let Some((takes, then)) = option(provider, flag) else {
-            // Whether the next word belongs to it cannot be told.
-            if value.is_none() && next_is_word(&mut words) {
+            // Whether the next word belongs to it cannot be told, nor whether a value
+            // is a secret.
+            if value.is_some() || next_is_word(&mut words) {
                 return Err(format!("its option {flag} is not known"));
             }
             kept.push(word.clone());
@@ -358,6 +374,12 @@ mod tests {
         use ProviderId::*;
         for (provider, line, now) in [
             (Claude, "claude", "claude --resume id-1"),
+            // Without it, it would stop at a question about the folder.
+            (
+                Agy,
+                "agy --settings {\"trustedWorkspaces\":[\"/w\"]} -i hello",
+                "agy --settings {\"trustedWorkspaces\":[\"/w\"]} --resume id-1",
+            ),
             (
                 Claude,
                 "claude --dangerously-skip-permissions --model opus --effort high /review it",
@@ -375,8 +397,8 @@ mod tests {
             ),
             (
                 Claude,
-                "/home/u/.local/share/claude/versions/2.1.3 --some-new-switch --other=1",
-                "claude --some-new-switch --other=1 --resume id-1",
+                "/home/u/.local/share/claude/versions/2.1.3 --some-new-switch --other",
+                "claude --some-new-switch --other --resume id-1",
             ),
             (
                 Codex,
@@ -412,6 +434,8 @@ mod tests {
             (Claude, "claude agents"),
             // It may belong to the option, or be the first prompt.
             (Claude, "claude --some-new-option value"),
+            // It may be a secret.
+            (Claude, "claude --some-new-token=abc"),
             (Codex, "codex --remote ws://host"),
             (Codex, "codex exec hello"),
             (Agy, "agy --hub"),
@@ -420,6 +444,8 @@ mod tests {
             // These would have to be stored.
             (Pi, "pi --api-key sk-1"),
             (Claude, "claude --settings {\"env\":{}}"),
+            (Agy, "agy --settings {\"model\":\"x\",\"apiKey\":\"k\"}"),
+            (Agy, "agy --settings {broken"),
             (Codex, "codex -c model_providers.x.api_key=1"),
         ] {
             assert!(woken(provider, line).is_err(), "{line}");

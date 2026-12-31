@@ -702,6 +702,11 @@ async fn send_item(
         })
     });
     let key = r.pane_key.parse()?;
+    if m.sleeper(&key).await?.is_some() {
+        // It goes there by itself, after what the user has typed.
+        m.try_again(&key);
+        return Err(refusal_error(Refusal::Starting));
+    }
     // The second of two clicks finds nothing more to send.
     let esc = m.esc_key(&key, &r.instance_id.parse()?).await;
     let text = m

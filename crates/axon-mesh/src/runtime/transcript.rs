@@ -250,7 +250,7 @@ impl Mesh {
         }
     }
 
-    pub(super) async fn sync_targets(&self, kick: bool) -> Result<()> {
+    pub(crate) async fn sync_targets(&self, kick: bool) -> Result<()> {
         // Serialize rebinding, but never keep a database permit during polling.
         let mut guard = self.providers.lock_bindings().await?;
         let Some(bindings) = guard.as_mut() else {
@@ -260,8 +260,18 @@ impl Mesh {
             .db(|m| {
                 let sessions = SessionService::new(m.store.clone());
                 let tree = WorkspaceTreeService::new(m.store.clone());
+                use axon_dispatch::sleep::{SleepService, SleepState};
+                let mut sleepers = SleepService::new(m.store.clone()).list()?;
+                sleepers.retain(|s| s.state != SleepState::Waking);
                 let mut active = Vec::new();
                 for mut record in sessions.list()? {
+                    // Its session stays as it is, and nobody writes the transcript.
+                    if sleepers
+                        .iter()
+                        .any(|s| s.instance_id.as_str() == record.instance_id)
+                    {
+                        continue;
+                    }
                     let pane = tree.instance(&record.instance_id.parse()?)?;
                     if matches!(
                         pane.lifecycle_state,

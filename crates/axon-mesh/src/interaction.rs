@@ -11,7 +11,7 @@ use crate::{
     workers::gate::Sender,
 };
 use anyhow::{Result, ensure};
-use axon_dispatch::{SessionRecord, SessionService};
+use axon_dispatch::{SessionRecord, SessionService, sleep::SleepState};
 use axon_mux::Mux;
 use axon_proto::{
     address::{InstanceId, PaneKey},
@@ -45,6 +45,18 @@ fn current(m: &Mesh, r: &SessionRecord) -> Result<SessionRecord> {
                 && s.session.provider == r.session.provider
         })
         .ok_or_else(|| error(ERR_CONFLICT, "session run changed"))
+}
+
+/// The same conversation, whose agent may have been woken since the request came in.
+async fn since(m: &Mesh, r: &SessionRecord) -> Result<SessionRecord> {
+    let r = r.clone();
+    m.db(move |m| {
+        SessionService::new(m.store.clone())
+            .get(&r.session.id)?
+            .filter(|now| now.active && now.run_id == r.run_id)
+            .ok_or_else(|| error(ERR_CONFLICT, "session run changed"))
+    })
+    .await
 }
 
 /// The session after a message was written or put back. The agent may have begun
@@ -102,6 +114,11 @@ pub(crate) async fn input(
 async fn keys(m: &Mesh, r: &SessionRecord, bytes: &[u8]) -> Result<()> {
     if m.keys_wake(&r.pane_key.parse()?, bytes).await? {
         return Ok(());
+    }
+    let r = &since(m, r).await?;
+    let (_hand, state) = m.hand(&r.instance_id.parse()?).await?;
+    if state.is_some_and(|state| state != SleepState::Waking) {
+        return Err(error(ERR_CONFLICT, "the agent falls asleep"));
     }
     // Keys are for the user to judge: the agent need not have reported a state.
     gate(m, r).await?;

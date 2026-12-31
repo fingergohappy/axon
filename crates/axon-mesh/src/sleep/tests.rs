@@ -9,6 +9,18 @@ use axon_proto::{
 use super::*;
 use crate::agent_fixture::AgentFixture;
 
+/// What Claude notes of itself, in the words of a shell.
+fn notes_itself(dir: &str) -> String {
+    let start = match cfg!(target_os = "macos") {
+        true => "LC_ALL=C TZ=UTC ps -o lstart= -p $$",
+        false => "cut -d' ' -f22 /proc/$$/stat",
+    };
+    format!(
+        "printf '{{\"pid\":%s,\"sessionId\":\"talk\",\"procStart\":\"%s\",\"status\":\"idle\",\"statusUpdatedAt\":1}}' \
+         $$ \"$({start})\" > '{dir}/config/sessions/'$$.json"
+    )
+}
+
 /// An agent with a conversation, and the daemon at work.
 struct Nap {
     f: AgentFixture,
@@ -46,6 +58,14 @@ impl Nap {
         record.transcript_path = file.display().to_string();
         record.session.cwd = dir.display().to_string();
         sessions.upsert(&record)?;
+        let pid = f.pane.child_pid.context("no process")?;
+        let notes = notes_itself(&dir.display().to_string());
+        let notes = notes.replace("$$", &pid.to_string());
+        std::fs::create_dir_all(dir.join("config/sessions"))?;
+        let done = std::process::Command::new("/bin/sh")
+            .args(["-c", &notes])
+            .status()?;
+        anyhow::ensure!(done.success(), "no state");
         f.draw("the last picture").await?;
         let work = at_work(&f);
         Ok(Self { f, work })
@@ -62,8 +82,8 @@ impl Nap {
         }
         let script = format!(
             "#!/bin/sh\necho \"$@\" >> '{dir}/args'\necho $$ > '{dir}/pid'\nstty raw -echo\n\
-             sleep {seconds}\nprintf '{{\"pid\":%s,\"sessionId\":\"talk\",\"status\":\"idle\",\"statusUpdatedAt\":1}}' $$ \
-             > '{dir}/config/sessions/'$$.json\nprintf '\\033[?2004h'\nexec '{dir}/real/claude' >> '{dir}/again'\n"
+             sleep {seconds}\n{}\nprintf '\\033[?2004h'\nexec '{dir}/real/claude' >> '{dir}/again'\n",
+            notes_itself(&dir)
         );
         let new = self.f.dir().join("new");
         std::fs::write(&new, script)?;
@@ -132,6 +152,12 @@ async fn it_sleeps_and_goes_on_in_the_same_place() -> Result<()> {
     assert!(axon_mux::read_start_time(pid).is_none());
     // Once more changes nothing.
     nap.sleep_now().await?;
+    // The other agents are still looked after.
+    let refreshed = mesh.sync_targets(false).await;
+    assert!(
+        !refreshed.is_err_and(|e| e.to_string().contains("asleep")),
+        "a sleeping agent stops the refresh"
+    );
     let view = mesh.local_topology().await?;
     let pane = view.panes.iter().find(|p| p.key == *key);
     let pane = pane.context("the pane is gone")?;
@@ -195,7 +221,7 @@ async fn it_stays_awake_while_somebody_uses_it() -> Result<()> {
     // Nobody can tell what the box holds after this.
     nap.f.keys("\x15\x1b[A").await?;
     stays("text that nobody has sent").await?;
-    mesh.settle_input(id, |d| d.prompted())?;
+    mesh.settle_input(id, |d| d.tracker.emptied())?;
     nap.f.report(SessionStatus::Running)?;
     stays("works or waits").await?;
     nap.f.report(SessionStatus::Waiting)?;
@@ -229,7 +255,11 @@ async fn a_message_wakes_it_and_arrives() -> Result<()> {
     };
     let (slept, receipt) = tokio::join!(nap.sleep_now(), ask);
     slept?;
-    assert_eq!(receipt?.status, DispatchStatus::Queued);
+    // Delivered, if it was awake again soon enough.
+    assert!(matches!(
+        receipt?.status,
+        DispatchStatus::Queued | DispatchStatus::Delivered
+    ));
     nap.again("dispatch=d-1").await?;
     assert_eq!(nap.state().await?, None);
     nap.end().await;
@@ -420,9 +450,11 @@ fn only_its_own_helpers_do_not_count_as_work() {
 #[test]
 fn a_shell_comes_back_as_it_was() {
     let words = |line: &str| -> Vec<String> { line.split(' ').map(str::to_owned).collect() };
-    for plain in ["/usr/bin/zsh", "zsh -i", "bash --login -i", "-zsh"] {
+    for plain in ["/usr/bin/zsh", "zsh -i", "bash --login -i"] {
         assert_eq!(plain_shell(&words(plain)), Some(words(plain)));
     }
+    // There is no program of this name.
+    assert_eq!(plain_shell(&words("-zsh")), Some(words("zsh -l")));
     for other in [
         "sh -c claude;make",
         "bash run.sh",
@@ -438,15 +470,16 @@ fn a_shell_comes_back_as_it_was() {
             "--name=it's".into(),
             "--x".into(),
             "a b".into(),
+            "{\"trust\":[\"/w\"]}".into(),
         ],
         env: [("K".to_owned(), "$(v)".to_owned())].into(),
         needs: vec![],
     };
     let argv = in_shell(&words("/usr/bin/zsh -i"), &launch).unwrap();
-    assert_eq!(argv[1], "-ic");
+    assert_eq!(argv[..3], ["/usr/bin/zsh", "-i", "-ic"]);
     assert_eq!(
-        argv[2],
-        "env 'K=$(v)' claude '--name=it'\\''s' --x 'a b'; exec /usr/bin/zsh -i"
+        argv[3],
+        "env 'K=$(v)' claude '--name=it'\\''s' --x 'a b' '{\"trust\":[\"/w\"]}'; exec /usr/bin/zsh -i"
     );
     // The next time it is still known what the shell was.
     assert_eq!(plain_shell(&argv), Some(words("/usr/bin/zsh -i")));
@@ -469,6 +502,15 @@ fn keys_are_written_one_by_one() {
     assert_eq!(all("x\x1b[200~a\rb\x1b[201~\r"), ["x", paste, "\r"]);
     assert_eq!(all("\x1b[200~cut\r"), ["\x1b[200~cut\r"]);
     assert_eq!(all("\x1b\x1b\x1b[A"), ["\x1b", "\x1b", "\x1b[A"]);
+    // Enter after text comes when that is no longer taken for a paste.
+    assert!(pause_after(b"text") > Duration::from_millis(120));
+    assert!(pause_after(b"\r") < pause_after(b"text"));
+    // A long paste arrives in pieces, and whole.
+    let long = [PASTE.0, &vec![b'x'; 3 * MOST_AT_ONCE], PASTE.1, b"\r"].concat();
+    let parts = strokes(&long);
+    assert!(parts.iter().all(|part| part.len() <= MOST_AT_ONCE));
+    assert_eq!(parts.concat(), long);
+    assert_eq!(parts.last(), Some(&&b"\r"[..]));
 }
 
 #[test]
@@ -484,5 +526,105 @@ fn claude_starts_where_it_finds_its_conversation() -> Result<()> {
     let (deep, top) = (deep.to_string_lossy(), top.to_string_lossy());
     assert_eq!(claude_folder(&file, ["/", &deep]).as_deref(), Some(&*top));
     assert_eq!(claude_folder(&file, ["/", "/nowhere"]), None);
+    Ok(())
+}
+
+/// Whoever writes and whoever puts it to sleep find each other.
+#[tokio::test]
+async fn nothing_is_given_to_one_that_falls_asleep() -> Result<()> {
+    use crate::{courier::Route, mailbox::Kind};
+    let nap = Nap::new().await?;
+    let (mesh, id) = (&nap.f.mesh, &nap.f.pane.instance_id);
+    let (hand, state) = mesh.hand(id).await?;
+    assert_eq!(state, None);
+    assert!(nap.sleep_now().await.is_err());
+    drop(hand);
+    // It has got a message and has not reported anything since.
+    let long_ago = Utc::now() - chrono::Duration::hours(1);
+    mesh.sleep
+        .handed
+        .lock()
+        .unwrap()
+        .insert(id.clone(), long_ago);
+    let why = nap.sleep_now().await.expect_err("it sleeps").to_string();
+    assert!(why.contains("works or waits"), "{why}");
+    let sessions = SessionService::new(mesh.store.clone());
+    let mut record = sessions.by_instance(id.as_str())?.context("no session")?;
+    record.hook_at = Some(Utc::now().timestamp_millis());
+    sessions.upsert(&record)?;
+    nap.sleep_now().await?;
+    assert_eq!(mesh.hand(id).await?.1, Some(SleepState::Asleep));
+    let outcome = mesh.put(id, &Route::Mailbox, "news", true, Kind::News);
+    assert_eq!(
+        outcome.await,
+        axon_dispatch::dispatch::WriteOutcome::ZeroWritten
+    );
+    nap.end().await;
+    Ok(())
+}
+
+/// The daemon has stopped after it had noted that the agent is to end, and before it
+/// asked for it.
+#[tokio::test]
+async fn one_that_is_used_again_does_not_end() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    let pane = mesh.live_pane(key).await?;
+    for is_used in [true, false] {
+        let (bed, _) = mesh.bedtime(&pane).await?.map_err(anyhow::Error::from)?;
+        SleepService::new(mesh.store.clone())
+            .begin(&bed, 1)?
+            .map_err(Refused::from)?;
+        if is_used {
+            nap.f.keys("not sent").await?;
+        }
+        mesh.end_or_stay(key).await?;
+        if is_used {
+            assert_eq!(nap.state().await?, None);
+            assert_eq!(mesh.live_pane(key).await?.instance_id, pane.instance_id);
+            mesh.settle_input(&pane.instance_id, |d| d.tracker.emptied())?;
+        }
+    }
+    assert_eq!(nap.state().await?, Some(SleepState::Asleep));
+    nap.end().await;
+    Ok(())
+}
+
+/// What the phone does while the agent sleeps.
+#[tokio::test]
+async fn the_model_is_changed_once_it_is_awake() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    nap.install("0.5")?;
+    mesh.awaken(key).await?;
+    assert_eq!(nap.state().await?, None);
+    // One that is awake is left alone.
+    let id = nap.launch().await?;
+    mesh.awaken(key).await?;
+    assert_eq!(nap.launch().await?, id);
+    nap.end().await;
+    Ok(())
+}
+
+/// Its program is gone. The user is told so, and can try it again.
+#[tokio::test]
+async fn one_whose_program_is_gone_says_so() -> Result<()> {
+    let nap = Nap::new().await?;
+    let key = &nap.f.pane.pane_key;
+    nap.sleep_now().await?;
+    let row = nap.f.mesh.sleeper(key).await?.context("no row")?;
+    let program = &row.launch.argv[0];
+    std::fs::rename(program, format!("{program}.away"))?;
+    for _ in 0..2 {
+        nap.wake().await?;
+        nap.until(Some(SleepState::Failed)).await?;
+        let row = nap.f.mesh.sleeper(key).await?.context("no row")?;
+        assert!(!row.error.is_empty());
+    }
+    nap.install("0")?;
+    nap.wake().await?;
+    nap.until(None).await?;
+    nap.end().await;
     Ok(())
 }

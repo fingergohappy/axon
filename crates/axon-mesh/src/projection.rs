@@ -109,7 +109,7 @@ fn from_owner(node: &str, e: &EventEnvelope) -> bool {
     let p = &e.payload;
     match e.event_type.as_str() {
         "pane.layout" | "window.renamed" => p["hostId"] == node,
-        "pane.exited" | "pane.state" | "pane.meta" | "pane.read" => p["paneKey"]
+        "pane.exited" | "pane.state" | "pane.meta" | "pane.read" | "pane.sleep" => p["paneKey"]
             .as_str()
             .and_then(|s| s.parse::<PaneKey>().ok())
             .is_some_and(|k| k.node_id() == node),

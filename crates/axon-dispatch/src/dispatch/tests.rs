@@ -1451,3 +1451,34 @@ fn prune_closed_records_pruned_target_ids_for_receipt_proof() -> Result<()> {
     assert_eq!(hits, vec!["d-done".to_owned()]);
     Ok(())
 }
+
+/// The agent there was asleep, and has got the message in another launch.
+#[test]
+fn a_remote_agent_that_was_woken_has_got_it() -> Result<()> {
+    let svc = DispatchService::new(Store::open(":memory:", "sender")?);
+    let mut req = request("d-asleep");
+    req.sender_node_id = "sender".into();
+    req.sender_pane_key = Some("sender:p-lead".parse()?);
+    req.target = "worker:p-one".parse()?;
+    let receipt = |status, instance: &str| -> Result<DispatchReceipt> {
+        Ok(DispatchReceipt {
+            dispatch_id: req.dispatch_id.clone(),
+            status,
+            target_gate: Some(GateState::Idle),
+            target_instance_id: Some(instance.parse()?),
+        })
+    };
+    svc.record_remote(&req, &receipt(Status::Queued, "i-1")?, 1)?;
+    let delivered = receipt(Status::Delivered, "i-2")?;
+    assert!(svc.record_remote(&req, &delivered, 2).is_err());
+    svc.follow_remote(&req, &"i-2".parse()?, 2)?;
+    svc.record_remote(&req, &delivered, 2)?;
+    svc.follow_remote(&req, &"i-3".parse()?, 2)?;
+    let now = svc.receipt("d-asleep")?;
+    assert_eq!(now.status, Status::Delivered);
+    assert_eq!(now.target_instance_id, Some("i-2".parse()?));
+    // Then it is that launch and no other.
+    let other = receipt(Status::Delivered, "i-3")?;
+    assert!(svc.record_remote(&req, &other, 3).is_err());
+    Ok(())
+}

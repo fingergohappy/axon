@@ -15,7 +15,7 @@ use axon_dispatch::{
     sleep::{Awake, Bedtime, Launch, SleepState, Sleeper},
     tree::PaneInstance,
 };
-use axon_mux::{Mux, ProcessInfo, ProcessSnapshot, SpawnRequest};
+use axon_mux::{Mux, MuxError, ProcessInfo, ProcessSnapshot, SpawnRequest};
 use axon_proto::{
     address::{InstanceId, PaneKey},
     v1::ERR_CONFLICT,
@@ -57,6 +57,7 @@ const TIDY: Duration = Duration::from_secs(60);
 const NOT_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// The name that a shell has if it was started here to wake an agent.
 const WAKER: &str = "axon-wake";
+const MOST_AT_ONCE: usize = 256 * 1024;
 
 /// Settings of agents that are no secrets. They are stored.
 const SETTINGS: &[&str] = &[
@@ -116,8 +117,12 @@ const COMPARED: &[&str] = &[
 pub(crate) struct Sleep {
     /// Launches that wake up. Their keys go into the store.
     waking: Mutex<HashSet<InstanceId>>,
-    /// How many clients show this launch now. A paused stream shows nothing.
+    /// How many clients show this launch now, or write to it. A paused stream shows
+    /// nothing.
     watched: Mutex<HashMap<InstanceId, usize>>,
+    /// When it was last given a message past its input box. Until it reports something
+    /// after that, the message may be nowhere else.
+    pub(crate) handed: Mutex<HashMap<InstanceId, chrono::DateTime<Utc>>>,
     /// When an agent was found that has to stay awake.
     refused: Mutex<HashMap<PaneKey, Instant>>,
 }
@@ -127,15 +132,34 @@ pub(crate) struct Watch(Mesh, PaneKey, InstanceId);
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let mut watched = self.0.sleep.watched.lock().unwrap();
-        if let Some(count) = watched.get_mut(&self.2) {
+        self.0.sleep.let_go(&self.2);
+        self.0.note_use(&self.1);
+    }
+}
+
+/// Something is being written to a launch, which must not be put to sleep meanwhile.
+pub(crate) struct Hand(Mesh, InstanceId);
+
+impl Drop for Hand {
+    fn drop(&mut self) {
+        self.0.sleep.let_go(&self.1);
+    }
+}
+
+impl Sleep {
+    fn hold(&self, instance: &InstanceId) {
+        let mut watched = self.watched.lock().unwrap();
+        *watched.entry(instance.clone()).or_default() += 1;
+    }
+
+    fn let_go(&self, instance: &InstanceId) {
+        let mut watched = self.watched.lock().unwrap();
+        if let Some(count) = watched.get_mut(instance) {
             *count -= 1;
             if *count == 0 {
-                watched.remove(&self.2);
+                watched.remove(instance);
             }
         }
-        drop(watched);
-        self.0.note_use(&self.1);
     }
 }
 
@@ -266,15 +290,26 @@ fn is_shell(name: &str) -> bool {
 /// The shell without what it was told to run. None if it runs a script, which would
 /// go on with something else after the agent.
 fn plain_shell(argv: &[String]) -> Option<Vec<String>> {
-    if argv.get(1).is_some_and(|a| a == "-ic") && argv.get(3).is_some_and(|a| a == WAKER) {
-        return Some([&argv[..1], &argv[4..]].concat());
+    if let [shell @ .., command, _, name] = argv
+        && command == "-ic"
+        && name == WAKER
+    {
+        return Some(shell.to_vec());
     }
     let (shell, options) = argv.split_first()?;
     let is_plain = is_shell(shell)
         && options
             .iter()
             .all(|o| o.starts_with('-') && (o.starts_with("--") || !o.contains(['c', 's'])));
-    is_plain.then(|| argv.to_vec())
+    // A login shell has its dash from whoever starts it, not from its command line.
+    let is_login = shell.starts_with('-');
+    is_plain.then(|| {
+        let shell = shell.trim_start_matches('-').to_owned();
+        let login = is_login.then(|| "-l".to_owned());
+        (std::iter::once(shell).chain(login))
+            .chain(options.iter().cloned())
+            .collect()
+    })
 }
 
 fn find(rows: &[ProcessInfo]) -> Result<Found<'_>, Refused> {
@@ -301,11 +336,11 @@ fn find(rows: &[ProcessInfo]) -> Result<Found<'_>, Refused> {
 
 /// The first process that is neither the agent nor one of the helpers that it has
 /// started with itself.
-fn child<'a>(
-    rows: &'a [ProcessInfo],
+fn child(
+    rows: &[ProcessInfo],
     agent: u32,
     started: impl Fn(u32) -> Option<chrono::DateTime<Utc>>,
-) -> Option<&'a ProcessInfo> {
+) -> Option<&ProcessInfo> {
     let begun = started(agent);
     rows.iter().find(|row| {
         if row.pid == agent || row.pid == rows[0].pid || row.stat.starts_with('Z') {
@@ -356,9 +391,9 @@ fn in_shell(shell: &[String], launch: &Launch) -> Result<Vec<String>, String> {
         words.join(" ")
     };
     let script = format!("env {}; exec {}", line(&words), line(shell));
-    let mut argv = vec![shell[0].clone(), "-ic".into(), script, WAKER.into()];
-    argv.extend(shell[1..].iter().cloned());
-    Ok(argv)
+    // With the same options, or it would not read the same files.
+    let run = ["-ic".to_owned(), script, WAKER.to_owned()];
+    Ok(shell.iter().cloned().chain(run).collect())
 }
 
 /// The folder that Claude looks for the conversation in is that of the project, and
@@ -393,9 +428,19 @@ fn has_conversation(provider: ProviderId, file: &str) -> bool {
         .any(|line| line.windows(answer.len()).any(|part| part == answer))
 }
 
+const PASTE: (&[u8], &[u8]) = (b"\x1b[200~", b"\x1b[201~");
+
+/// Text that arrives at once is taken for a paste, and Enter soon after it for a new
+/// line in it. Codex waits 120 ms for more.
+fn pause_after(stroke: &[u8]) -> Duration {
+    match stroke[0] < 0x20 || stroke[0] == 0x7f {
+        true => Duration::from_millis(50),
+        false => Duration::from_millis(300),
+    }
+}
+
 /// What the user has pressed, so that Enter does not become part of a paste.
 fn strokes(mut bytes: &[u8]) -> Vec<&[u8]> {
-    const PASTE: (&[u8], &[u8]) = (b"\x1b[200~", b"\x1b[201~");
     let mut all = Vec::new();
     while let Some(&first) = bytes.first() {
         let len = match first {
@@ -420,7 +465,8 @@ fn strokes(mut bytes: &[u8]) -> Vec<&[u8]> {
                 .unwrap_or(bytes.len()),
         };
         let (stroke, rest) = bytes.split_at(len);
-        all.push(stroke);
+        // The terminal does not take more at once.
+        all.extend(stroke.chunks(MOST_AT_ONCE));
         bytes = rest;
     }
     all
@@ -468,11 +514,54 @@ async fn env_of_shell(shell: &[String], env: &EnvMap) -> Option<HashMap<String, 
 
 impl Mesh {
     pub(crate) fn watch(&self, key: &PaneKey, instance: &InstanceId) -> Watch {
-        let mut watched = self.sleep.watched.lock().unwrap();
-        *watched.entry(instance.clone()).or_default() += 1;
-        drop(watched);
+        self.sleep.hold(instance);
         self.note_use(key);
         Watch(self.clone(), key.clone(), instance.clone())
+    }
+
+    /// For whoever writes to a launch without showing it. Either the state tells that it
+    /// is to sleep, or whoever wants to put it to sleep finds this.
+    pub(crate) async fn hand(&self, instance: &InstanceId) -> Result<(Hand, Option<SleepState>)> {
+        self.sleep.hold(instance);
+        let hand = Hand(self.clone(), instance.clone());
+        let id = instance.clone();
+        let state = self.db(move |m| Ok(SleepService::new(m.store.clone()).state_of(&id)?));
+        Ok((hand, state.await?))
+    }
+
+    /// The input box is empty as far as anybody can tell, and nothing covers it.
+    fn has_clean_box(&self, id: &InstanceId) -> bool {
+        let drafts = self.drafts.lock().unwrap();
+        drafts.get(id).is_some_and(|d| {
+            d.tracker.is_clean()
+                && !d.tracker.is_covered()
+                && !d.interrupted
+                && !d.dialog.holds_text()
+                && d.boxed.is_none()
+                && !d.may_be_in_a_menu()
+        })
+    }
+
+    /// It has got something, and has not reported anything since.
+    fn has_unread(&self, id: &InstanceId, reported: Option<i64>) -> bool {
+        let is_after = |at: Option<chrono::DateTime<Utc>>| {
+            at.filter(|at| reported.is_none_or(|reported| at.timestamp_millis() >= reported))
+        };
+        let handed = self.sleep.handed.lock().unwrap().get(id).copied();
+        // Not everything that is sent with Enter begins a turn.
+        let sent = self.last_sent.lock().unwrap().get(id).copied();
+        let is_recent = |at| Utc::now() - at < chrono::Duration::seconds(60);
+        self.is_starting(id) || is_after(handed).is_some() || is_after(sent).is_some_and(is_recent)
+    }
+
+    /// Whether anything has come since that speaks against its sleep.
+    fn is_used(&self, id: &InstanceId, session: &str, reported: Option<i64>) -> bool {
+        self.is_watched(id)
+            || self.presence.sessions_shown().contains(session)
+            || self.has_dialog(id)
+            || self.has_keys_under_way(id)
+            || self.has_unread(id, reported)
+            || !self.has_clean_box(id)
     }
 
     fn is_watched(&self, instance: &InstanceId) -> bool {
@@ -525,6 +614,28 @@ impl Mesh {
             .await
     }
 
+    /// What it showed last, if its process is not there. Looking does not wake it.
+    pub(crate) async fn last_screen(
+        &self,
+        key: &PaneKey,
+        lines: usize,
+        ansi: bool,
+    ) -> Result<Option<String>> {
+        let row = self.sleeper(key).await?;
+        let Some(row) = row.filter(|row| row.state != SleepState::Waking) else {
+            return Ok(None);
+        };
+        let text = if ansi {
+            row.screen
+        } else {
+            without_colours(&row.screen)
+        };
+        let skipped = text.lines().count().saturating_sub(lines);
+        Ok(Some(
+            text.lines().skip(skipped).collect::<Vec<_>>().join("\n"),
+        ))
+    }
+
     /// Ends the agent if nothing speaks against it.
     pub(crate) async fn sleep_now(&self, key: &PaneKey) -> Result<()> {
         let pane = match self.live_pane(key).await {
@@ -543,6 +654,7 @@ impl Mesh {
         };
         // From here on whoever comes finds that it sleeps, and whoever was there
         // before is seen by the second look.
+        let (bed, reported) = bed;
         let session = bed.session_id.clone();
         let begun = self
             .db(move |m| {
@@ -553,16 +665,33 @@ impl Mesh {
         if let Err(why) = begun {
             return Err(Refused::from(why).into());
         }
-        let has_changed = self.is_watched(&id)
-            || self.presence.sessions_shown().contains(&session)
-            || self.last_key(&id) != looked_at
-            || self.has_dialog(&id)
-            || self.has_keys_under_way(&id);
-        if has_changed {
+        if self.last_key(&id) != looked_at || self.is_used(&id, &session, reported) {
             let (key, id) = (key.clone(), id.clone());
             self.db(move |m| Ok(SleepService::new(m.store.clone()).stay(&key, &id)?))
                 .await?;
             return Err(Refused::from(Awake::Changed).into());
+        }
+        self.end(&pane).await
+    }
+
+    /// The daemon may have stopped before it asked the agent to end. Then somebody may
+    /// use it again.
+    async fn end_or_stay(&self, key: &PaneKey) -> Result<()> {
+        let Ok(pane) = self.live_pane(key).await else {
+            return Ok(());
+        };
+        let id = pane.instance_id.clone();
+        let instance = id.clone();
+        let record = self
+            .db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(instance.as_str())?))
+            .await?;
+        self.input_draft(&id).await?;
+        let is_used = record.is_none_or(|r| self.is_used(&id, &r.session.id, r.hook_at));
+        if is_used {
+            let key = key.clone();
+            self.db(move |m| Ok(SleepService::new(m.store.clone()).stay(&key, &id)?))
+                .await?;
+            return Ok(());
         }
         self.end(&pane).await
     }
@@ -590,7 +719,11 @@ impl Mesh {
     }
 
     /// Everything that has to be known before it ends, or what speaks against it.
-    async fn bedtime(&self, pane: &PaneInstance) -> Result<Result<Bedtime, Refused>> {
+    /// With it comes when the agent has last reported anything.
+    async fn bedtime(
+        &self,
+        pane: &PaneInstance,
+    ) -> Result<Result<(Bedtime, Option<i64>), Refused>> {
         let (key, id) = (&pane.pane_key, &pane.instance_id);
         let instance = pane.clone();
         let (awake, record) = self
@@ -610,19 +743,11 @@ impl Mesh {
             return Ok(Err(Refused::Shown));
         }
         self.input_draft(id).await?;
-        let is_clean = {
-            let drafts = self.drafts.lock().unwrap();
-            drafts.get(id).is_some_and(|d| {
-                d.tracker.is_clean()
-                    && !d.tracker.is_covered()
-                    && !d.interrupted
-                    && !d.dialog.holds_text()
-                    && d.boxed.is_none()
-                    && !d.may_be_in_a_menu()
-            })
-        };
-        if !is_clean {
+        if !self.has_clean_box(id) {
             return Ok(Err(Refused::Draft));
+        }
+        if self.has_unread(id, record.hook_at) {
+            return Ok(Err(Awake::Busy.into()));
         }
         let gate = self.gate_with_meta(key, id, gate::Sender::Agent).await;
         if gate.gate.state != GateState::Idle || gate.refusal.is_some() || self.has_dialog(id) {
@@ -646,6 +771,16 @@ impl Mesh {
         if let Some(child) = child(&rows, found.agent.pid, started) {
             return Ok(Err(Refused::Child(base(&child.comm).into())));
         }
+        if found.provider == ProviderId::Claude {
+            // Only this file tells later that its input box is there.
+            let program = self.providers.registry.get(found.provider);
+            let program = program.context("no provider")?;
+            let env = &self.providers.env;
+            let own = program.own_state(found.agent.pid, &record.transcript_path, env);
+            if own.await.is_none_or(|own| own.status != OwnStatus::Idle) {
+                return Ok(Err(Awake::Busy.into()));
+            }
+        }
         let launch = match self.launch_of(&found, &record).await? {
             Ok(launch) => launch,
             Err(why) => return Ok(Err(Refused::Again(why))),
@@ -658,7 +793,8 @@ impl Mesh {
             .mux
             .peek_capture(key.pane_id(), lines.into(), true)
             .await?;
-        Ok(Ok(Bedtime {
+        let reported = record.hook_at;
+        let bed = Bedtime {
             pane: pane.clone(),
             session_id: record.session.id,
             run_id: record.run_id,
@@ -667,7 +803,8 @@ impl Mesh {
             screen,
             cols,
             rows: lines,
-        }))
+        };
+        Ok(Ok((bed, reported)))
     }
 
     /// The command that brings the same agent back, and its folder.
@@ -805,6 +942,21 @@ impl Mesh {
             .unwrap()
             .insert(pane.instance_id.clone());
         self.topology_wake.notify_one();
+        let id = pane.instance_id.clone();
+        let started = self.start_again(key, row, pane).await;
+        if started.is_err() {
+            // Whatever has become of it, somebody has to follow it.
+            self.bring_up_later(key.clone(), id);
+        }
+        started
+    }
+
+    async fn start_again(
+        &self,
+        key: &PaneKey,
+        row: Sleeper,
+        pane: PaneInstance,
+    ) -> Result<Option<SleepState>> {
         let env = &self.providers.env;
         let missing = (row.launch.needs.iter()).find(|name| !env.contains_key(name.as_str()));
         let was_tried = missing.is_none() && Path::new(&row.cwd).is_dir();
@@ -876,6 +1028,18 @@ impl Mesh {
         self.hold_keys(key, &id, bytes).await
     }
 
+    /// Wakes it if it sleeps, and waits for its input box.
+    pub(crate) async fn awaken(&self, key: &PaneKey) -> Result<()> {
+        let limit = Instant::now() + SHOWN_AFTER;
+        while let Some(state) = self.wake(key).await? {
+            if state == SleepState::Failed || Instant::now() > limit {
+                return Err(error(ERR_CONFLICT, "the agent does not wake up"));
+            }
+            sleep(LOOK).await;
+        }
+        Ok(())
+    }
+
     /// Somebody wants it now, so one that did not wake up is tried once more.
     pub(crate) fn try_again(&self, key: &PaneKey) {
         let (mesh, key) = (self.clone(), key.clone());
@@ -893,9 +1057,7 @@ impl Mesh {
         self.sleep.waking.lock().unwrap().insert(id.clone());
         let mesh = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = mesh.bring_up(&key, &id).await {
-                tracing::warn!(pane = %key, %error, "cannot follow an agent that wakes up");
-            }
+            mesh.bring_up(&key, &id).await;
             mesh.sleep.waking.lock().unwrap().remove(&id);
             // Messages have waited for it.
             mesh.notify.notify_one();
@@ -903,26 +1065,47 @@ impl Mesh {
     }
 
     /// Waits for the input box, and then writes what the user has typed meanwhile.
-    async fn bring_up(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
+    async fn bring_up(&self, key: &PaneKey, id: &InstanceId) {
         let begun = Instant::now();
         let mut stop = self.stop.clone();
+        let mut pause = LOOK;
         loop {
             tokio::select! {
-                _ = stop.wait_for(|stop| *stop) => return Ok(()),
-                _ = sleep(LOOK) => {}
+                _ = stop.wait_for(|stop| *stop) => return,
+                _ = sleep(pause) => {}
             }
-            let row = self.sleeper(key).await?;
-            let Some(row) =
-                row.filter(|row| row.instance_id == id.as_str() && row.state == SleepState::Waking)
-            else {
-                return Ok(());
+            // Nobody else would go on with it, and what is held would stay for ever.
+            pause = match self.look_whether_up(key, id, begun).await {
+                Ok(true) => return,
+                Ok(false) => LOOK,
+                Err(error) => {
+                    tracing::warn!(pane = %key, %error, "cannot follow an agent that wakes up");
+                    Duration::from_secs(1)
+                }
             };
+        }
+    }
+
+    /// True if there is nothing to wait for any more.
+    async fn look_whether_up(
+        &self,
+        key: &PaneKey,
+        id: &InstanceId,
+        begun: Instant,
+    ) -> Result<bool> {
+        let row = self.sleeper(key).await?;
+        let Some(row) =
+            row.filter(|row| row.instance_id == id.as_str() && row.state == SleepState::Waking)
+        else {
+            return Ok(true);
+        };
+        {
             let is_ready = self.has_input_box(key, id, row.provider).await;
             if !is_ready && !row.is_shown && begun.elapsed() >= SHOWN_AFTER {
                 let (key, id) = (key.clone(), id.clone());
                 self.db(move |m| Ok(SleepService::new(m.store.clone()).show(&key, &id)?))
                     .await?;
-                continue;
+                return Ok(false);
             }
             // Nothing waits for the box of one that the user sees anyway, or its own
             // keys may be in it by now.
@@ -930,9 +1113,10 @@ impl Mesh {
                 let took = begun.elapsed().as_millis() as u64;
                 tracing::info!(pane = %key, took, "an agent is awake again");
                 self.topology_wake.notify_one();
-                return Ok(());
+                return Ok(true);
             }
         }
+        Ok(false)
     }
 
     /// True if nothing is held any more.
@@ -963,17 +1147,22 @@ impl Mesh {
                     Ok(SleepService::new(m.store.clone()).drop_keys(&pane, &instance, count)?)
                 })
                 .await?;
-                let write = crate::interaction::input(self, key, id, stroke);
+                let write = self.mux.write_control_input(key.pane_id(), id, stroke);
                 if let Err(error) = self.write_keys(id, stroke, write).await {
+                    // Text that stands there twice can be seen. A key that is pressed
+                    // twice may answer something, and one that is missing does no harm.
+                    let is_out = matches!(error, MuxError::Rejected(_) | MuxError::Address(_));
+                    if !is_out && stroke[0] < 0x20 && !stroke.starts_with(PASTE.0) {
+                        return Err(error.into());
+                    }
                     let (pane, stroke) = (key.clone(), stroke.to_vec());
                     self.db(move |m| {
                         Ok(SleepService::new(m.store.clone()).return_keys(&pane, &stroke)?)
                     })
                     .await?;
-                    return Err(error);
+                    return Err(error.into());
                 }
-                // Text and Enter that arrive together are taken for a paste.
-                sleep(Duration::from_millis(50)).await;
+                sleep(pause_after(stroke)).await;
             }
         }
     }
@@ -997,9 +1186,11 @@ impl Mesh {
         let Some(program) = self.providers.registry.get(provider) else {
             return false;
         };
-        let has_box = root
-            .modes
-            .is_some_and(|m| m.bracketed_paste && program.is_ready_at_start(m.cursor_shown));
+        // Claude tells it in its own file, which is read below.
+        let tells = provider == ProviderId::Claude;
+        let has_box = root.modes.is_some_and(|m| {
+            m.bracketed_paste && (tells || program.is_ready_at_start(m.cursor_shown))
+        });
         if !has_box || changed.elapsed() < QUIET {
             return false;
         }
@@ -1016,7 +1207,7 @@ impl Mesh {
         match own {
             Some(own) => own.status == OwnStatus::Idle,
             // It writes that file before anybody can type.
-            None => provider != ProviderId::Claude,
+            None => !tells,
         }
     }
 
@@ -1116,8 +1307,8 @@ impl Mesh {
                     failing.insert(key.clone(), Instant::now());
                     let mesh = self.clone();
                     tokio::spawn(async move {
-                        if let Ok(pane) = mesh.live_pane(&key).await {
-                            let _ = mesh.end(&pane).await;
+                        if let Err(error) = mesh.end_or_stay(&key).await {
+                            tracing::warn!(pane = %key, %error, "cannot end an agent");
                         }
                     });
                 }
@@ -1195,7 +1386,7 @@ impl Mesh {
 }
 
 /// The text of a stored screen.
-pub(crate) fn without_colours(screen: &str) -> String {
+fn without_colours(screen: &str) -> String {
     let mut parts = screen.split('\x1b');
     let mut text = parts.next().unwrap_or_default().to_owned();
     for part in parts {

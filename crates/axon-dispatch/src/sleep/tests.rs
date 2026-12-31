@@ -185,6 +185,15 @@ fn it_stays_awake_while_anything_is_under_way() -> Result<()> {
         ),
         (dispatch("owner:p", "o:x", "delivered", 0), Awake::Dispatch),
         (dispatch("owner:p", "o:x", "unknown", 0), Awake::Dispatch),
+        // What became of its own dispatch has still to be told.
+        (
+            format!(
+                "{};INSERT INTO watchdog_dedup(dispatch_id,alert_kind,alert_json,delivery_status,created_at)
+                 VALUES('d','done','{{}}','pending_inbox',1)",
+                dispatch("o:x", "owner:p", "delivered", 1)
+            ),
+            Awake::Queue,
+        ),
         // Its own children are still at work.
         (dispatch("o:x", "owner:p", "delivered", 0), Awake::Dispatch),
         (
@@ -269,6 +278,17 @@ fn what_it_says_while_it_ends_changes_nothing() -> Result<()> {
         let mut works = record(&f.pane)?;
         works.session.status = axon_proto::v1::SessionStatus::Running;
         assert!(sessions.upsert(&works).is_err());
+        // That it has ended a turn or failed is no news of its conversation.
+        let idle = record(&f.pane)?;
+        let state = serde_json::from_value(json!({
+            "paneKey":"owner:p","provider":"claude","state":"idle","unreadDone":true,
+            "hookMsg":"","updatedAt":"2026-01-01T00:00:00Z"
+        }))?;
+        assert!(sessions.ingest(&idle, &state, true, &[]).is_err());
+        assert_eq!(
+            sessions.by_pane("owner:p")?.unwrap().session.unread_count,
+            0
+        );
         // The user can still change what is his.
         let mut muted = record(&f.pane)?;
         muted.session.muted = true;
@@ -300,7 +320,7 @@ fn a_message_at_the_same_time_is_not_lost() -> Result<()> {
     f.tree.record_exit(&exit(&f.pane, Some(0), "exited"))?;
     dispatches.retire_exited_instances(Utc::now().timestamp())?;
     assert_eq!(dispatches.pending(&f.pane.pane_key)?.len(), 1);
-    assert_eq!(f.sleep.wanted()?, [f.pane.pane_key.clone()]);
+    assert_eq!(f.sleep.wanted()?, std::slice::from_ref(&f.pane.pane_key));
     assert!(dispatches.claim(&f.pane.pane_key, &old)?.is_none());
 
     let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
@@ -462,5 +482,89 @@ fn a_sleeping_pane_can_be_moved_and_closed() -> Result<()> {
     f.tree.record_exit(&exit(&pane, None, "closed"))?;
     assert_eq!(f.state()?, None);
     assert!(f.tree.snapshot()?.windows.is_empty());
+    Ok(())
+}
+
+/// Between the reservation and the start nobody knows on which boot it is.
+#[test]
+fn one_that_was_never_started_still_sleeps() -> Result<()> {
+    let f = Fixture::new()?;
+    f.asleep()?;
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.tree.reconcile_startup_for_boot("another", &[], &[])?;
+    f.tree.record_exit(&exit(&pane, None, "spawn_timeout"))?;
+    assert_eq!(f.state()?, Some(SleepState::Asleep));
+    assert!(f.sleep.wake(&f.pane.pane_key)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn why_it_does_not_start_is_kept() -> Result<()> {
+    for is_recorded in [false, true] {
+        let f = Fixture::new()?;
+        f.asleep()?;
+        let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+        if is_recorded {
+            f.tree.record_exit(&exit(&pane, None, "spawn_failed"))?;
+        }
+        f.sleep
+            .fail(&f.pane.pane_key, &pane.instance_id, "no such program")?;
+        let row = f.sleep.get(&f.pane.pane_key)?.unwrap();
+        assert_eq!(row.state, SleepState::Failed);
+        assert_eq!(row.error, "no such program");
+    }
+    Ok(())
+}
+
+/// A pane that is to come back after a restart of the machine stays such a pane.
+#[test]
+fn a_persisted_agent_stays_persisted() -> Result<()> {
+    let f = Fixture::new()?;
+    let persist = crate::PersistService::new(f.store.clone());
+    f.sql(&format!(
+        "INSERT INTO persisted_agents(pane_key,instance_id,boot_id,session_id,session_name,
+             window_id,window_name,window_index,split_tree_json,provider,native_session_id,cwd,
+             updated_at) VALUES('owner:p','{}','boot','s','Project','w','Editor',0,
+             '{{\"type\":\"leaf\",\"paneId\":\"p\"}}','claude','native','/tmp',1)",
+        f.pane.instance_id
+    ))?;
+    let ended = exit(&f.pane, Some(0), "exited");
+    f.asleep()?;
+    persist.handle_instance_exit(&ended)?;
+    assert!(persist.get(&f.pane.pane_key)?.is_some());
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.tree.mark_live(&hello(&pane))?;
+    assert!(f.sleep.is_up(&f.pane.pane_key, &pane.instance_id)?);
+    let row = persist.get(&f.pane.pane_key)?.unwrap();
+    assert_eq!(row.instance_id, pane.instance_id.as_str());
+    // The user closes it later, which is known by the boot that it was on.
+    assert_eq!(row.boot_id, "boot");
+    let ended = exit(&pane, Some(0), "exited");
+    f.tree.record_exit(&ended)?;
+    persist.handle_instance_exit(&ended)?;
+    assert!(persist.get(&f.pane.pane_key)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn alerts_about_its_own_dispatches_go_to_the_new_launch() -> Result<()> {
+    let f = Fixture::new()?;
+    f.asleep()?;
+    f.sql(&format!(
+        "INSERT INTO dispatches VALUES('d','h','{{}}','o:x',NULL,'owner','owner:p','c',1,
+             'safe','delivered','{{}}',1,NULL,1,1,1,1,1,1);
+         INSERT INTO watchdog_state(dispatch_id,state_json)
+             VALUES('d','{{\"sender_instance\":\"{}\"}}')",
+        f.pane.instance_id
+    ))?;
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    let sender: String = f.store.read(|tx| {
+        Ok(tx.query_row(
+            "SELECT state_json ->> '$.sender_instance' FROM watchdog_state",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(sender, pane.instance_id.as_str());
     Ok(())
 }

@@ -74,7 +74,10 @@ fn is_source(path: &str) -> bool {
 
 async fn by_pane(m: &Mesh, id: &str) -> Result<SessionRecord> {
     let key = PaneKey::new(m.store.owner(), PaneBackend::Native, id)?;
-    let pane = m.live_pane(&key).await?;
+    let pane = match m.sleeper(&key).await? {
+        Some(_) => m.db(move |m| m.place(&key)).await?,
+        None => m.live_pane(&key).await?,
+    };
     let launch = pane.instance_id.to_string();
     let lookup = || {
         let launch = launch.clone();

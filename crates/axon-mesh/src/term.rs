@@ -553,6 +553,17 @@ struct Stream {
     rx: CommandReceiver,
 }
 
+/// What is typed now would be lost. The client comes back, and that wakes it.
+async fn falls_asleep(mesh: &Mesh, key: &PaneKey) -> Result<()> {
+    use axon_dispatch::sleep::SleepState;
+    let sleeper = mesh.sleeper(key).await?;
+    ensure!(
+        sleeper.is_none_or(|s| s.state == SleepState::Waking),
+        "it falls asleep"
+    );
+    Ok(())
+}
+
 impl Stream {
     async fn send(&self, frame: TermFrame) -> Result<()> {
         self.out.send((frame, Some(self.grant.clone()))).await?;
@@ -625,11 +636,7 @@ impl Stream {
         let key = pane.pane_key;
         let mut watch = Some(mesh.watch(&key, &instance));
         // It may have been put to sleep since the first look.
-        let sleeper = mesh.sleeper(&key).await?;
-        ensure!(
-            !sleeper.is_some_and(|s| s.state == axon_dispatch::sleep::SleepState::Ending),
-            "it falls asleep"
-        );
+        falls_asleep(&mesh, &key).await?;
         self.state(stream.ack.clone()).await?;
         loop {
             tokio::select! {
@@ -651,6 +658,7 @@ impl Stream {
                         }
                         Payload::Resume => {
                             watch.get_or_insert_with(|| mesh.watch(&key, &instance));
+                            falls_asleep(&mesh, &key).await?;
                             self.state(stream.resume().await?).await?
                         }
                         payload => {

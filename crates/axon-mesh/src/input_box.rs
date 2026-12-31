@@ -54,6 +54,17 @@ impl DraftState {
     /// Enter has done: it may as well have made a new line, or chosen something.
     pub(crate) fn prompt_reported(&mut self, prompt: &str) {
         let prompt = without_space(prompt);
+        let is_recent = |at: Instant| at.elapsed() < REPORTED_WITHIN;
+        if prompt.is_empty() {
+            // Some agents only tell that a turn has begun. It is this message if
+            // nothing else can have begun one.
+            self.boxed.take_if(|message| {
+                message.may_be_alone
+                    && !message.is_disturbed
+                    && message.entered_at.is_some_and(is_recent)
+            });
+            return;
+        }
         let is_this = |message: &mut Boxed| {
             // With what was in the box before it, it is longer.
             message.entered_at.is_some()
@@ -64,7 +75,6 @@ impl DraftState {
         let Some(message) = self.boxed.take_if(is_this) else {
             return;
         };
-        let is_recent = |at: Instant| at.elapsed() < REPORTED_WITHIN;
         if !message.is_disturbed && message.entered_at.is_some_and(is_recent) {
             self.tracker.emptied();
             self.dialog = Default::default();

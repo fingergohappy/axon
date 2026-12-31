@@ -135,6 +135,7 @@ impl Origins<'_> {
                 receipt.target_instance_id = Some(push.instance_id.clone());
                 self.record(&req, &receipt, None)?;
             }
+            service.follow_remote(&req, &push.instance_id, Utc::now().timestamp())?;
             watchdog.receive_push(node, push)?;
             self.record(&req, &service.receipt(id)?, None)?;
         } else {
@@ -154,7 +155,21 @@ impl Origins<'_> {
         self.record_with_boot(req, receipt, initial, None)
     }
 
-    pub fn record_with_boot(
+    /// What the machine of the target says about it.
+    pub fn hear(
+        &self,
+        req: &DispatchRequest,
+        receipt: &DispatchReceipt,
+        peer_boot_id: Option<&str>,
+    ) -> Result<DispatchReceipt> {
+        if let Some(instance) = &receipt.target_instance_id {
+            let service = DispatchService::new(self.store.clone());
+            service.follow_remote(req, instance, Utc::now().timestamp())?;
+        }
+        self.record_with_boot(req, receipt, None, peer_boot_id)
+    }
+
+    fn record_with_boot(
         &self,
         req: &DispatchRequest,
         receipt: &DispatchReceipt,
@@ -247,7 +262,7 @@ impl Origins<'_> {
             // Never import an unsolicited task. Isolate stale fingerprints,
             // unknown IDs and launch conflicts to this individual receipt.
             match service.receipt(&req.dispatch_id) {
-                Ok(previous) => match self.record(&req, &receipt, None) {
+                Ok(previous) => match self.hear(&req, &receipt, None) {
                     Ok(saved) => {
                         if previous.status == Status::Queued
                             && saved.status == Status::Unknown
