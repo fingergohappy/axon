@@ -492,9 +492,13 @@ fn one_that_was_never_started_still_sleeps() -> Result<()> {
     f.asleep()?;
     let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
     f.tree.reconcile_startup_for_boot("another", &[], &[])?;
+    f.sleep.rest(&pane.instance_id)?;
     f.tree.record_exit(&exit(&pane, None, "spawn_timeout"))?;
     assert_eq!(f.state()?, Some(SleepState::Asleep));
-    assert!(f.sleep.wake(&f.pane.pane_key)?.is_some());
+    // One that does not start is not tried for ever.
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.tree.record_exit(&exit(&pane, None, "spawn_timeout"))?;
+    assert_eq!(f.state()?, Some(SleepState::Failed));
     Ok(())
 }
 

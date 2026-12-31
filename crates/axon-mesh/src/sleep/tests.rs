@@ -115,12 +115,12 @@ impl Nap {
     }
 
     /// What the second launch has received.
-    async fn again(&self, wanted: &str) -> Result<()> {
+    async fn again(&self, wanted: &str) -> Result<String> {
         let mut text = String::new();
         for _ in 0..200 {
             text = std::fs::read_to_string(self.f.dir().join("again")).unwrap_or_default();
             if text.contains(wanted) {
-                return Ok(());
+                return Ok(text);
             }
             sleep(Duration::from_millis(50)).await;
         }
@@ -505,12 +505,22 @@ fn keys_are_written_one_by_one() {
     // Enter after text comes when that is no longer taken for a paste.
     assert!(pause_after(b"text") > Duration::from_millis(120));
     assert!(pause_after(b"\r") < pause_after(b"text"));
+    // Enter after a paste waits, too.
+    assert!(pause_after(PASTE.0) > Duration::from_millis(120));
     // A long paste arrives in pieces, and whole.
-    let long = [PASTE.0, &vec![b'x'; 3 * MOST_AT_ONCE], PASTE.1, b"\r"].concat();
-    let parts = strokes(&long);
-    assert!(parts.iter().all(|part| part.len() <= MOST_AT_ONCE));
-    assert_eq!(parts.concat(), long);
-    assert_eq!(parts.last(), Some(&&b"\r"[..]));
+    let long = [
+        PASTE.0,
+        "喵".repeat(MOST_AT_ONCE).as_bytes(),
+        PASTE.1,
+        b"\r",
+    ]
+    .concat();
+    let all = strokes(&long);
+    assert_eq!(all.last(), Some(&&b"\r"[..]));
+    let parts = pieces(all[0]);
+    assert!(parts.len() > 3 && parts.iter().all(|part| part.len() <= MOST_AT_ONCE));
+    assert!(parts.iter().all(|part| std::str::from_utf8(part).is_ok()));
+    assert_eq!(parts.concat(), all[0]);
 }
 
 #[test]
@@ -552,6 +562,13 @@ async fn nothing_is_given_to_one_that_falls_asleep() -> Result<()> {
     let mut record = sessions.by_instance(id.as_str())?.context("no session")?;
     record.hook_at = Some(Utc::now().timestamp_millis());
     sessions.upsert(&record)?;
+    // The turn that this message begins may be about to start.
+    assert!(nap.sleep_now().await.is_err());
+    record.hook_at = None;
+    sessions.upsert(&record)?;
+    assert!(nap.sleep_now().await.is_err());
+    // An agent without hooks tells it by what it writes down.
+    mesh.went_on(id, Utc::now() - chrono::Duration::minutes(1));
     nap.sleep_now().await?;
     assert_eq!(mesh.hand(id).await?.1, Some(SleepState::Asleep));
     let outcome = mesh.put(id, &Route::Mailbox, "news", true, Kind::News);
@@ -563,29 +580,56 @@ async fn nothing_is_given_to_one_that_falls_asleep() -> Result<()> {
     Ok(())
 }
 
-/// The daemon has stopped after it had noted that the agent is to end, and before it
-/// asked for it.
+/// The daemon has stopped after it had noted that the agent is to end. If it had not
+/// asked for it yet, the agent stays, and else there is no way back.
 #[tokio::test]
-async fn one_that_is_used_again_does_not_end() -> Result<()> {
+async fn one_that_was_not_asked_to_end_stays() -> Result<()> {
     let nap = Nap::new().await?;
     let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
     let pane = mesh.live_pane(key).await?;
-    for is_used in [true, false] {
-        let (bed, _) = mesh.bedtime(&pane).await?.map_err(anyhow::Error::from)?;
-        SleepService::new(mesh.store.clone())
-            .begin(&bed, 1)?
-            .map_err(Refused::from)?;
-        if is_used {
-            nap.f.keys("not sent").await?;
+    let sleep = SleepService::new(mesh.store.clone());
+    for is_asked in [false, true] {
+        let (bed, reported) = mesh.bedtime(&pane).await?.map_err(anyhow::Error::from)?;
+        sleep.begin(&bed, 1)?.map_err(Refused::from)?;
+        if is_asked {
+            assert!(!sleep.ask(&pane, Some(1))?, "a hook has come since");
+            assert!(sleep.ask(&pane, reported)?);
+            assert!(!sleep.stay(key, &pane.instance_id)?);
         }
         mesh.end_or_stay(key).await?;
-        if is_used {
+        if !is_asked {
             assert_eq!(nap.state().await?, None);
             assert_eq!(mesh.live_pane(key).await?.instance_id, pane.instance_id);
-            mesh.settle_input(&pane.instance_id, |d| d.tracker.emptied())?;
         }
     }
     assert_eq!(nap.state().await?, Some(SleepState::Asleep));
+    nap.end().await;
+    Ok(())
+}
+
+/// Its terminal is shown already, and the user types while the held keys are written.
+#[tokio::test]
+async fn new_keys_come_after_those_that_were_held() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    nap.install("1")?;
+    nap.wake().await?;
+    let id = nap.launch().await?;
+    let sleep = SleepService::new(mesh.store.clone());
+    assert!(mesh.hold_keys(key, &id, b"first\r").await?);
+    sleep.show(key, &id)?;
+    assert!(!mesh.hold_keys(key, &id, b"x").await?);
+    // Until somebody's text has been sent, what is held waits.
+    let keys = mesh.keys(&id);
+    assert!(!mesh.may_drain(key, &id, 6).await?);
+    keys.written();
+    assert!(mesh.may_drain(key, &id, 6).await?);
+    assert!(mesh.hold_keys(key, &id, b"second\r").await?);
+    assert!(!sleep.stop_draining(key, &id, 6)?, "they would overtake");
+    nap.until(None).await?;
+    let typed = nap.again("second").await?;
+    assert!(typed.find("first") < typed.find("second"), "{typed}");
     nap.end().await;
     Ok(())
 }

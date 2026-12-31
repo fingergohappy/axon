@@ -1317,9 +1317,12 @@ impl Mesh {
                 let tree = WorkspaceTreeService::new(m.store.clone());
                 let mut list = tree.stale_creating(now - 15)?;
                 list.extend(tree.closing_instances()?);
-                Ok(list)
+                let before = tree.stale_creating(m.started.timestamp() - 1)?;
+                let before: HashSet<_> = before.into_iter().map(|p| p.instance_id).collect();
+                Ok((list, before))
             })
             .await?;
+        let (candidates, before) = candidates;
         let current_boot = axon_mux::boot_id();
         let mut absent_exits = Vec::new();
         for pane in candidates {
@@ -1359,6 +1362,10 @@ impl Mesh {
             self.db(move |m| {
                 let tree = WorkspaceTreeService::new(m.store.clone());
                 for exit in &absent_exits {
+                    if before.contains(&exit.instance_id) {
+                        let sleep = axon_dispatch::SleepService::new(m.store.clone());
+                        let _ = sleep.rest(&exit.instance_id);
+                    }
                     let _ = tree.record_exit(exit);
                 }
                 let _ = m.prune_dispatches_in_db();

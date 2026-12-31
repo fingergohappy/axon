@@ -1471,14 +1471,20 @@ fn a_remote_agent_that_was_woken_has_got_it() -> Result<()> {
     svc.record_remote(&req, &receipt(Status::Queued, "i-1")?, 1)?;
     let delivered = receipt(Status::Delivered, "i-2")?;
     assert!(svc.record_remote(&req, &delivered, 2).is_err());
-    svc.follow_remote(&req, &"i-2".parse()?, 2)?;
-    svc.record_remote(&req, &delivered, 2)?;
-    svc.follow_remote(&req, &"i-3".parse()?, 2)?;
+    // Nobody else may say so, and nothing is kept of what is refused.
+    assert!(svc.hear_remote("other", &req, &delivered, 2).is_err());
+    let mut wrong = delivered.clone();
+    wrong.dispatch_id = "d-other".into();
+    assert!(svc.hear_remote("worker", &req, &wrong, 2).is_err());
+    let now = svc.receipt("d-asleep")?;
+    assert_eq!(now.target_instance_id, Some("i-1".parse()?));
+    svc.hear_remote("worker", &req, &receipt(Status::Queued, "i-2")?, 2)?;
+    svc.hear_remote("worker", &req, &delivered, 2)?;
     let now = svc.receipt("d-asleep")?;
     assert_eq!(now.status, Status::Delivered);
     assert_eq!(now.target_instance_id, Some("i-2".parse()?));
     // Then it is that launch and no other.
     let other = receipt(Status::Delivered, "i-3")?;
-    assert!(svc.record_remote(&req, &other, 3).is_err());
+    assert!(svc.hear_remote("worker", &req, &other, 3).is_err());
     Ok(())
 }

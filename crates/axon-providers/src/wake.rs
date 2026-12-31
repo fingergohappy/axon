@@ -121,7 +121,7 @@ fn option(provider: ProviderId, flag: &str) -> Option<(Takes, Then)> {
             _ => return None,
         },
         // Go takes one dash like two.
-        ProviderId::Agy => match flag.trim_start_matches('-') {
+        ProviderId::Agy => match flag.strip_prefix("--").unwrap_or(&flag[1..]) {
             "add-dir" | "agent" | "effort" | "log-file" | "mode" | "model" | "project"
             | "settings" => (One, Keep),
             "dangerously-skip-permissions"

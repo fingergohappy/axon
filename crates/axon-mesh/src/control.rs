@@ -622,8 +622,12 @@ async fn interrupt(
         // There is nothing to stop, and while it starts this would end it.
         return Err(Error::Conflict("the agent is asleep").into());
     }
+    let instance = m.live_pane(&key).await?.instance_id;
+    let (_hand, state) = m.hand(&instance).await?;
+    if state.is_some() {
+        return Err(Error::Conflict("the agent is asleep").into());
+    }
     if req.kind == InterruptKind::Esc {
-        let instance = m.live_pane(&key).await?.instance_id;
         let esc = m.esc_key(&key, &instance).await;
         if !m.refuse_request(&esc).await? {
             m.press_esc_key(&esc).await?;
@@ -632,7 +636,6 @@ async fn interrupt(
     }
     let _guard = m.lifecycle.lock().await;
     m.checked_pid(&key).await?;
-    let instance = m.live_pane(&key).await?.instance_id;
     let write = m
         .mux
         .send_interrupt(key.pane_id(), axon_mux::InterruptKind::CtrlC);

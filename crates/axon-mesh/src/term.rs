@@ -668,11 +668,19 @@ impl Stream {
                             };
                             match payload {
                                 Payload::Input(bytes) => {
+                                    // Before anybody looks where they go.
+                                    let keys = mesh.wakes_up(&instance).then(|| mesh.keys(&instance));
                                     if mesh.hold_keys(&key, &instance, &bytes).await? {
+                                        if let Some(keys) = keys {
+                                            keys.written();
+                                        }
                                         continue;
                                     }
                                     let write = stream.input(&lease, &bytes);
-                                    mesh.write_keys(&instance, &bytes, write).await?
+                                    mesh.write_keys(&instance, &bytes, write).await?;
+                                    if let Some(keys) = keys {
+                                        keys.written();
+                                    }
                                 }
                                 Payload::Resize {cols, rows} => stream.resize_with_lease(&lease, cols, rows).await?,
                                 _ => unreachable!(),

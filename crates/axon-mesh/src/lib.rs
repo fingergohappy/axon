@@ -896,6 +896,7 @@ impl Mesh {
         absent.extend(self.histories_read.lock().unwrap().keys().cloned());
         absent.extend(self.last_sent.lock().unwrap().keys().cloned());
         absent.extend(self.sleep.handed.lock().unwrap().keys().cloned());
+        absent.extend(self.sleep.went_on.lock().unwrap().keys().cloned());
         absent.extend(self.modes_read.lock().unwrap().keys().cloned());
         absent.extend(self.courier.instances());
         absent.retain(|id| !live.contains_key(id));
@@ -924,6 +925,7 @@ impl Mesh {
         self.histories_read.lock().unwrap().retain(|id, _| kept(id));
         self.last_sent.lock().unwrap().retain(|id, _| kept(id));
         (self.sleep.handed.lock().unwrap()).retain(|id, _| kept(id));
+        (self.sleep.went_on.lock().unwrap()).retain(|id, _| kept(id));
         self.modes_read.lock().unwrap().retain(|id, _| kept(id));
         self.courier.forget(|id| exited.contains(id));
         Ok(())

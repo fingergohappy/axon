@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS sleeping_agents (
     error TEXT NOT NULL DEFAULT '',
     keys BLOB NOT NULL DEFAULT x'',
     shown INTEGER NOT NULL DEFAULT 0,
+    asked INTEGER NOT NULL DEFAULT 0,
+    draining INTEGER NOT NULL DEFAULT 0,
     slept_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 ) STRICT;
@@ -119,6 +121,8 @@ pub struct Sleeper {
     pub error: String,
     /// Clients show its terminal, though its input box is not there yet.
     pub is_shown: bool,
+    /// What was held is being written. New keys come after it.
+    pub is_draining: bool,
     pub slept_at: i64,
 }
 
@@ -261,14 +265,56 @@ impl SleepService {
         })
     }
 
-    /// It has not been asked to end after all, and goes on as before.
+    /// It is asked to end now, and from here on there is no way back. False if
+    /// something has come since `begin`. `reported` is when its hooks had last
+    /// reported something then.
+    pub fn ask(&self, pane: &PaneInstance, reported: Option<i64>) -> Result<bool> {
+        self.0.write(|tx| {
+            if keeps_awake(tx, pane)?.is_some() {
+                return Ok(false);
+            }
+            let n = tx.execute(
+                "UPDATE sleeping_agents SET asked=1
+                 WHERE pane_key=?1 AND instance_id=?2 AND state='ending' AND asked=0
+                   AND EXISTS(SELECT 1 FROM sessions WHERE active=1 AND pane_key=?1
+                              AND instance_id=?2 AND hook_at IS ?3)",
+                params![
+                    pane.pane_key.to_string(),
+                    pane.instance_id.as_str(),
+                    reported
+                ],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Goes on as before. False if it has been asked to end already.
     pub fn stay(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
         self.0.write(|tx| {
             let n = tx.execute(
-                "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='ending'",
+                "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='ending'
+                   AND asked=0",
                 params![key.to_string(), instance.as_str()],
             )?;
             Ok(n > 0)
+        })
+    }
+
+    /// The daemon has stopped before it could start the new launch. Nothing is wrong
+    /// with the agent.
+    pub fn rest(&self, instance: &InstanceId) -> Result<()> {
+        self.0.write(|tx| {
+            let key: Option<String> = tx
+                .query_row(
+                    "SELECT pane_key FROM sleeping_agents WHERE instance_id=? AND state='waking'",
+                    [instance.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match key {
+                Some(key) => set_state(tx, &key.parse()?, SleepState::Asleep, None, ""),
+                None => Ok(()),
+            }
         })
     }
 
@@ -363,7 +409,8 @@ impl SleepService {
             let held: Option<Vec<u8>> = tx
                 .prepare_cached(
                     "SELECT keys FROM sleeping_agents
-                     WHERE pane_key=? AND instance_id=? AND state='waking' AND shown=0",
+                     WHERE pane_key=? AND instance_id=? AND state='waking'
+                       AND (shown=0 OR draining=1)",
                 )?
                 .query_row([&key.to_string(), instance.as_str()], |r| r.get(0))
                 .optional()?;
@@ -391,8 +438,31 @@ impl SleepService {
         })
     }
 
-    /// The first `count` of them are about to be written. They are dropped before
-    /// that: a key that arrives twice can answer something that nobody has seen.
+    /// From here on new keys are held, too, until all of them have been written.
+    pub fn drain(&self, key: &PaneKey, instance: &InstanceId) -> Result<()> {
+        self.0.write(|tx| {
+            tx.execute(
+                "UPDATE sleeping_agents SET draining=1 WHERE pane_key=?1 AND instance_id=?2",
+                params![key.to_string(), instance.as_str()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Not yet after all. Does nothing if more than `held` bytes are held by now, for
+    /// then what comes next belongs behind them.
+    pub fn stop_draining(&self, key: &PaneKey, instance: &InstanceId, held: usize) -> Result<bool> {
+        self.0.write(|tx| {
+            let n = tx.execute(
+                "UPDATE sleeping_agents SET draining=0
+                 WHERE pane_key=?1 AND instance_id=?2 AND length(keys)=?3",
+                params![key.to_string(), instance.as_str(), held],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// The first `count` of them are written.
     pub fn drop_keys(&self, key: &PaneKey, instance: &InstanceId, count: usize) -> Result<()> {
         self.0.write(|tx| {
             let held: Vec<u8> = tx.query_row(
@@ -570,6 +640,7 @@ fn row(r: &Row<'_>) -> Result<Sleeper> {
         rows: r.get("rows")?,
         error: r.get("error")?,
         is_shown: r.get("shown")?,
+        is_draining: r.get("draining")?,
         slept_at: r.get("slept_at")?,
     })
 }
@@ -687,7 +758,7 @@ fn set_state(
     error: &str,
 ) -> Result<()> {
     tx.execute(
-        "UPDATE sleeping_agents SET state=?2,shown=0,instance_id=coalesce(?3,instance_id),error=?4,
+        "UPDATE sleeping_agents SET state=?2,shown=0,asked=0,draining=0,instance_id=coalesce(?3,instance_id),error=?4,
          updated_at=unixepoch() WHERE pane_key=?1",
         params![key.to_string(), state.as_str(), instance, error],
     )?;
@@ -711,11 +782,8 @@ pub(crate) fn accept_end(
     }
     match row.state {
         SleepState::Ending => set_state(tx, &row.pane_key, SleepState::Asleep, None, "")?,
-        // Nothing is wrong with the agent if the machine or the daemon has gone down in
-        // between. Then nobody has got as far as to start it.
-        SleepState::Waking
-            if matches!(exit.exit_reason.as_str(), "host_rebooted" | "spawn_timeout") =>
-        {
+        // Nothing is wrong with the agent if the machine has gone down in between.
+        SleepState::Waking if exit.exit_reason == "host_rebooted" => {
             set_state(tx, &row.pane_key, SleepState::Asleep, None, "")?
         }
         SleepState::Waking => {
@@ -767,7 +835,8 @@ pub(crate) fn is_of(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<
 pub(crate) fn is_silent(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<bool> {
     Ok(tx
         .prepare_cached(
-            "SELECT 1 FROM sleeping_agents WHERE pane_key=? AND instance_id=? AND state<>'waking'",
+            "SELECT 1 FROM sleeping_agents WHERE pane_key=? AND instance_id=?
+                 AND (state IN ('asleep','failed') OR state='ending' AND asked=1)",
         )?
         .query_row([pane, instance], |_| Ok(()))
         .optional()?

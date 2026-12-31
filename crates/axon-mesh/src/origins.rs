@@ -135,7 +135,10 @@ impl Origins<'_> {
                 receipt.target_instance_id = Some(push.instance_id.clone());
                 self.record(&req, &receipt, None)?;
             }
-            service.follow_remote(&req, &push.instance_id, Utc::now().timestamp())?;
+            if receipt.status == Status::Queued {
+                receipt.target_instance_id = Some(push.instance_id.clone());
+                self.hear(node, &req, &receipt, None)?;
+            }
             watchdog.receive_push(node, push)?;
             self.record(&req, &service.receipt(id)?, None)?;
         } else {
@@ -152,29 +155,27 @@ impl Origins<'_> {
         receipt: &DispatchReceipt,
         initial: Option<Origin>,
     ) -> Result<DispatchReceipt> {
-        self.record_with_boot(req, receipt, initial, None)
+        self.keep(req, receipt, initial, None, None)
     }
 
-    /// What the machine of the target says about it.
+    /// What `node`, the machine of the target, says about it.
     pub fn hear(
         &self,
+        node: &str,
         req: &DispatchRequest,
         receipt: &DispatchReceipt,
         peer_boot_id: Option<&str>,
     ) -> Result<DispatchReceipt> {
-        if let Some(instance) = &receipt.target_instance_id {
-            let service = DispatchService::new(self.store.clone());
-            service.follow_remote(req, instance, Utc::now().timestamp())?;
-        }
-        self.record_with_boot(req, receipt, None, peer_boot_id)
+        self.keep(req, receipt, None, peer_boot_id, Some(node))
     }
 
-    fn record_with_boot(
+    fn keep(
         &self,
         req: &DispatchRequest,
         receipt: &DispatchReceipt,
         initial: Option<Origin>,
         peer_boot_id: Option<&str>,
+        from: Option<&str>,
     ) -> Result<DispatchReceipt> {
         let service = DispatchService::new(self.store.clone());
         let id = &req.dispatch_id;
@@ -201,7 +202,10 @@ impl Origins<'_> {
             fs::File::open(self.dir)?.sync_all()?;
         }
         let now = Utc::now().timestamp();
-        let saved = service.record_remote(req, receipt, now)?;
+        let saved = match from {
+            Some(node) => service.hear_remote(node, req, receipt, now)?,
+            None => service.record_remote(req, receipt, now)?,
+        };
         if !matches!(saved.status, Status::Queued | Status::Delivered) {
             if saved.status != Status::Unknown && path.try_exists()? {
                 fs::remove_file(path)?;
@@ -262,7 +266,7 @@ impl Origins<'_> {
             // Never import an unsolicited task. Isolate stale fingerprints,
             // unknown IDs and launch conflicts to this individual receipt.
             match service.receipt(&req.dispatch_id) {
-                Ok(previous) => match self.hear(&req, &receipt, None) {
+                Ok(previous) => match self.hear(node, &req, &receipt, None) {
                     Ok(saved) => {
                         if previous.status == Status::Queued
                             && saved.status == Status::Unknown

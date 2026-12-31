@@ -4,6 +4,7 @@
 //! Whatever is not certain keeps an agent awake: that only costs memory.
 use std::{
     collections::{HashMap, HashSet},
+    io::ErrorKind,
     path::Path,
     sync::Mutex,
     time::{Duration, Instant},
@@ -123,6 +124,8 @@ pub(crate) struct Sleep {
     /// When it was last given a message past its input box. Until it reports something
     /// after that, the message may be nowhere else.
     pub(crate) handed: Mutex<HashMap<InstanceId, chrono::DateTime<Utc>>>,
+    /// When its conversation last went on. Not every agent has hooks.
+    pub(crate) went_on: Mutex<HashMap<InstanceId, chrono::DateTime<Utc>>>,
     /// When an agent was found that has to stay awake.
     refused: Mutex<HashMap<PaneKey, Instant>>,
 }
@@ -293,14 +296,15 @@ fn plain_shell(argv: &[String]) -> Option<Vec<String>> {
     if let [shell @ .., command, _, name] = argv
         && command == "-ic"
         && name == WAKER
+        && shell.first().is_some_and(|shell| is_shell(shell))
     {
         return Some(shell.to_vec());
     }
     let (shell, options) = argv.split_first()?;
     let is_plain = is_shell(shell)
-        && options
-            .iter()
-            .all(|o| o.starts_with('-') && (o.starts_with("--") || !o.contains(['c', 's'])));
+        && options.iter().all(|o| {
+            o.starts_with('-') && o != "--" && (o.starts_with("--") || !o.contains(['c', 's']))
+        });
     // A login shell has its dash from whoever starts it, not from its command line.
     let is_login = shell.starts_with('-');
     is_plain.then(|| {
@@ -430,13 +434,33 @@ fn has_conversation(provider: ProviderId, file: &str) -> bool {
 
 const PASTE: (&[u8], &[u8]) = (b"\x1b[200~", b"\x1b[201~");
 
+/// A single key or an escape sequence, and no text.
+fn is_key(stroke: &[u8]) -> bool {
+    (stroke[0] < 0x20 || stroke[0] == 0x7f) && !stroke.starts_with(PASTE.0)
+}
+
 /// Text that arrives at once is taken for a paste, and Enter soon after it for a new
 /// line in it. Codex waits 120 ms for more.
 fn pause_after(stroke: &[u8]) -> Duration {
-    match stroke[0] < 0x20 || stroke[0] == 0x7f {
+    match is_key(stroke) {
         true => Duration::from_millis(50),
         false => Duration::from_millis(300),
     }
+}
+
+/// The terminal does not take more at once.
+fn pieces(mut stroke: &[u8]) -> Vec<&[u8]> {
+    let mut all = Vec::new();
+    while stroke.len() > MOST_AT_ONCE {
+        // Not within a character.
+        let begins = |at: &usize| stroke[*at] & 0xc0 != 0x80;
+        let at = (MOST_AT_ONCE - 3..=MOST_AT_ONCE).rev().find(begins);
+        let (piece, rest) = stroke.split_at(at.unwrap_or(MOST_AT_ONCE));
+        all.push(piece);
+        stroke = rest;
+    }
+    all.push(stroke);
+    all
 }
 
 /// What the user has pressed, so that Enter does not become part of a paste.
@@ -465,8 +489,7 @@ fn strokes(mut bytes: &[u8]) -> Vec<&[u8]> {
                 .unwrap_or(bytes.len()),
         };
         let (stroke, rest) = bytes.split_at(len);
-        // The terminal does not take more at once.
-        all.extend(stroke.chunks(MOST_AT_ONCE));
+        all.push(stroke);
         bytes = rest;
     }
     all
@@ -543,7 +566,9 @@ impl Mesh {
     }
 
     /// It has got something, and has not reported anything since.
-    fn has_unread(&self, id: &InstanceId, reported: Option<i64>) -> bool {
+    fn has_unread(&self, id: &InstanceId, hook_at: Option<i64>) -> bool {
+        let went_on = self.sleep.went_on.lock().unwrap().get(id).copied();
+        let reported = hook_at.max(went_on.map(|at| at.timestamp_millis()));
         let is_after = |at: Option<chrono::DateTime<Utc>>| {
             at.filter(|at| reported.is_none_or(|reported| at.timestamp_millis() >= reported))
         };
@@ -551,7 +576,20 @@ impl Mesh {
         // Not everything that is sent with Enter begins a turn.
         let sent = self.last_sent.lock().unwrap().get(id).copied();
         let is_recent = |at| Utc::now() - at < chrono::Duration::seconds(60);
-        self.is_starting(id) || is_after(handed).is_some() || is_after(sent).is_some_and(is_recent)
+        // What came during a turn begins the next one, a moment after the report that
+        // this one is over.
+        let may_go_on = handed.is_some()
+            && reported.is_some_and(|at| Utc::now().timestamp_millis() - at < 3000);
+        self.is_starting(id)
+            || may_go_on
+            || is_after(handed).is_some()
+            || is_after(sent).is_some_and(is_recent)
+    }
+
+    pub(crate) fn went_on(&self, id: &InstanceId, at: chrono::DateTime<Utc>) {
+        let mut all = self.sleep.went_on.lock().unwrap();
+        let last = all.entry(id.clone()).or_insert(at);
+        *last = at.max(*last);
     }
 
     /// Whether anything has come since that speaks against its sleep.
@@ -665,32 +703,40 @@ impl Mesh {
         if let Err(why) = begun {
             return Err(Refused::from(why).into());
         }
-        if self.last_key(&id) != looked_at || self.is_used(&id, &session, reported) {
-            let (key, id) = (key.clone(), id.clone());
-            self.db(move |m| Ok(SleepService::new(m.store.clone()).stay(&key, &id)?))
+        let mut ends = self.last_key(&id) == looked_at && !self.is_used(&id, &session, reported);
+        if ends {
+            let pane = pane.clone();
+            ends = self
+                .db(move |m| Ok(SleepService::new(m.store.clone()).ask(&pane, reported)?))
                 .await?;
+        }
+        if !ends {
+            self.stay(key, &id).await?;
             return Err(Refused::from(Awake::Changed).into());
         }
         self.end(&pane).await
     }
 
-    /// The daemon may have stopped before it asked the agent to end. Then somebody may
-    /// use it again.
+    /// False if it has been asked to end already.
+    async fn stay(&self, key: &PaneKey, id: &InstanceId) -> Result<bool> {
+        let (key, id) = (key.clone(), id.clone());
+        let stays = self
+            .db(move |m| Ok(SleepService::new(m.store.clone()).stay(&key, &id)?))
+            .await?;
+        if stays {
+            // A message may have come meanwhile.
+            self.notify.notify_one();
+        }
+        Ok(stays)
+    }
+
+    /// The daemon may have stopped before it asked the agent to end. Nobody knows what
+    /// has come since, so it stays. Whoever has been asked has to end.
     async fn end_or_stay(&self, key: &PaneKey) -> Result<()> {
         let Ok(pane) = self.live_pane(key).await else {
             return Ok(());
         };
-        let id = pane.instance_id.clone();
-        let instance = id.clone();
-        let record = self
-            .db(move |m| Ok(SessionService::new(m.store.clone()).by_instance(instance.as_str())?))
-            .await?;
-        self.input_draft(&id).await?;
-        let is_used = record.is_none_or(|r| self.is_used(&id, &r.session.id, r.hook_at));
-        if is_used {
-            let key = key.clone();
-            self.db(move |m| Ok(SleepService::new(m.store.clone()).stay(&key, &id)?))
-                .await?;
+        if self.stay(key, &pane.instance_id).await? {
             return Ok(());
         }
         self.end(&pane).await
@@ -1077,6 +1123,8 @@ impl Mesh {
             // Nobody else would go on with it, and what is held would stay for ever.
             pause = match self.look_whether_up(key, id, begun).await {
                 Ok(true) => return,
+                // It may wait for the user, who sees its terminal.
+                Ok(false) if begun.elapsed() > SHOWN_AFTER => Duration::from_millis(500),
                 Ok(false) => LOOK,
                 Err(error) => {
                     tracing::warn!(pane = %key, %error, "cannot follow an agent that wakes up");
@@ -1124,47 +1172,99 @@ impl Mesh {
         loop {
             let (pane, instance) = (key.clone(), id.clone());
             let held = self
-                .db(move |m| {
-                    let sleep = SleepService::new(m.store.clone());
-                    if sleep.is_up(&pane, &instance)? {
-                        return Ok(None);
-                    }
-                    Ok(Some(sleep.held_keys(&pane, &instance)?))
-                })
+                .db(move |m| Ok(SleepService::new(m.store.clone()).held_keys(&pane, &instance)?))
                 .await?;
-            let Some(held) = held else {
-                return Ok(true);
-            };
-            // What the user types into a terminal that is shown comes before what was
-            // held, so that waits until this text has been sent.
-            let is_behind = is_shown(self, key).await? && self.has_unsent_text(id).await?;
-            if !is_ready || held.is_empty() || is_behind {
+            if held.is_empty() {
+                let (pane, instance) = (key.clone(), id.clone());
+                let is_up = self
+                    .db(move |m| Ok(SleepService::new(m.store.clone()).is_up(&pane, &instance)?))
+                    .await?;
+                match is_up {
+                    true => return Ok(true),
+                    // A key has come in between, or it is closed.
+                    false if self.sleeper(key).await?.is_none() => return Ok(true),
+                    false => continue,
+                }
+            }
+            if !is_ready || !self.may_drain(key, id, held.len()).await? {
                 return Ok(false);
             }
             for stroke in strokes(&held) {
-                let (pane, instance, count) = (key.clone(), id.clone(), stroke.len());
-                self.db(move |m| {
-                    Ok(SleepService::new(m.store.clone()).drop_keys(&pane, &instance, count)?)
-                })
-                .await?;
-                let write = self.mux.write_control_input(key.pane_id(), id, stroke);
-                if let Err(error) = self.write_keys(id, stroke, write).await {
-                    // Text that stands there twice can be seen. A key that is pressed
-                    // twice may answer something, and one that is missing does no harm.
-                    let is_out = matches!(error, MuxError::Rejected(_) | MuxError::Address(_));
-                    if !is_out && stroke[0] < 0x20 && !stroke.starts_with(PASTE.0) {
-                        return Err(error.into());
-                    }
-                    let (pane, stroke) = (key.clone(), stroke.to_vec());
-                    self.db(move |m| {
-                        Ok(SleepService::new(m.store.clone()).return_keys(&pane, &stroke)?)
-                    })
-                    .await?;
-                    return Err(error.into());
+                for part in pieces(stroke) {
+                    self.write_part(key, id, part).await?;
                 }
                 sleep(pause_after(stroke)).await;
             }
         }
+    }
+
+    /// What the user types into a terminal that is shown comes before what was held,
+    /// so that waits until this text has been sent. Once it is being written, new keys
+    /// come after it.
+    async fn may_drain(&self, key: &PaneKey, id: &InstanceId, held: usize) -> Result<bool> {
+        let row = self.sleeper(key).await?;
+        let Some(row) = row.filter(|row| row.instance_id == id.as_str()) else {
+            return Ok(false);
+        };
+        if row.is_draining {
+            return Ok(true);
+        }
+        if row.is_shown && (self.has_keys_under_way(id) || self.has_unsent_text(id).await?) {
+            return Ok(false);
+        }
+        let (pane, instance) = (key.clone(), id.clone());
+        self.db(move |m| Ok(SleepService::new(m.store.clone()).drain(&pane, &instance)?))
+            .await?;
+        // Whoever has asked before that where his keys go is seen now.
+        if row.is_shown && (self.has_keys_under_way(id) || self.has_unsent_text(id).await?) {
+            let (pane, instance) = (key.clone(), id.clone());
+            let has_stopped = self
+                .db(move |m| {
+                    let sleep = SleepService::new(m.store.clone());
+                    Ok(sleep.stop_draining(&pane, &instance, held)?)
+                })
+                .await?;
+            return Ok(!has_stopped);
+        }
+        Ok(true)
+    }
+
+    /// Text that stands there twice can be seen, so it is dropped once it is written. A
+    /// key that is pressed twice may answer something, so that is dropped before. If
+    /// nobody knows whether the agent has got it, it is not pressed again.
+    async fn write_part(&self, key: &PaneKey, id: &InstanceId, part: &[u8]) -> Result<()> {
+        let drop_it = || {
+            let (pane, instance, count) = (key.clone(), id.clone(), part.len());
+            self.db(move |m| {
+                Ok(SleepService::new(m.store.clone()).drop_keys(&pane, &instance, count)?)
+            })
+        };
+        let is_key = is_key(part);
+        if is_key {
+            drop_it().await?;
+        }
+        let write = self.mux.write_control_input(key.pane_id(), id, part);
+        let written = self.write_keys(id, part, write).await;
+        let Err(error) = written else {
+            if !is_key {
+                drop_it().await?;
+            }
+            return Ok(());
+        };
+        let has_not_come = match &error {
+            MuxError::Rejected(_) | MuxError::Address(_) => true,
+            MuxError::Io(error) => matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ),
+            _ => false,
+        };
+        if is_key && has_not_come {
+            let (pane, part) = (key.clone(), part.to_vec());
+            self.db(move |m| Ok(SleepService::new(m.store.clone()).return_keys(&pane, &part)?))
+                .await?;
+        }
+        Err(error.into())
     }
 
     /// Whether it reads single keys, has set its terminal up like at its input box,
@@ -1399,8 +1499,4 @@ fn without_colours(screen: &str) -> String {
         text.push_str(part.get(end.unwrap_or(part.len())..).unwrap_or_default());
     }
     text
-}
-
-async fn is_shown(m: &Mesh, key: &PaneKey) -> Result<bool> {
-    Ok(m.sleeper(key).await?.is_some_and(|row| row.is_shown))
 }

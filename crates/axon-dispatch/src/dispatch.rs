@@ -242,6 +242,32 @@ impl DispatchService {
         receipt: &DispatchReceipt,
         now: i64,
     ) -> Result<DispatchReceipt> {
+        self.keep_remote(req, receipt, now, false)
+    }
+
+    /// The same for what `node`, the machine of the target, says itself. The agent may
+    /// have been put to sleep and woken while the dispatch was queued: then it is in
+    /// another launch now.
+    pub fn hear_remote(
+        &self,
+        node: &str,
+        req: &DispatchRequest,
+        receipt: &DispatchReceipt,
+        now: i64,
+    ) -> Result<DispatchReceipt> {
+        if req.target.node_id() != node {
+            return Err(Error::Forbidden);
+        }
+        self.keep_remote(req, receipt, now, true)
+    }
+
+    fn keep_remote(
+        &self,
+        req: &DispatchRequest,
+        receipt: &DispatchReceipt,
+        now: i64,
+        may_move: bool,
+    ) -> Result<DispatchReceipt> {
         req.validate_for_peer()?;
         if req.sender_node_id != self.0.owner() || req.target.node_id() == self.0.owner() {
             return Err(Error::Forbidden);
@@ -256,10 +282,11 @@ impl DispatchService {
         let fingerprint = sha256_hex(&raw);
         self.0.write(|tx| {
             if let Some(old) = cached(tx, &req.dispatch_id, Some(&fingerprint))? {
-                if let (Some(before), Some(after)) =
-                    (&old.target_instance_id, &receipt.target_instance_id)
-                    && before != after
-                {
+                let is_moved = matches!(
+                    (&old.target_instance_id, &receipt.target_instance_id),
+                    (Some(before), Some(after)) if before != after
+                );
+                if is_moved && !(may_move && old.status == Status::Queued) {
                     return Err(Error::Conflict("remote instance changed"));
                 }
                 // A transport failure cannot erase an already pinned launch.
@@ -273,7 +300,9 @@ impl DispatchService {
                             | Status::RejectedSelf
                     ),
                     Status::Queued => {
-                        receipt.status != Status::Queued && receipt.target_instance_id.is_some()
+                        is_moved
+                            || receipt.status != Status::Queued
+                                && receipt.target_instance_id.is_some()
                     }
                     _ => false,
                 };
@@ -285,25 +314,6 @@ impl DispatchService {
                 insert(tx, req, &raw, &fingerprint, receipt, now)?;
             }
             Ok(receipt.clone())
-        })
-    }
-
-    /// The agent that a queued dispatch waits for has been put to sleep and woken: it
-    /// is in another launch now. Only for what its own machine has told.
-    pub fn follow_remote(&self, req: &DispatchRequest, to: &InstanceId, now: i64) -> Result<()> {
-        if req.target.node_id() == self.0.owner() {
-            return Err(Error::Forbidden);
-        }
-        let fingerprint = sha256_hex(&serde_json::to_string(req)?);
-        self.0.write(|tx| {
-            if let Some(mut receipt) = cached(tx, &req.dispatch_id, Some(&fingerprint))?
-                && receipt.status == Status::Queued
-                && receipt.target_instance_id.as_ref() != Some(to)
-            {
-                receipt.target_instance_id = Some(to.clone());
-                save_receipt(tx, &receipt, now)?;
-            }
-            Ok(())
         })
     }
 

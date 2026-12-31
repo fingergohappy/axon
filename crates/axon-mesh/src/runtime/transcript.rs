@@ -394,6 +394,9 @@ impl Mesh {
         let (was, preview) = (session.status, session.preview.clone());
         let mut completed = false;
         for entry in update.entries {
+            if let Some(at) = written(&entry) {
+                self.went_on(&pane.instance_id, at);
+            }
             if entry.role == axon_providers::COMMAND_DONE {
                 self.settle_input(&pane.instance_id, |d| d.reported())?;
                 // Nothing else ends what a command has begun. But one that was
