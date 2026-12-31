@@ -492,6 +492,10 @@ mod tests {
         notes.write(&progress).unwrap();
         assert_eq!(notes.read(), Some(progress.clone()));
         drop(lock);
+        // A program that another test starts just now has a copy of it for a moment.
+        while notes.try_lock().unwrap().is_none() {
+            std::thread::sleep(POLL);
+        }
         fs::write(notes.log_file(), "Axon 1 → 2\nError: no luck\n\n").unwrap();
         let after = notes.read().unwrap();
         assert_eq!(
