@@ -1492,7 +1492,11 @@ impl Mesh {
             };
             match status {
                 // Before it is written, or the next daemon would not know of it.
-                Some(_) => self.db(store).await?,
+                Some(_) => {
+                    if let Err(error) = self.db(store).await {
+                        tracing::warn!(%error, "cannot note a key that may change the mode");
+                    }
+                }
                 // Most likely a command of a shell, which should not have to wait.
                 None => self.in_background(store),
             }
