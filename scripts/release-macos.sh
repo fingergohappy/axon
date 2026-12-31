@@ -20,6 +20,16 @@ git archive "refs/tags/$tag" | tar -x -C "$work"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
 export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=symbols
 mkdir -p "$out"
+# The names of the folders here stay out of the program. The last rule that fits wins.
+mkdir -p "$CARGO_TARGET_DIR"
+RUSTFLAGS=
+for rule in "$HOME=/home" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$CARGO_TARGET_DIR=/target" "$work=/axon"; do
+    dir=${rule%=*} name=${rule##*=}
+    for path in "$dir" "$(cd "$dir" && pwd -P)"; do
+        RUSTFLAGS+=" --remap-path-prefix=$path=$name"
+    done
+done
+export RUSTFLAGS
 files=()
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
     (cd "$work" && cargo build --locked --release --features quic -p axon-cli --target "$target")
