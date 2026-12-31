@@ -35,6 +35,8 @@ pub(crate) struct Boxed {
     begun_at: chrono::DateTime<chrono::Utc>,
     /// The same words went before it, and their report has not come yet.
     is_repeated: bool,
+    /// Nothing else was sent in the second in which it began.
+    is_first: bool,
     /// The agent has it already, and Enter is only about to be noted.
     is_noted: bool,
 }
@@ -90,14 +92,13 @@ impl DraftState {
     /// The conversation has this prompt. If it is the message and nothing else, the box
     /// was empty before it, and is empty now.
     pub(crate) fn prompt_noted(&mut self, prompt: &str, at: Option<chrono::DateTime<chrono::Utc>>) {
-        // Some note only the second.
-        let second = chrono::Duration::seconds(1);
-        let Some(message) = self.boxed.as_mut().filter(|message| {
+        let is_this = |message: &&mut Boxed| {
             !message.text.is_empty()
                 && message.text == without_space(prompt)
                 && !message.is_repeated
-                && at.is_some_and(|at| at + second > message.begun_at)
-        }) else {
+                && at.is_some_and(|at| crate::sent_since(at, message.begun_at, message.is_first))
+        };
+        let Some(message) = self.boxed.as_mut().filter(is_this) else {
             return;
         };
         message.is_noted = true;
@@ -106,7 +107,8 @@ impl DraftState {
 
     fn settle_noted(&mut self) {
         let is_over = |message: &mut Boxed| {
-            message.is_noted && message.entered_at.is_some() && !message.is_disturbed
+            let is_recent = |at: Instant| at.elapsed() < REPORTED_WITHIN;
+            message.is_noted && message.entered_at.is_some_and(is_recent) && !message.is_disturbed
         };
         if self.boxed.take_if(is_over).is_some() {
             self.tracker.emptied();
@@ -228,7 +230,9 @@ impl Mesh {
         // The report of what was sent before may still come. Nobody knows what
         // that was if the daemon has just started.
         let last_sent = self.last_sent.lock().unwrap().get(instance).copied();
-        let since = chrono::Utc::now() - last_sent.unwrap_or(self.started);
+        let begun_at = chrono::Utc::now();
+        let last_sent = last_sent.unwrap_or(self.started);
+        let since = begun_at - last_sent;
         let may_be_late = since.to_std().unwrap_or_default() < REPORTED_WITHIN;
         let mut drafts = self.drafts.lock().unwrap();
         let draft = drafts.get_mut(instance)?;
@@ -242,7 +246,8 @@ impl Mesh {
         draft.boxed = Some(Boxed {
             id,
             is_repeated: draft.boxed.as_ref().is_some_and(|m| m.text == text),
-            begun_at: chrono::Utc::now(),
+            begun_at,
+            is_first: last_sent.timestamp() < begun_at.timestamp(),
             text,
             entered_at: None,
             is_noted: false,

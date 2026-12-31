@@ -414,7 +414,11 @@ impl Mesh {
                 }
                 continue;
             }
-            if entry.role == "user" {
+            // One that has not come through the box tells nothing about it.
+            if entry.role == "user"
+                && crate::from_box(&entry.text)
+                && !self.courier.has_sent(&pane.instance_id, &entry.text)
+            {
                 self.settle_input(&pane.instance_id, |d| {
                     d.prompt_noted(&entry.text, written(&entry));
                 })?;

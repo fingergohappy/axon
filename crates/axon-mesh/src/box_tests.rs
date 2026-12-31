@@ -555,6 +555,27 @@ async fn the_conversation_settles_the_message_that_it_has() -> Result<()> {
     noted("one", 0)?;
     assert!(is_open());
     f.mesh.settle_input(id, |d| d.boxed = None)?;
+    // Some note only the second. Another one may have been sent in it.
+    for (seconds, settles) in [(5, true), (0, false)] {
+        while chrono::Utc::now().timestamp_subsec_millis() > 500 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sent_before(&f, seconds);
+        send("one");
+        let second = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0);
+        f.mesh.settle_input(id, |d| d.prompt_noted("one", second))?;
+        assert_eq!(is_open(), !settles, "{seconds}");
+        f.mesh.settle_input(id, |d| d.boxed = None)?;
+    }
+    // After so long it may be the same words by another way.
+    send("late");
+    let long_ago = std::time::Instant::now().checked_sub(Duration::from_secs(31));
+    f.mesh.settle_input(id, |d| {
+        d.boxed.as_mut().expect("a message").entered_at = long_ago;
+    })?;
+    noted("late", 0)?;
+    assert!(is_open());
+    f.mesh.settle_input(id, |d| d.boxed = None)?;
     // Nobody knows which of the two it is.
     send("twice");
     send("twice");
