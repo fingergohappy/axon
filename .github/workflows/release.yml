@@ -1,4 +1,5 @@
-# The macOS tarballs are built on a Mac of ours: scripts/release-macos.sh --publish TAG
+# This makes a draft with the Linux packages. On a Mac of ours, scripts/release-macos.sh --publish TAG adds those
+# for macOS, signs them all and makes the release public.
 name: Release
 
 on:
@@ -190,7 +191,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Publish GitHub Release
+    name: Draft GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
@@ -207,7 +208,7 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish release
+      - name: Make the draft
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -218,12 +219,22 @@ jobs:
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG=(--prerelease)
           fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "axon ${TAG}" \
-              --generate-notes \
-              "${PRERELEASE_FLAG[@]}"
-          fi
+          IS_DRAFT=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)
+          case "$IS_DRAFT" in
+            true)
+              gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+              ;;
+            false)
+              echo "$TAG is public. Its signed packages do not change any more." >&2
+              exit 1
+              ;;
+            *)
+              gh release create "$TAG" "${ASSETS[@]}" \
+                --repo "$GITHUB_REPOSITORY" \
+                --draft \
+                --verify-tag \
+                --title "axon ${TAG}" \
+                --generate-notes \
+                "${PRERELEASE_FLAG[@]}"
+              ;;
+          esac
