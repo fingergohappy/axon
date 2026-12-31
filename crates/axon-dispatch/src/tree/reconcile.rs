@@ -183,6 +183,7 @@ impl WorkspaceTreeService {
                 report.unverified.push(pane);
             }
             report.recovered_in_flight = crate::watchdog::recover_in_flight(tx)?;
+            crate::watchdog::close_answered(tx, self.store.owner())?;
             Ok(report)
         })
     }

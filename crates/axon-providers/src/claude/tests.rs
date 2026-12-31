@@ -339,6 +339,42 @@ async fn catalog_and_settings_fallback_screen_then_transcript() {
 }
 
 #[tokio::test]
+async fn another_choice_of_the_model_shows_at_once() {
+    let (tmp, env) = isolated();
+    let dir = tmp.path().join(".claude");
+    let look = async || {
+        let state = ClaudeProvider.inspect_model_state(0, "", "", &env).await;
+        let s = state.unwrap();
+        (s.current_family_id, s.current_effort, s.models.len())
+    };
+    let choose = |model: &str, effort: &str| {
+        let settings = json!({"model": model, "effortLevel": effort});
+        write(&dir, "settings.json", &settings.to_string());
+    };
+    let is = |id: &str, effort: &str, models: usize| (id.into(), effort.into(), models);
+    choose("opus", "high");
+    assert_eq!(look().await, is("opus", "high", 4));
+    // The file is as long as before.
+    choose("opus", "auto");
+    assert_eq!(look().await, is("opus", "auto", 4));
+    let list = r#"{"fetchedAt":2,"catalog":{"config":{"models":[
+        {"id":"claude-opus-5-6","section":"main","runtime":{"family":"opus"}}]}}}"#;
+    write(&dir, "cache/model-catalog/a-cc.json", &list[..40]);
+    assert_eq!(look().await, is("opus", "auto", 4), "half a file");
+    let file = write(&dir, "cache/model-catalog/a-cc.json", list);
+    assert_eq!(look().await, is("opus", "auto", 2));
+
+    // Also after the files have been the same for a while.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    for _ in 0..2 {
+        assert_eq!(look().await, is("opus", "auto", 2));
+    }
+    choose("opus", "high");
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(look().await, is("opus", "high", 4));
+}
+
+#[tokio::test]
 async fn multi_edit_and_write_share_the_final_turn_summary() {
     let (tmp, env) = isolated();
     let edits = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[

@@ -495,6 +495,8 @@ struct Inner {
     statuses: Mutex<HashMap<axon_proto::address::InstanceId, Option<SessionStatus>>>,
     /// Session files that were read for the state, and how long they were.
     histories_read: Mutex<HashMap<axon_proto::address::InstanceId, (String, u64)>>,
+    /// What the last screen of an agent told of its quotas.
+    usages_read: Mutex<HashMap<axon_proto::address::InstanceId, Arc<runtime::screen::UsageRead>>>,
     prompt_report_ms: std::sync::atomic::AtomicU64,
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
@@ -808,6 +810,7 @@ impl Mesh {
             dialogs: Mutex::default(),
             statuses: Mutex::default(),
             histories_read: Mutex::default(),
+            usages_read: Mutex::default(),
             prompt_report_ms: std::sync::atomic::AtomicU64::new(8000),
             running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
@@ -896,6 +899,7 @@ impl Mesh {
         absent.extend(self.dialogs.lock().unwrap().instances().cloned());
         absent.extend(self.statuses.lock().unwrap().keys().cloned());
         absent.extend(self.histories_read.lock().unwrap().keys().cloned());
+        absent.extend(self.usages_read.lock().unwrap().keys().cloned());
         absent.extend(self.last_sent.lock().unwrap().keys().cloned());
         absent.extend(self.modes_read.lock().unwrap().keys().cloned());
         absent.extend(self.courier.instances());
@@ -923,6 +927,7 @@ impl Mesh {
         self.statuses.lock().unwrap().retain(|id, _| kept(id));
         self.starting.lock().unwrap().retain(|id, _| kept(id));
         self.histories_read.lock().unwrap().retain(|id, _| kept(id));
+        self.usages_read.lock().unwrap().retain(|id, _| kept(id));
         self.last_sent.lock().unwrap().retain(|id, _| kept(id));
         self.modes_read.lock().unwrap().retain(|id, _| kept(id));
         self.courier.forget(|id| exited.contains(id));
@@ -1080,6 +1085,7 @@ impl Mesh {
         self.doubt_unsettled(instance)?;
         self.dialogs.lock().unwrap().clear(instance);
         self.histories_read.lock().unwrap().remove(instance);
+        self.usages_read.lock().unwrap().remove(instance);
         self.courier.forget(|id| id == instance);
         self.settle_input(instance, |d| {
             d.dialog = Default::default();

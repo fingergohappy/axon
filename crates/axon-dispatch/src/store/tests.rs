@@ -843,3 +843,24 @@ fn only_a_database_that_was_not_used_takes_another_name() -> Result<()> {
     assert!(Store::open(&file, "new").is_err());
     Ok(())
 }
+
+#[test]
+fn what_comes_after_a_write_comes_before_the_next_look() -> Result<()> {
+    let store = Store::open(":memory:", "node")?;
+    let mut done = 0;
+    let written = store.write_then(
+        |_| Ok(7),
+        |value| {
+            done = *value;
+            assert!(store.conn.try_lock().is_err(), "others can look already");
+            Ok(())
+        },
+    )?;
+    assert_eq!((written, done), (7, 7));
+    let failed = store.write_then(
+        |_| Err::<i32, _>(Error::NotFound),
+        |_| panic!("nothing was written"),
+    );
+    assert!(matches!(failed, Err(Error::NotFound)));
+    Ok(())
+}

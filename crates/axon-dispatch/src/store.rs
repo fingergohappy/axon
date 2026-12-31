@@ -121,9 +121,9 @@ pub struct Store {
     wake: broadcast::Sender<()>,
     owner_wake: broadcast::Sender<()>,
     pruned_target_log: Arc<Mutex<PrunedTargetLog>>,
-    /// When the watchdog looked at an open task last and found nothing new. A
-    /// time that is only here is lost with a restart, and nothing is wrong then.
-    pub(crate) last_looks: Arc<Mutex<HashMap<String, i64>>>,
+    /// What the watchdog found when it looked at an open task last. It does not
+    /// need what is only here after a restart.
+    pub(crate) last_looks: Arc<Mutex<HashMap<String, crate::watchdog::Look>>>,
 }
 
 enum TransactionKind {
@@ -341,6 +341,7 @@ impl Store {
         &self,
         kind: TransactionKind,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        then: impl FnOnce(&T) -> Result<()>,
     ) -> Result<T> {
         let behavior = match kind {
             TransactionKind::Read => TransactionBehavior::Deferred,
@@ -368,11 +369,22 @@ impl Store {
                 let _ = self.owner_wake.send(());
             }
         }
+        then(&value)?;
         Ok(value)
     }
 
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(TransactionKind::OwnerWrite, f)
+        self.transaction(TransactionKind::OwnerWrite, f, |_| Ok(()))
+    }
+
+    /// `then` runs if all was written, and before anybody else can look.
+    /// So it must not use the store itself.
+    pub(crate) fn write_then<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        then: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<T> {
+        self.transaction(TransactionKind::OwnerWrite, f, then)
     }
 
     /// Only for peer checkpoints and events marked with origin_node.
@@ -380,11 +392,11 @@ impl Store {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.transaction(TransactionKind::PeerImport, f)
+        self.transaction(TransactionKind::PeerImport, f, |_| Ok(()))
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(TransactionKind::Read, f)
+        self.transaction(TransactionKind::Read, f, |_| Ok(()))
     }
 
     /// Wakeups are hints after commit. Always read the persisted page for
