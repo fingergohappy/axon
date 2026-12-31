@@ -1252,22 +1252,27 @@ impl Mesh {
                     if counts[&exit.instance_id] != 1 {
                         continue;
                     }
-                    let ended =
-                        axon_dispatch::PersistService::new(m.store.clone()).record_exit(exit);
-                    // What is stored of the agent must not keep its pane.
-                    if ended.is_ok() || tree.record_exit(exit).is_ok() {
-                        if let Ok(axon_dispatch::persist::ExitPersistOutcome::PreservedFailedRestore) =
-                            ended
-                        {
-                            warn!(
-                                pane_id = %exit.pane_id,
-                                instance_id = %exit.instance_id,
-                                exit_code = ?exit.exit_code,
-                                "restored persisted agent exited quickly with error; preserving persistence record without auto-retry"
-                            );
+                    let persist = axon_dispatch::PersistService::new(m.store.clone());
+                    let outcome = match persist.record_exit(exit) {
+                        Ok(outcome) => outcome,
+                        // It is of no pane that is known here.
+                        Err(axon_dispatch::Error::Conflict(_)) => continue,
+                        // The shim keeps it until it is acknowledged.
+                        Err(error) => {
+                            warn!(%error, pane_id = %exit.pane_id, "cannot store a shim exit yet");
+                            continue;
                         }
-                        exits.push(exit.clone());
+                    };
+                    if outcome == axon_dispatch::persist::ExitPersistOutcome::PreservedFailedRestore
+                    {
+                        warn!(
+                            pane_id = %exit.pane_id,
+                            instance_id = %exit.instance_id,
+                            exit_code = ?exit.exit_code,
+                            "restored persisted agent exited quickly with error; preserving persistence record without auto-retry"
+                        );
                     }
+                    exits.push(exit.clone());
                 }
                 if !exits.is_empty() {
                     let _ = m.prune_dispatches_in_db();

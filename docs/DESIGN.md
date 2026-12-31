@@ -214,7 +214,7 @@
 - **数据库的行不删**，也没有清理步骤：旧的空 session 按同一条规则直接不再列出。关掉的窗口用外键指着它，历史、未读和搜索还要用；误判也不丢东西，窗口一来它就回来；退回旧版 Axon 时，看到的和以前一样。
 - 客户端拿着旧编号开窗口：同名的 session 只有一个开着，就进那一个；否则旧的回来，编号不变，并发出 `session.created`。用同一个名字新建时，也是最近关掉的那个回来，所以模板和客户端记住的编号一直有效。手机按名字操作，关掉之后和以前一样返回 404。
 - `session.remove` 说的是 agent 的对话，不是这里的 session。
-- 别的主机不自己解释 `session.closed`，收到后向它的主机现要一次（关窗口的事件本来就要问，同一批只问一次）。程序还没确认退出时对方的快照不完整，窗口和 session 一起保留，之后一起消失。
+- 别的主机不自己解释 `session.closed`，收到后向它的主机现要一次（关窗口的事件本来就要问，同一批只问一次）。程序还没确认退出时对方的快照不完整，窗口和 session 一起保留，之后一起消失。所以客户端收到 `session.closed` 后马上读网关的拓扑，可能还看到它，同时 `snapshotComplete` 是 `false`；要以完整的快照为准。
 
 1. **`NativePtyBackend`（唯一主力后端）**：
    - 采用 **`axon-shim` 单会话保活模式**（类似 `containerd-shim` / `shpool`）：
@@ -442,7 +442,7 @@ url = "http://100.z.z.z:7420"
   - `pane.state`（`paneKey`, `provider`, `state`, `unreadDone`, `hookMsg`, `updatedAt`）
   - `pane.layout`（`hostId`, `windowId`, `splitTree`, `paneRects`, `activePaneId`, `windowWidth`, `windowHeight`）
   - `pane.exited`（`paneKey`, `exitCode`, `reason`）
-  - `session.closed`（`hostId`, `sessionId`, `name`）：最后一个窗口没了。只由它自己的主机发出，网关转给客户端
+  - `session.created`、`session.closed`（`hostId`, `sessionId`, `name`）：新的或重新出现的 session；最后一个窗口没了。只由它自己的主机发出，网关转给客户端
   - `pane.read`（`paneKey`, `unreadDone: false`, `readAt`）
   - `pane.meta`（`paneKey`, `displayName`, `pinned`, `windowName`, `session`）
 - `POST /v1/panes/{key}/read`：标记已读（跨端广播 `pane.read`）。

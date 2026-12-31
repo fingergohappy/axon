@@ -228,6 +228,39 @@ fn an_agent_that_does_not_start_after_a_restart_keeps_it() -> Result<()> {
 }
 
 #[test]
+fn what_cannot_be_read_of_an_agent_does_not_keep_it() -> Result<()> {
+    let f = fixture()?;
+    let pane = f.window("s", Some("Work"), "a")?;
+    f.keep(&pane, "s")?;
+    f.store
+        .write(|tx| Ok(tx.execute("UPDATE persisted_agents SET provider='other'", [])?))?;
+    let seq = f.store.cursor()?.seq;
+    assert_eq!(
+        f.persist.record_exit(&exit(&pane))?,
+        ExitPersistOutcome::Cleared
+    );
+    assert!(f.open()?.is_empty());
+    assert_eq!(f.told(seq)?, [f.end("s", "Work")]);
+    // The shim tells it again if nobody has acknowledged it.
+    f.persist.record_exit(&exit(&pane))?;
+    assert_eq!(f.told(seq)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn many_closed_windows_do_not_have_to_be_read() -> Result<()> {
+    let plan: Vec<String> = fixture()?.store.read(|tx| {
+        let sql = format!("EXPLAIN QUERY PLAN SELECT {IS_OPEN} FROM workspace_sessions s");
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| r.get("detail"))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
+    let index = "USING COVERING INDEX windows_by_session (session_id=? AND closed_at=?)";
+    assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+    Ok(())
+}
+
+#[test]
 fn an_agent_that_comes_back_elsewhere_does_not_keep_the_old_one() -> Result<()> {
     let f = fixture()?;
     let pane = f.window("s", Some("Work"), "a")?;

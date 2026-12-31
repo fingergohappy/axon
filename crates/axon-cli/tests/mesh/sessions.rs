@@ -29,6 +29,7 @@ fn a_session_goes_with_its_last_window_on_every_machine() {
     eventually("B online", || a.host("b")["online"] == true);
 
     let work = ("b".to_owned(), "Work".to_owned());
+    let only = std::slice::from_ref(&work);
     let open = |path: &str, mut body: Value| {
         body["cwd"] = json!(b.dir);
         let pane = rpc(&a, Method::POST, path, body);
@@ -56,7 +57,7 @@ fn a_session_goes_with_its_last_window_on_every_machine() {
         !b.cli(None, &["tree"])
             .contains(first.split_once(':').unwrap().1)
     });
-    assert_eq!(sessions(&b), [work.clone()]);
+    assert_eq!(sessions(&b), only);
     fs::write(b.dir.join("go"), "").unwrap();
     gone("the program has ended");
     eventually("clients of A are told", || {
@@ -69,12 +70,28 @@ fn a_session_goes_with_its_last_window_on_every_machine() {
     let sleep = json!({"command":"exec sleep 60"});
     let (back, _) = open(&windows, sleep.clone());
     eventually("it is there again", || sessions(&a).contains(&work));
+    eventually("clients of A are told of that too", || {
+        a.logged("session.created", |e| e["payload"]["sessionId"] == *id)
+    });
     kill(&back);
     gone("closed with axon kill");
+    let args = [
+        "new",
+        "--host",
+        "b",
+        "--session",
+        &id,
+        "--cmd",
+        "exec sleep 60",
+    ];
+    let back = a.cli(None, &args);
+    assert_eq!(sessions(&b), only);
+    kill(back.trim());
+    gone("closed again");
     // Meanwhile the name has a session of its own, and there is still only one.
     let (again, _) = open("/machines/b/sessions", named.clone());
     open(&windows, sleep);
-    assert_eq!(sessions(&b), [work.clone()]);
+    assert_eq!(sessions(&b), only);
     let response = request(
         &a,
         Method::POST,
@@ -86,7 +103,7 @@ fn a_session_goes_with_its_last_window_on_every_machine() {
     // A restart of the daemon is no end of anything.
     b.stop(true);
     b.start();
-    assert_eq!(sessions(&b), [work.clone()]);
+    assert_eq!(sessions(&b), only);
     assert!(
         b.cli(None, &["tree"])
             .contains(again.split_once(':').unwrap().1)
@@ -100,7 +117,7 @@ fn a_session_goes_with_its_last_window_on_every_machine() {
     assert_eq!(sessions(&b), []);
     let body = json!({"name":"Work","cwd":b.dir});
     rpc(&a, Method::POST, "/machines/b/tmux/sessions", body);
-    assert_eq!(sessions(&b), [work.clone()]);
+    assert_eq!(sessions(&b), only);
     rpc(&a, Method::DELETE, path, Value::Null);
 
     // It leaves nothing behind if its program is not there.

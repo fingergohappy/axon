@@ -271,7 +271,8 @@ impl PersistService {
     /// restored and exited non-zero within `FAST_RESTORE_FAIL_WINDOW_SECS`,
     /// preserve the record with `restore_failed=1, pending_restore=0` instead
     /// of deleting it (avoiding data loss while preventing infinite retries).
-    pub fn handle_instance_exit(&self, exit: &ShimExitRecord) -> Result<ExitPersistOutcome> {
+    #[cfg(test)]
+    fn handle_instance_exit(&self, exit: &ShimExitRecord) -> Result<ExitPersistOutcome> {
         self.0.write(|tx| instance_exit_in_tx(tx, exit))
     }
 
@@ -544,7 +545,7 @@ impl PersistService {
 }
 
 fn instance_exit_in_tx(tx: &Transaction<'_>, exit: &ShimExitRecord) -> Result<ExitPersistOutcome> {
-    let row: Option<PersistedAgentRow> = tx
+    let row = tx
         .query_row(
             "SELECT pane_key, instance_id, boot_id, session_id, session_name,
                     window_id, window_name, window_index, split_tree_json,
@@ -554,11 +555,23 @@ fn instance_exit_in_tx(tx: &Transaction<'_>, exit: &ShimExitRecord) -> Result<Ex
              FROM persisted_agents
              WHERE instance_id=?1 AND pending_restore=0",
             [exit.instance_id.as_str()],
-            |r| decode_row(r).map_err(|_| rusqlite::Error::InvalidQuery),
+            |r| Ok(decode_row(r)),
         )
         .optional()?;
-    let Some(row) = row else {
-        return Ok(ExitPersistOutcome::NotPersisted);
+    let row = match row {
+        None => return Ok(ExitPersistOutcome::NotPersisted),
+        Some(Ok(row)) => row,
+        // Nobody could restore it, and it must not keep the pane either.
+        Some(Err(_)) => {
+            let session: String = tx.query_row(
+                "DELETE FROM persisted_agents WHERE instance_id=?1 AND pending_restore=0
+                 RETURNING session_id",
+                [exit.instance_id.as_str()],
+                |r| r.get(0),
+            )?;
+            crate::tree::tell_if_closed(tx, &session)?;
+            return Ok(ExitPersistOutcome::Cleared);
+        }
     };
     if is_fast_restore_failure(&row, exit) {
         let reason = fast_restore_exit_reason(exit);

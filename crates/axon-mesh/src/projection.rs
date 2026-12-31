@@ -108,7 +108,9 @@ fn delta(previous: Option<&TopologyResponse>, view: &TopologyResponse) -> Topolo
 pub(crate) fn from_owner(node: &str, e: &EventEnvelope) -> bool {
     let p = &e.payload;
     match e.event_type.as_str() {
-        "pane.layout" | "window.renamed" | "session.closed" => p["hostId"] == node,
+        "pane.layout" | "window.renamed" | "session.created" | "session.closed" => {
+            p["hostId"] == node
+        }
         "pane.exited" | "pane.state" | "pane.meta" | "pane.read" => p["paneKey"]
             .as_str()
             .and_then(|s| s.parse::<PaneKey>().ok())
@@ -466,16 +468,18 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_a_session_must_come_from_its_host() {
-        let event = EventEnvelope {
+    fn a_session_must_be_told_of_by_its_host() {
+        let event = |kind: &str| EventEnvelope {
             seq: 1,
             ts: chrono::Utc::now(),
-            event_type: "session.closed".into(),
+            event_type: kind.into(),
             session_id: None,
             payload: serde_json::json!({"hostId":"a","sessionId":"s","name":"work"}),
         };
-        assert!(from_owner("a", &event));
-        assert!(!from_owner("b", &event));
+        for kind in ["session.created", "session.closed"] {
+            assert!(from_owner("a", &event(kind)));
+            assert!(!from_owner("b", &event(kind)));
+        }
     }
 
     #[test]

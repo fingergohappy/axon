@@ -81,6 +81,10 @@ const IS_OPEN: &str = "(EXISTS(SELECT 1 FROM windows
      OR EXISTS(SELECT 1 FROM persisted_agents WHERE session_id=s.session_id)
      OR NOT EXISTS(SELECT 1 FROM windows WHERE session_id=s.session_id))";
 
+/// Closed windows are never deleted, so a session can have very many of them.
+pub(crate) const BY_SESSION: &str =
+    "CREATE INDEX IF NOT EXISTS windows_by_session ON windows(session_id,closed_at);";
+
 #[derive(Clone)]
 pub struct WorkspaceTreeService {
     store: Store,

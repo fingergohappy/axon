@@ -212,6 +212,10 @@ fn legacy_session(
     {
         return Ok((existing.session_id.clone(), None));
     }
+    // Nobody gives a session such a name: it is the ID of one that was there.
+    if Uuid::parse_str(name).is_ok() && closed.iter().any(|s| s.session_id == name) {
+        return remembered_session(sessions, closed, name.to_owned(), None);
+    }
     let (id, new) = session_without_windows(sessions, closed, name.to_owned());
     // Its name is a handy ID for a new one, unless a renamed one has that.
     let is_free = validate_id(name).is_ok() && !closed.iter().any(|s| s.session_id == name);
@@ -222,7 +226,8 @@ fn legacy_session(
 }
 
 /// Its ID counts while it has windows. Without any it is only used again if no other
-/// one has taken its name. Without `name` the ID says it, also that of a closed one.
+/// one has taken its name. Without `name` somebody has chosen the ID itself: then it
+/// counts while the session is listed, and a closed one tells its name.
 fn remembered_session(
     sessions: &[SessionSummary],
     closed: &[SessionSummary],
@@ -230,9 +235,11 @@ fn remembered_session(
     name: Option<String>,
 ) -> Result<SessionChoice> {
     let old = sessions.iter().chain(closed).find(|s| s.session_id == id);
-    if old.is_some_and(|s| s.window_count > 0) {
+    let is_chosen = name.is_none() && sessions.iter().any(|s| s.session_id == id);
+    if is_chosen || old.is_some_and(|s| s.window_count > 0) {
         return Ok((id, None));
     }
+    let is_named = name.is_some();
     let Some(name) = name.or_else(|| old.map(|s| s.name.clone())) else {
         return Err(Error::NotFound.into());
     };
@@ -241,12 +248,11 @@ fn remembered_session(
         .filter(|s| s.window_count > 0 && s.name == name);
     match (live.next(), live.next(), old) {
         (Some(session), None, _) => Ok((session.session_id.clone(), None)),
-        // Nobody can tell which of several is meant, but its own is.
-        (_, _, Some(_)) => Ok((id, None)),
-        (Some(_), Some(_), None) => {
+        (Some(_), Some(_), _) if is_named => {
             Err(Error::Conflict("several sessions have the name of the one to use").into())
         }
-        (None, _, None) => Ok(session_without_windows(sessions, closed, name)),
+        (_, _, Some(_)) => Ok((id, None)),
+        (_, _, None) => Ok(session_without_windows(sessions, closed, name)),
     }
 }
 
@@ -867,6 +873,17 @@ mod tests {
         let (id, name) = legacy_session(&[], &renamed, Some("dev")).unwrap();
         assert_ne!(id, "dev");
         assert_eq!(name.as_deref(), Some("dev"));
+        // `axon tree` shows such IDs, so somebody may still have one.
+        let id = "287eefa6-0000-4000-8000-000000000000";
+        let closed = [session(id, "dev", 0)];
+        assert_eq!(
+            legacy_session(&[], &closed, Some(id)).unwrap(),
+            (id.into(), None)
+        );
+        assert_eq!(
+            legacy_session(&sessions[1..2], &closed, Some(id)).unwrap(),
+            ("active".into(), None)
+        );
         assert_eq!(
             legacy_session(&[], &[], None).unwrap(),
             ("default".into(), Some("default".into()))
@@ -915,6 +932,13 @@ mod tests {
         assert_eq!(id(&[("s2", "Work", 1)], "s1"), ("s2".into(), None));
         let several = [("s2", "Work", 1), ("s3", "Work", 1)];
         assert_eq!(id(&several, "s1"), ("s1".into(), None));
+        // One that is listed without windows is what the client has chosen.
+        let waiting = [("s1", "Work", 0), ("s2", "Work", 1)];
+        assert_eq!(id(&waiting, "s1"), ("s1".into(), None));
+        // A template only knows a name that several have by now.
+        let named = Some("Work".to_owned());
+        let error = remembered_session(&list(&several), &closed, "s1".into(), named).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Error::Conflict(_))));
         let error = find(&[], "never").unwrap_err();
         assert!(matches!(error.downcast_ref(), Some(Error::NotFound)));
     }
