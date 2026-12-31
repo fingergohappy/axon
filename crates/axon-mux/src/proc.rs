@@ -1009,7 +1009,7 @@ impl ProcessSnapshot {
     pub fn capture_cached(max_age: Duration) -> io::Result<Arc<Self>> {
         let mut guard = snapshot_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((captured_at, cached)) = guard.as_ref()
-            && captured_at.elapsed() <= max_age
+            && captured_at.elapsed() < max_age
         {
             return Ok(Arc::clone(cached));
         }
