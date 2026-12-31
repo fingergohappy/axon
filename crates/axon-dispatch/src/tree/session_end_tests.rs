@@ -300,7 +300,7 @@ fn a_window_in_a_closed_one_opens_it_again() -> Result<()> {
 #[test]
 fn a_window_that_comes_while_the_last_one_goes_is_there() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let store = Store::open(&dir.path().join("axon.db"), "owner")?;
+    let store = Store::open(dir.path().join("axon.db"), "owner")?;
     let f = Fixture {
         tree: WorkspaceTreeService::new(store.clone()),
         persist: PersistService::new(store.clone()),
