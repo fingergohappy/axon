@@ -449,19 +449,6 @@ impl SleepService {
         })
     }
 
-    /// Not yet after all. Does nothing if more than `held` bytes are held by now, for
-    /// then what comes next belongs behind them.
-    pub fn stop_draining(&self, key: &PaneKey, instance: &InstanceId, held: usize) -> Result<bool> {
-        self.0.write(|tx| {
-            let n = tx.execute(
-                "UPDATE sleeping_agents SET draining=0
-                 WHERE pane_key=?1 AND instance_id=?2 AND length(keys)=?3",
-                params![key.to_string(), instance.as_str(), held],
-            )?;
-            Ok(n > 0)
-        })
-    }
-
     /// The first `count` of them are written.
     pub fn drop_keys(&self, key: &PaneKey, instance: &InstanceId, count: usize) -> Result<()> {
         self.0.write(|tx| {

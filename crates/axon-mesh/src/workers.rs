@@ -1317,7 +1317,7 @@ impl Mesh {
                 let tree = WorkspaceTreeService::new(m.store.clone());
                 let mut list = tree.stale_creating(now - 15)?;
                 list.extend(tree.closing_instances()?);
-                let before = tree.stale_creating(m.started.timestamp() - 1)?;
+                let before = tree.stale_creating(m.started.timestamp())?;
                 let before: HashSet<_> = before.into_iter().map(|p| p.instance_id).collect();
                 Ok((list, before))
             })

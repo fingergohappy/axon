@@ -622,11 +622,19 @@ async fn new_keys_come_after_those_that_were_held() -> Result<()> {
     assert!(!mesh.hold_keys(key, &id, b"x").await?);
     // Until somebody's text has been sent, what is held waits.
     let keys = mesh.keys(&id);
-    assert!(!mesh.may_drain(key, &id, 6).await?);
+    assert!(!mesh.may_drain(key, &id).await?);
     keys.written();
-    assert!(mesh.may_drain(key, &id, 6).await?);
+    // Nor does it begin while somebody finds out where his keys go.
+    let turn = mesh.turn_to_type(&id).await.context("it is awake")?;
+    let soon = Duration::from_millis(100);
+    assert!(
+        tokio::time::timeout(soon, mesh.may_drain(key, &id))
+            .await
+            .is_err()
+    );
+    drop(turn);
+    assert!(mesh.may_drain(key, &id).await?);
     assert!(mesh.hold_keys(key, &id, b"second\r").await?);
-    assert!(!sleep.stop_draining(key, &id, 6)?, "they would overtake");
     nap.until(None).await?;
     let typed = nap.again("second").await?;
     assert!(typed.find("first") < typed.find("second"), "{typed}");
@@ -669,6 +677,20 @@ async fn one_whose_program_is_gone_says_so() -> Result<()> {
     nap.install("0")?;
     nap.wake().await?;
     nap.until(None).await?;
+    nap.end().await;
+    Ok(())
+}
+
+/// It ends while its keys are being written. Whoever does that has to stop.
+#[tokio::test]
+async fn nobody_waits_for_one_that_has_failed() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    let row = mesh.sleeper(key).await?.context("no row")?;
+    let id = row.instance_id.parse()?;
+    let write = mesh.write_held(key, &id, true);
+    assert!(tokio::time::timeout(Duration::from_secs(5), write).await??);
     nap.end().await;
     Ok(())
 }

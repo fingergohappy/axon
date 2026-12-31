@@ -118,20 +118,14 @@ async fn keys(m: &Mesh, r: &SessionRecord, bytes: &[u8]) -> Result<()> {
     let r = &since(m, r).await?;
     let (_hand, state) = m.hand(&r.instance_id.parse()?).await?;
     let key = r.pane_key.parse()?;
-    // Before anybody looks where they go.
-    let under_way = match state {
-        None => None,
-        Some(SleepState::Waking) => {
-            let under_way = m.keys(&r.instance_id.parse()?);
-            // It may have begun to write what was held since the first look.
-            if m.keys_wake(&key, bytes).await? {
-                under_way.written();
-                return Ok(());
-            }
-            Some(under_way)
-        }
+    let _turn = m.turn_to_type(&r.instance_id.parse()?).await;
+    match state {
+        None => {}
+        // It may have begun to write what was held since the first look.
+        Some(SleepState::Waking) if m.keys_wake(&key, bytes).await? => return Ok(()),
+        Some(SleepState::Waking) => {}
         Some(_) => return Err(error(ERR_CONFLICT, "the agent falls asleep")),
-    };
+    }
     // Keys are for the user to judge: the agent need not have reported a state.
     gate(m, r).await?;
     let instance = r.instance_id.parse()?;
@@ -142,11 +136,7 @@ async fn keys(m: &Mesh, r: &SessionRecord, bytes: &[u8]) -> Result<()> {
         }
     }
     let write = input(m, &key, &instance, bytes);
-    m.write_keys(&instance, bytes, write).await?;
-    if let Some(under_way) = under_way {
-        under_way.written();
-    }
-    Ok(())
+    m.write_keys(&instance, bytes, write).await
 }
 
 #[derive(Deserialize, Default)]

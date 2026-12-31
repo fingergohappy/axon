@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::ErrorKind,
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -116,8 +116,9 @@ const COMPARED: &[&str] = &[
 
 #[derive(Default)]
 pub(crate) struct Sleep {
-    /// Launches that wake up. Their keys go into the store.
-    waking: Mutex<HashSet<InstanceId>>,
+    /// Launches that wake up. Their keys go into the store. Who holds the lock decides
+    /// where they go, and writes them.
+    waking: Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
     /// How many clients show this launch now, or write to it. A paused stream shows
     /// nothing.
     watched: Mutex<HashMap<InstanceId, usize>>,
@@ -982,11 +983,7 @@ impl Mesh {
             return Ok(self.sleeper(key).await?.map(|row| row.state));
         };
         self.forget_status(&pane.instance_id);
-        self.sleep
-            .waking
-            .lock()
-            .unwrap()
-            .insert(pane.instance_id.clone());
+        self.now_wakes(&pane.instance_id);
         self.topology_wake.notify_one();
         let id = pane.instance_id.clone();
         let started = self.start_again(key, row, pane).await;
@@ -1100,7 +1097,7 @@ impl Mesh {
     }
 
     fn bring_up_later(&self, key: PaneKey, id: InstanceId) {
-        self.sleep.waking.lock().unwrap().insert(id.clone());
+        self.now_wakes(&id);
         let mesh = self.clone();
         tokio::spawn(async move {
             mesh.bring_up(&key, &id).await;
@@ -1181,17 +1178,17 @@ impl Mesh {
                     .await?;
                 match is_up {
                     true => return Ok(true),
-                    // A key has come in between, or it is closed.
-                    false if self.sleeper(key).await?.is_none() => return Ok(true),
-                    false => continue,
+                    // A key has come in between.
+                    false if self.is_waking(key, id).await? => continue,
+                    false => return Ok(true),
                 }
             }
-            if !is_ready || !self.may_drain(key, id, held.len()).await? {
+            if !is_ready || !self.may_drain(key, id).await? {
                 return Ok(false);
             }
             for stroke in strokes(&held) {
                 for part in pieces(stroke) {
-                    self.write_part(key, id, part).await?;
+                    self.write_part(key, id, part, is_key(stroke)).await?;
                 }
                 sleep(pause_after(stroke)).await;
             }
@@ -1201,45 +1198,42 @@ impl Mesh {
     /// What the user types into a terminal that is shown comes before what was held,
     /// so that waits until this text has been sent. Once it is being written, new keys
     /// come after it.
-    async fn may_drain(&self, key: &PaneKey, id: &InstanceId, held: usize) -> Result<bool> {
-        let row = self.sleeper(key).await?;
-        let Some(row) = row.filter(|row| row.instance_id == id.as_str()) else {
+    async fn may_drain(&self, key: &PaneKey, id: &InstanceId) -> Result<bool> {
+        let _turn = self.turn_to_type(id).await;
+        let Some(row) = self.sleeper(key).await? else {
             return Ok(false);
         };
+        if row.instance_id != id.as_str() {
+            return Ok(false);
+        }
         if row.is_draining {
             return Ok(true);
         }
         if row.is_shown && (self.has_keys_under_way(id) || self.has_unsent_text(id).await?) {
             return Ok(false);
         }
-        let (pane, instance) = (key.clone(), id.clone());
-        self.db(move |m| Ok(SleepService::new(m.store.clone()).drain(&pane, &instance)?))
+        let (key, id) = (key.clone(), id.clone());
+        self.db(move |m| Ok(SleepService::new(m.store.clone()).drain(&key, &id)?))
             .await?;
-        // Whoever has asked before that where his keys go is seen now.
-        if row.is_shown && (self.has_keys_under_way(id) || self.has_unsent_text(id).await?) {
-            let (pane, instance) = (key.clone(), id.clone());
-            let has_stopped = self
-                .db(move |m| {
-                    let sleep = SleepService::new(m.store.clone());
-                    Ok(sleep.stop_draining(&pane, &instance, held)?)
-                })
-                .await?;
-            return Ok(!has_stopped);
-        }
         Ok(true)
     }
 
     /// Text that stands there twice can be seen, so it is dropped once it is written. A
     /// key that is pressed twice may answer something, so that is dropped before. If
     /// nobody knows whether the agent has got it, it is not pressed again.
-    async fn write_part(&self, key: &PaneKey, id: &InstanceId, part: &[u8]) -> Result<()> {
+    async fn write_part(
+        &self,
+        key: &PaneKey,
+        id: &InstanceId,
+        part: &[u8],
+        is_key: bool,
+    ) -> Result<()> {
         let drop_it = || {
             let (pane, instance, count) = (key.clone(), id.clone(), part.len());
             self.db(move |m| {
                 Ok(SleepService::new(m.store.clone()).drop_keys(&pane, &instance, count)?)
             })
         };
-        let is_key = is_key(part);
         if is_key {
             drop_it().await?;
         }
@@ -1311,9 +1305,29 @@ impl Mesh {
         }
     }
 
+    async fn is_waking(&self, key: &PaneKey, id: &InstanceId) -> Result<bool> {
+        let row = self.sleeper(key).await?;
+        Ok(row.is_some_and(|r| r.state == SleepState::Waking && r.instance_id == id.as_str()))
+    }
+
+    fn now_wakes(&self, id: &InstanceId) {
+        let mut waking = self.sleep.waking.lock().unwrap();
+        waking.entry(id.clone()).or_default();
+    }
+
+    /// Hold this from the question where keys go until they are there. None if it does
+    /// not wake up: then the agent takes them.
+    pub(crate) async fn turn_to_type(
+        &self,
+        id: &InstanceId,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = self.sleep.waking.lock().unwrap().get(id).cloned()?;
+        Some(lock.lock_owned().await)
+    }
+
     /// Whether it has been started again and has no input box yet.
     pub(crate) fn wakes_up(&self, id: &InstanceId) -> bool {
-        self.sleep.waking.lock().unwrap().contains(id)
+        self.sleep.waking.lock().unwrap().contains_key(id)
     }
 
     /// True if the keys are kept until the agent has an input box.
@@ -1337,6 +1351,10 @@ impl Mesh {
             .db(|m| {
                 let tree = WorkspaceTreeService::new(m.store.clone()).snapshot()?;
                 let sleep = SleepService::new(m.store.clone());
+                // Those that were not asked to end go on.
+                for row in &tree.sleepers {
+                    sleep.stay(&row.pane_key, &row.instance_id.parse()?)?;
+                }
                 // Nobody knows how long they have not been used.
                 let keys: Vec<_> = (tree.pane_instances.iter())
                     .map(|p| p.pane_key.clone())
