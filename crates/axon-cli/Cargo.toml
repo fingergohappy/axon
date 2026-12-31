@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [features]
 quic = ["axon-mesh/quic"]
+# For the tests of updates only. A release build with it fails.
+update-test = ["axon-mesh/update-test"]
 
 [dependencies]
 axon-proto = { path = "../axon-proto" }
@@ -25,7 +27,10 @@ if-addrs = "0.16"
 libc.workspace = true
 qrcode = { version = "0.15", default-features = false }
 reqwest.workspace = true
+ring = "0.17"
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 toml_edit = "0.25"
 tracing.workspace = true
@@ -39,5 +44,8 @@ portable-pty.workspace = true
 rcgen = "0.14"
 reqwest = { workspace = true, features = ["blocking"] }
 rusqlite.workspace = true
-tempfile.workspace = true
 tokio-tungstenite.workspace = true
+
+[[test]]
+name = "update"
+required-features = ["update-test"]

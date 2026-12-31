@@ -88,7 +88,7 @@ Install Axon on this machine. Read https://raw.githubusercontent.com/fingergohap
 curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
 ```
 
-[The script](https://github.com/fingergohappy/nekox-macos/blob/main/site/axon.sh) downloads the latest release, checks it against `SHA256SUMS.txt`, installs it to `~/.local/bin/axon` and starts the service. Run it again to update. If you installed `axon` from the `.rpm` or `.deb`, update that package instead.
+[The script](https://github.com/fingergohappy/nekox-macos/blob/main/site/axon.sh) downloads the latest release, checks it against `SHA256SUMS.txt`, installs it to `~/.local/bin/axon` and starts the service. To update later, run `axon update` or use the settings of Nekox.
 
 ### Prebuilt Binaries (GitHub Releases)
 
@@ -99,7 +99,7 @@ Download the latest release from [GitHub Releases](https://github.com/fingergoha
 sha256sum --ignore-missing -c SHA256SUMS.txt          # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 ```
 
-**Updating**: a package only replaces the program, and the old daemon goes on running. Run `axon service restart` as your own user after every update, on each machine. Your windows go on running.
+**Updating**: `axon update` installs the newest release and restarts the service, and your windows go on running. It takes only packages with the signature of this project. If the new version does not start, the old one comes back with the messages as they were. A `.deb` or `.rpm` needs `sudo`, so it asks for your password, and there the old version does not come back by itself. It replaces only `~/.local/bin/axon` and those packages, not a program in another place. After an update by hand, run `axon service restart` as your own user.
 
 #### Fedora (`.rpm`)
 

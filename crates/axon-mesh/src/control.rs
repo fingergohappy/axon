@@ -8,7 +8,7 @@ use crate::{
     headless::Caller,
     history,
     panes::{self, Create, Destination},
-    search, templates,
+    search, templates, update,
 };
 use anyhow::Result;
 use axon_dispatch::{
@@ -61,6 +61,10 @@ pub(super) fn routes() -> Router<Mesh> {
         .route(
             "/machines/{host}/templates/{id}/start",
             post(templates::start),
+        )
+        .route(
+            "/machines/{host}/update",
+            get(update::show).post(update::start),
         )
         .route("/machines/{host}/sessions", post(create_session))
         .route(

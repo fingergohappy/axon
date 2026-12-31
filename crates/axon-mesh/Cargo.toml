@@ -6,6 +6,8 @@ license.workspace = true
 
 [features]
 quic = ["dep:quinn", "dep:zstd"]
+# For the tests of updates only. A release build with it fails.
+update-test = []
 
 [dependencies]
 quinn = { workspace = true, optional = true }

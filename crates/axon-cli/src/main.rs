@@ -15,6 +15,7 @@ mod service;
 mod setup;
 mod target;
 mod template;
+mod update;
 mod worker;
 mod wrap;
 
@@ -39,7 +40,7 @@ use tokio::{
 use uuid::Uuid;
 
 #[derive(Parser)]
-#[command(version, about = "Native PTY host and peer dispatch")]
+#[command(version = axon_mesh::update::version(), about = "Native PTY host and peer dispatch")]
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -118,6 +119,8 @@ enum Command {
     /// Manage the user service for this daemon.
     #[command(subcommand)]
     Service(service::Action),
+    /// Replace Axon by its newest version. Windows and agents go on.
+    Update(update::Options),
     /// Connect a phone: print a link with the token of this machine, in a terminal
     /// also as a QR code. Keep this output private.
     Pair(pair::Pair),
@@ -455,7 +458,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Command::Service(action) = cli.command {
+        let _lock = match action {
+            service::Action::Status => None,
+            _ => update::keep_out(cli.config.as_deref())?,
+        };
         return service::run(action, cli.config);
+    }
+    if let Command::Update(options) = cli.command {
+        return options.run(cli.config);
     }
     if let Command::Pair(options) = cli.command {
         return options.run(cli.config, cli.url);
@@ -576,7 +586,10 @@ async fn run(cli: Cli) -> Result<()> {
         })
         .await??;
         axon_mesh::language::settle(cfg.language).await;
+        update::ensure_whole(cfg.db_path.as_ref())?;
+        tokio::task::spawn_blocking(update::introduce_daemon).await?;
         let stop = asked_to_stop()?;
+        update::settle_later(cfg.db_path.clone().into());
         tokio::spawn(setup::keep_installed(cfg.db_path.clone().into()));
         return axon_mesh::serve(cfg, peers, None, async move {
             let _ = stop.await;
@@ -649,6 +662,7 @@ async fn run(cli: Cli) -> Result<()> {
         | Setup(_)
         | ShellInit { .. }
         | Service(_)
+        | Update(_)
         | Pair(_)
         | Grep(_)
         | History(_)

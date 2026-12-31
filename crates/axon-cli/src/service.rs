@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod swap;
 mod windows;
+pub(super) use swap::Service;
 
 const LOG_DIR: &str = ".local/state/axon";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
