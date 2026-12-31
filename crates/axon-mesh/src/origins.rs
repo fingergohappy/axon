@@ -135,10 +135,6 @@ impl Origins<'_> {
                 receipt.target_instance_id = Some(push.instance_id.clone());
                 self.record(&req, &receipt, None)?;
             }
-            if receipt.status == Status::Queued {
-                receipt.target_instance_id = Some(push.instance_id.clone());
-                self.hear(node, &req, &receipt, None)?;
-            }
             watchdog.receive_push(node, push)?;
             self.record(&req, &service.receipt(id)?, None)?;
         } else {
