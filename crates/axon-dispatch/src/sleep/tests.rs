@@ -664,6 +664,17 @@ fn only_the_launch_that_was_asked_to_end_is_ended() -> Result<()> {
         assert_eq!(f.sleep.stay(key, old)?, Stay::Gone);
         assert_eq!(f.sleep.stay(key, &new.instance_id)?, Stay::Gone);
     }
+    // The next one is about to end itself. That is not for the earlier one to change.
+    f.sql("UPDATE sessions SET state_known=1")?;
+    let bed = Bedtime {
+        pane: new.clone(),
+        ..f.bed()
+    };
+    f.sleep.begin(&bed, 1000, Wish::Asked)?.unwrap();
+    assert_eq!(f.sleep.stay(key, old)?, Stay::Gone);
+    assert_eq!(f.state()?, Some(SleepState::Ending));
+    assert_eq!(f.sleep.stay(key, &new.instance_id)?, Stay::Stays);
+    assert_eq!(f.state()?, None);
     Ok(())
 }
 

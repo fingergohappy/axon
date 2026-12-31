@@ -646,10 +646,17 @@ mod tests {
             cols: 80,
             rows: 24,
         };
-        let slept = sleep.begin(&bed, 1000, axon_dispatch::sleep::Wish::Asked)?;
-        assert!(slept.is_ok(), "{slept:?}");
-        pair.compare("it ends").await?;
-        assert_eq!(state().await?.as_deref(), Some("ending"));
+        for stays in [true, false] {
+            let slept = sleep.begin(&bed, 1000, axon_dispatch::sleep::Wish::Asked)?;
+            assert!(slept.is_ok(), "{slept:?}");
+            pair.compare("it ends").await?;
+            assert_eq!(state().await?.as_deref(), Some("ending"));
+            if stays {
+                sleep.stay(&key, &bed.pane.instance_id)?;
+                pair.compare("it stays").await?;
+                assert_eq!(state().await?, None);
+            }
+        }
         tree.record_exit(&ShimExitRecord {
             pane_id: "p".into(),
             instance_id: bed.pane.instance_id.clone(),

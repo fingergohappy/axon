@@ -422,6 +422,7 @@ impl SleepService {
                         "DELETE FROM sleeping_agents WHERE pane_key=?",
                         [key.to_string()],
                     )?;
+                    tell(tx, key)?;
                     Stay::Stays
                 }
             })
