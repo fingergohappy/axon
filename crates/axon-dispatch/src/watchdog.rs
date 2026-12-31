@@ -567,14 +567,17 @@ impl WatchdogService {
 
     /// Notes the time of an observation that is not worth a write.
     fn looked(&self, id: &str, look: Look) -> Result<()> {
-        self.last_looks()?.insert(id.to_owned(), look);
+        let mut looks = self.last_looks()?;
+        if looks.get(id).is_none_or(|last| last.at <= look.at) {
+            looks.insert(id.to_owned(), look);
+        }
         Ok(())
     }
 
     fn record(&self, id: &str, observation: &TargetObservation<'_>) -> Result<Vec<WatchdogAlert>> {
-        self.store.write(|tx| {
+        let (alerts, look) = self.store.write(|tx| {
             let Some(mut task) = self.observed_task(tx, id, observation)? else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             };
             let now = observation.observed_at;
             let causes = causes(tx, &mut task, observation)?;
@@ -586,7 +589,7 @@ impl WatchdogService {
                     params![task.last_activity, id],
                 )?;
             }
-            self.looked(id, task.look(now))?;
+            let look = task.look(now);
             let mut alerts = Vec::new();
             for kind in causes {
                 let alert = task.alert(kind, now, observation.tail_lines)?;
@@ -608,8 +611,13 @@ impl WatchdogService {
                     alerts.push(alert);
                 }
             }
-            Ok(alerts)
-        })
+            Ok((alerts, Some(look)))
+        })?;
+        // Not before it is written, which can fail.
+        if let Some(look) = look {
+            self.looked(id, look)?;
+        }
+        Ok(alerts)
     }
 
     /// The task that this observation is for. None if it needs no supervision
@@ -640,7 +648,7 @@ impl WatchdogService {
             task.unknown = look.unknown;
         } else if task.state.last_observed.is_some() {
             // By an earlier daemon.
-            task.unknown = task.unsaved_limit();
+            task.unknown = task.unsaved_limit() - 1;
         }
         // The report exists, although its channel does not have it yet.
         if matches!(
