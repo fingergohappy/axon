@@ -1,6 +1,8 @@
 # This makes a draft with the Linux packages. On a Mac of ours, scripts/release-macos.sh --publish TAG adds those
 # for macOS, signs them all and makes the release public.
 #
+# Started by hand, it builds and attests in the same way but makes no draft, to try it before there is a tag.
+#
 # What is built here gets our signature, so nothing of others runs that could change by itself: every action is
 # named by its commit, and no cache of another run is used.
 name: Release
@@ -194,9 +196,8 @@ jobs:
             '
           cp rpm-out/*.rpm dist/
 
-      # release-macos.sh signs only what has this.
+      # release-macos.sh signs only what has this from the push of a tag.
       - name: Say where the packages come from
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
@@ -211,7 +212,7 @@ jobs:
   release:
     name: Draft GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write

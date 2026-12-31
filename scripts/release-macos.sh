@@ -95,13 +95,15 @@ done
 packages=(*)
 [[ ${#packages[@]} == 10 ]] || fail "there are other files than the packages: ${packages[*]}"
 # Whoever can write to the draft could have changed a package and its sum. Only our workflow, for this tag and this
-# commit, can have said that it built this very file.
+# commit, can have said that it built this very file. One that was started by hand is only a try.
 for file in "${packages[@]}"; do
     [[ $file == *-apple-darwin.tar.gz ]] && continue
     gh attestation verify "$file" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
         --source-ref "refs/tags/$tag" --source-digest "$built" --signer-digest "$built" --deny-self-hosted-runners \
-        --format json --jq '.[].verificationResult.statement.subject[] | .digest.sha256 + "  " + .name' > "$work/origin" ||
+        --format json --jq '.[].verificationResult | select(.signature.certificate.buildTrigger == "push")
+            | .statement.subject[] | .digest.sha256 + "  " + .name' > "$work/origin" ||
         fail "our workflow has not built $file from $tag"
+    [[ -s $work/origin ]] || fail "$file comes from a run that was started by hand"
     # Another package of the same build has an origin as well.
     grep -qxF -- "$(shasum -a 256 "$file")" "$work/origin" || fail "our workflow has built $file under another name"
 done
