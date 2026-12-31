@@ -1385,9 +1385,10 @@ mod tests {
                         hosts: vec![down],
                         ..Default::default()
                     };
-                    let mut views = gateway.topologies.lock().unwrap();
-                    views.insert("owner".into(), view);
-                    drop(views);
+                    {
+                        let mut views = gateway.topologies.lock().unwrap();
+                        views.insert("owner".into(), view);
+                    }
                     assert!(!is_online(&ask(gateway).await?.0));
                     let _: Value = gateway.get("owner", "/peer/v1/snapshot").await?;
                     gateway.evict_bootstrap("owner");
@@ -1427,9 +1428,10 @@ mod tests {
         let (_dir, m, _stop) = node("gateway", "owner", url)?;
         hear(&m, false, 5)?;
         know(&m, 60);
-        let mut heard = m.heard.lock().unwrap();
-        heard.insert("owner".into(), crate::peers::Heard::now());
-        drop(heard);
+        {
+            let mut heard = m.heard.lock().unwrap();
+            heard.insert("owner".into(), crate::peers::Heard::now());
+        }
         let (b, took) = ask(&m).await?;
         assert!((2000..2900).contains(&took.as_millis()), "{took:?}");
         assert!(!is_online(&b));
@@ -1497,12 +1499,27 @@ mod tests {
         drop(second);
         assert_eq!(events(), None);
 
-        // The log has begun anew: events in between are not coming any more.
-        let asking = Asking::new(&m, "owner");
+        // The log has begun anew. Requests from before and after do not mix.
+        for old_ends_first in [true, false] {
+            m.bootstraps.lock().unwrap().kept.clear();
+            let old = Asking::new(&m, "owner");
+            tell(8, "s4");
+            m.evict_bootstrap("owner");
+            let new = Asking::new(&m, "owner");
+            tell(9, "s5");
+            assert_eq!(old.keep(answer(7), 1).sessions.len(), 1);
+            assert_eq!(kept(), None);
+            let mut old = Some(old);
+            if old_ends_first {
+                old = None;
+            }
+            new.keep(answer(8), 1);
+            assert_eq!(kept(), Some((9, vec!["s1".into(), "s5".into()])));
+            drop(new);
+            drop(old);
+            assert_eq!(events(), None);
+        }
         m.evict_bootstrap("owner");
-        assert_eq!(asking.keep(answer(8), 1).sessions.len(), 1);
-        assert_eq!(kept(), None);
-        drop(asking);
 
         // The peer has started again, and its sessions are gone.
         let asking = Asking::new(&m, "owner");

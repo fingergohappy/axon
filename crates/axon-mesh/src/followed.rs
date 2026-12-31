@@ -306,7 +306,7 @@ mod tests {
         process::{Child, Command, Stdio},
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+            atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::SeqCst},
         },
     };
 
@@ -389,7 +389,8 @@ mod tests {
     struct Health {
         asked: AtomicUsize,
         /// So many of the next ones get no answer.
-        to_lose: AtomicUsize,
+        /// Below zero if more were asked than were to be lost.
+        to_lose: AtomicIsize,
         /// They fail at once, as when there is no way to the owner.
         is_refused: AtomicBool,
     }
@@ -420,12 +421,7 @@ mod tests {
                         if health.is_refused.load(SeqCst) {
                             return http::StatusCode::BAD_GATEWAY.into_response();
                         }
-                        let one_less = |n: usize| n.checked_sub(1);
-                        if health
-                            .to_lose
-                            .fetch_update(SeqCst, SeqCst, one_less)
-                            .is_ok()
-                        {
+                        if health.to_lose.fetch_sub(1, SeqCst) > 0 {
                             std::future::pending::<()>().await;
                         }
                     }
@@ -864,9 +860,10 @@ mod tests {
             topology_seq: next.seq,
             answered: chrono::Utc::now(),
         };
-        let mut all = gateway.bootstraps.lock().unwrap();
-        all.kept.insert("owner".into(), kept);
-        drop(all);
+        {
+            let mut all = gateway.bootstraps.lock().unwrap();
+            all.kept.insert("owner".into(), kept);
+        }
         let turns = async {
             for _ in 0..100 {
                 pair.turn(SessionStatus::Idle, true)?;
@@ -1057,7 +1054,7 @@ mod tests {
         health.to_lose.store(1, SeqCst);
         timeout(SILENCE * 5, asked(1)).await?;
         stays(SILENCE * 2).await;
-        assert_eq!(health.to_lose.load(SeqCst), 0);
+        assert!(health.to_lose.load(SeqCst) <= 0);
         // For a moment there is no way to it, so a request fails at once.
         health.is_refused.store(true, SeqCst);
         timeout(SILENCE * 5, asked(1)).await?;
