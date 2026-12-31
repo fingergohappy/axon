@@ -76,6 +76,12 @@ Every machine runs an identical, symmetric `axon` peer — there is no central h
 
 ## Installation
 
+**Let your agent do it.** Send this to Claude, Codex, agy or pi on the machine:
+
+```text
+Install Axon on this machine. Read https://raw.githubusercontent.com/fingergohappy/axon/main/docs/agent-install.md and follow it step by step.
+```
+
 ### Quick Install (macOS & Linux)
 
 ```bash
