@@ -102,6 +102,12 @@ pub struct Progress {
     pub error: String,
 }
 
+impl Progress {
+    fn is_running(&self) -> bool {
+        matches!(self.stage, Stage::Downloading | Stage::Installing)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Installed {
@@ -271,8 +277,7 @@ impl Notes {
     pub fn read(&self) -> Option<Progress> {
         let text = fs::read(self.progress_file()).ok()?;
         let mut progress: Progress = serde_json::from_slice(&text).ok()?;
-        let is_running = matches!(progress.stage, Stage::Downloading | Stage::Installing);
-        if is_running && matches!(self.try_lock(), Ok(Some(_))) {
+        if progress.is_running() && matches!(self.try_lock(), Ok(Some(_))) {
             progress.stage = Stage::Failed;
             progress.reason = Some(Reason::Interrupted);
             progress.error = self.last_words();
@@ -348,8 +353,12 @@ pub(crate) async fn start(
             return Err(Error::Conflict("Axon cannot replace this program by itself").into());
         };
         // A second click changes nothing.
-        if let Some(lock) = notes.lock()? {
-            begin(program, &notes, lock)?;
+        let is_other = match notes.lock()? {
+            Some(lock) => begin(program, &notes, lock).map(|()| false)?,
+            None => !notes.read().is_some_and(|update| update.is_running()),
+        };
+        if is_other {
+            return Err(Error::Conflict("Axon is being restarted. Try again after that").into());
         }
         Ok(installed(&m))
     })

@@ -438,9 +438,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Command::Service(action) = cli.command {
-        if !matches!(action, service::Action::Status) {
-            update::ensure_none_runs(cli.config.as_deref())?;
-        }
+        let _lock = match action {
+            service::Action::Status => None,
+            _ => update::keep_out(cli.config.as_deref())?,
+        };
         return service::run(action, cli.config);
     }
     if let Command::Update(options) = cli.command {
@@ -543,6 +544,7 @@ async fn run(cli: Cli) -> Result<()> {
         axon_mesh::language::settle(cfg.language).await;
         tokio::task::spawn_blocking(update::introduce_daemon).await?;
         let stop = asked_to_stop()?;
+        update::settle_later(cfg.db_path.clone().into());
         tokio::spawn(setup::keep_installed(cfg.db_path.clone().into()));
         return axon_mesh::serve(cfg, peers, None, async move {
             let _ = stop.await;

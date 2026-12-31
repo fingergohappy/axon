@@ -8,7 +8,7 @@ use crate::{
     service::{self, Service},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use axon_mesh::update::{self, Kind, Notes, Progress, Reason, Stage};
+use axon_mesh::update::{self, Kind, Lock, Notes, Progress, Reason, Stage};
 use source::{Source, Version};
 use std::{
     env, fs, io,
@@ -27,6 +27,8 @@ const START_LIMIT: Duration = Duration::from_secs(60);
 const VERSION_LIMIT: Duration = Duration::from_secs(20);
 const MAX_PROGRAM: u64 = 300 << 20;
 const POLL: Duration = Duration::from_millis(100);
+/// A version that has worked for so long does not go back any more.
+const SETTLED: Duration = Duration::from_secs(10 * 60);
 
 #[derive(clap::Args)]
 pub(crate) struct Options {
@@ -48,16 +50,41 @@ pub(crate) fn introduce_daemon() {
     update::runs_from(exe, kind);
 }
 
+/// What an update that was cut off has left would take back the work of days if
+/// somebody came upon it later.
+pub(crate) fn settle_later(db: PathBuf) {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(SETTLED);
+        let notes = Notes::beside(&db.to_string_lossy());
+        // Another update looks after its own.
+        if let Ok(Some(_lock)) = notes.lock()
+            && let Some(backup) = Backup::left(&exe, &db)
+            && !backup.is_half_back()
+        {
+            backup.done();
+        }
+    });
+}
+
 /// The daemon ends and starts several times while an update runs, and nobody else
-/// may do that then.
-pub(crate) fn ensure_none_runs(config: Option<&Path>) -> Result<()> {
+/// may do that then. No update begins as long as the answer lives.
+pub(crate) fn keep_out(config: Option<&Path>) -> Result<Option<Lock>> {
     let Ok(Some(service)) = Service::installed(config) else {
-        return Ok(());
+        return Ok(None);
     };
     let notes = Notes::beside(&service.settings.db_path);
-    let is_busy = notes.dir.is_dir() && notes.lock()?.is_none();
-    ensure!(!is_busy, "Axon is being updated. Try again after that");
-    Ok(())
+    if !notes.dir.is_dir() {
+        return Ok(None);
+    }
+    let lock = notes.lock()?;
+    ensure!(
+        lock.is_some(),
+        "Axon is being updated. Try again after that"
+    );
+    Ok(lock)
 }
 
 impl Options {
@@ -88,7 +115,9 @@ impl Options {
         let _lock = match self.unattended {
             Some(fd) => notes.take_over(fd)?,
             None => {
-                let lock = notes.lock()?.context("another update runs")?;
+                let lock = notes
+                    .lock()?
+                    .context("another `axon update` or `axon service` runs")?;
                 notes.forget_log();
                 lock
             }
@@ -142,6 +171,7 @@ impl Update {
     }
 
     fn run(&mut self) -> Result<()> {
+        self.finish_last()?;
         let latest = self.runtime.block_on(self.source.latest())?;
         self.version = latest.to_string();
         if !latest.is_newer_than(update::version()) {
@@ -161,6 +191,37 @@ impl Update {
         }
         println!("Axon {latest} is installed");
         Ok(())
+    }
+
+    /// An update that was cut off has stopped the service, and nothing starts it
+    /// again. If the user has stopped it, there is no backup.
+    fn finish_last(&self) -> Result<()> {
+        let Some(service) = &self.service else {
+            return Ok(());
+        };
+        let Some(backup) = Backup::left(&self.exe, &self.db) else {
+            return Ok(());
+        };
+        if self.running(service).is_some() {
+            return Ok(());
+        }
+        println!("The last update was cut off");
+        self.note(Stage::Installing, None);
+        let _whole = Service::uninterrupted();
+        let started = match backup.is_half_back() {
+            true => Err(anyhow!("the last update was cut off on its way back")),
+            false => service
+                .start()
+                .and_then(|()| self.wait_for(service, update::version())),
+        };
+        match started {
+            Ok(()) => {
+                backup.done();
+                Ok(())
+            }
+            Err(error) if backup.program.exists() => Err(self.go_back(service, &backup, error)),
+            Err(error) => Err(error),
+        }
     }
 
     /// The file can be newer than the daemon that runs, above all after a
@@ -204,7 +265,7 @@ impl Update {
         let backup = service.stop().and_then(|_stopped| {
             let backup = Backup::new(&self.exe, &self.db, is_well)?;
             if let Err(error) = new.persist(&self.exe) {
-                backup.remove();
+                backup.done();
                 return Err(error.into());
             }
             sync(bin);
@@ -217,22 +278,31 @@ impl Update {
         let started = service.start();
         let started = started.and_then(|()| self.wait_for(service, &version.to_string()));
         let Err(error) = started else {
-            backup.remove();
+            backup.done();
             return Ok(());
         };
+        Err(self.go_back(service, &backup, error))
+    }
+
+    /// Tells why, and what has become of it.
+    fn go_back(&self, service: &Service, backup: &Backup, error: anyhow::Error) -> anyhow::Error {
         let error = error.context(Reason::Start);
         eprintln!("{error:#}\nThe old version comes back");
         // While the new one still runs, its database must not be touched.
         let back = service.stop().and_then(|_stopped| backup.put_back());
-        let back =
-            started_after(back, service).and_then(|()| self.wait_for(service, update::version()));
+        let is_torn = |error: &anyhow::Error| error.downcast_ref::<Torn>().is_some();
+        let started = match back {
+            Err(torn) if is_torn(&torn) => Err(torn),
+            back => started_after(back, service),
+        };
+        let back = started.and_then(|()| self.wait_for(service, &version_of(&self.exe)?));
         match back {
-            Ok(()) => Err(error),
-            Err(back) => Err(error.context(format!(
+            Ok(()) => error,
+            Err(back) => error.context(format!(
                 "THE OLD VERSION IS NOT BACK EITHER: {back:#}. If they are still there, {} and {} are what it had",
                 backup.program.display(),
                 backup.dir.display()
-            ))),
+            )),
         }
     }
 
@@ -436,30 +506,37 @@ fn unpack(package: &[u8], member: &str, dir: &Path) -> Result<tempfile::TempPath
 /// The signature does not cover the name of the file, which can be that of
 /// another version. It also has to run here.
 fn ensure_version(program: &Path, version: Version) -> Result<()> {
+    let said = version_of(program).context("the new program does not run here")?;
+    ensure!(
+        said == version.to_string(),
+        "the new program says that it is {said:?}, not {version}"
+    );
+    Ok(())
+}
+
+fn version_of(program: &Path) -> Result<String> {
     let mut child = Command::new(program)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
-        .context("the new program does not run here")?;
+        .spawn()?;
     let start = Instant::now();
     while child.try_wait()?.is_none() {
         if start.elapsed() > VERSION_LIMIT {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("the new program does not answer");
+            bail!("{} does not answer", program.display());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     let said = child.wait_with_output()?.stdout;
     let said = String::from_utf8_lossy(&said);
     // Before the version there is a name, which is up to that program.
-    ensure!(
-        said.split_whitespace().next_back() == Some(&version.to_string()),
-        "the new program says that it is {:?}, not {version}",
-        said.trim()
-    );
-    Ok(())
+    Ok(said
+        .split_whitespace()
+        .next_back()
+        .unwrap_or_default()
+        .into())
 }
 
 /// After a power failure the old file could be back.
@@ -478,6 +555,17 @@ struct Backup {
 /// The second one has what is not in the first one yet.
 const DB_FILES: [&str; 2] = ["", "-wal"];
 
+/// The program is of one version and the database of the other. Nobody may start
+/// that, and the next update goes on from there.
+#[derive(Debug)]
+struct Torn;
+
+impl std::fmt::Display for Torn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the program and the database do not fit together, so the daemon stays off until `axon update` has worked")
+    }
+}
+
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_owned();
     path.push(suffix);
@@ -485,24 +573,39 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 impl Backup {
-    /// `is_well` if the daemon has answered until now.
-    fn new(program: &Path, db: &Path, is_well: bool) -> Result<Self> {
-        let parent = db.parent().context("no database folder")?;
-        let backup = Self {
+    fn at(program: &Path, db: &Path) -> Self {
+        Self {
             program: program.with_file_name(".axon-old"),
             place: program.into(),
-            dir: parent.join("update-backup"),
+            dir: db.with_file_name(".axon-update-backup"),
             db: db.into(),
-        };
+        }
+    }
+
+    /// Of an update that was cut off.
+    fn left(program: &Path, db: &Path) -> Option<Self> {
+        let backup = Self::at(program, db);
+        let is_there = backup.program.exists() || backup.dir.is_dir();
+        is_there.then_some(backup)
+    }
+
+    /// Some of it is in its place again, and some may not be.
+    fn is_half_back(&self) -> bool {
+        self.program.exists() && self.new_db().exists()
+    }
+
+    /// `is_well` if the daemon has answered until now.
+    fn new(program: &Path, db: &Path, is_well: bool) -> Result<Self> {
+        let backup = Self::at(program, db);
         // Those of an update that was cut off. If no daemon runs since then, they
         // can be the last ones that are whole.
-        match is_well {
-            true => backup.remove(),
+        match is_well && !backup.is_half_back() {
+            true => backup.done(),
             false => backup.set_aside()?,
         }
         let taken = backup.take();
         if taken.is_err() {
-            backup.remove();
+            backup.done();
         }
         taken
             .context("cannot keep the old version")
@@ -515,7 +618,11 @@ impl Backup {
             let file = with_suffix(&self.db, suffix);
             // Shares the blocks where the file system can, and then takes no time.
             match fs::copy(&file, self.copy_of(suffix)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if suffix.is_empty() {
+                        fs::write(self.had_none(), "")?;
+                    }
+                }
                 copied => {
                     copied
                         .and_then(|_| fs::File::open(self.copy_of(suffix))?.sync_all())
@@ -536,13 +643,28 @@ impl Backup {
         self.dir.join(format!("db{suffix}"))
     }
 
-    /// Only while no daemon runs. First the database: the new program can read
-    /// an old one, but not the other way round.
+    /// Says that there was no database, and not that it is back already.
+    fn had_none(&self) -> PathBuf {
+        self.dir.join("none")
+    }
+
+    /// Here the database of the new version goes while the old one comes back.
+    fn new_db(&self) -> PathBuf {
+        self.dir.join("new")
+    }
+
+    /// Only while no daemon runs. If it fails, all is as it was before, or `Torn`.
+    /// After it was cut off, it can be done again.
     fn put_back(&self) -> Result<()> {
-        let is_done = |result: io::Result<()>| match result {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
+        self.put_back_by(
+            |from, to, stays| match stays && fs::hard_link(from, to).is_ok() {
+                true => Ok(()),
+                false => fs::rename(from, to),
+            },
+        )
+    }
+
+    fn put_back_by(&self, mut put: impl FnMut(&Path, &Path, bool) -> io::Result<()>) -> Result<()> {
         let copy = self.copy_of("");
         let has_copy = copy.exists();
         if has_copy {
@@ -553,23 +675,69 @@ impl Backup {
                 eprintln!("warning: the events keep their old numbers: {error}");
             }
         }
-        // These do not fit to the file of the other version.
-        for suffix in ["-shm", "-wal"] {
-            is_done(fs::remove_file(with_suffix(&self.db, suffix)))?;
+        let new = self.new_db();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&new)?;
+        let aside = |suffix| {
+            (
+                with_suffix(&self.db, suffix),
+                new.join(format!("db{suffix}")),
+            )
+        };
+        let back = |suffix| (self.copy_of(suffix), with_suffix(&self.db, suffix));
+        // The program comes last: the new one can read an old database, but not
+        // the other way round.
+        let steps = [
+            aside(""),
+            aside("-shm"),
+            aside("-wal"),
+            back(""),
+            back("-wal"),
+            (self.program.clone(), self.place.clone()),
+        ];
+        // Then the one in its place is not that of the new version.
+        let is_back = !has_copy && !self.had_none().exists();
+        for (n, (from, to)) in steps.iter().enumerate() {
+            if is_back && n < 3 {
+                continue;
+            }
+            let is_program = *from == self.program;
+            if is_program {
+                self.sync();
+            }
+            // A daemon that found no database would begin a new one.
+            let stays = n == 0 && has_copy;
+            match put(from, to, stays) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound && !is_program => {}
+                Err(error) => {
+                    let error = anyhow::Error::from(error)
+                        .context(format!("cannot put {} back", to.display()));
+                    for (from, to) in steps[..n].iter().rev() {
+                        match put(to, from, false) {
+                            Err(torn) if torn.kind() != io::ErrorKind::NotFound => {
+                                return Err(error.context(torn).context(Torn));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&new);
+                    self.sync();
+                    return Err(error);
+                }
+            }
         }
-        is_done(fs::rename(
-            self.copy_of("-wal"),
-            with_suffix(&self.db, "-wal"),
-        ))?;
-        match has_copy {
-            true => fs::rename(&copy, &self.db)?,
-            false => is_done(fs::remove_file(&self.db))?,
-        }
-        sync(self.db.parent().unwrap_or(Path::new("/")));
-        fs::rename(&self.program, &self.place)?;
-        sync(self.place.parent().unwrap_or(Path::new("/")));
-        let _ = fs::remove_dir_all(&self.dir);
+        self.sync();
+        self.done();
         Ok(())
+    }
+
+    fn sync(&self) {
+        for file in [&self.db, &self.place] {
+            sync(file.parent().unwrap_or(Path::new("/")));
+        }
     }
 
     fn set_aside(&self) -> Result<()> {
@@ -588,8 +756,23 @@ impl Backup {
         Ok(())
     }
 
-    fn remove(&self) {
+    /// Nobody needs it any more. What the new version has written before the old
+    /// one came back stays, until that happens again.
+    fn done(&self) {
         let _ = fs::remove_file(&self.program);
+        let new = self.new_db();
+        if new.join("db").exists() {
+            let kept = self.db.with_file_name(".axon-update-undone");
+            let _ = fs::remove_dir_all(&kept);
+            if let Err(error) = fs::rename(&new, &kept) {
+                eprintln!("warning: cannot keep {}: {error}", new.display());
+                return;
+            }
+            eprintln!(
+                "the database of the new version is kept: {}",
+                kept.display()
+            );
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -648,6 +831,36 @@ mod tests {
             }
         }
 
+        /// A database of the new version, of which a part is only in the second file.
+        fn change_well(&self) {
+            fs::remove_file(&self.program).unwrap();
+            fs::write(&self.program, "new").unwrap();
+            let (other, _conn) = Self::new();
+            let words = Connection::open(&other.db).unwrap();
+            words.execute_batch("UPDATE words SET word='new'").unwrap();
+            for suffix in ["", "-wal", "-shm"] {
+                let [from, to] = [&other.db, &self.db].map(|db| with_suffix(db, suffix));
+                fs::copy(from, to).unwrap();
+            }
+        }
+
+        /// What a daemon would find, without touching it.
+        fn finds(&self, db: &Path) -> (String, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join("db");
+            for suffix in DB_FILES {
+                let _ = fs::copy(with_suffix(db, suffix), with_suffix(&copy, suffix));
+            }
+            let conn = Connection::open(&copy).unwrap();
+            let sql = "SELECT word FROM words";
+            let word = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+            (fs::read_to_string(&self.program).unwrap(), word)
+        }
+
+        fn undone(&self) -> PathBuf {
+            self.db.with_file_name(".axon-update-undone/db")
+        }
+
         fn names(&self, dir: &str) -> Vec<String> {
             let names = fs::read_dir(self.home.path().join(dir)).unwrap();
             let mut names: Vec<_> = names
@@ -676,7 +889,7 @@ mod tests {
         backup.put_back().unwrap();
         assert_eq!(fs::read(&place.program).unwrap(), b"old");
         assert_eq!(place.names("bin"), ["axon"]);
-        assert_eq!(place.names("db"), ["axon.db"]);
+        assert_eq!(place.names("db"), [".axon-update-undone", "axon.db"]);
         let (word, epoch) = place.word_and_epoch();
         assert_eq!(word, "old");
         assert!(epoch > 1_000_000_000_000, "{epoch}");
@@ -693,7 +906,6 @@ mod tests {
         place.change();
         backup.put_back().unwrap();
         assert_eq!(fs::read(&place.program).unwrap(), b"old");
-        assert_eq!(place.names("db").first().unwrap(), "axon.db");
         let conn = Connection::open(&place.db).unwrap();
         let word: String = conn
             .query_row("SELECT word FROM words", [], |r| r.get(0))
@@ -713,6 +925,90 @@ mod tests {
             names.iter().filter(|name| name.starts_with(prefix)).count()
         };
         assert_eq!(kept(place.names("bin"), ".axon-old"), 2);
-        assert_eq!(kept(place.names("db"), "update-backup"), 2);
+        assert_eq!(kept(place.names("db"), ".axon-update-backup"), 2);
+    }
+
+    /// The program and the database are always of the same version.
+    #[test]
+    fn whatever_fails_on_the_way_back_the_program_fits_to_the_database() {
+        let pair = |word: &str| (word.to_owned(), word.to_owned());
+        let mut steps = 0;
+        for fails_at in 0.. {
+            let (place, conn) = Place::new();
+            let backup = Backup::new(&place.program, &place.db, true).unwrap();
+            drop(conn);
+            place.change_well();
+            assert_eq!(place.finds(&place.db), pair("new"));
+            let mut n = 0;
+            let result = backup.put_back_by(|from, to, stays| {
+                n += 1;
+                match n - 1 == fails_at {
+                    true => Err(io::ErrorKind::StorageFull.into()),
+                    false if stays => fs::hard_link(from, to),
+                    false => fs::rename(from, to),
+                }
+            });
+            if n <= fails_at {
+                assert!(result.is_ok());
+                steps = n;
+                break;
+            }
+            let error = result.unwrap_err();
+            assert!(error.downcast_ref::<Torn>().is_none(), "{error:#}");
+            assert_eq!(reason_of(&error), Reason::NoSpace);
+            assert_eq!(place.finds(&place.db), pair("new"), "step {fails_at}");
+            assert!(!backup.is_half_back());
+
+            // It can still go back, and nothing is lost.
+            backup.put_back().unwrap();
+            assert_eq!(place.finds(&place.db), pair("old"), "step {fails_at}");
+            assert_eq!(place.finds(&place.undone()).1, "new", "step {fails_at}");
+            assert!(Backup::left(&place.program, &place.db).is_none());
+        }
+        assert_eq!(steps, 6);
+    }
+
+    /// As after a loss of power: nobody has put anything back.
+    #[test]
+    fn a_way_back_that_was_cut_off_goes_on() {
+        for ends_at in 0..6 {
+            let (place, conn) = Place::new();
+            let backup = Backup::new(&place.program, &place.db, true).unwrap();
+            drop(conn);
+            place.change_well();
+            let mut n = 0;
+            let result = backup.put_back_by(|from, to, stays| {
+                n += 1;
+                match n > ends_at {
+                    true => Err(io::ErrorKind::StorageFull.into()),
+                    false if stays => fs::hard_link(from, to),
+                    false => fs::rename(from, to),
+                }
+            });
+            let error = result.unwrap_err();
+            let is_torn = error.downcast_ref::<Torn>().is_some();
+            assert_eq!(is_torn, ends_at > 0, "{ends_at}: {error:#}");
+            assert!(place.db.exists(), "{ends_at}");
+
+            let left = Backup::left(&place.program, &place.db).unwrap();
+            assert_eq!(left.is_half_back(), is_torn, "{ends_at}");
+            left.put_back().unwrap();
+            assert_eq!(place.finds(&place.db).0, "old", "{ends_at}");
+            assert_eq!(place.finds(&place.db).1, "old", "{ends_at}");
+            assert_eq!(place.finds(&place.undone()).1, "new", "{ends_at}");
+            assert!(Backup::left(&place.program, &place.db).is_none());
+        }
+    }
+
+    #[test]
+    fn a_database_that_only_the_new_version_had_does_not_stay_in_its_place() {
+        let (place, conn) = Place::new();
+        drop(conn);
+        fs::remove_file(&place.db).unwrap();
+        let backup = Backup::new(&place.program, &place.db, false).unwrap();
+        place.change_well();
+        backup.put_back().unwrap();
+        assert_eq!(place.names("db"), [".axon-update-undone"]);
+        assert_eq!(place.finds(&place.undone()), ("old".into(), "new".into()));
     }
 }

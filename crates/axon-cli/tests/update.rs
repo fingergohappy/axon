@@ -190,16 +190,23 @@ const MANAGER: &str = r#"#!/bin/sh
 state=$HOME/service
 start() {
     [ -e "$state/on" ] && return
+    # The update dies just before the daemon would start.
+    [ -e "$state/cut" ] && rm "$state/cut" && kill -9 $PPID && exit 1
     : > "$state/on"
     nohup sh -c '
         while [ -e "$1/on" ]; do
+            # A version that does not start.
+            if [ -e "$1/broken" ] && "$HOME/.local/bin/axon" --version | grep -qf "$1/broken"; then
+                sleep 0.2
+                continue
+            fi
             "$HOME/.local/bin/axon" daemon >> "$1/log" 2>&1 &
             echo $! > "$1/pid"
             wait
             sleep 0.2
         done
-        rm "$1/pid"' - "$state" > /dev/null 2>&1 &
-    until [ -s "$state/pid" ]; do sleep 0.02; done
+        rm -f "$1/pid"' - "$state" > /dev/null 2>&1 &
+    until [ -s "$state/pid" ] || [ -e "$state/broken" ]; do sleep 0.02; done
 }
 stop() {
     rm -f "$state/on"
@@ -209,6 +216,7 @@ stop() {
     done
 }
 echo "$*" >> "$state/calls"
+case "$*" in *restart* | kickstart*) while [ -e "$state/hold" ]; do sleep 0.02; done ;; esac
 case ${0##*/} in
 loginctl) exit 1 ;;
 systemctl)
@@ -383,7 +391,7 @@ impl Machine {
                 .collect()
         };
         assert_eq!(names(&self.path(".local/bin")), ["axon"]);
-        assert!(!self.state("update-backup").exists());
+        assert!(!self.state(".axon-update-backup").exists());
     }
 
     /// An agent that echoes what it gets, and works on something.
@@ -511,6 +519,9 @@ fn an_update_keeps_the_windows_and_the_messages() {
     let agent = machine.busy_agent();
     let before = agent.row().unwrap();
     let message = machine.dispatch(&agent, "before-the-update");
+    // Of somebody else, whatever it is called.
+    fs::create_dir(machine.state("update-backup")).unwrap();
+    fs::write(machine.state("update-backup/file"), "mine").unwrap();
 
     let (_, now) = machine.update_of("studio", false).unwrap();
     assert_eq!(now, json!({"version": OLD, "kind": "own"}));
@@ -531,7 +542,7 @@ fn an_update_keeps_the_windows_and_the_messages() {
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{args:?}: {said}");
         assert!(
-            said.contains("another update runs") || said.contains("is being updated"),
+            said.contains("`axon service` runs") || said.contains("is being updated"),
             "{said}"
         );
     }
@@ -542,6 +553,9 @@ fn an_update_keeps_the_windows_and_the_messages() {
     machine.answers(NEW);
     assert_eq!(fs::read(machine.program()).unwrap(), new_version());
     machine.is_tidy();
+    assert!(!machine.state(".axon-update-undone").exists());
+    let other = fs::read(machine.state("update-backup/file")).unwrap();
+    assert_eq!(other, b"mine");
 
     // The same process in the same window, and the message arrives.
     assert_eq!(agent.row().unwrap(), before);
@@ -589,6 +603,8 @@ fn a_version_that_does_not_start_goes_and_takes_nothing_with_it() {
     machine.answers(OLD);
     assert_eq!(fs::metadata(machine.program()).unwrap().ino(), inode);
     machine.is_tidy();
+    let ruined = fs::read(machine.state(".axon-update-undone/db")).unwrap();
+    assert_eq!(ruined, b"ruined\n");
     let check = "PRAGMA integrity_check";
     let check: String = machine.db().query_row(check, [], |r| r.get(0)).unwrap();
     assert_eq!(check, "ok");
@@ -604,6 +620,89 @@ fn a_version_that_does_not_start_goes_and_takes_nothing_with_it() {
         let shown = machine.said(&["peek", &agent.key]);
         shown.contains("message-0").then_some(())
     });
+}
+
+/// The new program is there, but nothing has started it.
+fn cut_off(machine: &Machine) {
+    fs::write(machine.path("service/cut"), "").unwrap();
+    let out = machine.axon(&["update"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(fs::read(machine.program()).unwrap(), new_version());
+    assert!(!machine.path("service/on").exists());
+    assert_eq!(machine.version(), None);
+}
+
+#[test]
+fn after_an_update_that_was_cut_off_the_next_one_starts_the_service() {
+    let releases = Releases::new();
+    releases.publish(NEW, new_version());
+    let machine = Machine::new("studio", &releases);
+    let agent = machine.busy_agent();
+    let before = agent.row().unwrap();
+    let message = machine.dispatch(&agent, "before-the-update");
+    cut_off(&machine);
+
+    let said = machine.said(&["update"]);
+    assert!(said.contains("was cut off"), "{said}");
+    machine.answers(NEW);
+    machine.is_tidy();
+    assert_eq!(agent.row().unwrap(), before);
+    assert_eq!(machine.status_of(&message), "queued");
+
+    // The user has stopped this one, so it stays off.
+    machine.said(&["service", "stop"]);
+    machine.said(&["update"]);
+    assert!(!machine.path("service/on").exists());
+    assert_eq!(machine.version(), None);
+}
+
+#[test]
+fn after_an_update_that_was_cut_off_a_version_that_does_not_start_goes() {
+    let releases = Releases::new();
+    releases.publish(NEW, new_version());
+    let machine = Machine::new("studio", &releases);
+    let agent = machine.busy_agent();
+    let message = machine.dispatch(&agent, "before-the-update");
+    cut_off(&machine);
+    fs::write(machine.path("service/broken"), NEW).unwrap();
+
+    let out = machine.axon(&["update"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("The old version comes back"), "{said}");
+    assert!(!said.contains("NOT BACK"), "{said}");
+    machine.answers(OLD);
+    machine.is_tidy();
+    assert!(machine.state(".axon-update-undone/db").exists());
+    let (_, now) = machine.update_of("studio", false).unwrap();
+    assert_eq!(now["update"]["reason"], "start", "{now}");
+    assert_eq!(machine.status_of(&message), "queued");
+}
+
+#[test]
+fn no_update_begins_while_the_service_restarts() {
+    let releases = Releases::new();
+    releases.publish(NEW, new_version());
+    let machine = Machine::new("studio", &releases);
+    let hold = machine.path("service/hold");
+    fs::write(&hold, "").unwrap();
+    let mut restart = machine.command(machine.program().to_str().unwrap());
+    let mut restart = restart.args(["service", "restart"]).spawn().unwrap();
+    eventually("the restart", || {
+        let calls = fs::read_to_string(machine.path("service/calls")).unwrap();
+        let mut calls = calls.lines();
+        let is_there = calls.any(|call| call.contains("restart") || call.starts_with("kickstart"));
+        is_there.then_some(())
+    });
+    let out = machine.axon(&["update"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("`axon service` runs"), "{said}");
+    assert_eq!(machine.update_of("studio", true).unwrap().0, 409);
+    fs::remove_file(&hold).unwrap();
+    assert!(restart.wait().unwrap().success());
+    machine.answers(OLD);
+    assert_eq!(machine.update("studio")["version"], NEW);
 }
 
 /// Whatever is wrong with a package, the daemon does not even notice.
@@ -686,7 +785,7 @@ fn without_a_backup_the_old_version_goes_on() {
     let releases = Releases::new();
     releases.publish(NEW, new_version());
     let machine = Machine::new("studio", &releases);
-    fs::write(machine.state("update-backup"), "in the way").unwrap();
+    fs::write(machine.state(".axon-update-backup"), "in the way").unwrap();
     let end = machine.update("studio");
     assert_eq!(end["update"]["stage"], "failed", "{end}");
     let error = end["update"]["error"].as_str().unwrap();
@@ -695,7 +794,7 @@ fn without_a_backup_the_old_version_goes_on() {
     let names = fs::read_dir(machine.path(".local/bin")).unwrap().count();
     assert_eq!(names, 1);
 
-    fs::remove_file(machine.state("update-backup")).unwrap();
+    fs::remove_file(machine.state(".axon-update-backup")).unwrap();
     assert_eq!(machine.update("studio")["update"]["stage"], "done");
     machine.answers(NEW);
 }
