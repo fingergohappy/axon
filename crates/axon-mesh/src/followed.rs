@@ -951,7 +951,8 @@ mod tests {
             let view = pair.gateway.followed_topology("owner")?;
             Some(view.panes[0].fg_command.clone())
         };
-        assert_eq!(command().as_deref(), Some("sh"));
+        // On macOS it becomes the shell that it stands for.
+        assert!(matches!(command().as_deref(), Some("sh" | "bash")));
         let mut line = pair.program.stdin.take().context("no input")?;
         writeln!(line, "exec sleep 60")?;
         let pid = pair.program.id();

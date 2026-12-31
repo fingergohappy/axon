@@ -1972,6 +1972,8 @@ mod tests {
         let after = wait("sleep 41");
         let later = macos_program_version(pid as i32);
         child.kill().unwrap();
+        // It does not end as long as its terminal holds output that nobody reads.
+        drop(pty);
         child.wait().unwrap();
         assert!(before.contains("read x"), "{before}");
         assert_eq!(after, "/bin/sleep 41");
