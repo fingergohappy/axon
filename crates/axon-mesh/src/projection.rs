@@ -611,7 +611,7 @@ mod tests {
                 seq: initial_seq,
             },
         );
-        gw.bootstraps.lock().unwrap().insert(
+        gw.bootstraps.lock().unwrap().kept.insert(
             "owner".into(),
             crate::rest::bootstrap::CachedBootstrap {
                 response: axon_proto::v1::BootstrapResponse::default(),
@@ -664,7 +664,7 @@ mod tests {
             "boot_id change with same log_epoch must keep incremental pulling"
         );
         assert!(
-            !gw.bootstraps.lock().unwrap().contains_key("owner"),
+            !gw.bootstraps.lock().unwrap().kept.contains_key("owner"),
             "stale bootstrap cache must be evicted on boot_id change"
         );
         assert_eq!(

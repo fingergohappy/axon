@@ -271,14 +271,18 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
         ))["items"][0]["id"],
         sent["item"]["id"]
     );
-    let boot = get("bootstrap");
-    assert!(
-        boot["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["id"] == id)
-    );
+    // On a busy machine its answer can come too late for the first one. Then it
+    // must not look as if there were nothing.
+    eventually("the other machine in the bootstrap", || {
+        let boot = get("bootstrap");
+        let has = |list: &str, what: &dyn Fn(&Value) -> bool| {
+            boot[list].as_array().unwrap().iter().any(what)
+        };
+        let is_there = has("sessions", &|s| s["id"] == id);
+        let is_online = has("machines", &|m| m["id"] == b.id && m["online"] == true);
+        assert!(is_there || !is_online, "{boot}");
+        is_there
+    });
     b.stop(false);
     let stale = get("bootstrap");
     assert!(

@@ -643,8 +643,8 @@ pub(super) fn exercise(root: &Path) {
         "pane not found"
     );
     assert_eq!(
+        // It is refused before it is read, which can break off a body.
         http.post(format!("{base}/panes/{pane}/attachments"))
-            .multipart(Form::new().part("files", Part::bytes(vec![1]).file_name("a")))
             .send()
             .unwrap()
             .status(),

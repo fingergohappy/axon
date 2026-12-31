@@ -508,7 +508,7 @@ struct Inner {
     desktop_presence: presence::DesktopPresence,
     waiting_fallback_delay_ms: std::sync::atomic::AtomicU64,
     push: Option<push::Queue>,
-    bootstraps: Mutex<HashMap<String, rest::bootstrap::CachedBootstrap>>,
+    bootstraps: Mutex<rest::bootstrap::Bootstraps>,
     views: Mutex<HashMap<String, CachedPeerView>>,
     adapters: Mutex<adapter::Registry>,
     notify: Notify,
