@@ -95,6 +95,9 @@ const BACKGROUND_TIMEOUT_SEC: u64 = 3600;
 const RESUMES_WITHIN_SEC: i64 = 3600;
 /// Without any sign of its end, a task counts as the present work for so long.
 const PRESENT_WORK_SEC: i64 = 24 * 3600;
+/// Agents show signs of life all the time. The time of the last one is written
+/// only once in a while.
+const UNSAVED_ACTIVITY_SEC: u64 = 60;
 
 #[derive(Clone)]
 pub struct WatchdogService {
@@ -223,7 +226,7 @@ impl State {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum News {
-    /// Only the time is another, which alone is not worth a write.
+    /// Only the times are others, which alone are not worth a write.
     Nothing,
     Change,
     /// Nothing new either, but a shell that may be there for a moment only.
@@ -232,11 +235,23 @@ enum News {
     Alert,
 }
 
+/// What was seen of a task and is not all written down.
+#[derive(Clone, Copy)]
+pub(crate) struct Look {
+    at: i64,
+    last_activity: i64,
+    unknown: i64,
+}
+
 struct Task {
     request: DispatchRequest,
     instance: InstanceId,
     delivered_at: i64,
     last_activity: i64,
+    saved_activity: i64,
+    /// For so long after `last_activity` there may have been another one that
+    /// was not written before the daemon was started again.
+    unknown: i64,
     state: State,
 }
 
@@ -258,16 +273,37 @@ impl Task {
         let mut rows = stmt.query(params![id, allow_queued])?;
         let row = rows.next()?.ok_or(Error::NotFound)?;
         let delivered_at = row.get(2)?;
+        let last_activity = row.get::<_, Option<i64>>(3)?.unwrap_or(delivered_at);
         Ok((
             Self {
                 request: serde_json::from_str(&row.get::<_, String>(0)?)?,
                 instance: InstanceId::new(row.get::<_, String>(1)?)?,
                 delivered_at,
-                last_activity: row.get::<_, Option<i64>>(3)?.unwrap_or(delivered_at),
+                last_activity,
+                saved_activity: last_activity,
+                unknown: 0,
                 state: State::decode(row.get(4)?)?,
             },
             row.get(5)?,
         ))
+    }
+
+    /// How old the saved time may become.
+    fn unsaved_limit(&self) -> i64 {
+        (self.request.stall_timeout_sec / 10).clamp(1, UNSAVED_ACTIVITY_SEC) as i64
+    }
+
+    fn is_active_at(&mut self, now: i64) {
+        self.last_activity = now;
+        self.unknown = 0;
+    }
+
+    fn look(&self, at: i64) -> Look {
+        Look {
+            at,
+            last_activity: self.last_activity,
+            unknown: self.unknown,
+        }
     }
 
     fn check(&self, instance: &InstanceId, round: Option<u32>) -> Result<()> {
@@ -279,18 +315,20 @@ impl Task {
 
     fn observe(&mut self, observation: &TargetObservation<'_>) -> Vec<Kind> {
         let now = observation.observed_at;
+        if observation.activity {
+            self.is_active_at(now);
+        }
+        if observation.state != TargetState::Background
+            && self.state.background_since.take().is_some()
+        {
+            // It was silent for a reason until now.
+            self.is_active_at(now);
+        }
         let state = &mut self.state;
         state.last_observed = Some(now);
-        if observation.activity {
-            self.last_activity = now;
-        }
         let elapsed = |since: i64, timeout| now >= since && now.abs_diff(since) >= timeout;
         let mut alerts = Vec::new();
         let gate = observation.state;
-        if gate != TargetState::Background && state.background_since.take().is_some() {
-            // It was silent for a reason until now.
-            self.last_activity = now;
-        }
         if gate != TargetState::Shell {
             state.shell_since = None;
         }
@@ -342,7 +380,8 @@ impl Task {
             }
             _ => {
                 state.ran |= gate == TargetState::Gate(GateState::Running);
-                if elapsed(self.last_activity, self.request.stall_timeout_sec) {
+                let silent_since = self.last_activity + self.unknown;
+                if elapsed(silent_since, self.request.stall_timeout_sec) {
                     alerts.push(Kind::Stalled);
                 }
             }
@@ -484,7 +523,7 @@ impl WatchdogService {
         })
     }
 
-    fn last_looks(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, i64>>> {
+    fn last_looks(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Look>>> {
         self.store.last_looks.lock().map_err(|_| Error::Poisoned)
     }
 
@@ -498,10 +537,10 @@ impl WatchdogService {
         // time it says what the last one did.
         let is_news = self.store.read(|tx| {
             let news = self.news(tx, id, observation)?;
-            if matches!(news, Some(News::Nothing | News::Unconfirmed)) {
-                self.looked(id, observation)?;
+            if let Some((News::Nothing | News::Unconfirmed, look)) = news {
+                self.looked(id, look)?;
             }
-            Ok(matches!(news, Some(News::Change | News::Alert)))
+            Ok(matches!(news, Some((News::Change | News::Alert, _))))
         })?;
         match is_news {
             true => self.record(id, observation),
@@ -515,10 +554,10 @@ impl WatchdogService {
     pub fn assume_target(&self, id: &str, observation: &TargetObservation<'_>) -> Result<bool> {
         let news = self.store.read(|tx| {
             let news = self.news(tx, id, observation)?;
-            if news == Some(News::Nothing) {
-                self.looked(id, observation)?;
+            if let Some((News::Nothing, look)) = news {
+                self.looked(id, look)?;
             }
-            Ok(news)
+            Ok(news.map(|(news, _)| news))
         })?;
         if news == Some(News::Change) {
             self.record(id, observation)?;
@@ -527,9 +566,8 @@ impl WatchdogService {
     }
 
     /// Notes the time of an observation that is not worth a write.
-    fn looked(&self, id: &str, observation: &TargetObservation<'_>) -> Result<()> {
-        self.last_looks()?
-            .insert(id.to_owned(), observation.observed_at);
+    fn looked(&self, id: &str, look: Look) -> Result<()> {
+        self.last_looks()?.insert(id.to_owned(), look);
         Ok(())
     }
 
@@ -539,16 +577,16 @@ impl WatchdogService {
                 return Ok(Vec::new());
             };
             let now = observation.observed_at;
-            let previous_activity = task.last_activity;
             let causes = causes(tx, &mut task, observation)?;
             task.state.save(tx, id)?;
-            if previous_activity != task.last_activity {
+            if task.saved_activity != task.last_activity {
                 tx.execute(
                     "UPDATE dispatches SET last_activity_at=?1, updated_at=max(updated_at,?1)
                      WHERE dispatch_id=?2",
-                    params![now, id],
+                    params![task.last_activity, id],
                 )?;
             }
+            self.looked(id, task.look(now))?;
             let mut alerts = Vec::new();
             for kind in causes {
                 let alert = task.alert(kind, now, observation.tail_lines)?;
@@ -582,19 +620,27 @@ impl WatchdogService {
         id: &str,
         observation: &TargetObservation<'_>,
     ) -> Result<Option<Task>> {
-        let task = Task::load(tx, id)?;
+        let mut task = Task::load(tx, id)?;
         task.check(observation.instance_id, observation.round)?;
         if task.request.target.node_id() != self.store.owner() {
             return Err(Error::Forbidden);
         }
         let now = observation.observed_at;
+        let look = self.last_looks()?.get(id).copied();
         if task.state.completed()
             || task.state.exited
             || now < task.delivered_at
             || task.state.last_observed.is_some_and(|last| last > now)
-            || self.last_looks()?.get(id).is_some_and(|last| *last > now)
+            || look.is_some_and(|last| last.at > now)
         {
             return Ok(None);
+        }
+        if let Some(look) = look {
+            task.last_activity = task.last_activity.max(look.last_activity);
+            task.unknown = look.unknown;
+        } else if task.state.last_observed.is_some() {
+            // By an earlier daemon.
+            task.unknown = task.unsaved_limit();
         }
         // The report exists, although its channel does not have it yet.
         if matches!(
@@ -625,29 +671,32 @@ impl WatchdogService {
         tx: &Transaction<'_>,
         id: &str,
         observation: &TargetObservation<'_>,
-    ) -> Result<Option<News>> {
+    ) -> Result<Option<(News, Look)>> {
         let Some(mut task) = self.observed_task(tx, id, observation)? else {
             return Ok(None);
         };
-        let (mut before, activity) = (task.state.clone(), task.last_activity);
-        for kind in causes(tx, &mut task, observation)? {
+        let mut before = task.state.clone();
+        let causes = causes(tx, &mut task, observation)?;
+        let look = task.look(observation.observed_at);
+        for kind in causes {
             if !is_known(tx, id, kind)? {
-                return Ok(Some(News::Alert));
+                return Ok(Some((News::Alert, look)));
             }
         }
         // The first one says that the task is being watched.
         let is_first = before.last_observed.is_none();
         before.last_observed = task.state.last_observed;
-        if is_first || before != task.state || activity != task.last_activity {
-            return Ok(Some(News::Change));
+        let unsaved = task.last_activity - task.saved_activity;
+        if is_first || before != task.state || unsaved >= task.unsaved_limit() {
+            return Ok(Some((News::Change, look)));
         }
         if observation.state == TargetState::Shell
             && !task.state.report_stored
             && !is_known(tx, id, Kind::BackToShell)?
         {
-            return Ok(Some(News::Unconfirmed));
+            return Ok(Some((News::Unconfirmed, look)));
         }
-        Ok(Some(News::Nothing))
+        Ok(Some((News::Nothing, look)))
     }
 
     /// Both confirmations are sticky and scoped to this exact round.
@@ -874,6 +923,40 @@ fn earlier_rounds(tx: &Transaction<'_>, id: &str) -> Result<Vec<String>> {
     )?;
     let ids = stmt.query_map([id], |row| row.get(0))?;
     Ok(ids.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Closes the tasks that `earlier_rounds` would have closed, had it been there
+/// when their report came.
+pub(crate) fn close_answered(tx: &Transaction<'_>, owner: &str) -> Result<usize> {
+    let ids = tx
+        .prepare(
+            "SELECT DISTINCT later.dispatch_id FROM dispatches AS later
+             JOIN watchdog_state AS state ON state.dispatch_id = later.dispatch_id
+             WHERE later.status = 'delivered' AND later.watch_closed = 1
+               AND json_extract(state.state_json, '$.report_stored')
+               AND json_extract(state.state_json, '$.notification_delivered')
+               AND EXISTS(
+                   SELECT 1 FROM dispatches AS task INDEXED BY active_dispatches
+                   WHERE task.status = 'delivered' AND task.watch_closed = 0
+                     AND task.target_instance_id = later.target_instance_id
+                     AND task.channel_id = later.channel_id)",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut closed = 0;
+    for later in ids {
+        for id in earlier_rounds(tx, &later)? {
+            let mut task = Task::load(tx, &id)?;
+            task.state.report_stored = true;
+            task.state.notification_delivered = true;
+            task.state.save(tx, &id)?;
+            if task.request.sender_node_id == owner {
+                task.settle_progress(tx)?;
+            }
+            closed += 1;
+        }
+    }
+    Ok(closed)
 }
 
 fn is_known(tx: &Transaction<'_>, id: &str, kind: Kind) -> Result<bool> {

@@ -120,9 +120,9 @@ pub struct Store {
     wake: broadcast::Sender<()>,
     owner_wake: broadcast::Sender<()>,
     pruned_target_log: Arc<Mutex<PrunedTargetLog>>,
-    /// When the watchdog looked at an open task last and found nothing new. A
-    /// time that is only here is lost with a restart, and nothing is wrong then.
-    pub(crate) last_looks: Arc<Mutex<HashMap<String, i64>>>,
+    /// What the watchdog found when it looked at an open task last. It does not
+    /// need what is only here after a restart.
+    pub(crate) last_looks: Arc<Mutex<HashMap<String, crate::watchdog::Look>>>,
 }
 
 enum TransactionKind {
