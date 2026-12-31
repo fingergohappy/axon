@@ -279,6 +279,7 @@ impl Mesh {
                 .filter(|v| v.hosts[0].log_epoch != 0);
         }
         if resync {
+            self.unfollow(node);
             self.topologies.lock().unwrap().remove(node);
         }
         let view = self.fetch_topology(node, false).await?;
@@ -313,8 +314,10 @@ impl Mesh {
             // already on its way.
             self.evict_bootstrap(node);
             let owner = node.to_owned();
+            let asked = self.expect_events(node, next);
             self.db(move |m| Ok(m.store.project_peer_snapshot(&owner, expected, next)?))
                 .await?;
+            self.follow_events(node, Some(next), next, &[], asked);
             self.evict_bootstrap(node);
             // The events in between are not coming any more, and one of them
             // may have been about a dispatch.
@@ -427,7 +430,7 @@ impl Mesh {
             let asked = self.expect_events(node, next);
             self.db(move |m| Ok(m.store.project_peer(&owner, expected, next, &to_project)?))
                 .await?;
-            self.follow_events(node, next, &all, asked);
+            self.follow_events(node, expected, next, &all, asked);
             self.apply_bootstrap_events(node, next, &events);
         }
         if dispatch_or_exit {

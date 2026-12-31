@@ -18,7 +18,7 @@ use axon_proto::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{Mesh, control::show_session, projection::from_owner};
+use crate::{Mesh, control::show_session, projection::from_owner, runtime};
 
 /// For what no event tells, such as the time a request takes.
 const FRESH: Duration = Duration::from_secs(5);
@@ -58,7 +58,7 @@ impl Mesh {
         // events that clients have by now.
         let is_behind = entry
             .told
-            .is_some_and(|told| told.log_epoch == host.log_epoch && told.seq > host.latest_seq);
+            .is_some_and(|told| (told.log_epoch, told.seq) > (host.log_epoch, host.latest_seq));
         if host.latest_seq == seq && !is_behind {
             entry.asked = Some(asked);
         }
@@ -81,10 +81,12 @@ impl Mesh {
         entry.asked.take()
     }
 
-    /// To be called after that. `asked` is what `expect_events` returned.
+    /// To be called after that. `events` are all from `after` to `next`, and
+    /// `asked` is what `expect_events` returned.
     pub(crate) fn follow_events(
         &self,
         node: &str,
+        after: Option<HostCursor>,
         next: HostCursor,
         events: &[EventEnvelope],
         asked: Option<Instant>,
@@ -93,20 +95,23 @@ impl Mesh {
         let Some(entry) = followed.get_mut(node) else {
             return;
         };
-        let Some(asked) = entry.asked.or(asked) else {
-            return;
-        };
-        entry.asked = None;
+        // An answer that is too old to serve is brought up to date as well: if
+        // the peer goes away, it is all there is.
+        let asked = entry.asked.take().or(asked);
         let mut views = self.topologies.lock().unwrap();
-        let Some(view) = views.get_mut(node) else {
+        let Some(shared) = views.get_mut(node) else {
             return;
         };
-        if view.hosts[0].log_epoch != next.log_epoch {
+        let seen = shared.latest_seq;
+        // Between an older answer and these events there are others.
+        let has_gap = after.is_some_and(|c| c.log_epoch == next.log_epoch && c.seq > seen);
+        if shared.hosts[0].log_epoch != next.log_epoch || has_gap {
             return;
         }
-        let seen = view.latest_seq;
+        // Not half of the events, if one of them is not understood.
+        let mut view = shared.clone();
         let mut new = events.iter().filter(|e| e.seq > seen);
-        if !new.all(|e| show_event(node, view, e).is_some()) {
+        if !new.all(|e| show_event(node, &mut view, e).is_some()) {
             return;
         }
         if next.seq > seen {
@@ -116,7 +121,8 @@ impl Mesh {
             view.cursors.insert(node.into(), next);
         }
         view.hosts[0].updated_at = chrono::Utc::now();
-        entry.asked = Some(asked);
+        *shared = view;
+        entry.asked = asked;
     }
 }
 
@@ -130,6 +136,7 @@ pub(crate) fn changes_no_layout(view: &TopologyResponse, delta: &TopologyDeltaEv
                     p.session.clone(),
                     p.window_id.clone(),
                     p.window_index,
+                    p.window_name.clone(),
                     p.pane_index,
                     p.window_pane_count,
                 )
@@ -141,16 +148,15 @@ pub(crate) fn changes_no_layout(view: &TopologyResponse, delta: &TopologyDeltaEv
 
 /// None if the peer has to be asked what this means for its panes.
 fn show_event(node: &str, view: &mut TopologyResponse, e: &EventEnvelope) -> Option<()> {
-    /// They tell of conversations, tasks or machines, not of panes.
-    const OTHERS: [&str; 12] = [
-        "approval.",
+    /// They tell of conversations, tasks or machines, not of panes. The end of
+    /// a question is none of them: it can change what a pane is said to do.
+    const OTHERS: [&str; 10] = [
         "channel.",
         "device.",
         "dispatch.",
         "host.",
         "media.",
         "presence.",
-        "question.",
         "queue.",
         "reply.",
         "timeline.",
@@ -173,6 +179,10 @@ fn show_event(node: &str, view: &mut TopologyResponse, e: &EventEnvelope) -> Opt
             });
             // Headless workers have sessions as well, and no pane.
             if let Some(pane) = pane {
+                if pane.provider != runtime::provider(session.provider) {
+                    // An agent has just started. More is to be said of it.
+                    return None;
+                }
                 show_session(pane, &session);
             }
         }
@@ -182,11 +192,11 @@ fn show_event(node: &str, view: &mut TopologyResponse, e: &EventEnvelope) -> Opt
             let (done, read) = (p["doneRev"].as_u64()?, p["readThrough"].as_u64()?);
             let index = pane(view)?;
             let pane = &mut view.panes[index];
-            if state.provider == AgentProvider::Shell && pane.provider != AgentProvider::Shell {
-                // Its agent has ended. What the shell shows is not in here.
+            if state.provider != pane.provider {
+                // An agent has started or ended. What the pane shows then is
+                // not in here.
                 return None;
             }
-            pane.provider = state.provider;
             pane.state = state.state;
             pane.unread_done = done > read;
             pane.hook_msg = state.hook_msg;
@@ -240,6 +250,8 @@ fn show_event(node: &str, view: &mut TopologyResponse, e: &EventEnvelope) -> Opt
 mod tests {
     use std::{
         future::IntoFuture,
+        io::Write,
+        process::{Child, Command, Stdio},
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -262,7 +274,7 @@ mod tests {
     use tokio::{sync::watch, time::timeout};
 
     use super::*;
-    use crate::{peers::tests::node, runtime};
+    use crate::peers::tests::node;
 
     /// Two machines. The second one has a window with an agent.
     struct Pair {
@@ -272,13 +284,67 @@ mod tests {
         asked: Arc<AtomicUsize>,
         /// The owner does not answer, as when it sleeps.
         sleeps: Arc<AtomicBool>,
+        health: Arc<Health>,
+        /// What runs in its window, a shell that waits for a line.
+        program: Child,
         record: SessionRecord,
         tasks: Vec<tokio::task::JoinHandle<()>>,
         _keep: [(TempDir, watch::Sender<bool>); 2],
     }
 
+    struct Reporter {
+        owner: Mesh,
+        record: SessionRecord,
+    }
+
+    impl Reporter {
+        /// What a hook or the transcript reports.
+        fn turn(&mut self, status: SessionStatus, done: bool) -> Result<()> {
+            let session = &mut self.record.session;
+            session.status = status;
+            session.preview = format!("{status:?} {done}");
+            let state = PaneStateEvent {
+                pane_key: self.record.pane_key.parse()?,
+                provider: runtime::provider(session.provider),
+                state: runtime::state(status, done),
+                unread_done: done,
+                hook_msg: session.preview.clone(),
+                updated_at: chrono::Utc::now(),
+            };
+            let sessions = SessionService::new(self.owner.store.clone());
+            sessions.ingest(&self.record, &state, done, &[])?;
+            Ok(())
+        }
+
+        /// Until the other machine knows all of it.
+        async fn told(&self, gateway: &Mesh) -> Result<()> {
+            let wait = async {
+                loop {
+                    let seq = gateway.store.projected_cursor("owner")?.map(|c| c.seq);
+                    if seq == Some(self.owner.store.cursor()?.seq) {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), wait).await?
+        }
+    }
+
+    /// Requests for the health of the owner.
+    #[derive(Default)]
+    struct Health {
+        asked: AtomicUsize,
+        /// So many of the next ones get no answer.
+        to_lose: AtomicUsize,
+        /// They fail at once, as when there is no way to the owner.
+        is_refused: AtomicBool,
+    }
+
     impl Drop for Pair {
         fn drop(&mut self) {
+            let _ = self.program.kill();
+            let _ = self.program.wait();
             self.tasks.iter().for_each(|task| task.abort());
         }
     }
@@ -291,10 +357,25 @@ mod tests {
                 node("owner", "gateway", "http://127.0.0.1:0".into())?;
             let (dir, gateway, stop) = node("gateway", "owner", url)?;
             let (asked, sleeps) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
-            let (count, silent) = (asked.clone(), sleeps.clone());
+            let health = Arc::<Health>::default();
+            let shared = (asked.clone(), sleeps.clone(), health.clone());
             let watch = move |request: Request, next: Next| {
-                let (count, silent) = (count.clone(), silent.clone());
+                let (count, silent, health) = shared.clone();
                 async move {
+                    if request.uri().path() == crate::refusal::HEALTH {
+                        health.asked.fetch_add(1, SeqCst);
+                        if health.is_refused.load(SeqCst) {
+                            return http::StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        let one_less = |n: usize| n.checked_sub(1);
+                        if health
+                            .to_lose
+                            .fetch_update(SeqCst, SeqCst, one_less)
+                            .is_ok()
+                        {
+                            std::future::pending::<()>().await;
+                        }
+                    }
                     if request.uri().path() == "/peer/v1/topology" {
                         count.fetch_add(1, SeqCst);
                     }
@@ -313,7 +394,8 @@ mod tests {
             let tree = WorkspaceTreeService::new(owner.store.clone());
             let pane =
                 tree.create_initial_window("s", Some("default"), "w", "one", "p", (80, 24))?;
-            let pid = std::process::id();
+            let program = Command::new("/bin/sh").stdin(Stdio::piped()).spawn()?;
+            let pid = program.id();
             tree.mark_live(&ShimHandshake {
                 min_protocol_version: SHIM_PROTOCOL_VERSION,
                 max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
@@ -337,6 +419,8 @@ mod tests {
                 owner,
                 asked,
                 sleeps,
+                health,
+                program,
                 record,
                 tasks: vec![tokio::spawn(async { drop(server.await) })],
                 _keep: [(owner_dir, owner_stop), (dir, stop)],
@@ -353,35 +437,22 @@ mod tests {
             }
         }
 
-        /// What a hook or the transcript reports.
+        fn reporter(&self) -> Reporter {
+            Reporter {
+                owner: self.owner.clone(),
+                record: self.record.clone(),
+            }
+        }
+
         fn turn(&mut self, status: SessionStatus, done: bool) -> Result<()> {
-            let session = &mut self.record.session;
-            session.status = status;
-            session.preview = format!("{status:?} {done}");
-            let state = PaneStateEvent {
-                pane_key: self.record.pane_key.parse()?,
-                provider: runtime::provider(session.provider),
-                state: runtime::state(status, done),
-                unread_done: done,
-                hook_msg: session.preview.clone(),
-                updated_at: chrono::Utc::now(),
-            };
-            let sessions = SessionService::new(self.owner.store.clone());
-            sessions.ingest(&self.record, &state, done, &[])?;
+            let mut reporter = self.reporter();
+            reporter.turn(status, done)?;
+            self.record = reporter.record;
             Ok(())
         }
 
         async fn told(&self) -> Result<()> {
-            let wait = async {
-                loop {
-                    let seq = self.gateway.store.projected_cursor("owner")?.map(|c| c.seq);
-                    if seq == Some(self.owner.store.cursor()?.seq) {
-                        return Ok(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            };
-            timeout(Duration::from_secs(5), wait).await?
+            self.reporter().told(&self.gateway).await
         }
 
         /// What a client of the gateway sees of the owner.
@@ -473,8 +544,10 @@ mod tests {
         let tree = WorkspaceTreeService::new(pair.owner.store.clone());
         tree.create_window("s", "w2", "two", "p2")?;
         pair.told().await?;
-        pair.seen().await?;
         assert!(pair.gateway.followed_topology("owner").is_none());
+        let before = pair.asked.load(SeqCst);
+        pair.seen().await?;
+        assert!(pair.asked.load(SeqCst) > before);
 
         // Conversation that ended: the shell has another directory and title.
         let mut pair = Pair::new().await?;
@@ -509,12 +582,17 @@ mod tests {
             state
         };
         let current = state(json!({"doneRev": 4, "readThrough": 4}));
+        let mut other_agent = current.clone();
+        other_agent["provider"] = json!("codex");
         let cases = [
             ("timeline.append", json!({}), true),
             ("pane.state", current.clone(), true),
             // From a peer that is still to be updated.
             ("pane.state", state(json!({})), false),
+            // An agent has just started, or ended.
+            ("pane.state", other_agent, false),
             ("pane.layout", json!({"hostId": "owner"}), false),
+            ("question.resolved", json!({}), false),
             ("something.new", json!({}), false),
             (
                 "topology.delta",
@@ -535,7 +613,7 @@ mod tests {
             // Clients may know the event already.
             assert!(gateway.followed_topology("owner").is_none(), "{kind}");
             let events = [event(next.seq, kind, payload)];
-            gateway.follow_events("owner", next, &events, asked);
+            gateway.follow_events("owner", None, next, &events, asked);
             let view = gateway.followed_topology("owner");
             assert_eq!(view.is_some(), is_kept, "{kind}");
             if let Some(view) = view {
@@ -550,10 +628,11 @@ mod tests {
         }
 
         gateway.fetch_topology("owner", false).await?;
-        let mut followed = gateway.followed.lock().unwrap();
-        let entry = followed.get_mut("owner").context("not followed")?;
-        entry.asked = entry.asked.and_then(|at| at.checked_sub(FRESH));
-        drop(followed);
+        {
+            let mut followed = gateway.followed.lock().unwrap();
+            let entry = followed.get_mut("owner").context("not followed")?;
+            entry.asked = entry.asked.and_then(|at| at.checked_sub(FRESH));
+        }
         assert!(gateway.followed_topology("owner").is_none(), "too old");
 
         gateway.fetch_topology("owner", false).await?;
@@ -561,6 +640,195 @@ mod tests {
         pair.tasks[0].abort();
         gateway.fetch_topology("owner", false).await?;
         assert!(gateway.followed_topology("owner").is_none(), "offline");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_misses_events_does_not_serve() -> Result<()> {
+        let pair = Pair::new().await?;
+        let gateway = &pair.gateway;
+        let state = |seq, done: Value| EventEnvelope {
+            seq,
+            ts: chrono::Utc::now(),
+            event_type: "pane.state".into(),
+            session_id: None,
+            payload: json!({"paneKey": pair.record.pane_key, "provider": "claude",
+                "state": "running", "unreadDone": false, "hookMsg": "", "doneRev": done,
+                "readThrough": 0, "updatedAt": chrono::Utc::now()}),
+        };
+        let view = gateway.fetch_topology("owner", false).await?;
+        let (epoch, seq) = (view.hosts[0].log_epoch, view.latest_seq);
+        let at = |seq| HostCursor {
+            log_epoch: epoch,
+            seq,
+        };
+        let done = || gateway.topologies.lock().unwrap()["owner"].panes[0].done_rev;
+
+        // The events before this one are not in the answer.
+        let asked = gateway.expect_events("owner", at(seq + 9));
+        let event = [state(seq + 9, json!(7))];
+        gateway.follow_events("owner", Some(at(seq + 8)), at(seq + 9), &event, asked);
+        assert!(gateway.followed_topology("owner").is_none());
+        assert_eq!(done(), 0);
+        // They are not in this one either.
+        gateway.fetch_topology("owner", false).await?;
+        assert!(gateway.followed_topology("owner").is_none());
+
+        // An answer from before the log began anew comes late.
+        gateway.followed.lock().unwrap().clear();
+        gateway.expect_events(
+            "owner",
+            HostCursor {
+                log_epoch: epoch + 1,
+                seq: 1,
+            },
+        );
+        gateway.topologies.lock().unwrap().clear();
+        gateway.fetch_topology("owner", false).await?;
+        assert!(gateway.followed_topology("owner").is_none());
+
+        // Only the first one of two is understood.
+        gateway.followed.lock().unwrap().clear();
+        gateway.fetch_topology("owner", false).await?;
+        assert!(gateway.followed_topology("owner").is_some());
+        let asked = gateway.expect_events("owner", at(seq + 2));
+        let events = [state(seq + 1, json!(7)), state(seq + 2, Value::Null)];
+        gateway.follow_events("owner", Some(at(seq)), at(seq + 2), &events, asked);
+        assert!(gateway.followed_topology("owner").is_none());
+        assert_eq!(done(), 0, "half of the events");
+        Ok(())
+    }
+
+    /// Clients read on after `latest_seq`. What came before it has to be in the
+    /// panes, or nobody ever tells them.
+    async fn a_turn_ends_while_the_panes_are_read(is_followed: bool) -> Result<()> {
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        if !is_followed {
+            pair.gateway.unfollow("owner");
+        }
+        // While this machine looks at its own panes, a turn ends on the
+        // other one, whose panes may have been read by then.
+        let mut late = pair.reporter();
+        let (gateway, asked) = (pair.gateway.clone(), pair.asked.clone());
+        let before = asked.load(SeqCst);
+        let event = async move {
+            if !is_followed {
+                let is_asked = async {
+                    while asked.load(SeqCst) == before {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                };
+                let _ = timeout(Duration::from_millis(500), is_asked).await;
+            }
+            late.turn(SessionStatus::Idle, true).unwrap();
+            late.told(&gateway).await.unwrap();
+        };
+        let point = "the panes of this machine";
+        (pair.gateway.pauses.lock().unwrap()).insert(point, Box::pin(event));
+
+        let view = pair.gateway.aggregate_topology().await?;
+        let events = pair.gateway.store.events_after(0, 1000)?.events;
+        let known = events.iter().filter(|e| e.seq <= view.latest_seq);
+        let done = known.filter_map(|e| e.payload["doneRev"].as_u64()).max();
+        assert_eq!(done, Some(1), "the event is part of the answer");
+        let key = pair.record.pane_key.parse()?;
+        let pane = view.panes.iter().find(|p| p.key == key);
+        assert_eq!(pane.context("no pane")?.done_rev, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn followed_panes_are_never_older_than_the_number_of_the_answer() -> Result<()> {
+        a_turn_ends_while_the_panes_are_read(true).await
+    }
+
+    #[tokio::test]
+    async fn panes_that_were_asked_for_are_never_older_than_the_number_either() -> Result<()> {
+        a_turn_ends_while_the_panes_are_read(false).await
+    }
+
+    /// Nobody asks for the panes, and then the peer goes away.
+    #[tokio::test]
+    async fn the_last_known_panes_of_a_peer_have_all_that_it_told() -> Result<()> {
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        pair.gateway.unfollow("owner");
+        pair.turn(SessionStatus::Idle, true)?;
+        pair.told().await?;
+        pair.sleeps.store(true, SeqCst);
+        let view = pair.gateway.aggregate_topology().await?;
+        let host = view.hosts.iter().find(|h| h.id == "owner");
+        assert!(!host.context("no host")?.online);
+        let pane = view.panes.iter().find(|p| p.key.node_id() == "owner");
+        assert_eq!(pane.context("no pane")?.done_rev, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn another_program_in_front_reaches_the_clients_of_another_machine() -> Result<()> {
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.owner.scan_once().await?;
+        pair.follow().await?;
+        let command = || {
+            let view = pair.gateway.followed_topology("owner")?;
+            Some(view.panes[0].fg_command.clone())
+        };
+        assert_eq!(command().as_deref(), Some("sh"));
+        let mut line = pair.program.stdin.take().context("no input")?;
+        writeln!(line, "exec sleep 60")?;
+        let comm = format!("/proc/{}/comm", pair.program.id());
+        let is_there = async {
+            while std::fs::read_to_string(&comm).is_ok_and(|name| name != "sleep\n") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // A snapshot of the processes is used again for a while.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        };
+        timeout(Duration::from_secs(5), is_there).await?;
+        let before = pair.asked.load(SeqCst);
+        pair.owner.shown.lock().unwrap().pass_pause();
+        pair.owner.scan_once().await?;
+        let is_told = async {
+            while command().as_deref() != Some("sleep") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(3), is_told).await?;
+        assert_eq!(pair.asked.load(SeqCst), before, "it was asked for this");
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_with_another_name_is_a_change_of_the_layout() -> Result<()> {
+        let pane = |name: &str| -> Result<PaneSummary> {
+            Ok(serde_json::from_value(json!({
+                "key":"owner:p","backend":"native","paneId":"p","session":"s","windowId":"w",
+                "windowIndex":0,"windowName":name,"paneIndex":0,"windowPaneCount":1,"panePid":1,
+                "paneTty":"","fgCommand":name,"cwd":"","title":"","provider":"shell",
+                "state":"idle","unreadDone":false,"doneRev":0,"readThrough":0,"hookMsg":"",
+                "displayName":"","dirName":"","summary":"","ctxPct":0,"modelId":"",
+                "modelLabel":"","quotaText":"","quotaPct":0,"pinned":false,"attached":false,
+            }))?)
+        };
+        let view = TopologyResponse {
+            panes: vec![pane("one")?],
+            ..Default::default()
+        };
+        let delta = |pane| TopologyDeltaEvent {
+            upserted_panes: vec![pane],
+            removed_pane_keys: vec![],
+            reason: String::new(),
+        };
+        let mut same_name = pane("two")?;
+        same_name.window_name = "one".into();
+        assert!(changes_no_layout(&view, &delta(same_name)));
+        // The windows have it as well, and are not in the event.
+        assert!(!changes_no_layout(&view, &delta(pane("two")?)));
         Ok(())
     }
 
@@ -591,16 +859,36 @@ mod tests {
         };
         tokio::time::sleep(SILENCE * 3).await;
         assert!(is_online(), "it is quiet, but it answers");
+        let health = pair.health.clone();
+        let stays = async |time| {
+            let end = Instant::now() + time;
+            while Instant::now() < end {
+                assert!(is_online(), "a short loss is reported");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let asked = async |more| {
+            let goal = health.asked.load(SeqCst) + more;
+            while health.asked.load(SeqCst) < goal {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
         // One lost request.
-        pair.sleeps.store(true, SeqCst);
-        tokio::time::sleep(PATIENCE / 2).await;
-        pair.sleeps.store(false, SeqCst);
-        tokio::time::sleep(SILENCE * 2).await;
-        assert!(is_online(), "a short loss is not reported");
+        health.to_lose.store(1, SeqCst);
+        timeout(SILENCE * 5, asked(1)).await?;
+        stays(SILENCE * 2).await;
+        assert_eq!(health.to_lose.load(SeqCst), 0);
+        // For a moment there is no way to it, so a request fails at once.
+        health.is_refused.store(true, SeqCst);
+        timeout(SILENCE * 5, asked(1)).await?;
+        stays(PATIENCE / 2).await;
+        health.is_refused.store(false, SeqCst);
+        stays(SILENCE * 2).await;
 
+        let before = health.asked.load(SeqCst);
         pair.sleeps.store(true, SeqCst);
         let time = until(false).await?;
-        assert!(time >= PATIENCE * 2, "{time:?}");
+        assert!(health.asked.load(SeqCst) >= before + 2);
         assert!(time < SILENCE + PATIENCE * 6, "{time:?}");
         assert!(pair.gateway.followed_topology("owner").is_none());
         pair.sleeps.store(false, SeqCst);

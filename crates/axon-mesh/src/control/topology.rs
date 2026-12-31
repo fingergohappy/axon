@@ -1,7 +1,7 @@
 //! Take the owner view once. Peer responses are never themselves aggregated.
 use crate::{Mesh, runtime, workers::gate};
 use anyhow::{Context, Result};
-use axon_dispatch::{SessionService, Snapshot, read_state::PaneMeta};
+use axon_dispatch::{SessionService, Snapshot, read_state::PaneMeta, tree::PaneInstance};
 use axon_mux::{
     proc::{LAUNCH_COMMAND_ENV, ProcessSnapshot, read_start_time},
     read_process_env_keys,
@@ -21,6 +21,7 @@ use futures_util::future::join_all;
 use std::{
     collections::HashMap,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -128,6 +129,22 @@ fn launch_command(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+/// A snapshot serves for a while, but a pane may have been opened since. Peers
+/// keep what they are told, so it must not be without its program.
+fn processes_of(panes: &[PaneInstance]) -> std::io::Result<Arc<ProcessSnapshot>> {
+    let snapshot = ProcessSnapshot::capture_cached(Duration::from_millis(350))?;
+    let is_missing = |p: &PaneInstance| {
+        let pid = p.child_pid.unwrap_or_default();
+        p.child_start_time.is_some()
+            && snapshot.get(pid).is_none()
+            && read_start_time(pid) == p.child_start_time
+    };
+    match panes.iter().any(is_missing) {
+        true => ProcessSnapshot::capture_cached(Duration::ZERO),
+        false => Ok(snapshot),
+    }
+}
+
 fn started_at(pid: u32) -> Option<DateTime<Utc>> {
     DateTime::<Utc>::from(axon_mux::proc::started_at(pid)?).with_nanosecond(0)
 }
@@ -142,6 +159,8 @@ fn dir_name(path: &str) -> String {
 
 impl Mesh {
     pub(crate) async fn local_topology(&self) -> Result<TopologyResponse> {
+        #[cfg(test)]
+        self.pause("the panes of this machine").await;
         // Never run ps, read /proc or touch SQLite on the reactor, and keep
         // the database permit free while the OS process snapshot is taken.
         let (snapshot, sessions) = self
@@ -191,8 +210,8 @@ impl Mesh {
             .map(|w| (&w.summary.window_id, &w.summary))
             .collect();
         let processes = (!workspace.pane_instances.is_empty())
-            .then(|| ProcessSnapshot::capture_cached(Duration::from_millis(350)))
-            .and_then(Result::ok);
+            .then(|| processes_of(&workspace.pane_instances).ok())
+            .flatten();
         let mut panes = vec![];
         for p in workspace.pane_instances {
             if p.lifecycle_state != PaneLifecycleState::Live {
@@ -301,11 +320,11 @@ impl Mesh {
     pub(crate) async fn aggregate_topology(&self) -> Result<TopologyResponse> {
         let mut nodes: Vec<_> = self.peers.keys().collect();
         nodes.sort();
-        let (local, remote) = tokio::join!(
-            self.local_topology(),
-            join_all(nodes.into_iter().map(|node| self.peer_topology(node)))
-        );
-        let mut view = local?;
+        // Clients read on after the number that this machine gives, so what is
+        // known here of the peers has to be in their panes. In the other order
+        // an event in between would be in neither.
+        let mut view = self.local_topology().await?;
+        let remote = join_all(nodes.into_iter().map(|node| self.peer_topology(node))).await;
         for peer in remote {
             let peer = peer?;
             view.cursors.extend(peer.cursors);
