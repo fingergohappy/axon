@@ -5,11 +5,12 @@ use anyhow::{Context, Result};
 use axon_dispatch::{SessionRecord, SessionService, tree::WorkspaceTreeService};
 use axon_proto::{
     v1::{ProviderId, SessionStatus, TimelineItem},
-    v2::ShimExitRecord,
+    v2::{DispatchDeliveryMode, DispatchStatus, ShimExitRecord},
 };
 use serde_json::{Value, json};
 
-use crate::{Mesh, agent_fixture::AgentFixture, runtime::hook_from};
+use crate::{Mesh, agent_fixture::AgentFixture, runtime::hook_from, way_out_tests, workers::gate};
+use axon_mux::Mux;
 
 const MAIN: &str = "11111111-2222-4333-8444-555555555555";
 const SUB: &str = "11111111-2222-4333-8444-555555555554";
@@ -437,5 +438,182 @@ async fn agy_goes_on_with_its_timeline_when_a_subagent_begins() -> Result<()> {
     let words: Vec<_> = all.iter().map(|i| &*i.markdown).collect();
     assert_eq!(words, ["one", "two", "three"]);
     f.close().await;
+    Ok(())
+}
+
+/// An agy with an empty box that has ended its turn, while its subagent works.
+struct Waiting {
+    f: AgentFixture,
+    /// How often it was woken.
+    turns: std::cell::Cell<i64>,
+    subagent: bool,
+}
+
+impl Waiting {
+    /// Without a `subagent` it is really idle, and all else is the same.
+    async fn new(subagent: bool) -> Result<Self> {
+        let f = way_out_tests::resting("agy").await?;
+        let w = Self {
+            f,
+            turns: 0.into(),
+            subagent,
+        };
+        w.hook("SessionStart", MAIN, json!({}))?;
+        w.hook("PreInvocation", MAIN, json!({"initialNumSteps": 1}))?;
+        if !subagent {
+            w.stop(MAIN, true)?;
+            return Ok(w);
+        }
+        w.hook("SessionStart", SUB, json!({}))?;
+        w.stop(MAIN, false)?;
+        Ok(w)
+    }
+
+    fn hook(&self, event: &str, id: &str, more: Value) -> Result<bool> {
+        let mut raw = json!({"hookEventName": event, "conversationId": id,
+            "rootConversationId": MAIN, "cwd": "/w", "transcriptPath": ""});
+        let more = more.as_object().context("no object")?.clone();
+        raw.as_object_mut().context("no object")?.extend(more);
+        hook_from(&self.f.mesh, &self.f.pane, "agy", raw)
+    }
+
+    fn stop(&self, id: &str, fully_idle: bool) -> Result<bool> {
+        let more = json!({"terminationReason": "NO_TOOL_CALL", "error": "",
+            "fullyIdle": fully_idle});
+        self.hook("Stop", id, more)
+    }
+
+    /// What the message has begun ends, and the subagent still works.
+    fn answers(&self) -> Result<()> {
+        self.turns.set(self.turns.get() + 1);
+        let more = json!({"initialNumSteps": 1 + 4 * self.turns.get()});
+        self.hook("PreInvocation", MAIN, more)?;
+        self.stop(MAIN, !self.subagent)?;
+        if self.subagent {
+            assert_eq!(self.told()?, (SessionStatus::Running, 0));
+        }
+        Ok(())
+    }
+
+    fn record(&self) -> Result<SessionRecord> {
+        let sessions = SessionService::new(self.f.mesh.store.clone());
+        let record = sessions.by_instance(self.f.pane.instance_id.as_str())?;
+        record.context("a session")
+    }
+
+    /// What clients see, and how often the user was told of an end.
+    fn told(&self) -> Result<(SessionStatus, u64)> {
+        let store = &self.f.mesh.store;
+        let status = SessionService::new(store.clone()).as_told(self.record()?.session)?;
+        let read = axon_dispatch::ReadStateService::new(store.clone());
+        Ok((status.status, read.get(&self.f.pane.pane_key)?.done_rev))
+    }
+
+    async fn delivers(&self, id: &str) -> Result<bool> {
+        let request = self.f.dispatch(id, DispatchDeliveryMode::Queue)?;
+        self.f.mesh.submit(&request).await?;
+        way_out_tests::deliver(&self.f).await?;
+        let service = axon_dispatch::DispatchService::new(self.f.mesh.store.clone());
+        Ok(service.receipt(id)?.status == DispatchStatus::Delivered)
+    }
+}
+
+/// Which messages have not arrived at once.
+async fn waits(w: &Waiting) -> Result<Vec<String>> {
+    let mut waits = Vec::new();
+    for delivery in ["auto", "queue", "cut_in", "interrupt"] {
+        let text = format!("by {}", delivery.replace('_', " "));
+        let sent = way_out_tests::send(&w.f, &text, delivery).await?;
+        if w.subagent {
+            // The phone takes over the session of the response.
+            assert_eq!(sent["session"]["status"], "running", "{delivery}");
+        }
+        if delivery == "queue" {
+            // That one goes with the next round of the daemon.
+            way_out_tests::deliver(&w.f).await?;
+        } else if sent["deliveryApplied"] == "queued" {
+            waits.push(format!("{delivery}: queued"));
+        }
+        if !w.f.received_now()?.contains(&text) {
+            waits.push(delivery.into());
+        }
+        w.answers()?;
+    }
+    for id in ["d-1", "reply-1"] {
+        if !w.delivers(id).await? {
+            waits.push(id.into());
+        }
+        w.answers()?;
+    }
+    Ok(waits)
+}
+
+/// Its own turn is over and its box is empty, so nothing has to wait, for up to two hours.
+#[tokio::test]
+async fn messages_reach_agy_at_once_while_it_waits_for_subagents() -> Result<()> {
+    let idle = Waiting::new(false).await?;
+    assert_eq!(waits(&idle).await?, [""; 0]);
+    let w = Waiting::new(true).await?;
+    assert_eq!(w.told()?, (SessionStatus::Running, 0));
+    assert_eq!(waits(&w).await?, [""; 0]);
+    assert_eq!(w.record()?.session.status, SessionStatus::Idle);
+    // There was nothing to stop.
+    let escapes = |f: &AgentFixture| -> Result<usize> {
+        let keys = f.received_now()?.replace("\x1b[", "");
+        Ok(keys.matches('\x1b').count())
+    };
+    assert_eq!(escapes(&w.f)?, escapes(&idle.f)?);
+    idle.f.close().await;
+
+    w.stop(SUB, true)?;
+    w.hook("PreInvocation", MAIN, json!({"initialNumSteps": 90}))?;
+    w.stop(MAIN, true)?;
+    assert_eq!(w.told()?, (SessionStatus::Idle, 1));
+    w.f.close().await;
+    Ok(())
+}
+
+/// The same without the box, which has unsent text of the user.
+#[tokio::test]
+async fn messages_reach_agy_by_its_command_while_it_waits_for_subagents() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let w = Waiting::new(true).await?;
+    let (mesh, key) = (&w.f.mesh, &w.f.pane.pane_key);
+    let program = w.f.dir().join("bin/agy");
+    std::fs::create_dir_all(w.f.dir().join("bin"))?;
+    let log = w.f.dir().join("log");
+    let answer = format!(r#"{{"response":{{"sendMessage":{{"recipientId":"{MAIN}"}}}}}}"#);
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{answer}'\n",
+            log.display()
+        ),
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+    *mesh.courier.programs.lock().unwrap() = Some((w.f.dir().join("bin"), MAIN.into()));
+    let agent = mesh.mux.inspect_pane_processes(key.pane_id()).await?;
+    let gate::Foreground::Agent(front) = gate::foreground(&agent) else {
+        anyhow::bail!("no agent");
+    };
+    let id = &w.f.pane.instance_id;
+    mesh.courier.connect(id, front.pid, "localhost:1", "secret");
+    w.f.keys("my unsent text").await?;
+
+    let mut waits = Vec::new();
+    let sent = way_out_tests::send(&w.f, "by phone", "auto").await?;
+    if sent["deliveryApplied"] == "queued" {
+        waits.push("phone");
+    }
+    w.answers()?;
+    for id in ["d-1", "reply-1"] {
+        if !w.delivers(id).await? {
+            waits.push(id);
+        }
+        w.answers()?;
+    }
+    assert!(waits.is_empty(), "{waits:?}");
+    assert!(std::fs::read_to_string(log)?.contains("by phone"));
+    w.f.close().await;
     Ok(())
 }

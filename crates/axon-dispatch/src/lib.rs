@@ -16,6 +16,7 @@ mod referrals;
 mod registry;
 mod session;
 mod store;
+pub mod subagents;
 pub mod templates;
 pub mod tree;
 pub mod watchdog;

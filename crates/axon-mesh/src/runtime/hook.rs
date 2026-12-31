@@ -13,7 +13,9 @@ use axon_proto::{
     },
     v2::PaneLifecycleState,
 };
-use axon_providers::{NormalizedHookEvent, NormalizedHookEventType as Event, clip_line};
+use axon_providers::{
+    NormalizedHookEvent, NormalizedHookEventType as Event, SubagentReport, clip_line,
+};
 use axum::{Extension, Json, extract::State};
 use chrono::Utc;
 use serde::Deserialize;
@@ -308,10 +310,8 @@ impl Mesh {
             payload["agent_id"] = id.into();
         }
         let Some(event) = adapter.normalize_hook(&payload) else {
-            // Agy ends its turn to wait for its subagents, and this one still works.
-            if by_subagent && let Some(root) = payload["rootConversationId"].as_str() {
-                let sessions = SessionService::new(self.store.clone());
-                sessions.put_off_longer(instance_id.as_str(), root)?;
+            if let Some(report) = adapter.subagent_report(&payload) {
+                self.note_subagent(&instance_id, req.provider, &report)?;
             }
             return Ok(Taken::default());
         };
@@ -526,6 +526,17 @@ impl Mesh {
             record.session.status = SessionStatus::Running;
         }
         let status = record.session.status;
+        // Nothing goes on any more. No other hook of the agent says that of its subagents: it may end
+        // its turn to wait for one that has just ended.
+        if event.provider_id == ProviderId::Agy
+            && kind == Event::TurnDone
+            && event.fully_idle == Some(true)
+            && !super::reply::is_interruption(&event.summary)
+        {
+            self.providers.track_tasks(&mut record, |tasks| {
+                tasks.end_all_subagents(Utc::now());
+            });
+        }
         let done = apply_hook(&mut record, &event);
         // Only a subagent goes on.
         if kind == Event::ToolUse && turn_over {
@@ -612,6 +623,32 @@ impl Mesh {
             ask,
             referral: referral.map(|r| (r.id, instance_id, true)),
         })
+    }
+
+    /// Changes nothing but the list of tasks. Whether clients see the agent as running follows from
+    /// that, see `subagents` in axon-dispatch.
+    fn note_subagent(
+        &self,
+        instance: &InstanceId,
+        provider: ProviderId,
+        report: &SubagentReport,
+    ) -> Result<()> {
+        let sessions = SessionService::new(self.store.clone());
+        let Some(mut record) = sessions.by_instance(instance.as_str())?.filter(|r| {
+            // Those of an earlier conversation say nothing about this one.
+            let is_its_own = r.native_session_id == report.root;
+            r.active && r.session.provider == provider && is_its_own
+        }) else {
+            return Ok(());
+        };
+        let before = record.session.background_tasks.clone();
+        self.providers.track_tasks(&mut record, |tasks| {
+            tasks.report_subagent(&report.id, report.ended, Utc::now());
+        });
+        if record.session.background_tasks != before {
+            self.publish_session(&mut record, false, &[])?;
+        }
+        Ok(())
     }
 
     fn request_input(

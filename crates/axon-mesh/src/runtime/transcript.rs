@@ -400,6 +400,7 @@ impl Mesh {
             }
             record.state_known = true;
             let end = self.providers.turns.entry(&run, &entry);
+            let is_old = self.providers.turns.has_gone_on(&run, &entry);
             match entry.role.as_str() {
                 "user" if starts_turn(&entry) => said = Some(words::DONE.into()),
                 "assistant" if !entry.text.trim().is_empty() => said = Some(entry.text.clone()),
@@ -464,10 +465,13 @@ impl Mesh {
                                 d.reported();
                             }
                         })?;
-                        saw_activity_or_bg_finish = true;
-                        completed = false;
-                        (has_end, found) = (false, None);
-                        session.status = SessionStatus::Running;
+                        // Otherwise the turn that it has begun may be over.
+                        if !is_old {
+                            saw_activity_or_bg_finish = true;
+                            completed = false;
+                            (has_end, found) = (false, None);
+                            session.status = SessionStatus::Running;
+                        }
                     }
                     "tool" | "thinking" | "tool_result" => {
                         saw_activity_or_bg_finish = true;
@@ -478,7 +482,7 @@ impl Mesh {
                     "question" if !self.has_reported(&pane.instance_id) => {
                         session.status = SessionStatus::Waiting;
                     }
-                    "assistant" if entry.is_final == Some(true) => {
+                    "assistant" if entry.is_final == Some(true) && !is_old => {
                         // It had gone on after all.
                         if session.status == SessionStatus::Idle
                             && let Some(at) = written(&entry)

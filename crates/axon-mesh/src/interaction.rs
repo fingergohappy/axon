@@ -129,7 +129,33 @@ struct Request {
 
 pub(crate) use answers::{NobodyWaits, answer_for_lead, refuse_for_lead};
 
+/// The session in a response takes the place of the one that a client has, so it has to say what the
+/// events say. See `SessionService::as_told`.
+pub(crate) async fn as_told(m: &Mesh, mut response: Value) -> Value {
+    if let Ok(session) = serde_json::from_value(response["session"].clone())
+        && let Ok(told) = m
+            .db(move |m| Ok(SessionService::new(m.store.clone()).as_told(session)?))
+            .await
+    {
+        // Whatever goes wrong here, what was asked for is done.
+        response["session"] = json!(told);
+    }
+    response
+}
+
 pub(crate) async fn handle(
+    m: &Mesh,
+    record: SessionRecord,
+    action: &str,
+    qid: Option<String>,
+    method: Method,
+    body: Value,
+) -> Result<Value> {
+    let response = act(m, record, action, qid, method, body).await?;
+    Ok(as_told(m, response).await)
+}
+
+async fn act(
     m: &Mesh,
     record: SessionRecord,
     action: &str,
