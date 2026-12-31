@@ -32,6 +32,9 @@ pub(crate) struct Boxed {
     /// Whether a report of just this text can mean that there was nothing else in
     /// the box. Otherwise it is that of an earlier message with the same words.
     may_be_alone: bool,
+    begun_at: chrono::DateTime<chrono::Utc>,
+    /// The same words went before it, and their report has not come yet.
+    is_repeated: bool,
 }
 
 /// What stood in the box before a message.
@@ -82,14 +85,20 @@ impl DraftState {
         }
     }
 
-    /// The agent has carried out a command, and does not say which. It is the one that
-    /// was sent if nothing else can have been.
-    pub(crate) fn command_reported(&mut self) {
+    /// The agent has carried out this command. With anything else in the box it would
+    /// have been another one, or a prompt.
+    pub(crate) fn command_reported(
+        &mut self,
+        command: &str,
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
         self.boxed.take_if(|message| {
             message.text.starts_with('/')
-                && message.may_be_alone
+                && message.text == without_space(command)
+                && message.entered_at.is_some()
                 && !message.is_disturbed
-                && (message.entered_at).is_some_and(|at| at.elapsed() < REPORTED_WITHIN)
+                && !message.is_repeated
+                && at.is_some_and(|at| at >= message.begun_at)
         });
     }
 }
@@ -199,9 +208,12 @@ impl Mesh {
             _ => Before::Unsure,
         };
         let id = next_number();
+        let text = without_space(text);
         draft.boxed = Some(Boxed {
             id,
-            text: without_space(text),
+            is_repeated: draft.boxed.as_ref().is_some_and(|m| m.text == text),
+            begun_at: chrono::Utc::now(),
+            text,
             entered_at: None,
             is_disturbed: self.has_keys_under_way(instance) || !draft.tracker.is_between_keys(),
             may_be_alone: draft.tracker.may_be_empty() && !may_be_late,

@@ -520,33 +520,52 @@ async fn a_turn_settles_a_message_that_was_alone_in_the_box() -> Result<()> {
     Ok(())
 }
 
-/// Claude only tells that a command is over, as after the phone has changed the model.
+/// Claude tells which command is over, as after the phone has changed the model.
 #[tokio::test]
 async fn the_end_of_a_command_settles_the_one_that_was_sent() -> Result<()> {
     let f = resting("claude").await?;
     let id = &f.pane.instance_id;
     let is_open = || f.mesh.drafts.lock().unwrap()[id].boxed.is_some();
-    // Seconds since the last message, what is sent, whether keys came in between,
-    // whether it is settled.
-    for (seconds, text, is_disturbed, settles) in [
-        (31, "/model sonnet", false, true),
-        (31, "/model sonnet", true, false),
-        (5, "/model sonnet", false, false),
-        (31, "no command", false, false),
-    ] {
-        sent_before(&f, seconds);
+    let model = "/model sonnet";
+    let send = |text: &str| {
         let (number, _) = f.mesh.message_begins(id, text).expect("a draft");
-        let over = |d: &mut crate::DraftState| d.command_reported();
-        // That was another one.
-        f.mesh.settle_input(id, over)?;
-        assert!(is_open());
         f.mesh.message_ended(id, number, true);
-        if is_disturbed {
-            f.mesh.settle_input(id, |d| d.disturb())?;
-        }
-        f.mesh.settle_input(id, over)?;
-        assert_eq!(is_open(), !settles, "{seconds} {text} {is_disturbed}");
+    };
+    let over = |command: &str, at: chrono::DateTime<chrono::Utc>| {
+        f.mesh
+            .settle_input(id, |d| d.command_reported(command, Some(at)))
+    };
+    // Also just after another message, such as the model before the effort.
+    send(model);
+    over(model, chrono::Utc::now())?;
+    assert!(!is_open());
+    // The end of a shell command, and that of another one.
+    send(model);
+    for other in ["", "/effort high", "/model sonnet high"] {
+        over(other, chrono::Utc::now())?;
+        assert!(is_open(), "{other}");
     }
+    // The same command, but an earlier one.
+    over(model, chrono::Utc::now() - chrono::TimeDelta::seconds(60))?;
+    assert!(is_open());
+    // Nobody knows which of the two is over.
+    send(model);
+    over(model, chrono::Utc::now())?;
+    assert!(is_open());
+    f.mesh.settle_input(id, |d| d.boxed = None)?;
+    // It is not entered yet.
+    let (number, _) = f.mesh.message_begins(id, model).expect("a draft");
+    over(model, chrono::Utc::now())?;
+    assert!(is_open());
+    f.mesh.message_ended(id, number, true);
+    // Somebody has pressed a key since.
+    f.mesh.settle_input(id, |d| d.disturb())?;
+    over(model, chrono::Utc::now())?;
+    assert!(is_open());
+    f.mesh.settle_input(id, |d| d.boxed = None)?;
+    send("no command");
+    over("no command", chrono::Utc::now())?;
+    assert!(is_open());
     f.close().await;
     Ok(())
 }

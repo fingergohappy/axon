@@ -400,7 +400,7 @@ impl Mesh {
             if entry.role == axon_providers::COMMAND_DONE {
                 self.settle_input(&pane.instance_id, |d| {
                     d.reported();
-                    d.command_reported();
+                    d.command_reported(&entry.text, written(&entry));
                 })?;
                 // Nothing else ends what a command has begun. But one that was
                 // typed during a turn does not end that.

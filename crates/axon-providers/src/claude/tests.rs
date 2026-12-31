@@ -377,12 +377,16 @@ async fn interruptions_and_commands_are_reported_live_and_hidden_from_history() 
         .poll_transcript(&r, None, &env)
         .await
         .unwrap();
-    let done = json!({"type":"user","message":{"role":"user",
-        "content":"<local-command-stdout>Set model</local-command-stdout>"}});
+    let said = |content: &str| json!({"type":"user","message":{"role":"user","content":content}});
+    let name = said(
+        "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>sonnet</command-args>",
+    );
+    let done = said("<local-command-stdout>Set model</local-command-stdout>");
+    let shell = said("<bash-stdout>ok</bash-stdout><bash-stderr></bash-stderr>");
     write(
         tmp.path(),
         "demo.jsonl",
-        &format!("{user}\n{stop}\n{done}\n"),
+        &format!("{user}\n{stop}\n{name}\n{done}\n{shell}\n{done}\n{name}\n{shell}\n"),
     );
     let next = ClaudeProvider
         .poll_transcript(&r, first.next_cursor.as_ref(), &env)
@@ -391,8 +395,16 @@ async fn interruptions_and_commands_are_reported_live_and_hidden_from_history() 
     let roles = |e: &[crate::ChatEntry]| e.iter().map(|e| e.role.clone()).collect::<Vec<_>>();
     assert_eq!(
         roles(&next.entries),
-        [crate::INTERRUPT, crate::COMMAND_DONE]
+        [
+            crate::INTERRUPT,
+            crate::COMMAND_DONE,
+            crate::COMMAND_DONE,
+            crate::COMMAND_DONE,
+            crate::COMMAND_DONE
+        ]
     );
+    let commands: Vec<_> = next.entries[1..].iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(commands, ["/model sonnet", "", "", ""]);
     let (history, _) = ClaudeProvider.fetch_history(&r, 10, &env).await.unwrap();
     assert_eq!(roles(&history), ["user"]);
 }

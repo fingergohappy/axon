@@ -214,11 +214,30 @@ pub(super) fn parse_indexed(lines: &[crate::transcript_io::RawLine]) -> Vec<Chat
     entries
 }
 
+/// The command that a record of one is about, as it was typed.
+fn command_of(content: &str) -> String {
+    let part = |tag: &str| {
+        let (_, rest) = content.split_once(&format!("<{tag}>"))?;
+        Some(rest.split_once(&format!("</{tag}>"))?.0.trim())
+    };
+    match part("command-name") {
+        Some(name) if content.starts_with("<command-name>") => {
+            format!("{name} {}", part("command-args").unwrap_or_default())
+                .trim_end()
+                .to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
 /// Like `parse_indexed`, plus an `INTERRUPT` entry where the user stopped the
-/// turn. It changes the session state and is never shown.
+/// turn, and a `COMMAND_DONE` entry with the command after each. They change the
+/// session state and are never shown.
 pub(super) fn parse_live(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEntry> {
     let mut out = Vec::new();
     let mut previous = String::new();
+    // Claude notes it just before what it has answered.
+    let mut command = String::new();
     for line in lines {
         let Ok(rec) = serde_json::from_str::<Value>(&line.text) else {
             continue;
@@ -272,10 +291,15 @@ pub(super) fn parse_live(lines: &[crate::transcript_io::RawLine]) -> Vec<ChatEnt
                     t.starts_with("<local-command-std") || t.starts_with("<bash-std")
                 }) =>
             {
-                line_out.push(entry(COMMAND_DONE, String::new(), ts));
+                let is_shell = (rec["message"]["content"].as_str())
+                    .is_some_and(|t| t.trim_start().starts_with("<bash-std"));
+                let done = std::mem::take(&mut command);
+                let done = if is_shell { String::new() } else { done };
+                line_out.push(entry(COMMAND_DONE, done, ts));
             }
             "user" => {
                 previous.clear();
+                command = command_of(field(&rec["message"], "content"));
                 user(&rec, &rec["message"]["content"], ts, &mut line_out);
             }
             "assistant" if rec["isMeta"] != true => {
