@@ -200,7 +200,10 @@ impl Mesh {
                 );
                 Ok(h)
             }) {
-            Ok(h) => h,
+            Ok(h) => {
+                self.heard.lock().unwrap().insert(node.into(), start);
+                h
+            }
             Err(error) => PeerHealth {
                 node_id: node.into(),
                 online: false,
@@ -440,7 +443,8 @@ impl Mesh {
     pub(crate) async fn watch_peer(&self, node: &str, quiet: Duration, patience: Duration) {
         let is_online = || {
             let views = self.topologies.lock().unwrap();
-            views.get(node).is_some_and(|view| view.hosts[0].online)
+            let host = views.get(node).and_then(|view| view.hosts.first());
+            host.is_some_and(|host| host.online)
         };
         let silence = || {
             let heard = self.heard.lock().unwrap();
@@ -456,11 +460,13 @@ impl Mesh {
             if std::mem::take(&mut is_lost) {
                 self.heartbeat_wake.notify_one();
             }
+            let start = tokio::time::Instant::now();
             if silence() < quiet || self.ask_health(node, patience).await.online {
                 continue;
             }
-            // One lost packet is no reason. The second one goes over another
-            // connection.
+            // One lost packet is no reason, and neither is a network that is
+            // changing: then a request can fail at once.
+            tokio::time::sleep_until(start + patience).await;
             let health = self.ask_health(node, patience).await;
             // Something else may have come through in the meantime.
             if health.online || silence() < quiet {

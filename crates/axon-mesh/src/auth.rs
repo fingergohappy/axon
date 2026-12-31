@@ -273,7 +273,8 @@ impl Mesh {
                 Ok((url, headers, body.clone()))
             })
             .await;
-        if answer.is_ok() {
+        // Whether that one is from the peer is still to be looked at.
+        if answer.is_ok() && path != crate::refusal::HEALTH {
             let mut heard = self.heard.lock().unwrap();
             heard.insert(node.into(), std::time::Instant::now());
         }
