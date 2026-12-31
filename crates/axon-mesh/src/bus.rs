@@ -1450,7 +1450,9 @@ impl Mesh {
                                     None
                                 };
                                 if stored_receipt.status != Status::Delivered {
-                                    m.origins().record(&stored_req, &proof, None)?;
+                                    // The agent may have been woken for it, and is in
+                                    // another launch than the one that it was queued for.
+                                    m.origins().hear(&peer_node, &stored_req, &proof, None)?;
                                     let updated = DispatchService::new(m.store.clone())
                                         .receipt(&request.dispatch_id)?;
                                     (stored_req, updated, migrated_sender)

@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use axon_dispatch::DispatchService;
 use axon_proto::{
     v1::SessionStatus,
-    v2::{DispatchDeliveryMode, DispatchStatus},
+    v2::{DispatchDeliveryMode, DispatchReceipt, DispatchRequest, DispatchStatus},
 };
 
 use super::*;
@@ -714,5 +714,50 @@ async fn nobody_waits_for_one_that_has_failed() -> Result<()> {
     let write = mesh.write_held(key, &id, true);
     assert!(tokio::time::timeout(Duration::from_secs(5), write).await??);
     nap.end().await;
+    Ok(())
+}
+
+/// Its reply can be here before the news that it was woken for the dispatch.
+#[tokio::test]
+async fn a_reply_from_an_agent_that_was_woken_is_taken() -> Result<()> {
+    let (_dir, gateway, _stop) =
+        crate::peers::tests::node("gateway", "owner", "http://127.0.0.1:0".into())?;
+    let request: DispatchRequest = serde_json::from_value(serde_json::json!({
+        "dispatchId": "d-woken",
+        "target": "owner:p-1",
+        "channelId": "gateway/ch-1",
+        "headline": "a task",
+        "deliveryMode": "queue",
+        "senderNodeId": "gateway",
+    }))?;
+    let receipt = |status, instance: &str| -> Result<DispatchReceipt> {
+        Ok(DispatchReceipt {
+            dispatch_id: request.dispatch_id.clone(),
+            status,
+            target_gate: None,
+            target_instance_id: Some(instance.parse()?),
+        })
+    };
+    let says = |node: &str, instance: &str| -> Result<_> {
+        let notice = serde_json::json!({
+            "task": [request, receipt(DispatchStatus::Delivered, instance)?],
+            "notification": null,
+        });
+        Ok(crate::bus::notify_sender(
+            axum::extract::State(gateway.clone()),
+            axum::Extension(crate::auth::Sender(node.into())),
+            axum::Json(serde_json::from_value(notice)?),
+        ))
+    };
+    let service = DispatchService::new(gateway.store.clone());
+    let queued = receipt(DispatchStatus::Queued, "asleep")?;
+    gateway.origins().record(&request, &queued, None)?;
+    // Only its own machine can say so.
+    assert!(says("other", "woken")?.await.is_err());
+    assert_eq!(service.receipt("d-woken")?.status, DispatchStatus::Queued);
+    says("owner", "woken")?.await.map_err(|e| e.0)?;
+    let now = service.receipt("d-woken")?;
+    assert_eq!(now.status, DispatchStatus::Delivered);
+    assert_eq!(now.target_instance_id, Some("woken".parse()?));
     Ok(())
 }
