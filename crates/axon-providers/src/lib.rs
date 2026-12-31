@@ -10,6 +10,7 @@ pub mod env;
 pub mod headless;
 pub mod history;
 pub mod hook_fs;
+mod kept;
 pub mod launch;
 pub mod opencode;
 pub mod pi;

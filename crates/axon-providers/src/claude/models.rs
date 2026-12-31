@@ -3,14 +3,14 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use super::{
-    field, read_json,
+    field,
     session::{config_for, sorted_paths},
 };
-use crate::{EnvMap, ModelFamilyOption as Family, ModelStateSnapshot as Snapshot};
+use crate::{EnvMap, ModelFamilyOption as Family, ModelStateSnapshot as Snapshot, kept::Kept};
 use axon_proto::words;
 use regex::Regex;
 use serde_json::Value;
@@ -94,21 +94,31 @@ fn from_settings(settings: &Value) -> Vec<Family> {
     models
 }
 
+fn settings(dir: &Path) -> Arc<Value> {
+    static KEPT: Kept<Arc<Value>> = Kept::new();
+    let path = dir.join("settings.json");
+    KEPT.get(dir, &[path], |mut read| Arc::new(read.remove(0)))
+}
+
 fn catalog(dir: &Path) -> Option<Vec<Family>> {
-    let doc = sorted_paths(&dir.join("cache/model-catalog"))
-        .into_iter()
-        .filter(|p| p.to_string_lossy().ends_with("-cc.json") && p.is_file())
-        .filter_map(|p| {
-            let doc = read_json(&p);
+    static KEPT: Kept<Option<Vec<Family>>> = Kept::new();
+    let mut files = sorted_paths(&dir.join("cache/model-catalog"));
+    files.retain(|p| p.to_string_lossy().ends_with("-cc.json") && p.is_file());
+    KEPT.get(dir, &files, |read| {
+        let docs = files.iter().zip(read).filter_map(|(p, doc)| {
             doc["catalog"]["config"]["models"].as_array()?;
             Some((
                 doc["fetchedAt"].as_i64().unwrap_or_default(),
                 p.metadata().and_then(|m| m.modified()).ok(),
                 doc,
             ))
-        })
-        .max_by_key(|(stamp, modified, _)| (*stamp, *modified))?
-        .2;
+        });
+        let last = docs.max_by_key(|(stamp, modified, _)| (*stamp, *modified));
+        last.and_then(|(.., doc)| families(&doc))
+    })
+}
+
+fn families(doc: &Value) -> Option<Vec<Family>> {
     let models: Vec<_> = doc["catalog"]["config"]["models"]
         .as_array()?
         .iter()
@@ -257,10 +267,7 @@ fn tail_model(path: &str) -> Option<String> {
 
 pub(super) fn inspect(screen: &str, transcript: &str, env: &EnvMap) -> Snapshot {
     let dir = config_for(transcript, env);
-    let settings = dir
-        .as_ref()
-        .map(|d| read_json(&d.join("settings.json")))
-        .unwrap_or_default();
+    let settings = dir.as_ref().map(|dir| settings(dir)).unwrap_or_default();
     let mut models = dir
         .as_deref()
         .and_then(catalog)
