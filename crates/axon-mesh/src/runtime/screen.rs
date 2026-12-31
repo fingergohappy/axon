@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 
@@ -9,7 +10,8 @@ use axon_dispatch::{
 };
 use axon_mux::{Mux, ProcessInfo, ProcessSnapshot, boot_id, read_start_time};
 use axon_proto::{
-    v1::{AgentSession, SessionStatus},
+    address::InstanceId,
+    v1::{AgentSession, ProviderId, SessionStatus},
     v2::PaneLifecycleState,
 };
 use axon_providers::{ModelStateSnapshot, NativeSession, usage};
@@ -21,7 +23,7 @@ use tokio::{
 };
 use tracing::warn;
 
-use super::{provider, shown::Shown};
+use super::shown::Shown;
 use crate::{
     Mesh,
     workers::gate::{self, Foreground},
@@ -486,6 +488,7 @@ impl Mesh {
         if !record.active && self.wakes_up(&pane.instance_id) {
             return Ok(());
         }
+        let read = screen.map(|screen| self.usage_on(&pane.instance_id, &record, screen));
         self.db(move |m| {
             let sessions = SessionService::new(m.store.clone());
             let now = sessions
@@ -521,9 +524,9 @@ impl Mesh {
                 apply_native_session(&mut record, native);
             }
             let mut done = false;
-            if let Some(screen) = screen {
-                let id = provider(record.session.provider).as_str();
-                update_usage(&mut record, &screen, id);
+            if let Some(read) = read {
+                update_usage(&mut record, read.usage.clone());
+                m.keep_usage(&pane.instance_id, read);
                 let now = Utc::now();
                 let is_due = m.providers.settle_subagents(&mut record, now);
                 done = super::resolve_turn_completion(
@@ -546,6 +549,26 @@ impl Mesh {
             Ok(())
         })
         .await
+    }
+}
+
+impl Mesh {
+    /// Most screens are the same as a second ago.
+    fn usage_on(
+        &self,
+        instance: &InstanceId,
+        record: &SessionRecord,
+        screen: String,
+    ) -> Arc<UsageRead> {
+        let last = self.usages_read.lock().unwrap().get(instance).cloned();
+        last.filter(|r| r.is_of(record, &screen))
+            .unwrap_or_else(|| Arc::new(UsageRead::new(record, screen)))
+    }
+
+    /// Only once it is sure that this agent still runs in the pane.
+    fn keep_usage(&self, instance: &InstanceId, read: Arc<UsageRead>) {
+        let mut reads = self.usages_read.lock().unwrap();
+        reads.insert(instance.clone(), read);
     }
 }
 
@@ -681,8 +704,38 @@ pub(crate) fn update_model(s: &mut AgentSession, model: &ModelStateSnapshot) {
     }
 }
 
-fn update_usage(record: &mut SessionRecord, screen: &str, id: &str) {
-    let Some(snapshot) = usage::parse_from_screen(screen, id, Default::default()) else {
+/// The quotas on a screen, for the same agent in the same conversation.
+pub(crate) struct UsageRead {
+    screen: String,
+    process: String,
+    conversation: String,
+    provider: ProviderId,
+    usage: Option<usage::Snapshot>,
+}
+
+impl UsageRead {
+    fn new(record: &SessionRecord, screen: String) -> Self {
+        let provider = record.session.provider;
+        let id = super::provider(provider).as_str();
+        Self {
+            usage: usage::parse_from_screen(&screen, id, Default::default()),
+            screen,
+            process: record.process.clone(),
+            conversation: record.native_session_id.clone(),
+            provider,
+        }
+    }
+
+    fn is_of(&self, record: &SessionRecord, screen: &str) -> bool {
+        self.screen == screen
+            && self.process == record.process
+            && self.conversation == record.native_session_id
+            && self.provider == record.session.provider
+    }
+}
+
+fn update_usage(record: &mut SessionRecord, snapshot: Option<usage::Snapshot>) {
+    let Some(snapshot) = snapshot else {
         return;
     };
     let s = &mut record.session;
@@ -919,15 +972,53 @@ mod tests {
         assert!(wake.is_empty());
     }
 
+    #[tokio::test]
+    async fn the_same_screen_is_read_again_only_for_another_agent_or_conversation() -> Result<()> {
+        let (_dir, mesh) = crate::tests::search_fixture()?;
+        let id: InstanceId = "launch".parse()?;
+        let mut record = crate::runtime::fixture();
+        record.session.provider = ProviderId::Claude;
+        // Whether the same reading serves again. It is kept afterwards, as by a look.
+        let is_kept = |record: &SessionRecord, screen: &str| {
+            let last = mesh.usages_read.lock().unwrap().get(&id).cloned();
+            let read = mesh.usage_on(&id, record, screen.into());
+            mesh.keep_usage(&id, read.clone());
+            last.is_some_and(|last| Arc::ptr_eq(&last, &read))
+        };
+        let shown = || {
+            let reads = mesh.usages_read.lock().unwrap();
+            reads[&id].usage.as_ref().and_then(|u| u.context_used_pct)
+        };
+        let screens = [
+            ("ctx 24% used", Some(24)),
+            ("ctx 25% used", Some(25)),
+            ("nothing", None),
+        ];
+        for (screen, used) in screens {
+            assert!(!is_kept(&record, screen));
+            assert!(is_kept(&record, screen));
+            assert_eq!(shown(), used);
+        }
+        let screen = "nothing";
+        record.process = "7:7".into();
+        assert!(!is_kept(&record, screen) && is_kept(&record, screen));
+        record.native_session_id = "another".into();
+        assert!(!is_kept(&record, screen) && is_kept(&record, screen));
+        record.session.provider = ProviderId::Codex;
+        assert!(!is_kept(&record, screen) && is_kept(&record, screen));
+        // Another agent may start in the same shell.
+        mesh.forget_agent(&id)?;
+        assert!(!is_kept(&record, screen));
+        Ok(())
+    }
+
     #[test]
     fn partial_usage_capture_preserves_last_known_quota() {
         let mut record = crate::runtime::fixture();
-        update_usage(
-            &mut record,
-            "ctx 24% used │ 5h 25% used │ 7d 80% left",
-            "claude",
-        );
-        update_usage(&mut record, "ctx 27% used", "claude");
+        for screen in ["ctx 24% used │ 5h 25% used │ 7d 80% left", "ctx 27% used"] {
+            let read = UsageRead::new(&record, screen.into());
+            update_usage(&mut record, read.usage);
+        }
         assert_eq!(record.session.ctx_pct, 27);
         assert_eq!(record.session.quota_pct, 75);
         assert_eq!(record.session.quotas[1].remaining_pct, 80);

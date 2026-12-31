@@ -341,7 +341,7 @@ fn restart_recovers_applying_reconnects_and_only_acks_matching_exits() -> Result
     tree.record_exit(&exit(&closing))?;
     tree.record_exit(&exit(&side))?;
     assert!(tree.snapshot()?.windows.is_empty());
-    assert_eq!(tree.snapshot()?.sessions[0].window_count, 0);
+    assert!(tree.snapshot()?.sessions.is_empty());
     Ok(())
 }
 

@@ -11,6 +11,7 @@ pub mod headless;
 pub mod helpers;
 pub mod history;
 pub mod hook_fs;
+mod kept;
 pub mod launch;
 pub mod opencode;
 pub mod pi;

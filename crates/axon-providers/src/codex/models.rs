@@ -1,5 +1,5 @@
 use super::field;
-use crate::{ModelFamilyOption as Family, ModelStateSnapshot as Snapshot, clip_line};
+use crate::{ModelFamilyOption as Family, ModelStateSnapshot as Snapshot, clip_line, kept::Kept};
 use axon_proto::words;
 use regex::Regex;
 use serde_json::Value;
@@ -55,10 +55,12 @@ fn config(dir: &Path) -> (String, String) {
 }
 
 fn catalog(dir: &Path) -> Vec<Family> {
-    let cache = fs::read(dir.join("models_cache.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-        .unwrap_or_default();
+    static KEPT: Kept<Vec<Family>> = Kept::new();
+    let path = dir.join("models_cache.json");
+    KEPT.get(dir, &[path], |read| families(&read[0]))
+}
+
+fn families(cache: &Value) -> Vec<Family> {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
     for model in cache["models"].as_array().into_iter().flatten() {

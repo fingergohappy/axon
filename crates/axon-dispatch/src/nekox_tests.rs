@@ -1510,3 +1510,35 @@ fn a_request_and_who_is_asked_about_it_are_stored_together() -> Result<()> {
     assert!(referrals.list(10)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_session_that_stays_active_does_not_write_the_index_of_those() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("axon.db");
+    let store = Store::open(&path, "node")?;
+    let sessions = SessionService::new(store.clone());
+    let mut record = session(&store)?;
+    let root: u32 = store.read(|tx| {
+        let sql = "SELECT rootpage FROM sqlite_master WHERE name='active_session_per_pane'";
+        Ok(tx.query_row(sql, [], |r| r.get(0))?)
+    })?;
+    // How often the log of the database has this page.
+    let written = || -> Result<usize> {
+        let log = std::fs::read(path.with_extension("db-wal")).unwrap();
+        let word = |at: usize| u32::from_be_bytes(log[at..at + 4].try_into().unwrap());
+        let frames = (32..log.len()).step_by(24 + word(8) as usize);
+        Ok(frames.filter(|at| word(*at) == root).count())
+    };
+    let before = written()?;
+    record.session.preview = "Another".into();
+    sessions.upsert(&record)?;
+    assert_eq!(written()?, before);
+    record.active = false;
+    sessions.upsert(&record)?;
+    assert!(written()? > before);
+    assert!(!sessions.by_instance("i")?.unwrap().active);
+    record.active = true;
+    sessions.upsert(&record)?;
+    assert!(sessions.by_instance("i")?.unwrap().active);
+    Ok(())
+}

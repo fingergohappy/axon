@@ -420,6 +420,19 @@ async fn model_config_cache_screen_and_switches() {
             "/model gpt-a"
         );
     }
+    // Another list shows at once, also after the first was kept.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    for expected in [2, 2, 1] {
+        if expected == 1 {
+            write(
+                &home,
+                "models_cache.json",
+                r#"{"models":[{"slug":"gpt-b"}]}"#,
+            );
+        }
+        let state = CodexProvider.inspect_model_state(0, "", &transcript, &env);
+        assert_eq!(state.await.unwrap().models.len(), expected);
+    }
     assert_eq!(
         CodexProvider.build_switch_effort_command(" low "),
         "/model --reasoning=low"

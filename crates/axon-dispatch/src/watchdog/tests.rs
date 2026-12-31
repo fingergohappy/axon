@@ -214,17 +214,19 @@ fn waiting_stall_waiting_preserves_timers_and_dedup_across_restart() -> Result<(
             tick(&svc, 185, Gate(Waiting), false)?,
             [Kind::WaitingTimeout]
         );
-        assert_eq!(tick(&svc, 300, Gate(Running), false)?, [Kind::Stalled]);
+        // The daemon before may have seen something that it had not written yet.
+        assert!(tick(&svc, 328, Gate(Running), false)?.is_empty());
+        assert_eq!(tick(&svc, 329, Gate(Running), false)?, [Kind::Stalled]);
         assert!(svc.begin_push("d1", Kind::Stalled)?.is_none());
         assert_eq!(svc.begin_push("d1", Kind::WaitingTimeout)?.unwrap().seq, 1);
     }
     let svc = WatchdogService::new(Store::open(&path, "edge")?);
     assert_eq!(svc.begin_push("d1", Kind::WaitingTimeout)?.unwrap().seq, 1);
     assert_eq!(svc.pending()?[0].attempts, 2);
-    svc.mark_acked("d1", Kind::WaitingTimeout, START + 301)?;
+    svc.mark_acked("d1", Kind::WaitingTimeout, START + 331)?;
     assert_eq!(svc.begin_push("d1", Kind::Stalled)?.unwrap().seq, 2);
-    tick(&svc, 310, Gate(Waiting), false)?;
-    assert!(tick(&svc, 490, Gate(Waiting), false)?.is_empty());
+    tick(&svc, 340, Gate(Waiting), false)?;
+    assert!(tick(&svc, 520, Gate(Waiting), false)?.is_empty());
     assert_eq!(svc.pending()?.len(), 1);
     Ok(())
 }
@@ -1097,6 +1099,93 @@ fn an_observation_without_news_writes_nothing_and_still_counts() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn activity_is_seldom_written_and_a_restart_neither_hurries_nor_loses_an_alert() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("target.db");
+    let open = || -> Result<_> { Ok(WatchdogService::new(Store::open(&path, "edge")?)) };
+    let saved = |svc: &WatchdogService| -> Result<i64> {
+        let task = svc.store.read(|tx| Task::load(tx, "d1"))?;
+        Ok(task.last_activity - START)
+    };
+    let svc = open()?;
+    let endless = DispatchRequest {
+        max_timeout_sec: None,
+        ..request()
+    };
+    deliver(&svc.store, &endless)?;
+    let mut writes = 0;
+    for t in 0..=89 {
+        let before = saved(&svc)?;
+        assert!(tick(&svc, t, Gate(Running), true)?.is_empty());
+        writes += usize::from(saved(&svc)? != before);
+        assert!(t - saved(&svc)? < 30);
+    }
+    assert_eq!(writes, 2, "a tenth of the time that it may be silent");
+    assert_eq!(saved(&svc)?, 60);
+    let task = svc.store.read(|tx| Task::load(tx, "d1"))?;
+    assert_eq!(task.state.last_observed, Some(START + 60));
+
+    // It is silent since 89. Neither restart makes that look longer, and they
+    // do not put the alert off again and again.
+    drop(svc);
+    let svc = open()?;
+    for t in [90, 200] {
+        assert!(tick(&svc, t, Gate(Running), false)?.is_empty());
+    }
+    assert_eq!(saved(&svc)?, 60);
+    drop(svc);
+    let svc = open()?;
+    for t in [360, 388] {
+        assert!(tick(&svc, t, Gate(Running), false)?.is_empty(), "{t}");
+    }
+    assert_eq!(tick(&svc, 389, Gate(Running), false)?, [Kind::Stalled]);
+
+    // Without a restart it is exact, also after a time that was not written.
+    let svc = target()?;
+    tick(&svc, 0, Gate(Running), true)?;
+    tick(&svc, 20, Gate(Running), true)?;
+    assert!(tick(&svc, 319, Gate(Running), false)?.is_empty());
+    assert_eq!(tick(&svc, 320, Gate(Running), false)?, [Kind::Stalled]);
+    Ok(())
+}
+
+#[test]
+fn the_saved_time_is_at_most_a_minute_old() -> Result<()> {
+    for (stall_timeout_sec, limit) in [(5, 1), (300, 30), (1200, 60)] {
+        let store = Store::open(":memory:", "edge")?;
+        let req = DispatchRequest {
+            stall_timeout_sec,
+            ..request()
+        };
+        deliver(&store, &req)?;
+        let task = store.read(|tx| Task::load(tx, "d1"))?;
+        assert_eq!(task.unsaved_limit(), limit);
+    }
+    Ok(())
+}
+
+#[test]
+fn what_could_not_be_written_was_not_seen() -> Result<()> {
+    let svc = target()?;
+    let sql = |sql: &str| svc.store.write(|tx| Ok(tx.execute_batch(sql)?));
+    let looked = || -> Result<_> {
+        let look = svc.last_looks()?.get("d1").copied();
+        Ok(look.map(|look| (look.at - START, look.last_activity - START)))
+    };
+    tick(&svc, 580, Gate(Running), true)?;
+    tick(&svc, 590, Gate(Running), true)?;
+    assert_eq!(looked()?, Some((590, 590)));
+    sql("CREATE TRIGGER refuse BEFORE INSERT ON watchdog_dedup
+         BEGIN SELECT RAISE(ABORT, 'refused'); END")?;
+    assert!(tick(&svc, 600, Gate(Running), true).is_err());
+    assert_eq!(looked()?, Some((590, 590)));
+    sql("DROP TRIGGER refuse")?;
+    assert_eq!(tick(&svc, 600, Gate(Running), true)?, [Kind::MaxTimeout]);
+    assert_eq!(looked()?, Some((600, 600)));
+    Ok(())
+}
+
 /// Two more tasks for the same agent: one in the same channel, one in another.
 fn three_tasks(
     store: Store,
@@ -1268,6 +1357,52 @@ fn a_report_closes_the_earlier_tasks_of_its_channel() -> Result<()> {
             assert_eq!(open(&svc)?.len(), 3);
             svc.confirm_reply(reported, &instance, Some(2), NotificationDelivered)?;
             assert_eq!(open(&svc)?, left, "{owner} {reported}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_start_closes_what_was_answered_before_there_was_that_rule() -> Result<()> {
+    let instance = "targetInstance".parse()?;
+    for (owner, deliver) in [("edge", deliver as fn(&_, &_) -> _), ("origin", register)] {
+        let told = [ReportStored, NotificationDelivered];
+        for (reported, told, sender, left) in [
+            ("d2", &told[..], "origin:sender", vec!["d3"]),
+            ("d1", &told[..], "origin:sender", vec!["d2", "d3"]),
+            // Its sender has not heard of the report.
+            ("d2", &told[..1], "origin:sender", vec!["d1", "d3"]),
+            ("d2", &told[..], "origin:another", vec!["d1", "d3"]),
+        ] {
+            let svc = three_tasks(Store::open(":memory:", owner)?, deliver)?;
+            for confirmation in told {
+                svc.confirm_reply(reported, &instance, Some(2), *confirmation)?;
+            }
+            svc.store.write(|tx| {
+                tx.execute(
+                    "UPDATE dispatches SET watch_closed=1 WHERE dispatch_id=?",
+                    [reported],
+                )?;
+                tx.execute(
+                    "UPDATE dispatches SET sender_pane_key=? WHERE dispatch_id='d1'",
+                    [sender],
+                )?;
+                tx.execute(
+                    "UPDATE dispatches SET watch_closed=0 WHERE dispatch_id<>?",
+                    [reported],
+                )?;
+                tx.execute(
+                    "DELETE FROM watchdog_state WHERE dispatch_id<>?",
+                    [reported],
+                )?;
+                Ok(())
+            })?;
+            assert_eq!(svc.active_dispatches()?.len(), 2);
+            let tree = crate::WorkspaceTreeService::new(svc.store.clone());
+            tree.reconcile_startup_for_boot("boot-1", &[], &[])?;
+            let open = svc.active_dispatches()?.into_iter();
+            let open: Vec<_> = open.map(|(task, _)| task.dispatch_id).collect();
+            assert_eq!(open, left, "{owner} {reported}");
         }
     }
     Ok(())

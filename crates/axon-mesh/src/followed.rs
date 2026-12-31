@@ -445,7 +445,8 @@ mod tests {
             let tree = WorkspaceTreeService::new(owner.store.clone());
             let pane =
                 tree.create_initial_window("s", Some("default"), "w", "one", "p", (80, 24))?;
-            let program = Command::new("/bin/sh").stdin(Stdio::piped()).spawn()?;
+            // The /bin/sh of macOS becomes another program after it has begun.
+            let program = Command::new("/bin/bash").stdin(Stdio::piped()).spawn()?;
             let pid = program.id();
             tree.mark_live(&ShimHandshake {
                 min_protocol_version: SHIM_PROTOCOL_VERSION,
@@ -665,6 +666,43 @@ mod tests {
         sleep.fail(&key, &pane.instance_id, "no")?;
         pair.compare("it cannot").await?;
         assert_eq!(state().await?.as_deref(), Some("failed"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_session_reaches_another_machine() -> Result<()> {
+        async fn names(gateway: &Mesh) -> Result<Vec<String>> {
+            let mut sessions = gateway.aggregate_topology().await?.sessions;
+            sessions.retain(|s| s.host_id == "owner");
+            Ok(sessions.into_iter().map(|s| s.name).collect())
+        }
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        assert_eq!(names(&pair.gateway).await?, ["default"]);
+        let tree = WorkspaceTreeService::new(pair.owner.store.clone());
+        let revision = tree.snapshot()?.windows[0].revision;
+        let pane = tree.close_window("w", revision)?.remove(0);
+        pair.told().await?;
+        let kept = || pair.gateway.topologies.lock().unwrap()["owner"].clone();
+        // Until its program has ended, a window stays for others, and so does the
+        // session: never one without the other.
+        assert_eq!(kept().sessions.len(), kept().windows.len());
+        tree.record_exit(&ShimExitRecord {
+            pane_id: "p".into(),
+            instance_id: pane.instance_id,
+            exit_code: Some(0),
+            exit_reason: "exited".into(),
+            final_offset: 0,
+            exited_at: chrono::Utc::now(),
+        })?;
+        pair.told().await?;
+        // Before a client asks for anything.
+        assert!(kept().sessions.is_empty(), "{:?}", kept().sessions);
+        // The last known panes do not bring it back when the peer goes away.
+        pair.sleeps.store(true, SeqCst);
+        pair.gateway.unfollow("owner");
+        assert!(names(&pair.gateway).await?.is_empty());
         Ok(())
     }
 
@@ -1004,8 +1042,7 @@ mod tests {
             let view = pair.gateway.followed_topology("owner")?;
             Some(view.panes[0].fg_command.clone())
         };
-        // On macOS it becomes the shell that it stands for.
-        assert!(matches!(command().as_deref(), Some("sh" | "bash")));
+        assert_eq!(command().as_deref(), Some("bash"));
         let mut line = pair.program.stdin.take().context("no input")?;
         writeln!(line, "exec sleep 60")?;
         let pid = pair.program.id();

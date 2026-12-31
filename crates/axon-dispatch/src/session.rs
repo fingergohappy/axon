@@ -699,6 +699,7 @@ impl SessionService {
             return Err(Error::Conflict("stale pane instance"));
         }
         let mut is_new = true;
+        let mut was_active = record.active;
         for old in records(
             tx,
             "id=? OR (active=1 AND pane_key=? AND ?)",
@@ -714,7 +715,10 @@ impl SessionService {
             if wakes_up && old.active && !is_same_agent {
                 return Err(Error::Conflict("the agent wakes up"));
             }
-            is_new &= old.session.id != s.id;
+            if old.session.id == s.id {
+                is_new = false;
+                was_active = old.active;
+            }
             let is_replaced = old.is_replaced_by(&record.process);
             if old.session.id != s.id
                 || old.run_id != record.run_id
@@ -751,7 +755,7 @@ impl SessionService {
                 "INSERT INTO sessions(id,pane_key,instance_id,run_id,native_session_id,transcript_path,active,session_json,deferred_done_at,state_known,process,hook_at)
                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,
                  native_session_id=excluded.native_session_id,transcript_path=excluded.transcript_path,
-                 active=excluded.active,session_json=excluded.session_json,
+                 session_json=excluded.session_json,
                  deferred_done_at=excluded.deferred_done_at,state_known=excluded.state_known,
                  process=excluded.process,hook_at=excluded.hook_at",
                 params![
@@ -769,6 +773,11 @@ impl SessionService {
                     record.hook_at
                 ],
             )?;
+        // Any update of this column writes the index of the active ones again.
+        if was_active != record.active {
+            let sql = "UPDATE sessions SET active=? WHERE id=?";
+            tx.execute(sql, params![record.active, s.id])?;
+        }
         if !record.active {
             return emit_remove(tx, &s.id);
         }

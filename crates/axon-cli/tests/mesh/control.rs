@@ -405,10 +405,10 @@ pub(super) fn exercise(a: &Node, b: &mut Node) {
     let exited: PaneExitedEvent =
         from_value(event(&mut live, "pane.exited", |p| p["paneKey"] == key)).unwrap();
     assert_eq!(exited.pane_key, target);
-    eventually("both windows closed", || {
+    eventually("both windows closed, and the session with them", || {
         let done = rpc(a, Method::GET, "/topology", Value::Null);
         find(&done["hosts"], "id", "b")["snapshotComplete"] == true
-            && find(&done["sessions"], "sessionId", session)["windowCount"] == 0
+            && !done["sessions"].to_string().contains(session)
     });
     rebuild_offline_peer(a, b);
 }
