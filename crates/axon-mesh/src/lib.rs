@@ -501,6 +501,8 @@ struct Inner {
     /// To be locked before `topologies`.
     followed: Mutex<HashMap<String, followed::Followed>>,
     shown: Mutex<runtime::shown::ShownPanes>,
+    /// When a peer has last answered.
+    heard: Mutex<HashMap<String, std::time::Instant>>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
     presence: events::Presence,
     desktop_presence: presence::DesktopPresence,
@@ -812,6 +814,7 @@ impl Mesh {
             topologies: Mutex::default(),
             followed: Mutex::default(),
             shown: Mutex::default(),
+            heard: Mutex::default(),
             attachments: Mutex::default(),
             presence: events::Presence::default(),
             desktop_presence: presence::DesktopPresence::default(),
@@ -2125,6 +2128,7 @@ pub async fn serve(
             _ = mesh.project() => anyhow::bail!("event projection stopped"),
             _ = &mut workers => anyhow::bail!("delivery workers stopped"),
             _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
+            _ = mesh.watch_peers() => anyhow::bail!("the watch over the peers stopped"),
             _ = mesh.pushes(worker) => anyhow::bail!("push worker stopped"),
             _ = mesh.sync_presence() => anyhow::bail!("presence sync stopped"),
             _ = mesh.sync_desktop_presence() => anyhow::bail!("desktop presence sync stopped"),

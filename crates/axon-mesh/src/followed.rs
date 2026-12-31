@@ -563,4 +563,48 @@ mod tests {
         assert!(gateway.followed_topology("owner").is_none(), "offline");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_peer_that_falls_silent_is_noticed_and_comes_back() -> Result<()> {
+        const SILENCE: Duration = Duration::from_millis(400);
+        const PATIENCE: Duration = Duration::from_millis(200);
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        let gateway = pair.gateway.clone();
+        pair.tasks.push(tokio::spawn(async move {
+            gateway.watch_peer("owner", SILENCE, PATIENCE).await
+        }));
+        let is_online = || {
+            let views = pair.gateway.topologies.lock().unwrap();
+            views["owner"].hosts[0].online
+        };
+        let until = async |online| {
+            let start = Instant::now();
+            let wait = async {
+                while is_online() != online {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(Duration::from_secs(8), wait).await?;
+            anyhow::Ok(start.elapsed())
+        };
+        tokio::time::sleep(SILENCE * 3).await;
+        assert!(is_online(), "it is quiet, but it answers");
+        // One lost request.
+        pair.sleeps.store(true, SeqCst);
+        tokio::time::sleep(PATIENCE / 2).await;
+        pair.sleeps.store(false, SeqCst);
+        tokio::time::sleep(SILENCE * 2).await;
+        assert!(is_online(), "a short loss is not reported");
+
+        pair.sleeps.store(true, SeqCst);
+        let time = until(false).await?;
+        assert!(time >= PATIENCE * 2, "{time:?}");
+        assert!(time < SILENCE + PATIENCE * 6, "{time:?}");
+        assert!(pair.gateway.followed_topology("owner").is_none());
+        pair.sleeps.store(false, SeqCst);
+        until(true).await?;
+        Ok(())
+    }
 }

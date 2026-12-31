@@ -267,11 +267,17 @@ impl Mesh {
         body: Vec<u8>,
         req_timeout: Duration,
     ) -> Result<T> {
-        send_json_with_get_retry(&self.http, method.clone(), node, path, req_timeout, || {
-            let (url, headers) = self.signed_request(node, method.clone(), path, &body)?;
-            Ok((url, headers, body.clone()))
-        })
-        .await
+        let answer =
+            send_json_with_get_retry(&self.http, method.clone(), node, path, req_timeout, || {
+                let (url, headers) = self.signed_request(node, method.clone(), path, &body)?;
+                Ok((url, headers, body.clone()))
+            })
+            .await;
+        if answer.is_ok() {
+            let mut heard = self.heard.lock().unwrap();
+            heard.insert(node.into(), std::time::Instant::now());
+        }
+        answer
     }
     pub(crate) async fn get<T: DeserializeOwned>(&self, node: &str, path: &str) -> Result<T> {
         self.rpc(node, Method::GET, path, vec![]).await
