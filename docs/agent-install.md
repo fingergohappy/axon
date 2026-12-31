@@ -139,7 +139,7 @@ The alias counts in new windows, and Codex has to be started again. `axon new --
 Axon must run on the Mac, too: do steps 1 and 2 there. Then **ask the user** to do this, as it needs their eyes and clicks:
 
 1. Download the `.dmg` for `arm64` (Apple) or `x86_64` (Intel) from <https://github.com/fingergohappy/nekox-macos/releases/latest>, open it and drag Nekox into Applications.
-2. Nekox is not notarized. If macOS refuses to open it: System Settings → Privacy & Security → **Open Anyway**.
+2. Open it. macOS asks once whether to open an app from the internet.
 3. Allow what Nekox asks for, as they like.
 
 Nekox finds the Axon of its Mac by itself, and through it all machines of step 6.
