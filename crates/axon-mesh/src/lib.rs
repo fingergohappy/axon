@@ -17,6 +17,7 @@ mod dialogs;
 mod events;
 mod files;
 mod focus;
+mod followed;
 mod headless;
 pub mod heap;
 mod history;
@@ -497,6 +498,8 @@ struct Inner {
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
+    /// To be locked before `topologies`.
+    followed: Mutex<HashMap<String, followed::Followed>>,
     shown: Mutex<runtime::shown::ShownPanes>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
     presence: events::Presence,
@@ -807,6 +810,7 @@ impl Mesh {
             running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
             topologies: Mutex::default(),
+            followed: Mutex::default(),
             shown: Mutex::default(),
             attachments: Mutex::default(),
             presence: events::Presence::default(),

@@ -1,0 +1,566 @@
+//! What is known of the panes of a peer without asking it again. Its events
+//! bring the last answer up to date, so a client that polls does not make every
+//! machine look at all of its processes.
+//!
+//! The answer serves only as long as every event since was understood. It is
+//! asked for again after `FRESH` in any case.
+use std::time::{Duration, Instant};
+
+use axon_proto::{
+    address::{PaneBackend, PaneKey},
+    topology::{
+        AgentProvider, AgentState, PaneStateEvent, PaneSummary, TopologyDeltaEvent,
+        TopologyResponse,
+    },
+    v1::{AgentSession, EventEnvelope},
+    v2::HostCursor,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::{Mesh, control::show_session, projection::from_owner};
+
+/// For what no event tells, such as the time a request takes.
+const FRESH: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(crate) struct Followed {
+    /// When the peer gave the answer that is being followed.
+    asked: Option<Instant>,
+    /// Clients can know the events up to here.
+    told: Option<HostCursor>,
+}
+
+impl Mesh {
+    /// The panes of a peer, if they are as good as those of a new answer.
+    pub(crate) fn followed_topology(&self, node: &str) -> Option<TopologyResponse> {
+        let followed = self.followed.lock().unwrap();
+        let asked = followed.get(node)?.asked?;
+        let views = self.topologies.lock().unwrap();
+        let view = views.get(node)?;
+        let host = view.hosts.first()?;
+        (asked.elapsed() < FRESH && host.online && host.snapshot_complete).then(|| view.clone())
+    }
+
+    /// Puts the answer of a peer in its place and follows it from now on.
+    pub(crate) fn follow_answer(
+        &self,
+        node: &str,
+        asked: Instant,
+        put: impl FnOnce() -> TopologyResponse,
+        seq: i64,
+    ) -> TopologyResponse {
+        let mut followed = self.followed.lock().unwrap();
+        let view = put();
+        let entry = followed.entry(node.into()).or_default();
+        let host = &view.hosts[0];
+        // Another answer can have been newer. This one can also be older than
+        // events that clients have by now.
+        let is_behind = entry
+            .told
+            .is_some_and(|told| told.log_epoch == host.log_epoch && told.seq > host.latest_seq);
+        if host.latest_seq == seq && !is_behind {
+            entry.asked = Some(asked);
+        }
+        view
+    }
+
+    /// Until there is another answer.
+    pub(crate) fn unfollow(&self, node: &str) {
+        if let Some(entry) = self.followed.lock().unwrap().get_mut(node) {
+            entry.asked = None;
+        }
+    }
+
+    /// To be called before clients can see the events up to `next`. No answer
+    /// serves then that does not contain them.
+    pub(crate) fn expect_events(&self, node: &str, next: HostCursor) -> Option<Instant> {
+        let mut followed = self.followed.lock().unwrap();
+        let entry = followed.entry(node.into()).or_default();
+        entry.told = Some(next);
+        entry.asked.take()
+    }
+
+    /// To be called after that. `asked` is what `expect_events` returned.
+    pub(crate) fn follow_events(
+        &self,
+        node: &str,
+        next: HostCursor,
+        events: &[EventEnvelope],
+        asked: Option<Instant>,
+    ) {
+        let mut followed = self.followed.lock().unwrap();
+        let Some(entry) = followed.get_mut(node) else {
+            return;
+        };
+        let Some(asked) = entry.asked.or(asked) else {
+            return;
+        };
+        entry.asked = None;
+        let mut views = self.topologies.lock().unwrap();
+        let Some(view) = views.get_mut(node) else {
+            return;
+        };
+        if view.hosts[0].log_epoch != next.log_epoch {
+            return;
+        }
+        let seen = view.latest_seq;
+        let mut new = events.iter().filter(|e| e.seq > seen);
+        if !new.all(|e| show_event(node, view, e).is_some()) {
+            return;
+        }
+        if next.seq > seen {
+            view.latest_seq = next.seq;
+            view.hosts[0].latest_seq = next.seq;
+            view.hosts[0].snapshot_rev = next.seq as u64;
+            view.cursors.insert(node.into(), next);
+        }
+        view.hosts[0].updated_at = chrono::Utc::now();
+        entry.asked = Some(asked);
+    }
+}
+
+/// Whether this tells only of panes that are there, and in the same place.
+pub(crate) fn changes_no_layout(view: &TopologyResponse, delta: &TopologyDeltaEvent) -> bool {
+    delta.removed_pane_keys.is_empty()
+        && delta.upserted_panes.iter().all(|new| {
+            let place = |p: &PaneSummary| {
+                (
+                    p.instance_id.clone(),
+                    p.session.clone(),
+                    p.window_id.clone(),
+                    p.window_index,
+                    p.pane_index,
+                    p.window_pane_count,
+                )
+            };
+            let old = view.panes.iter().find(|p| p.key == new.key);
+            old.is_some_and(|old| place(old) == place(new))
+        })
+}
+
+/// None if the peer has to be asked what this means for its panes.
+fn show_event(node: &str, view: &mut TopologyResponse, e: &EventEnvelope) -> Option<()> {
+    /// They tell of conversations, tasks or machines, not of panes.
+    const OTHERS: [&str; 12] = [
+        "approval.",
+        "channel.",
+        "device.",
+        "dispatch.",
+        "host.",
+        "media.",
+        "presence.",
+        "question.",
+        "queue.",
+        "reply.",
+        "timeline.",
+        "watchdog.",
+    ];
+    fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {
+        serde_json::from_value(value.clone()).ok()
+    }
+    let p = &e.payload;
+    let pane = |view: &mut TopologyResponse| {
+        let key: PaneKey = read(&p["paneKey"])?;
+        let index = view.panes.iter().position(|pane| pane.key == key)?;
+        Some(index)
+    };
+    match e.event_type.as_str() {
+        "session.upsert" if from_owner(node, e) => {
+            let session: AgentSession = read(&p["session"])?;
+            let pane = view.panes.iter_mut().find(|pane| {
+                pane.backend == PaneBackend::Native && pane.pane_id == session.pane_id
+            });
+            // Headless workers have sessions as well, and no pane.
+            if let Some(pane) = pane {
+                show_session(pane, &session);
+            }
+        }
+        "pane.state" => {
+            let state: PaneStateEvent = read(p)?;
+            // A peer that does not say this yet has to be asked.
+            let (done, read) = (p["doneRev"].as_u64()?, p["readThrough"].as_u64()?);
+            let index = pane(view)?;
+            let pane = &mut view.panes[index];
+            if state.provider == AgentProvider::Shell && pane.provider != AgentProvider::Shell {
+                // Its agent has ended. What the shell shows is not in here.
+                return None;
+            }
+            pane.provider = state.provider;
+            pane.state = state.state;
+            pane.unread_done = done > read;
+            pane.hook_msg = state.hook_msg;
+            pane.done_rev = done;
+            pane.read_through = read;
+        }
+        "pane.done" | "pane.read" | "pane.meta" => {
+            let index = pane(view)?;
+            let pane = &mut view.panes[index];
+            pane.done_rev = p["doneRev"].as_u64()?;
+            pane.read_through = p["readThrough"].as_u64()?;
+            pane.unread_done = p["unreadDone"].as_bool()?;
+            pane.pinned = p["pinned"].as_bool()?;
+            pane.persisted = p["persisted"].as_bool()?;
+            pane.display_name = p["displayName"].as_str()?.into();
+            pane.parent_pane_key = read(&p["parentPaneKey"])?;
+            if matches!(pane.state, AgentState::Idle | AgentState::Done)
+                && pane.provider != AgentProvider::Shell
+            {
+                pane.state = match pane.unread_done {
+                    true => AgentState::Done,
+                    false => AgentState::Idle,
+                };
+            }
+        }
+        "window.renamed" => {
+            let (id, name) = (p["windowId"].as_str()?, p["windowName"].as_str()?);
+            let window = view.windows.iter_mut().find(|w| w.window_id == id)?;
+            window.window_name = name.into();
+            for pane in view.panes.iter_mut().filter(|pane| pane.window_id == id) {
+                pane.window_name = name.into();
+            }
+        }
+        "topology.delta" if from_owner(node, e) => {
+            let delta: TopologyDeltaEvent = read(p)?;
+            if !changes_no_layout(view, &delta) {
+                return None;
+            }
+            for new in delta.upserted_panes {
+                let old = view.panes.iter_mut().find(|pane| pane.key == new.key)?;
+                *old = new;
+            }
+        }
+        kind if OTHERS.iter().any(|prefix| kind.starts_with(prefix)) => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::IntoFuture,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        },
+    };
+
+    use anyhow::{Context, Result};
+    use axon_dispatch::{
+        ReadStateService, SessionRecord, SessionService, WorkspaceTreeService,
+        read_state::{Change, MetaPatch},
+    };
+    use axon_proto::{
+        topology::PaneStateEvent,
+        v1::SessionStatus,
+        v2::{SHIM_PROTOCOL_MAX_VERSION, SHIM_PROTOCOL_VERSION, ShimHandshake},
+    };
+    use axum::{extract::Request, middleware::Next, response::IntoResponse};
+    use serde_json::json;
+    use tempfile::TempDir;
+    use tokio::{sync::watch, time::timeout};
+
+    use super::*;
+    use crate::{peers::tests::node, runtime};
+
+    /// Two machines. The second one has a window with an agent.
+    struct Pair {
+        gateway: Mesh,
+        owner: Mesh,
+        /// How often the owner was asked for its panes.
+        asked: Arc<AtomicUsize>,
+        /// The owner does not answer, as when it sleeps.
+        sleeps: Arc<AtomicBool>,
+        record: SessionRecord,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+        _keep: [(TempDir, watch::Sender<bool>); 2],
+    }
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            self.tasks.iter().for_each(|task| task.abort());
+        }
+    }
+
+    impl Pair {
+        async fn new() -> Result<Self> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}", listener.local_addr()?);
+            let (owner_dir, owner, owner_stop) =
+                node("owner", "gateway", "http://127.0.0.1:0".into())?;
+            let (dir, gateway, stop) = node("gateway", "owner", url)?;
+            let (asked, sleeps) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
+            let (count, silent) = (asked.clone(), sleeps.clone());
+            let watch = move |request: Request, next: Next| {
+                let (count, silent) = (count.clone(), silent.clone());
+                async move {
+                    if request.uri().path() == "/peer/v1/topology" {
+                        count.fetch_add(1, SeqCst);
+                    }
+                    if silent.load(SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    let answer = next.run(request).await;
+                    if silent.load(SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    answer.into_response()
+                }
+            };
+            let routes = owner.routes(false).layer(axum::middleware::from_fn(watch));
+            let server = axum::serve(listener, routes).into_future();
+            let tree = WorkspaceTreeService::new(owner.store.clone());
+            let pane =
+                tree.create_initial_window("s", Some("default"), "w", "one", "p", (80, 24))?;
+            let pid = std::process::id();
+            tree.mark_live(&ShimHandshake {
+                min_protocol_version: SHIM_PROTOCOL_VERSION,
+                max_protocol_version: SHIM_PROTOCOL_MAX_VERSION,
+                boot_id: axon_mux::boot_id(),
+                pane_id: "p".into(),
+                instance_id: pane.instance_id.clone(),
+                child_pid: pid,
+                child_start_time: axon_mux::proc::read_start_time(pid).context("no start time")?,
+                control_gen: 1,
+                output_offset: 0,
+            })?;
+            let mut record = runtime::fixture();
+            record.pane_key = pane.pane_key.to_string();
+            record.instance_id = pane.instance_id.to_string();
+            record.session.id = "owner:session".into();
+            record.session.machine_id = "owner".into();
+            record.session.pane_id = "p".into();
+            record.session.cwd = "/w/project".into();
+            let mut pair = Self {
+                gateway,
+                owner,
+                asked,
+                sleeps,
+                record,
+                tasks: vec![tokio::spawn(async { drop(server.await) })],
+                _keep: [(owner_dir, owner_stop), (dir, stop)],
+            };
+            pair.turn(SessionStatus::Idle, false)?;
+            Ok(pair)
+        }
+
+        fn project(&mut self) {
+            for mesh in [&self.gateway, &self.owner] {
+                let mesh = mesh.clone();
+                self.tasks
+                    .push(tokio::spawn(async move { mesh.project().await }));
+            }
+        }
+
+        /// What a hook or the transcript reports.
+        fn turn(&mut self, status: SessionStatus, done: bool) -> Result<()> {
+            let session = &mut self.record.session;
+            session.status = status;
+            session.preview = format!("{status:?} {done}");
+            let state = PaneStateEvent {
+                pane_key: self.record.pane_key.parse()?,
+                provider: runtime::provider(session.provider),
+                state: runtime::state(status, done),
+                unread_done: done,
+                hook_msg: session.preview.clone(),
+                updated_at: chrono::Utc::now(),
+            };
+            let sessions = SessionService::new(self.owner.store.clone());
+            sessions.ingest(&self.record, &state, done, &[])?;
+            Ok(())
+        }
+
+        async fn told(&self) -> Result<()> {
+            let wait = async {
+                loop {
+                    let seq = self.gateway.store.projected_cursor("owner")?.map(|c| c.seq);
+                    if seq == Some(self.owner.store.cursor()?.seq) {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), wait).await?
+        }
+
+        /// What a client of the gateway sees of the owner.
+        async fn seen(&self) -> Result<Vec<PaneSummary>> {
+            let mut view = self.gateway.aggregate_topology().await?;
+            view.panes.retain(|p| p.key.node_id() == "owner");
+            // It must also be something that a client accepts.
+            Ok(serde_json::from_value(json!(view.panes))?)
+        }
+
+        /// The clients see what is, and how often the owner was asked for it.
+        async fn compare(&self, what: &str) -> Result<usize> {
+            // The owner may yet have to tell of its processes.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.told().await?;
+            let before = self.asked.load(SeqCst);
+            let seen = self.seen().await?;
+            let asked = self.asked.load(SeqCst) - before;
+            assert_eq!(seen, self.owner.local_topology().await?.panes, "{what}");
+            Ok(asked)
+        }
+
+        /// The panes of the owner have been read, and its events come in.
+        async fn follow(&self) -> Result<()> {
+            let ready = async {
+                loop {
+                    self.told().await?;
+                    self.seen().await?;
+                    if self.gateway.followed_topology("owner").is_some() {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), ready).await?
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_see_every_change_of_a_peer_that_nobody_asks() -> Result<()> {
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        let key: PaneKey = pair.record.pane_key.parse()?;
+        let meta = ReadStateService::new(pair.owner.store.clone());
+
+        let start = Instant::now();
+        let before = pair.asked.load(SeqCst);
+        pair.turn(SessionStatus::Running, false)?;
+        pair.compare("a turn begins").await?;
+        for round in 1..=3 {
+            pair.turn(SessionStatus::Idle, true)?;
+            pair.compare("a turn ends").await?;
+            assert_eq!(pair.seen().await?[0].done_rev, round);
+        }
+        assert_eq!(pair.seen().await?[0].state, AgentState::Done);
+        meta.mark_read(&key, 3)?;
+        pair.compare("the user has read it").await?;
+        assert!(!pair.seen().await?[0].unread_done);
+        let patch = MetaPatch {
+            pinned: Some(Change {
+                value: true,
+                expected_version: 0,
+            }),
+            ..Default::default()
+        };
+        meta.patch(&key, patch)?;
+        pair.compare("it is pinned").await?;
+        pair.record.session.pinned = true;
+        pair.record.session.title = "Another title".into();
+        pair.record.session.cwd = "/w/elsewhere".into();
+        pair.record.session.ctx_pct = 42.into();
+        pair.turn(SessionStatus::Waiting, false)?;
+        pair.compare("it asks something").await?;
+        assert_eq!(pair.seen().await?[0].dir_name, "elsewhere");
+        // It may have been asked once because of its age, on a slow machine.
+        if start.elapsed() < FRESH {
+            assert_eq!(pair.asked.load(SeqCst), before, "it was asked for this");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_asked_when_its_events_do_not_tell_enough() -> Result<()> {
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        // A window that nobody has heard of.
+        let tree = WorkspaceTreeService::new(pair.owner.store.clone());
+        tree.create_window("s", "w2", "two", "p2")?;
+        pair.told().await?;
+        pair.seen().await?;
+        assert!(pair.gateway.followed_topology("owner").is_none());
+
+        // Conversation that ended: the shell has another directory and title.
+        let mut pair = Pair::new().await?;
+        pair.project();
+        pair.follow().await?;
+        pair.record.active = false;
+        SessionService::new(pair.owner.store.clone()).upsert(&pair.record)?;
+        pair.told().await?;
+        assert!(pair.gateway.followed_topology("owner").is_none());
+        pair.compare("the agent has ended").await?;
+        assert_eq!(pair.seen().await?[0].provider, AgentProvider::Shell);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_events_that_are_understood_keep_an_answer() -> Result<()> {
+        let pair = Pair::new().await?;
+        let gateway = &pair.gateway;
+        let key = &pair.record.pane_key;
+        let event = |seq, kind: &str, payload| EventEnvelope {
+            seq,
+            ts: chrono::Utc::now(),
+            event_type: kind.into(),
+            session_id: None,
+            payload,
+        };
+        let state = |more: Value| {
+            let mut state = json!({"paneKey": key, "provider": "claude", "state": "running",
+                "unreadDone": false, "hookMsg": "", "updatedAt": chrono::Utc::now()});
+            let state_fields = state.as_object_mut().unwrap();
+            state_fields.extend(more.as_object().unwrap().clone());
+            state
+        };
+        let current = state(json!({"doneRev": 4, "readThrough": 4}));
+        let cases = [
+            ("timeline.append", json!({}), true),
+            ("pane.state", current.clone(), true),
+            // From a peer that is still to be updated.
+            ("pane.state", state(json!({})), false),
+            ("pane.layout", json!({"hostId": "owner"}), false),
+            ("something.new", json!({}), false),
+            (
+                "topology.delta",
+                json!({"upsertedPanes": [], "removedPaneKeys": [key],
+                "reason": "pane_closed"}),
+                false,
+            ),
+        ];
+        for (kind, payload, is_kept) in cases {
+            let view = gateway.fetch_topology("owner", false).await?;
+            let host = &view.hosts[0];
+            let next = HostCursor {
+                log_epoch: host.log_epoch,
+                seq: host.latest_seq + 1,
+            };
+            assert!(gateway.followed_topology("owner").is_some(), "{kind}");
+            let asked = gateway.expect_events("owner", next);
+            // Clients may know the event already.
+            assert!(gateway.followed_topology("owner").is_none(), "{kind}");
+            let events = [event(next.seq, kind, payload)];
+            gateway.follow_events("owner", next, &events, asked);
+            let view = gateway.followed_topology("owner");
+            assert_eq!(view.is_some(), is_kept, "{kind}");
+            if let Some(view) = view {
+                assert_eq!(view.cursors["owner"], next);
+            }
+            // The next answer is older than what the clients know, until the
+            // owner has got there.
+            gateway.fetch_topology("owner", false).await?;
+            assert_eq!(gateway.followed_topology("owner").is_some(), is_kept);
+            gateway.followed.lock().unwrap().clear();
+            gateway.topologies.lock().unwrap().clear();
+        }
+
+        gateway.fetch_topology("owner", false).await?;
+        let mut followed = gateway.followed.lock().unwrap();
+        let entry = followed.get_mut("owner").context("not followed")?;
+        entry.asked = entry.asked.and_then(|at| at.checked_sub(FRESH));
+        drop(followed);
+        assert!(gateway.followed_topology("owner").is_none(), "too old");
+
+        gateway.fetch_topology("owner", false).await?;
+        assert!(gateway.followed_topology("owner").is_some());
+        pair.tasks[0].abort();
+        gateway.fetch_topology("owner", false).await?;
+        assert!(gateway.followed_topology("owner").is_none(), "offline");
+        Ok(())
+    }
+}

@@ -1,6 +1,6 @@
 //! Each gateway tails only the owner logs of its configured peers. Slow
 //! nodes have independent loops. No network request holds a DB transaction.
-use crate::{Mesh, peers::MAX_EVENTS_WAIT_MS};
+use crate::{Mesh, followed::changes_no_layout, peers::MAX_EVENTS_WAIT_MS};
 use anyhow::{Result, ensure};
 use axon_proto::{
     address::PaneKey,
@@ -105,7 +105,7 @@ fn delta(previous: Option<&TopologyResponse>, view: &TopologyResponse) -> Topolo
     }
 }
 
-fn from_owner(node: &str, e: &EventEnvelope) -> bool {
+pub(crate) fn from_owner(node: &str, e: &EventEnvelope) -> bool {
     let p = &e.payload;
     match e.event_type.as_str() {
         "pane.layout" | "window.renamed" => p["hostId"] == node,
@@ -231,6 +231,9 @@ impl Mesh {
             };
             let was_retry = feed.retry;
             feed.retry = step.is_err();
+            if !matches!(step, Ok(Some(_))) {
+                self.unfollow(node);
+            }
             let delay = match step {
                 Ok(None) => {
                     // A reboot can be detected before the topology cache changes.
@@ -352,6 +355,16 @@ impl Mesh {
                 .is_none_or(|h| !h.online || h.log_epoch == 0)
     }
 
+    /// Whether the windows and panes of the peer have to be read again.
+    fn changes_layout(&self, node: &str, e: &EventEnvelope) -> bool {
+        e.event_type == "topology.delta"
+            && serde_json::from_value(e.payload.clone()).is_ok_and(|delta| {
+                let views = self.topologies.lock().unwrap();
+                let view = views.get(node);
+                !view.is_some_and(|view| changes_no_layout(view, &delta))
+            })
+    }
+
     async fn pull(&self, node: &str, epoch: u64, after: i64) -> Result<EventsResponse> {
         let path = format!(
             "/peer/v1/events?epoch={epoch}&after_seq={after}&limit=100&wait_ms={MAX_EVENTS_WAIT_MS}"
@@ -396,8 +409,9 @@ impl Mesh {
                 "invalid peer page"
             );
         }
+        let all = page.events.clone();
         page.events.retain(|e| from_owner(node, e));
-        if page.events.iter().any(|e| e.event_type == "topology.delta")
+        if page.events.iter().any(|e| self.changes_layout(node, e))
             && !self.refresh(node, feed, expected, false).await?
         {
             return Ok(feed.backoff());
@@ -410,8 +424,10 @@ impl Mesh {
             let owner = node.to_owned();
             let events = page.events;
             let to_project = events.clone();
+            let asked = self.expect_events(node, next);
             self.db(move |m| Ok(m.store.project_peer(&owner, expected, next, &to_project)?))
                 .await?;
+            self.follow_events(node, next, &all, asked);
             self.apply_bootstrap_events(node, next, &events);
         }
         if dispatch_or_exit {

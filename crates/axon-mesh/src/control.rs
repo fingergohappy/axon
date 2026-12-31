@@ -1,5 +1,6 @@
 //! One set of control handlers for clients and authenticated, single-hop peers.
 mod topology;
+pub(crate) use topology::show_session;
 
 use crate::{
     Api, Mesh,

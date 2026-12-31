@@ -13,6 +13,7 @@ use axon_proto::{
         AgentProvider, AgentState, HostSummary, PaneBackend, PaneSummary, SessionSummary,
         TopologyResponse, WindowSummary,
     },
+    v1::AgentSession,
     v2::{AdapterSurface, HostCursor, PaneLifecycleState},
 };
 use chrono::{DateTime, Timelike, Utc};
@@ -85,6 +86,25 @@ fn pane_summary(
         parent_pane_key: meta.and_then(|m| m.parent_pane_key.clone()),
         attached: false,
     }
+}
+
+/// What a pane shows of the conversation in it.
+pub(crate) fn show_session(pane: &mut PaneSummary, s: &AgentSession) {
+    pane.provider = runtime::provider(s.provider);
+    pane.state = runtime::state(s.status, pane.unread_done);
+    pane.hook_msg.clone_from(&s.preview);
+    pane.summary.clone_from(&s.preview);
+    pane.title.clone_from(&s.title);
+    // Without one, that of the process is shown.
+    if !s.cwd.is_empty() {
+        pane.cwd.clone_from(&s.cwd);
+        pane.dir_name = dir_name(&s.cwd);
+    }
+    pane.model_id.clone_from(&s.model_id);
+    pane.model_label.clone_from(&s.model_label);
+    pane.ctx_pct = s.ctx_pct as i32;
+    pane.quota_text.clone_from(&s.quota_text);
+    pane.quota_pct = s.quota_pct as i32;
 }
 
 fn fill_missing_cwd(cwd: &mut String, pid: u32) {
@@ -190,17 +210,7 @@ impl Mesh {
                 .unwrap()
                 .contains_key(&p.instance_id);
             if let Some(s) = agents.get(p.instance_id.as_str()) {
-                pane.provider = runtime::provider(s.provider);
-                pane.state = runtime::state(s.status, pane.unread_done);
-                pane.hook_msg = s.preview.clone();
-                pane.summary = s.preview.clone();
-                pane.title = s.title.clone();
-                pane.cwd = s.cwd.clone();
-                pane.model_id = s.model_id.clone();
-                pane.model_label = s.model_label.clone();
-                pane.ctx_pct = s.ctx_pct as i32;
-                pane.quota_text = s.quota_text.clone();
-                pane.quota_pct = s.quota_pct as i32;
+                show_session(&mut pane, s);
             }
             // A ps row alone cannot establish the pane identity.
             if let Some(ps) = &processes
@@ -293,11 +303,7 @@ impl Mesh {
         nodes.sort();
         let (local, remote) = tokio::join!(
             self.local_topology(),
-            join_all(
-                nodes
-                    .into_iter()
-                    .map(|node| self.fetch_topology(node, true))
-            )
+            join_all(nodes.into_iter().map(|node| self.peer_topology(node)))
         );
         let mut view = local?;
         for peer in remote {
@@ -309,6 +315,14 @@ impl Mesh {
             view.panes.extend(peer.panes);
         }
         Ok(view)
+    }
+
+    /// The peer is asked only if its events do not tell how things are now.
+    async fn peer_topology(&self, node: &str) -> Result<TopologyResponse> {
+        match self.followed_topology(node) {
+            Some(view) => Ok(view),
+            None => self.fetch_topology(node, true).await,
+        }
     }
 
     // A feed already applies its own refresh. Only independent requests
@@ -328,8 +342,11 @@ impl Mesh {
             && owner_view(&view, node)
         {
             view.hosts[0].rtt_ms = start.elapsed().as_millis() as u64;
-            return Ok(self.cache_topology(node, view, notify_feed));
+            let seq = view.latest_seq;
+            let put = || self.cache_topology(node, view, notify_feed);
+            return Ok(self.follow_answer(node, start, put, seq));
         }
+        self.unfollow(node);
         let mut views = self.topologies.lock().unwrap();
         let view = views.entry(node.into()).or_insert_with(|| {
             let cursor = HostCursor {
