@@ -16,9 +16,12 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, OnceLock},
     thread::sleep,
     time::{Duration, Instant},
@@ -193,6 +196,7 @@ start() {
     # The update dies just before the daemon would start.
     [ -e "$state/cut" ] && rm "$state/cut" && kill -9 $PPID && exit 1
     : > "$state/on"
+    : > "$state/runs"
     nohup sh -c '
         while [ -e "$1/on" ]; do
             # A version that does not start.
@@ -203,17 +207,19 @@ start() {
             "$HOME/.local/bin/axon" daemon >> "$1/log" 2>&1 &
             echo $! > "$1/pid"
             wait
+            rm "$1/pid"
             sleep 0.2
         done
-        rm -f "$1/pid"' - "$state" > /dev/null 2>&1 &
+        rm "$1/runs"' - "$state" > /dev/null 2>&1 &
     until [ -s "$state/pid" ] || [ -e "$state/broken" ]; do sleep 0.02; done
 }
+# Not before the last daemon has ended, also one that has only just begun.
 stop() {
     rm -f "$state/on"
-    while [ -e "$state/pid" ]; do
-        kill "$(cat "$state/pid")" 2> /dev/null
+    while [ -e "$state/runs" ]; do
+        [ -s "$state/pid" ] && kill "$(cat "$state/pid")"
         sleep 0.05
-    done
+    done 2> /dev/null
 }
 echo "$*" >> "$state/calls"
 case "$*" in *restart* | kickstart*) while [ -e "$state/hold" ]; do sleep 0.02; done ;; esac
@@ -222,7 +228,7 @@ loginctl) exit 1 ;;
 systemctl)
     case $2 in
     start) start ;;
-    stop) stop ;;
+    stop | disable) stop ;;
     restart) stop; start ;;
     esac ;;
 launchctl)
@@ -238,8 +244,60 @@ esac
 exit 0
 "#;
 
+/// Ends whatever runs from the folder of a machine once nobody holds this any
+/// more, also if the test was killed and nothing of it could be dropped.
+struct Guard(Child);
+
+impl Guard {
+    fn of(home: &Path) -> Self {
+        // It names the folder nowhere else, or it would find itself.
+        let script = "read -r home; read -r end
+            for n in 1 2 3 4 5 6 7 8 9; do pkill -KILL -f \"^([^ ]*sh .*)?$home/\" || exit 0; sleep 0.1; done";
+        let mut guard = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            // Whoever kills the group of the test does not mean this one.
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        writeln!(guard.stdin.as_mut().unwrap(), "{}", home.display()).unwrap();
+        Self(guard)
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+/// What still runs with this as its home.
+fn processes_of(home: &Path) -> Vec<String> {
+    if cfg!(not(target_os = "linux")) {
+        let pattern = format!("{}/", home.display());
+        let found = Command::new("pgrep").args(["-fl", &pattern]).output();
+        let found = String::from_utf8(found.unwrap().stdout).unwrap();
+        return found.lines().map(str::to_owned).collect();
+    }
+    let wanted = format!("HOME={}", home.display());
+    let mut found = Vec::new();
+    for process in fs::read_dir("/proc").unwrap().flatten() {
+        let read = |name| fs::read(process.path().join(name)).unwrap_or_default();
+        if read("environ")
+            .split(|&b| b == 0)
+            .any(|v| v == wanted.as_bytes())
+        {
+            let command = String::from_utf8_lossy(&read("cmdline")).replace('\0', " ");
+            found.push(format!("{} {command}", process.file_name().display()));
+        }
+    }
+    found
+}
+
 struct Machine {
     id: &'static str,
+    guard: Option<Guard>,
     home: tempfile::TempDir,
     addr: SocketAddr,
     http: Client,
@@ -273,6 +331,7 @@ impl Machine {
         fs::write(home.path().join(".config/axon/peers.toml"), peers).unwrap();
         let machine = Self {
             id,
+            guard: Some(Guard::of(home.path())),
             home,
             addr,
             http: Client::builder().no_proxy().timeout(WAIT).build().unwrap(),
@@ -403,7 +462,7 @@ impl Machine {
             let done = codesign.args(sign).arg(self.path("codex")).output();
             assert!(done.unwrap().status.success());
         }
-        let command = "stty raw -echo; printf '› \\r\\n'; exec ./codex";
+        let command = "stty raw -echo; printf '› \\r\\n'; exec $HOME/codex";
         let agent = Agent {
             machine: self,
             key: self.said(&["new", "--name", "agent", "--cmd", command]),
@@ -497,18 +556,53 @@ impl Drop for Machine {
                 );
             }
         }
-        // The windows first: without a daemon nothing can end them.
         let _ = self.axon(&["service", "uninstall", "--end-windows"]);
-        for name in ["systemctl", "launchctl"] {
-            let mut stop = self.command(self.path("fake").join(name).to_str().unwrap());
-            let _ = stop
-                .args(match name {
-                    "systemctl" => ["--user", "stop"],
-                    _ => ["bootout", "gui"],
-                })
-                .status();
+        let start = Instant::now();
+        let mut left = processes_of(self.home.path());
+        while !left.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            sleep(Duration::from_millis(50));
+            left = processes_of(self.home.path());
+        }
+        drop(self.guard.take());
+        if !std::thread::panicking() {
+            assert!(left.is_empty(), "{} has left {left:#?}", self.id);
         }
     }
+}
+
+/// As at a time limit: nothing in it can clean up.
+#[test]
+fn a_test_that_is_killed_leaves_nothing_behind() {
+    const TELL: &str = "AXON_TEST_TELL_HOME";
+    if let Some(file) = env::var_os(TELL) {
+        let machine = Machine::new("studio", &Releases::new());
+        let _agent = machine.busy_agent();
+        fs::write(file, machine.home.path().to_str().unwrap()).unwrap();
+        sleep(WAIT);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("home");
+    let mut test = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "a_test_that_is_killed_leaves_nothing_behind"])
+        .env(TELL, &file)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let home = eventually("the home of the other test", || {
+        fs::read_to_string(&file)
+            .ok()
+            .filter(|home| !home.is_empty())
+    });
+    let home = PathBuf::from(home);
+    // The service, the daemon, the window and the agent in it.
+    assert!(processes_of(&home).len() >= 4, "{:?}", processes_of(&home));
+    test.kill().unwrap();
+    test.wait().unwrap();
+    eventually("the end of all", || {
+        processes_of(&home).is_empty().then_some(())
+    });
+    fs::remove_dir_all(&home).unwrap();
 }
 
 #[test]
@@ -565,6 +659,16 @@ fn an_update_keeps_the_windows_and_the_messages() {
         let shown = machine.said(&["peek", &agent.key]);
         shown.contains("before-the-update").then_some(())
     });
+
+    // Its process ends with it, although an older version has started it.
+    let shims = || {
+        let mut all = processes_of(machine.home.path());
+        all.retain(|process| process.contains("axon shim"));
+        all.len()
+    };
+    assert_eq!(shims(), 1);
+    machine.said(&["kill", &agent.key]);
+    eventually("the end of the window", || (shims() == 0).then_some(()));
 
     // There is nothing newer now.
     let pid = machine.pid();
@@ -673,9 +777,39 @@ fn after_an_update_that_was_cut_off_a_version_that_does_not_start_goes() {
     assert!(!said.contains("NOT BACK"), "{said}");
     machine.answers(OLD);
     machine.is_tidy();
+    fs::remove_file(machine.path("service/broken")).unwrap();
     assert!(machine.state(".axon-update-undone/db").exists());
     let (_, now) = machine.update_of("studio", false).unwrap();
     assert_eq!(now["update"]["reason"], "start", "{now}");
+    assert_eq!(machine.status_of(&message), "queued");
+
+    // Cut off on its way back, as by a loss of power: the new version, which
+    // comes with the machine, leaves the database alone.
+    cut_off(&machine);
+    let new = machine.state(".axon-update-backup/new");
+    fs::create_dir(&new).unwrap();
+    fs::rename(machine.state("axon.db"), new.join("db")).unwrap();
+    let _ = fs::rename(machine.state("axon.db-wal"), new.join("db-wal"));
+    fs::rename(
+        machine.state(".axon-update-backup/db"),
+        machine.state("axon.db"),
+    )
+    .unwrap();
+    let old = fs::read(machine.state("axon.db")).unwrap();
+    machine.said(&["service", "start"]);
+    eventually("the daemon to refuse", || {
+        let log = fs::read_to_string(machine.path("service/log")).unwrap();
+        log.contains("cut off while the old version came back")
+            .then_some(())
+    });
+    assert_eq!(machine.version(), None);
+    assert_eq!(fs::read(machine.state("axon.db")).unwrap(), old);
+    let out = machine.axon(&["update"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("cut off on its way back"), "{said}");
+    assert!(!said.contains("NOT BACK"), "{said}");
+    machine.answers(OLD);
+    machine.is_tidy();
     assert_eq!(machine.status_of(&message), "queued");
 }
 
@@ -684,6 +818,9 @@ fn no_update_begins_while_the_service_restarts() {
     let releases = Releases::new();
     releases.publish(NEW, new_version());
     let machine = Machine::new("studio", &releases);
+    // One that was killed says for ever that it runs.
+    let stale = json!({"stage": "installing", "version": NEW}).to_string();
+    fs::write(machine.state("update.json"), stale).unwrap();
     let hold = machine.path("service/hold");
     fs::write(&hold, "").unwrap();
     let mut restart = machine.command(machine.program().to_str().unwrap());
@@ -699,6 +836,8 @@ fn no_update_begins_while_the_service_restarts() {
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("`axon service` runs"), "{said}");
     assert_eq!(machine.update_of("studio", true).unwrap().0, 409);
+    let (_, now) = machine.update_of("studio", false).unwrap();
+    assert_eq!(now["update"]["reason"], "interrupted", "{now}");
     fs::remove_file(&hold).unwrap();
     assert!(restart.wait().unwrap().success());
     machine.answers(OLD);
