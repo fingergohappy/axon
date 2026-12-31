@@ -230,13 +230,11 @@ If the phone gets no answer: does the address answer from another machine (`curl
 Newer versions change the database, and older programs cannot open it any more. Tell the user, read the notes of the release, and update all machines together. The windows keep running.
 
 ```bash
-axon service stop
-cp -p ~/.local/state/axon/axon.db ~/axon.db.$(date +%Y%m%d)
-curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
+axon update
 axon --version; axon tree
 ```
 
-A package only replaces the program: after it, run `axon service restart` yourself. After an update from 0.3.0 or older, look at the part about Codex in step 4.
+It takes only a package with the signature of this project, and keeps the program and the database until the new version answers. If that does not happen, both come back as they were. For a `.deb` or `.rpm` it asks for the password of the user and nothing comes back by itself: copy `~/.local/state/axon/axon.db` first, with the service stopped. After an update from 0.3.0 or older, look at the part about Codex in step 4.
 
 ## 8. Uninstall
 

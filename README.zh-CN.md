@@ -88,7 +88,7 @@
 curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
 ```
 
-[脚本](https://github.com/fingergohappy/nekox-macos/blob/main/site/axon.sh)会下载最新版本，用 `SHA256SUMS.txt` 校验，安装到 `~/.local/bin/axon` 并启动服务。再运行一次即可更新。通过 `.rpm` 或 `.deb` 安装的，请更新对应的包。
+[脚本](https://github.com/fingergohappy/nekox-macos/blob/main/site/axon.sh)会下载最新版本，用 `SHA256SUMS.txt` 校验，安装到 `~/.local/bin/axon` 并启动服务。以后更新可运行 `axon update`，或在 Nekox 的设置里点更新。
 
 ### 预编译安装包（GitHub Releases）
 
@@ -99,7 +99,7 @@ curl -fsSL https://fingergohappy.github.io/nekox-macos/axon.sh | sh
 sha256sum --ignore-missing -c SHA256SUMS.txt          # macOS：shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 ```
 
-**升级**：安装包只替换程序，旧的 daemon 还在运行。每次升级后，在每台机器上用自己的账号运行 `axon service restart`，窗口不会断。
+**升级**：`axon update` 会安装最新版本并重启服务，窗口不会断。它只安装带有本项目签名的包。新版本起不来时，会退回旧版本，消息也恢复原样。`.deb` 和 `.rpm` 需要 `sudo`，会要你输入密码，而且不会自动退回。它只替换 `~/.local/bin/axon` 和这两种包，不动放在其他位置的程序。如果是手动升级，之后用自己的账号运行 `axon service restart`。
 
 #### Fedora（`.rpm`）
 
