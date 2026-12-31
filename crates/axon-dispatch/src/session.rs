@@ -626,7 +626,12 @@ impl SessionService {
             if subagents::told_as_running(tx, &record.session)? {
                 state.state = AgentState::Running;
             }
-            emit_session(tx, "pane.state", Some(id), serde_json::to_value(state)?)?;
+            // Another machine learns only from this that a turn has ended.
+            let meta = crate::read_state::load_in_tx(tx, &state.pane_key)?;
+            let mut payload = serde_json::to_value(state)?;
+            payload["doneRev"] = json!(meta.done_rev);
+            payload["readThrough"] = json!(meta.read_through);
+            emit_session(tx, "pane.state", Some(id), payload)?;
             Ok(seq)
         })
     }

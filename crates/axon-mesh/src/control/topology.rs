@@ -1,7 +1,7 @@
 //! Take the owner view once. Peer responses are never themselves aggregated.
 use crate::{Mesh, runtime, workers::gate};
 use anyhow::{Context, Result};
-use axon_dispatch::{SessionService, Snapshot, read_state::PaneMeta};
+use axon_dispatch::{SessionService, Snapshot, read_state::PaneMeta, tree::PaneInstance};
 use axon_mux::{
     proc::{LAUNCH_COMMAND_ENV, ProcessSnapshot, read_start_time},
     read_process_env_keys,
@@ -13,6 +13,7 @@ use axon_proto::{
         AgentProvider, AgentState, HostSummary, PaneBackend, PaneSummary, SessionSummary,
         TopologyResponse, WindowSummary,
     },
+    v1::AgentSession,
     v2::{AdapterSurface, HostCursor, PaneLifecycleState},
 };
 use chrono::{DateTime, Timelike, Utc};
@@ -20,6 +21,7 @@ use futures_util::future::join_all;
 use std::{
     collections::HashMap,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -87,6 +89,25 @@ fn pane_summary(
     }
 }
 
+/// What a pane shows of the conversation in it.
+pub(crate) fn show_session(pane: &mut PaneSummary, s: &AgentSession) {
+    pane.provider = runtime::provider(s.provider);
+    pane.state = runtime::state(s.status, pane.unread_done);
+    pane.hook_msg.clone_from(&s.preview);
+    pane.summary.clone_from(&s.preview);
+    pane.title.clone_from(&s.title);
+    // Without one, that of the process is shown.
+    if !s.cwd.is_empty() {
+        pane.cwd.clone_from(&s.cwd);
+        pane.dir_name = dir_name(&s.cwd);
+    }
+    pane.model_id.clone_from(&s.model_id);
+    pane.model_label.clone_from(&s.model_label);
+    pane.ctx_pct = s.ctx_pct as i32;
+    pane.quota_text.clone_from(&s.quota_text);
+    pane.quota_pct = s.quota_pct as i32;
+}
+
 fn fill_missing_cwd(cwd: &mut String, pid: u32) {
     if cwd.is_empty()
         && let Some(path) = runtime::process_cwd(pid)
@@ -108,6 +129,23 @@ fn launch_command(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+/// A snapshot serves for a while, but a pane may have been opened since. Peers
+/// keep what they are told, so it must not be without its program.
+fn processes_of(panes: &[PaneInstance]) -> std::io::Result<Arc<ProcessSnapshot>> {
+    let snapshot = ProcessSnapshot::capture_cached(Duration::from_millis(350))?;
+    let is_missing = |p: &PaneInstance| {
+        let pid = p.child_pid.unwrap_or_default();
+        p.lifecycle_state == PaneLifecycleState::Live
+            && p.child_start_time.is_some()
+            && snapshot.get(pid).is_none()
+            && read_start_time(pid) == p.child_start_time
+    };
+    match panes.iter().any(is_missing) {
+        true => ProcessSnapshot::capture_cached(Duration::ZERO),
+        false => Ok(snapshot),
+    }
+}
+
 fn started_at(pid: u32) -> Option<DateTime<Utc>> {
     DateTime::<Utc>::from(axon_mux::proc::started_at(pid)?).with_nanosecond(0)
 }
@@ -122,6 +160,8 @@ fn dir_name(path: &str) -> String {
 
 impl Mesh {
     pub(crate) async fn local_topology(&self) -> Result<TopologyResponse> {
+        #[cfg(test)]
+        self.pause("the panes of this machine").await;
         // Never run ps, read /proc or touch SQLite on the reactor, and keep
         // the database permit free while the OS process snapshot is taken.
         let (snapshot, sessions) = self
@@ -171,8 +211,8 @@ impl Mesh {
             .map(|w| (&w.summary.window_id, &w.summary))
             .collect();
         let processes = (!workspace.pane_instances.is_empty())
-            .then(|| ProcessSnapshot::capture_cached(Duration::from_millis(350)))
-            .and_then(Result::ok);
+            .then(|| processes_of(&workspace.pane_instances).ok())
+            .flatten();
         let mut panes = vec![];
         for p in workspace.pane_instances {
             if p.lifecycle_state != PaneLifecycleState::Live {
@@ -190,17 +230,7 @@ impl Mesh {
                 .unwrap()
                 .contains_key(&p.instance_id);
             if let Some(s) = agents.get(p.instance_id.as_str()) {
-                pane.provider = runtime::provider(s.provider);
-                pane.state = runtime::state(s.status, pane.unread_done);
-                pane.hook_msg = s.preview.clone();
-                pane.summary = s.preview.clone();
-                pane.title = s.title.clone();
-                pane.cwd = s.cwd.clone();
-                pane.model_id = s.model_id.clone();
-                pane.model_label = s.model_label.clone();
-                pane.ctx_pct = s.ctx_pct as i32;
-                pane.quota_text = s.quota_text.clone();
-                pane.quota_pct = s.quota_pct as i32;
+                show_session(&mut pane, s);
             }
             // A ps row alone cannot establish the pane identity.
             if let Some(ps) = &processes
@@ -210,13 +240,7 @@ impl Mesh {
                 && let Some(root) = ps.get(pane.pane_pid)
             {
                 let rows = ps.pane_processes(pane.pane_pid, &root.tty);
-                let fg = rows
-                    .iter()
-                    .rev()
-                    .find(|r| {
-                        r.tty == root.tty && r.stat.contains('+') && r.holds_tty != Some(false)
-                    })
-                    .unwrap_or(root);
+                let fg = gate::in_front(&rows).unwrap_or(root);
                 pane.pane_tty = root.tty.clone();
                 pane.fg_command = fg.comm.clone();
                 let mut started = pane.pane_pid;
@@ -297,15 +321,11 @@ impl Mesh {
     pub(crate) async fn aggregate_topology(&self) -> Result<TopologyResponse> {
         let mut nodes: Vec<_> = self.peers.keys().collect();
         nodes.sort();
-        let (local, remote) = tokio::join!(
-            self.local_topology(),
-            join_all(
-                nodes
-                    .into_iter()
-                    .map(|node| self.fetch_topology(node, true))
-            )
-        );
-        let mut view = local?;
+        // Clients read on after the number that this machine gives, so what is
+        // known here of the peers has to be in their panes. In the other order
+        // an event in between would be in neither.
+        let mut view = self.local_topology().await?;
+        let remote = join_all(nodes.into_iter().map(|node| self.peer_topology(node))).await;
         for peer in remote {
             let peer = peer?;
             view.cursors.extend(peer.cursors);
@@ -315,6 +335,14 @@ impl Mesh {
             view.panes.extend(peer.panes);
         }
         Ok(view)
+    }
+
+    /// The peer is asked only if its events do not tell how things are now.
+    async fn peer_topology(&self, node: &str) -> Result<TopologyResponse> {
+        match self.followed_topology(node) {
+            Some(view) => Ok(view),
+            None => self.fetch_topology(node, true).await,
+        }
     }
 
     // A feed already applies its own refresh. Only independent requests
@@ -334,8 +362,11 @@ impl Mesh {
             && owner_view(&view, node)
         {
             view.hosts[0].rtt_ms = start.elapsed().as_millis() as u64;
-            return Ok(self.cache_topology(node, view, notify_feed));
+            let seq = view.latest_seq;
+            let put = || self.cache_topology(node, view, notify_feed);
+            return Ok(self.follow_answer(node, start, put, seq));
         }
+        self.unfollow(node);
         let mut views = self.topologies.lock().unwrap();
         let view = views.entry(node.into()).or_insert_with(|| {
             let cursor = HostCursor {

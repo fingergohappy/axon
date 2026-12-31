@@ -831,6 +831,14 @@ fn vim_comes_to_the_front(mesh: &crate::Mesh) {
 
 /// A task that this agent has given to another machine goes wrong there.
 fn alert(f: &AgentFixture) -> Result<Vec<axon_dispatch::watchdog::AlertDelivery>> {
+    alert_for(f, Some(f.pane.instance_id.clone()))
+}
+
+/// The same. `sender` is the launch that is known to have sent the task.
+pub(crate) fn alert_for(
+    f: &AgentFixture,
+    sender: Option<axon_proto::address::InstanceId>,
+) -> Result<Vec<axon_dispatch::watchdog::AlertDelivery>> {
     use axon_proto::v2::{DispatchReceipt, DispatchStatus, WatchdogAlert, WatchdogAlertKind};
     let mut request = f.dispatch("elsewhere", axon_proto::v2::DispatchDeliveryMode::Safe)?;
     request.target = "edge:target".parse()?;
@@ -845,7 +853,7 @@ fn alert(f: &AgentFixture) -> Result<Vec<axon_dispatch::watchdog::AlertDelivery>
     let origins = f.mesh.origins();
     let origin = crate::origins::Origin {
         is_proven: false,
-        sender: Some(f.pane.instance_id.clone()),
+        sender,
         boot_id: String::new(),
     };
     origins.record(&request, &receipt, Some(origin))?;

@@ -19,6 +19,9 @@ use crate::{Error, Result, Store, emit};
 
 mod reconcile;
 pub use reconcile::ReconcileReport;
+pub(crate) use reconcile::record_exit_in_tx;
+#[cfg(test)]
+mod session_end_tests;
 #[cfg(test)]
 mod tests;
 
@@ -68,6 +71,19 @@ CREATE TABLE pane_instances (
 CREATE UNIQUE INDEX current_pane ON pane_instances(pane_id) WHERE lifecycle_state <> 'exited';
 CREATE INDEX window_instances ON pane_instances(window_id, lifecycle_state);
 ";
+
+/// A session is gone with its last window, but not its row: closed windows still
+/// refer to it, and it says which name an old ID had. So nothing is lost if a window
+/// comes after all. An agent that waits to come back keeps its session. One that never
+/// had a window is new.
+const IS_OPEN: &str = "(EXISTS(SELECT 1 FROM windows
+                               WHERE session_id=s.session_id AND closed_at IS NULL)
+     OR EXISTS(SELECT 1 FROM persisted_agents WHERE session_id=s.session_id)
+     OR NOT EXISTS(SELECT 1 FROM windows WHERE session_id=s.session_id))";
+
+/// Closed windows are never deleted, so a session can have very many of them.
+pub(crate) const BY_SESSION: &str =
+    "CREATE INDEX IF NOT EXISTS windows_by_session ON windows(session_id,closed_at);";
 
 #[derive(Clone)]
 pub struct WorkspaceTreeService {
@@ -123,6 +139,19 @@ impl WorkspaceTreeService {
 
     pub fn snapshot(&self) -> Result<WorkspaceSnapshot> {
         self.store.read(snapshot)
+    }
+
+    /// Those that went with their last window, the latest first.
+    pub fn closed_sessions(&self) -> Result<Vec<SessionSummary>> {
+        self.store.read(|tx| {
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT s.*,0 AS window_count FROM workspace_sessions s WHERE NOT {IS_OPEN}
+                 ORDER BY (SELECT max(closed_at) FROM windows WHERE session_id=s.session_id) DESC,
+                          s.rowid DESC"
+            ))?;
+            let rows = stmt.query_map([], session_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     pub fn instance(&self, id: &InstanceId) -> Result<PaneInstance> {
@@ -189,11 +218,7 @@ impl WorkspaceTreeService {
         {
             return Err(Error::Conflict("session already exists"));
         }
-        emit(
-            tx,
-            "session.created",
-            json!({"sessionId":session_id,"hostId":self.store.owner(),"name":name}),
-        )
+        emit_session(tx, "session.created", session_id)
     }
 
     pub fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
@@ -201,7 +226,10 @@ impl WorkspaceTreeService {
         check_name(name)?;
         self.store.write(|tx| {
             if tx.execute(
-                "UPDATE workspace_sessions SET name=?2,updated_at=unixepoch() WHERE session_id=?1",
+                &format!(
+                    "UPDATE workspace_sessions AS s SET name=?2,updated_at=unixepoch()
+                     WHERE session_id=?1 AND {IS_OPEN}"
+                ),
                 [session_id, name],
             )? == 0
             {
@@ -229,7 +257,8 @@ impl WorkspaceTreeService {
     }
 
     /// Persist the first layout and launch intent together. Supplying a
-    /// session name creates a new workspace in this same transaction.
+    /// session name creates a new workspace in this same transaction. One that
+    /// was closed is there again.
     pub fn create_initial_window(
         &self,
         session_id: &str,
@@ -248,14 +277,7 @@ impl WorkspaceTreeService {
             if let Some(session_name) = session_name {
                 self.insert_session(tx, session_id, session_name)?;
             }
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspace_sessions WHERE session_id=?1)",
-                [session_id],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                return Err(Error::NotFound);
-            }
+            let is_open = is_open(tx, session_id)?.ok_or(Error::NotFound)?;
             insert_window(
                 tx,
                 self.store.owner(),
@@ -265,6 +287,9 @@ impl WorkspaceTreeService {
                 &layout,
                 size,
             )?;
+            if !is_open {
+                emit_session(tx, "session.created", session_id)?;
+            }
             let pane = reserve(tx, &key, window_id)?;
             emit_layout(tx, &load_window(tx, window_id, None)?)?;
             Ok(pane)
@@ -672,7 +697,44 @@ fn retire_window(tx: &Transaction<'_>, window: &WindowRecord) -> Result<()> {
         tx,
         "window.closed",
         json!({"windowId":id,"revision":window.revision+1}),
+    )?;
+    tell_if_closed(tx, &window.summary.session_id)
+}
+
+/// None if there never was one with this ID.
+fn is_open(tx: &Transaction<'_>, session_id: &str) -> Result<Option<bool>> {
+    let sql = format!("SELECT {IS_OPEN} FROM workspace_sessions s WHERE session_id=?");
+    let mut stmt = tx.prepare_cached(&sql)?;
+    Ok(stmt.query_row([session_id], |r| r.get(0)).optional()?)
+}
+
+/// To be called right after one of its windows, or an agent that waited to come back,
+/// is gone. The type `session.remove` is taken: it is about a conversation.
+pub(crate) fn tell_if_closed(tx: &Transaction<'_>, session_id: &str) -> Result<()> {
+    if is_open(tx, session_id)? == Some(false) {
+        emit_session(tx, "session.closed", session_id)?;
+    }
+    Ok(())
+}
+
+fn emit_session(tx: &Transaction<'_>, kind: &str, session_id: &str) -> Result<()> {
+    let sql = "SELECT host_id,name FROM workspace_sessions WHERE session_id=?";
+    let (host, name): (String, String) =
+        tx.query_row(sql, [session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    emit(
+        tx,
+        kind,
+        json!({"sessionId":session_id,"hostId":host,"name":name}),
     )
+}
+
+fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionSummary> {
+    Ok(SessionSummary {
+        session_id: r.get("session_id")?,
+        host_id: r.get("host_id")?,
+        name: r.get("name")?,
+        window_count: r.get("window_count")?,
+    })
 }
 
 fn reserve(tx: &Transaction<'_>, key: &PaneKey, window_id: &str) -> Result<PaneInstance> {
@@ -696,6 +758,8 @@ fn begin_close(tx: &Transaction<'_>, window_id: &str, pane_id: &str) -> Result<P
     let mut rows = stmt.query(params![Uuid::new_v4().to_string(), window_id, pane_id])?;
     let pane = instance_row(rows.next()?.ok_or(Error::NotFound)?)?;
     drop(rows);
+    // Whoever closes it does not want it back, nor its session because of it.
+    crate::persist::clear_for_pane_in_tx(tx, &pane.pane_key)?;
     emit_lifecycle(tx, &pane)?;
     Ok(pane)
 }
@@ -757,17 +821,13 @@ pub(crate) fn allows_delivery(
 
 pub(crate) fn snapshot(tx: &Transaction<'_>) -> Result<WorkspaceSnapshot> {
     let mut result = WorkspaceSnapshot::default();
-    let mut stmt = tx.prepare("SELECT s.*,count(w.window_id) AS window_count FROM workspace_sessions s
-                               LEFT JOIN windows w ON w.session_id=s.session_id AND w.closed_at IS NULL
-                               GROUP BY s.session_id ORDER BY s.session_id")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        result.sessions.push(SessionSummary {
-            session_id: row.get("session_id")?,
-            host_id: row.get("host_id")?,
-            name: row.get("name")?,
-            window_count: row.get("window_count")?,
-        });
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT s.*,(SELECT count(*) FROM windows
+                     WHERE session_id=s.session_id AND closed_at IS NULL) AS window_count
+         FROM workspace_sessions s WHERE {IS_OPEN} ORDER BY s.session_id"
+    ))?;
+    for row in stmt.query_map([], session_row)? {
+        result.sessions.push(row?);
     }
     let mut stmt = tx.prepare(
         "SELECT * FROM windows WHERE closed_at IS NULL ORDER BY session_id,window_index",

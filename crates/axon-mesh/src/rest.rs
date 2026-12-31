@@ -324,7 +324,7 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
 
 // Authenticate exactly the bytes sent to the owner. Header allowlists are
 // intentional. Cookies, authorization and query tokens must stay on this hop.
-async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
+pub(super) async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
     ensure!(
         req.extensions().get::<auth::Sender>().is_none(),
         "wrong owner"
@@ -382,7 +382,7 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
     }
     let resp = m
         .http
-        .request(parts.method, url)
+        .request(parts.method.clone(), url)
         .headers(headers)
         .body(bytes)
         .timeout(Duration::from_secs(
@@ -393,8 +393,9 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
             },
         ))
         .send()
-        .await
-        .map_err(|_| offline())?;
+        .await;
+    m.has_changed(node, &parts.method, &path);
+    let resp = resp.map_err(|_| offline())?;
     if resp.status().is_redirection() || resp.status() == StatusCode::UNAUTHORIZED {
         return Err(offline());
     }

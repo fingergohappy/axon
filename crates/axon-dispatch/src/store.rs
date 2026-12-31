@@ -81,6 +81,7 @@ const MIGRATIONS: &[&[&str]] = &[
 const INDEXES: &[&str] = &[
     outbox::BY_DISPATCH,
     crate::session::BY_PANE,
+    crate::tree::BY_SESSION,
     crate::referrals::SCHEMA,
 ];
 

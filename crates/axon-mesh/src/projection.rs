@@ -105,10 +105,12 @@ fn delta(previous: Option<&TopologyResponse>, view: &TopologyResponse) -> Topolo
     }
 }
 
-fn from_owner(node: &str, e: &EventEnvelope) -> bool {
+pub(crate) fn from_owner(node: &str, e: &EventEnvelope) -> bool {
     let p = &e.payload;
     match e.event_type.as_str() {
-        "pane.layout" | "window.renamed" => p["hostId"] == node,
+        "pane.layout" | "window.renamed" | "session.created" | "session.closed" => {
+            p["hostId"] == node
+        }
         "pane.exited" | "pane.state" | "pane.meta" | "pane.read" => p["paneKey"]
             .as_str()
             .and_then(|s| s.parse::<PaneKey>().ok())
@@ -163,15 +165,16 @@ impl Mesh {
                             m.store.topology_revision()?,
                             m.adapters.lock().unwrap().surfaces(),
                             m.attachments.lock().unwrap().clone(),
+                            m.shown.lock().unwrap().revision,
                         ))
                     })
                     .await?;
                 if last.as_ref() != Some(&state) {
                     let view = self.local_topology().await?;
                     let event = delta(previous.as_ref(), &view);
-                    let rev = state.0;
+                    let (rev, seen) = (state.0, view.latest_seq);
                     if self
-                        .db(move |m| Ok(m.store.publish_topology(rev, event)?))
+                        .db(move |m| Ok(m.store.publish_topology(rev, seen, event)?))
                         .await?
                     {
                         previous = Some(merge_baseline(previous.take(), view));
@@ -230,6 +233,9 @@ impl Mesh {
             };
             let was_retry = feed.retry;
             feed.retry = step.is_err();
+            if !matches!(step, Ok(Some(_))) {
+                self.unfollow(node);
+            }
             let delay = match step {
                 Ok(None) => {
                     // A reboot can be detected before the topology cache changes.
@@ -275,6 +281,7 @@ impl Mesh {
                 .filter(|v| v.hosts[0].log_epoch != 0);
         }
         if resync {
+            self.unfollow(node);
             self.topologies.lock().unwrap().remove(node);
         }
         let view = self.fetch_topology(node, false).await?;
@@ -309,8 +316,13 @@ impl Mesh {
             // already on its way.
             self.evict_bootstrap(node);
             let owner = node.to_owned();
-            self.db(move |m| Ok(m.store.project_peer_snapshot(&owner, expected, next)?))
-                .await?;
+            let asked = self.expect_events(node, next);
+            self.db(move |m| {
+                m.store.project_peer_snapshot(&owner, expected, next)?;
+                m.follow_events(&owner, Some(next), next, &[], asked);
+                Ok(())
+            })
+            .await?;
             self.evict_bootstrap(node);
             // The events in between are not coming any more, and one of them
             // may have been about a dispatch.
@@ -395,8 +407,11 @@ impl Mesh {
                 "invalid peer page"
             );
         }
+        let all = page.events.clone();
         page.events.retain(|e| from_owner(node, e));
-        if page.events.iter().any(|e| e.event_type == "topology.delta")
+        // Nobody hears of an event before it is in the panes: if the peer goes
+        // away then, they are all that is left.
+        if !self.tells_enough(node, expected, next, &all)
             && !self.refresh(node, feed, expected, false).await?
         {
             return Ok(feed.backoff());
@@ -409,9 +424,14 @@ impl Mesh {
             let owner = node.to_owned();
             let events = page.events;
             let to_project = events.clone();
-            self.db(move |m| Ok(m.store.project_peer(&owner, expected, next, &to_project)?))
-                .await?;
-            self.apply_bootstrap_events(node, next, &events);
+            let asked = self.expect_events(node, next);
+            self.db(move |m| {
+                m.store.project_peer(&owner, expected, next, &to_project)?;
+                m.follow_events(&owner, expected, next, &all, asked);
+                m.apply_bootstrap_events(&owner, next, &events);
+                Ok(())
+            })
+            .await?;
         }
         if dispatch_or_exit {
             let owner = node.to_owned();
@@ -445,6 +465,21 @@ mod tests {
         };
         assert!(from_owner("a", &event));
         assert!(!from_owner("b", &event));
+    }
+
+    #[test]
+    fn a_session_must_be_told_of_by_its_host() {
+        let event = |kind: &str| EventEnvelope {
+            seq: 1,
+            ts: chrono::Utc::now(),
+            event_type: kind.into(),
+            session_id: None,
+            payload: serde_json::json!({"hostId":"a","sessionId":"s","name":"work"}),
+        };
+        for kind in ["session.created", "session.closed"] {
+            assert!(from_owner("a", &event(kind)));
+            assert!(!from_owner("b", &event(kind)));
+        }
     }
 
     #[test]
@@ -593,7 +628,7 @@ mod tests {
                 seq: initial_seq,
             },
         );
-        gw.bootstraps.lock().unwrap().insert(
+        gw.bootstraps.lock().unwrap().kept.insert(
             "owner".into(),
             crate::rest::bootstrap::CachedBootstrap {
                 response: axon_proto::v1::BootstrapResponse::default(),
@@ -646,7 +681,7 @@ mod tests {
             "boot_id change with same log_epoch must keep incremental pulling"
         );
         assert!(
-            !gw.bootstraps.lock().unwrap().contains_key("owner"),
+            !gw.bootstraps.lock().unwrap().kept.contains_key("owner"),
             "stale bootstrap cache must be evicted on boot_id change"
         );
         assert_eq!(

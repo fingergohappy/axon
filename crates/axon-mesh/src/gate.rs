@@ -58,6 +58,14 @@ fn needs_tty_fd_fill(rows: &[ProcessInfo]) -> bool {
     fg_count > 1 && missing_non_root
 }
 
+/// The process of a pane that clients name it after.
+pub(crate) fn in_front(rows: &[ProcessInfo]) -> Option<&ProcessInfo> {
+    let tty = &rows.first()?.tty;
+    let has_it =
+        |r: &&ProcessInfo| r.tty == *tty && r.stat.contains('+') && r.holds_tty != Some(false);
+    rows.iter().rev().find(has_it)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TransientBusy {
     run_id: String,

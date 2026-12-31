@@ -17,6 +17,7 @@ mod dialogs;
 mod events;
 mod files;
 mod focus;
+mod followed;
 mod headless;
 pub mod heap;
 mod history;
@@ -498,12 +499,16 @@ struct Inner {
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
+    /// To be locked before `topologies` and `bootstraps`, and after the database.
+    followed: Mutex<HashMap<String, followed::Followed>>,
+    shown: Mutex<runtime::shown::ShownPanes>,
+    heard: Mutex<HashMap<String, peers::Heard>>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
     presence: events::Presence,
     desktop_presence: presence::DesktopPresence,
     waiting_fallback_delay_ms: std::sync::atomic::AtomicU64,
     push: Option<push::Queue>,
-    bootstraps: Mutex<HashMap<String, rest::bootstrap::CachedBootstrap>>,
+    bootstraps: Mutex<rest::bootstrap::Bootstraps>,
     views: Mutex<HashMap<String, CachedPeerView>>,
     adapters: Mutex<adapter::Registry>,
     notify: Notify,
@@ -807,6 +812,9 @@ impl Mesh {
             running_quiet_notify_secs: std::sync::atomic::AtomicU64::new(120),
             providers: runtime::Providers::default(),
             topologies: Mutex::default(),
+            followed: Mutex::default(),
+            shown: Mutex::default(),
+            heard: Mutex::default(),
             attachments: Mutex::default(),
             presence: events::Presence::default(),
             desktop_presence: presence::DesktopPresence::default(),
@@ -2120,6 +2128,7 @@ pub async fn serve(
             _ = mesh.project() => anyhow::bail!("event projection stopped"),
             _ = &mut workers => anyhow::bail!("delivery workers stopped"),
             _ = mesh.heartbeats() => anyhow::bail!("heartbeat stopped"),
+            _ = mesh.watch_peers() => anyhow::bail!("the watch over the peers stopped"),
             _ = mesh.pushes(worker) => anyhow::bail!("push worker stopped"),
             _ = mesh.sync_presence() => anyhow::bail!("presence sync stopped"),
             _ = mesh.sync_desktop_presence() => anyhow::bail!("desktop presence sync stopped"),

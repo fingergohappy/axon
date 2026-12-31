@@ -883,7 +883,11 @@ pub(crate) fn plan_remote_create(
             }
         }
     };
-    if let Some(sess) = existing {
+    // Nobody gives a session such a name: it is the ID of one that is closed by now.
+    // Its host knows it.
+    let old_id = uuid::Uuid::parse_str(desired).is_ok_and(|id| id.to_string() == desired);
+    let existing = existing.map(|s| s.session_id.clone());
+    if let Some(id) = existing.or_else(|| old_id.then(|| desired.to_string())) {
         let mut body = serde_json::Map::new();
         if let Some(name) = window {
             body.insert("name".into(), json!(name));
@@ -898,10 +902,7 @@ pub(crate) fn plan_remote_create(
             body.insert("parentPaneKey".into(), json!(parent));
         }
         Ok(RemoteCreatePlan {
-            sub_path: format!(
-                "/machines/{target_host}/sessions/{}/windows",
-                sess.session_id
-            ),
+            sub_path: format!("/machines/{target_host}/sessions/{id}/windows"),
             body: Value::Object(body),
         })
     } else {
@@ -1193,6 +1194,16 @@ pub(crate) mod tests {
             plan(&topo, " demo ").unwrap().sub_path,
             "/machines/ffl/sessions/demo/windows"
         );
+        // The ID of one that went with its last window.
+        let old = "287eefa6-0000-4000-8000-000000000000";
+        assert_eq!(
+            plan(&topo, old).unwrap().sub_path,
+            format!("/machines/ffl/sessions/{old}/windows")
+        );
+        // A checksum is a name like any other.
+        let sum = "d41d8cd98f00b204e9800998ecf8427e";
+        let plan = plan(&topo, sum).unwrap();
+        assert_eq!(plan.sub_path, "/machines/ffl/sessions");
     }
 
     #[test]
