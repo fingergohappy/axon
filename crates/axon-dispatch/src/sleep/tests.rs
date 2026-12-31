@@ -545,17 +545,38 @@ fn why_it_does_not_start_is_kept() -> Result<()> {
 }
 
 /// A pane that is to come back after a restart of the machine stays such a pane.
+impl Fixture {
+    fn persisted(&self) -> Result<()> {
+        let f = self;
+        f.sql(&format!(
+            "INSERT INTO persisted_agents(pane_key,instance_id,boot_id,session_id,session_name,
+                 window_id,window_name,window_index,split_tree_json,provider,native_session_id,cwd,
+                 updated_at) VALUES('owner:p','{}','boot','s','Project','w','Editor',0,
+                 '{{\"type\":\"leaf\",\"paneId\":\"p\"}}','claude','native','/tmp',1)",
+            f.pane.instance_id
+        ))?;
+        Ok(())
+    }
+}
+
+/// Its session would be shown for ever.
+#[test]
+fn one_that_is_closed_while_it_sleeps_is_not_restored() -> Result<()> {
+    let f = Fixture::new()?;
+    let persist = crate::PersistService::new(f.store.clone());
+    f.persisted()?;
+    f.asleep()?;
+    assert!(f.tree.close_window("w", 1)?.is_empty());
+    assert_eq!(f.state()?, None);
+    assert!(persist.get(&f.pane.pane_key)?.is_none());
+    Ok(())
+}
+
 #[test]
 fn a_persisted_agent_stays_persisted() -> Result<()> {
     let f = Fixture::new()?;
     let persist = crate::PersistService::new(f.store.clone());
-    f.sql(&format!(
-        "INSERT INTO persisted_agents(pane_key,instance_id,boot_id,session_id,session_name,
-             window_id,window_name,window_index,split_tree_json,provider,native_session_id,cwd,
-             updated_at) VALUES('owner:p','{}','boot','s','Project','w','Editor',0,
-             '{{\"type\":\"leaf\",\"paneId\":\"p\"}}','claude','native','/tmp',1)",
-        f.pane.instance_id
-    ))?;
+    f.persisted()?;
     let ended = exit(&f.pane, Some(0), "exited");
     f.asleep()?;
     persist.handle_instance_exit(&ended)?;

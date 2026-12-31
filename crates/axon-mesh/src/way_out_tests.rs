@@ -302,7 +302,8 @@ async fn way(case: Case, late: Duration) -> Result<Way> {
         ];
         error.is_some_and(|e| transient.contains(&&*e))
     };
-    let presses = async {
+    // Too large for the stack of a test together with the rest.
+    let presses = Box::pin(async {
         let mut pressed = press.await;
         let is_again = unknown(&pressed);
         // What a restart leaves of a command looks like a draft. Then the phone has
@@ -341,7 +342,7 @@ async fn way(case: Case, late: Duration) -> Result<Way> {
             true => (Ok(Value::Null), true),
             false => (pressed, is_again),
         })
-    };
+    });
     // However late it is, the agent takes notice of Esc, whichever press has sent it.
     let (pressed, is_again) = tokio::select! {
         done = presses => done?,
@@ -394,7 +395,7 @@ async fn every_message_from_the_phone_has_a_way() -> Result<()> {
         }
     }
     let results: Vec<_> = stream::iter(cases)
-        .map(|case| async move { (case, way(case, Duration::ZERO).await) })
+        .map(|case| async move { (case, Box::pin(way(case, Duration::ZERO)).await) })
         .buffer_unordered(12)
         .collect()
         .await;

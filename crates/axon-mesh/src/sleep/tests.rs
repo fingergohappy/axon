@@ -21,6 +21,9 @@ fn notes_itself(dir: &str) -> String {
     )
 }
 
+/// A test that waits for ever keeps all others from their turn.
+const LONG: Duration = Duration::from_secs(20);
+
 const TALK: &str = r#"{"type":"user"}
 {"type":"assistant"}
 {"type":"permission-mode","permissionMode":"plan"}
@@ -252,13 +255,16 @@ async fn it_stays_awake_while_somebody_uses_it() -> Result<()> {
 async fn a_message_wakes_it_and_arrives() -> Result<()> {
     let nap = Nap::new().await?;
     let mesh = nap.f.mesh.clone();
+    let pid = nap.f.pane.child_pid.context("no process")?;
     let request = nap.f.dispatch("d-1", DispatchDeliveryMode::Safe)?;
+    nap.install("0")?;
     let ask = async {
-        // Whatever comes first: it stays awake, or it is woken.
-        while nap.state().await? != Some(SleepState::Ending) {
+        // It has been asked to end, so there is no way back.
+        let limit = Instant::now() + LONG;
+        while axon_mux::read_start_time(pid).is_some() {
+            anyhow::ensure!(Instant::now() < limit, "it is not put to sleep");
             tokio::task::yield_now().await;
         }
-        nap.install("0")?;
         mesh.submit(&request).await
     };
     let (slept, receipt) = tokio::join!(nap.sleep_now(), ask);
@@ -269,7 +275,31 @@ async fn a_message_wakes_it_and_arrives() -> Result<()> {
         DispatchStatus::Queued | DispatchStatus::Delivered
     ));
     nap.again("dispatch=d-1").await?;
+    nap.until(None).await?;
+    nap.end().await;
+    Ok(())
+}
+
+/// The same a moment earlier.
+#[tokio::test]
+async fn a_message_keeps_it_awake_and_arrives() -> Result<()> {
+    let nap = Nap::new().await?;
+    let mesh = nap.f.mesh.clone();
+    let request = nap.f.dispatch("d-1", DispatchDeliveryMode::Safe)?;
+    let (at, receipt) = tokio::sync::oneshot::channel();
+    nap.at("a process before it ends", async move {
+        let _ = at.send(mesh.submit(&request).await);
+    });
+    let why = nap.sleep_now().await.expect_err("it sleeps").to_string();
+    assert!(why.contains("changed"), "{why}");
+    assert_eq!(receipt.await??.status, DispatchStatus::Queued);
     assert_eq!(nap.state().await?, None);
+    assert_eq!(nap.launch().await?, nap.f.pane.instance_id);
+    let limit = Instant::now() + LONG;
+    while !nap.f.received_now()?.contains("dispatch=d-1") {
+        anyhow::ensure!(Instant::now() < limit, "it has not arrived");
+        sleep(Duration::from_millis(50)).await;
+    }
     nap.end().await;
     Ok(())
 }
@@ -378,6 +408,7 @@ async fn only_an_unused_agent_is_put_to_sleep() -> Result<()> {
     let forget = || -> Result<()> {
         let file = rusqlite_at(mesh)?;
         file.execute("UPDATE pane_use SET used_at=?", [long_ago])?;
+        mesh.sleep.used.lock().unwrap().clear();
         Ok(())
     };
     forget()?;
@@ -886,7 +917,7 @@ impl Nap {
 
     fn set_launch(&self, launch: &Launch) -> Result<()> {
         let launch = serde_json::to_string(launch)?;
-        rusqlite_at(&self.f.mesh)?.execute("UPDATE sleeping_agents SET launch=?", [launch])?;
+        rusqlite_at(&self.f.mesh)?.execute("UPDATE sleeping_agents SET launch_json=?", [launch])?;
         Ok(())
     }
 }
@@ -906,7 +937,22 @@ async fn whoever_comes_late_does_not_end_the_next_launch() -> Result<()> {
     // It sleeps again, and has not been asked to end yet.
     let pane = mesh.live_pane(key).await?;
     let sleep = SleepService::new(mesh.store.clone());
-    let bed = mesh.bedtime(&pane).await?.map_err(anyhow::Error::from)?.bed;
+    let sessions = SessionService::new(mesh.store.clone());
+    let record = sessions.by_instance(second.as_str())?;
+    let mut record = record.context("no session")?;
+    record.session.status = SessionStatus::Idle;
+    record.state_known = true;
+    sessions.upsert(&record)?;
+    let bed = Bedtime {
+        pane: pane.clone(),
+        session_id: record.session.id,
+        run_id: record.run_id,
+        launch: Default::default(),
+        cwd: "/w".into(),
+        screen: String::new(),
+        cols: 80,
+        rows: 24,
+    };
     sleep.begin(&bed, 1, Wish::Asked)?.map_err(Refused::from)?;
     mesh.end_or_stay(key, first).await?;
     assert_eq!(nap.state().await?, Some(SleepState::Ending));
@@ -970,7 +1016,7 @@ async fn waking_goes_on_if_nobody_waits_for_it() -> Result<()> {
     });
     tokio::select! {
         woken = nap.wake() => anyhow::bail!("too early: {woken:?}"),
-        begun = has_begun => begun?,
+        begun = tokio::time::timeout(LONG, has_begun) => begun??,
     }
     assert_eq!(nap.state().await?, Some(SleepState::Waking));
     nap.until(None).await?;
@@ -1022,7 +1068,7 @@ async fn a_key_that_may_have_arrived_is_not_written_again() -> Result<()> {
         let _ = at.send(());
         std::future::pending::<()>().await;
     });
-    is_there.await?;
+    tokio::time::timeout(LONG, is_there).await??;
     nap.work.abort();
     let _ = (&mut nap.work).await;
     nap.f.restart().await?;
@@ -1114,7 +1160,7 @@ async fn one_that_was_just_used_is_not_unused() -> Result<()> {
     let now = Utc::now().timestamp();
     mesh.sleep.used.lock().unwrap().insert(key.clone(), now);
     let why = mesh.sleep_now(key, Wish::Unused).await;
-    assert!(why.expect_err("it sleeps").to_string().contains("used"));
+    assert!(why.expect_err("it sleeps").to_string().contains("changed"));
     assert_eq!(nap.state().await?, None);
     forget()?;
     mesh.sleep.used.lock().unwrap().clear();
@@ -1194,7 +1240,7 @@ async fn nobody_who_is_awake_waits_for_the_database() -> Result<()> {
         })
         .await
     });
-    tokio::task::spawn_blocking(move || begun.recv()).await??;
+    tokio::task::spawn_blocking(move || begun.recv_timeout(LONG)).await??;
     let ask = async {
         assert_eq!(mesh.hand(id).await?.1, None);
         assert!(mesh.sleeper(key).await?.is_none());

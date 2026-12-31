@@ -374,6 +374,7 @@ impl SleepService {
             )?;
             // Whoever comes from here on asks the database, and waits for the end of this.
             note(&self.0, &pane.pane_key, pane.instance_id.as_str());
+            tell(tx, &pane.pane_key)?;
             let row = load(tx, &pane.pane_key)?.ok_or(Error::NotFound)?;
             Ok(Ok(row))
         })
@@ -1290,6 +1291,8 @@ pub(crate) fn forget(tx: &Transaction<'_>, pane_id: &str) -> Result<bool> {
     if tree::is_there(tx, &instance)? {
         return Ok(false);
     }
+    // Its session is shown as long as it could be restored there.
+    crate::persist::clear_for_pane_in_tx(tx, &sleeper.pane_key)?;
     let now = Utc::now().timestamp();
     // What the end of its launch would have done if it had not been asleep.
     crate::dispatch::retire_exited_instance(tx, &key, instance.as_str(), "", now)?;
