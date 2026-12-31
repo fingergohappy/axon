@@ -905,7 +905,7 @@ pub(crate) fn retire_exited_instance(
         params![instance, current_boot_id],
         |r| r.get(0),
     )?;
-    if awaiting_restore {
+    if awaiting_restore || crate::sleep::is_of(tx, pane, instance)? {
         return Ok(0);
     }
     let rows: Vec<(i64, Option<String>, String)> = {

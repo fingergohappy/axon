@@ -15,6 +15,7 @@ pub mod read_state;
 mod referrals;
 mod registry;
 mod session;
+pub mod sleep;
 mod store;
 pub mod subagents;
 pub mod templates;
@@ -37,6 +38,7 @@ pub use session::{
     AXON_TIMELINE_RETENTION_SECS, Request, SessionMark, SessionRecord, SessionService,
     TimelineService, apply_custom_name,
 };
+pub use sleep::SleepService;
 use store::emit;
 pub use store::{EVENT_RETENTION_SECS, Snapshot, Store, resync_event};
 pub use templates::TemplateService;

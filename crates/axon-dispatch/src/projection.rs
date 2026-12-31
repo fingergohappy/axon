@@ -33,6 +33,7 @@ fn revision(tx: &Transaction<'_>) -> Result<i64> {
     for kind in [
         "pane.lifecycle",
         "pane.exited",
+        "pane.sleep",
         "pane.layout",
         "session.renamed",
         "window.closed",

@@ -1,0 +1,419 @@
+use super::*;
+use crate::{DispatchService, SessionRecord, SessionService, WorkspaceTreeService};
+use axon_proto::{
+    layout::SplitAxis,
+    v2::{DispatchStatus, GateObservation, GateState, SHIM_PROTOCOL_VERSION, ShimHandshake},
+};
+use chrono::Utc;
+
+struct Fixture {
+    store: Store,
+    tree: WorkspaceTreeService,
+    sleep: SleepService,
+    pane: PaneInstance,
+}
+
+fn hello(pane: &PaneInstance) -> ShimHandshake {
+    ShimHandshake {
+        min_protocol_version: SHIM_PROTOCOL_VERSION,
+        max_protocol_version: SHIM_PROTOCOL_VERSION,
+        boot_id: "boot".into(),
+        pane_id: pane.pane_key.pane_id().into(),
+        instance_id: pane.instance_id.clone(),
+        child_pid: 123,
+        child_start_time: 999,
+        control_gen: 1,
+        output_offset: 0,
+    }
+}
+
+fn exit(pane: &PaneInstance, code: Option<i32>, reason: &str) -> ShimExitRecord {
+    ShimExitRecord {
+        pane_id: pane.pane_key.pane_id().into(),
+        instance_id: pane.instance_id.clone(),
+        exit_code: code,
+        exit_reason: reason.into(),
+        final_offset: 7,
+        exited_at: Utc::now(),
+    }
+}
+
+fn record(pane: &PaneInstance) -> Result<SessionRecord> {
+    let session = serde_json::from_value(json!({
+        "id":"owner:one", "title":"t", "shortTitle":"", "taskTitle":"", "provider":"claude",
+        "machineId":"owner", "branch":"", "paneId":"p", "paneCoord":"", "cwd":"/tmp",
+        "modelId":"", "modelLabel":"", "modelShort":"", "effort":"", "ctxPct":0,
+        "quotaText":"", "quotaPct":0, "quotas":[], "status":"idle", "attached":true,
+        "pinned":false, "muted":false, "preview":"", "unreadCount":0,
+        "updatedAt":"2026-01-01T00:00:00Z", "queuePaused":false, "queue":[],
+        "supportsSendNow":false, "backgroundTasks":[]
+    }))?;
+    Ok(SessionRecord {
+        session,
+        pane_key: pane.pane_key.to_string(),
+        instance_id: pane.instance_id.to_string(),
+        run_id: "run".into(),
+        native_session_id: "native".into(),
+        transcript_path: "/tmp/t.jsonl".into(),
+        active: true,
+        deferred_done_at: None,
+        state_known: true,
+        process: "123:999".into(),
+        hook_at: Some(1),
+    })
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        Self::open(Store::open(":memory:", "owner")?)
+    }
+
+    fn open(store: Store) -> Result<Self> {
+        let tree = WorkspaceTreeService::new(store.clone());
+        tree.create_session("s", "Project")?;
+        let pane = tree.create_window("s", "w", "Editor", "p")?;
+        let pane = tree.mark_live(&hello(&pane))?;
+        SessionService::new(store.clone()).upsert(&record(&pane)?)?;
+        let sleep = SleepService::new(store.clone());
+        Ok(Self {
+            store,
+            tree,
+            sleep,
+            pane,
+        })
+    }
+
+    fn bed(&self) -> Bedtime {
+        Bedtime {
+            pane: self.pane.clone(),
+            session_id: "owner:one".into(),
+            run_id: "run".into(),
+            launch: Launch {
+                argv: ["claude", "--resume", "native"].map(String::from).into(),
+                env: BTreeMap::new(),
+            },
+            screen: "last \x1b[1mpicture".into(),
+            cols: 100,
+            rows: 30,
+        }
+    }
+
+    fn begin(&self) -> Result<std::result::Result<Sleeper, Awake>> {
+        self.sleep.begin(&self.bed(), 1000)
+    }
+
+    fn asleep(&self) -> Result<()> {
+        self.begin()?.unwrap();
+        self.tree.record_exit(&exit(&self.pane, Some(0), "exited"))
+    }
+
+    fn state(&self) -> Result<Option<SleepState>> {
+        Ok(self.sleep.get(&self.pane.pane_key)?.map(|s| s.state))
+    }
+
+    fn sql(&self, sql: &str) -> Result<()> {
+        self.store.write(|tx| Ok(tx.execute_batch(sql)?))
+    }
+
+    fn gate(&self, instance: &InstanceId) -> GateObservation {
+        GateObservation {
+            instance_id: instance.clone(),
+            source: "hook".into(),
+            state: GateState::Idle,
+            run_id: None,
+            observed_at: Utc::now(),
+        }
+    }
+}
+
+/// One of them for each rule: after this change it has to stay awake.
+#[test]
+fn it_stays_awake_while_anything_is_under_way() -> Result<()> {
+    let session = |set: &str| format!("UPDATE sessions SET {set}");
+    let dispatch = |target: &str, sender: &str, status: &str, closed: i32| {
+        format!(
+            "INSERT INTO dispatches VALUES('d','h','{{}}','{target}',NULL,'owner','{sender}','c',1,
+             'safe','{status}','{{}}',1,NULL,1,1,1,1,1,{closed})"
+        )
+    };
+    let queue = "INSERT INTO delivery_queue(pane_key,instance_id,prompt_json,created_at)
+                 VALUES('owner:p','i','{}',1)";
+    let cases = [
+        (session("active=0"), Awake::NoAgent),
+        (session("native_session_id=''"), Awake::Conversation),
+        (session("state_known=0"), Awake::Busy),
+        (
+            session("session_json=json_set(session_json,'$.status','running')"),
+            Awake::Busy,
+        ),
+        (
+            session("session_json=json_set(session_json,'$.status','waiting')"),
+            Awake::Busy,
+        ),
+        // It waits for its subagents.
+        (session("deferred_done_at=5"), Awake::Busy),
+        (
+            session(
+                "session_json=json_set(session_json,'$.backgroundTasks',
+                     json('[{\"status\":\"completed\"},{\"status\":\"running\"}]'))",
+            ),
+            Awake::Task,
+        ),
+        (
+            "INSERT INTO approvals VALUES('owner:one','run','x','pending','{}')".into(),
+            Awake::Request,
+        ),
+        (
+            "INSERT INTO questions VALUES('owner:one','run','x','applying','{}')".into(),
+            Awake::Request,
+        ),
+        (
+            "INSERT INTO referrals VALUES('r','owner:one','run','x',1,'asked',NULL,0,'{}')".into(),
+            Awake::Request,
+        ),
+        (queue.into(), Awake::Queue),
+        (
+            "INSERT INTO paused_queues VALUES('owner:p')".into(),
+            Awake::Queue,
+        ),
+        (
+            "INSERT INTO reply_outbox(channel_id,section_id,report_json,notify_pane_key,headline,
+                 next_retry_at,created_at,updated_at) VALUES('c','s','{}','owner:p','h',1,1,1)"
+                .into(),
+            Awake::Queue,
+        ),
+        (dispatch("owner:p", "o:x", "delivered", 0), Awake::Dispatch),
+        (dispatch("owner:p", "o:x", "unknown", 0), Awake::Dispatch),
+        // Its own children are still at work.
+        (dispatch("o:x", "owner:p", "delivered", 0), Awake::Dispatch),
+        (
+            "INSERT INTO headless_workers(worker_key,instance_id,provider,cwd,parent_pane_key,
+                 channel_id,created_at,updated_at) VALUES('owner:w-1','wi','agy','/','owner:p','c',1,1);
+             INSERT INTO headless_turns(dispatch_id,worker_key,request_json,document,status,created_at)
+             VALUES('t','owner:w-1','{}','','running',1)"
+                .into(),
+            Awake::Dispatch,
+        ),
+    ];
+    for (sql, why) in cases {
+        let f = Fixture::new()?;
+        assert_eq!(f.sleep.keeps_awake(&f.pane)?, None);
+        f.sql(&sql)?;
+        assert_eq!(f.sleep.keeps_awake(&f.pane)?, Some(why), "{sql}");
+        assert_eq!(f.begin()?.unwrap_err(), why, "{sql}");
+        assert_eq!(f.state()?, None);
+    }
+    // What is over does not count.
+    let f = Fixture::new()?;
+    f.sql(&dispatch("owner:p", "o:x", "delivered", 1))?;
+    assert!(f.begin()?.is_ok());
+    // Another conversation than the one that was looked at.
+    let f = Fixture::new()?;
+    let mut bed = f.bed();
+    bed.run_id = "another".into();
+    assert_eq!(f.sleep.begin(&bed, 1)?.unwrap_err(), Awake::Changed);
+    Ok(())
+}
+
+#[test]
+fn the_pane_keeps_its_place_and_the_conversation() -> Result<()> {
+    let f = Fixture::new()?;
+    f.tree
+        .split_pane("w", 1, "p", "side", SplitAxis::Vertical, 0.5)?;
+    let before = f.tree.snapshot()?.windows;
+    f.asleep()?;
+    assert_eq!(f.state()?, Some(SleepState::Asleep));
+    let snapshot = f.tree.snapshot()?;
+    assert_eq!(snapshot.windows, before);
+    assert_eq!(snapshot.sleepers.len(), 1);
+    assert_eq!(snapshot.sleepers[0].screen, "last \x1b[1mpicture");
+    let sessions = SessionService::new(f.store.clone());
+    assert!(sessions.by_pane("owner:p")?.unwrap().active);
+    // Peers must not take it for a closed one.
+    let known = f.store.snapshot()?.pending_restore_pane_keys;
+    assert_eq!(known, ["owner:p"]);
+
+    let (row, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    assert_eq!(row.launch, f.bed().launch);
+    assert_eq!((pane.pane_index, pane.window_id.as_str()), (0, "w"));
+    assert_ne!(pane.instance_id, f.pane.instance_id);
+    // Only one of those who ask starts it.
+    assert!(f.sleep.wake(&f.pane.pane_key)?.is_none());
+    f.tree.mark_live(&hello(&pane))?;
+    let mut now = sessions.by_pane("owner:p")?.unwrap();
+    assert_eq!(now.instance_id, pane.instance_id.as_str());
+    assert_eq!(now.session.id, "owner:one");
+    // It is no other agent, so nothing of the conversation is dropped.
+    assert!(!now.is_replaced_by("456:1"));
+    now.process = "456:1".into();
+    sessions.upsert(&now)?;
+    assert!(f.sleep.is_up(&f.pane.pane_key, &pane.instance_id)?);
+    assert_eq!(f.state()?, None);
+    assert_eq!(f.tree.snapshot()?.windows, before);
+    Ok(())
+}
+
+#[test]
+fn what_it_says_while_it_ends_changes_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    f.begin()?.unwrap();
+    let sessions = SessionService::new(f.store.clone());
+    for asleep in [false, true] {
+        if asleep {
+            f.tree.record_exit(&exit(&f.pane, None, "signal 15"))?;
+        }
+        let mut ended = record(&f.pane)?;
+        ended.active = false;
+        assert!(sessions.upsert(&ended).is_err());
+        let mut works = record(&f.pane)?;
+        works.session.status = axon_proto::v1::SessionStatus::Running;
+        assert!(sessions.upsert(&works).is_err());
+        // The user can still change what is his.
+        let mut muted = record(&f.pane)?;
+        muted.session.muted = true;
+        sessions.upsert(&muted)?;
+        assert!(sessions.by_pane("owner:p")?.unwrap().active);
+    }
+    Ok(())
+}
+
+/// A message is either there before, and keeps it awake, or it wakes the agent and
+/// is delivered to the new launch.
+#[test]
+fn a_message_at_the_same_time_is_not_lost() -> Result<()> {
+    let f = Fixture::new()?;
+    let dispatches = DispatchService::new(f.store.clone());
+    let request = |id: &str| {
+        serde_json::from_value(json!({"dispatchId":id,"target":"owner:p","channelId":"o/task",
+            "headline":"check","senderNodeId":"o","senderPaneKey":"o:s"}))
+    };
+    f.begin()?.unwrap();
+    // The gate was looked at before it was put to sleep.
+    let old = f.gate(&f.pane.instance_id);
+    let receipt = dispatches.submit(&request("d")?, Some(&old))?;
+    assert_eq!(receipt.status, DispatchStatus::Queued);
+    assert!(dispatches.claim(&f.pane.pane_key, &old)?.is_none());
+    assert!(f.sleep.wanted()?.is_empty());
+    f.tree.record_exit(&exit(&f.pane, Some(0), "exited"))?;
+    dispatches.retire_exited_instances(Utc::now().timestamp())?;
+    assert_eq!(dispatches.pending(&f.pane.pane_key)?.len(), 1);
+    assert_eq!(f.sleep.wanted()?, [f.pane.pane_key.clone()]);
+    assert!(dispatches.claim(&f.pane.pane_key, &old)?.is_none());
+
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.tree.mark_live(&hello(&pane))?;
+    let receipt = dispatches.receipt("d")?;
+    assert_eq!(receipt.status, DispatchStatus::Queued);
+    assert_eq!(receipt.target_instance_id, Some(pane.instance_id.clone()));
+    let new = f.gate(&pane.instance_id);
+    assert!(dispatches.claim(&f.pane.pane_key, &new)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn one_that_does_not_wake_up_can_be_tried_again() -> Result<()> {
+    let f = Fixture::new()?;
+    f.asleep()?;
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.sql(&format!(
+        "INSERT INTO delivery_queue(pane_key,instance_id,prompt_json,created_at)
+         VALUES('owner:p','{}','{{}}',1)",
+        pane.instance_id
+    ))?;
+    f.tree.mark_live(&hello(&pane))?;
+    f.tree.record_exit(&exit(&pane, Some(1), "exited"))?;
+    let row = f.sleep.get(&f.pane.pane_key)?.unwrap();
+    assert_eq!(row.state, SleepState::Failed);
+    assert_eq!(row.error, "it ended with code 1");
+    // Not by itself, which could go on for ever. The message waits.
+    assert!(f.sleep.wanted()?.is_empty());
+    DispatchService::new(f.store.clone()).retire_exited_instances(Utc::now().timestamp())?;
+    let (_, again) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    let left: i64 = f.store.read(|tx| {
+        Ok(tx.query_row(
+            "SELECT count(*) FROM delivery_queue WHERE instance_id=?",
+            [again.instance_id.as_str()],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(left, 1);
+    assert_eq!(f.tree.snapshot()?.windows.len(), 1);
+    Ok(())
+}
+
+/// The machine starts again at each point.
+#[test]
+fn it_still_sleeps_after_a_restart_of_the_machine() -> Result<()> {
+    for at in ["ending", "asleep", "waking"] {
+        let f = Fixture::new()?;
+        f.begin()?.unwrap();
+        if at != "ending" {
+            f.tree.record_exit(&exit(&f.pane, Some(0), "exited"))?;
+        }
+        if at == "waking" {
+            let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+            f.tree.mark_live(&hello(&pane))?;
+        }
+        f.tree.reconcile_startup_for_boot("another", &[], &[])?;
+        assert_eq!(f.state()?, Some(SleepState::Asleep), "{at}");
+        let snapshot = f.tree.snapshot()?;
+        assert!(snapshot.pane_instances.is_empty(), "{at}");
+        assert_eq!(snapshot.windows.len(), 1, "{at}");
+        assert!(f.sleep.wake(&f.pane.pane_key)?.is_some(), "{at}");
+    }
+    Ok(())
+}
+
+/// The daemon alone starts again: the launch goes on, whatever it was doing.
+#[test]
+fn a_restart_of_the_daemon_changes_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    f.asleep()?;
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    f.tree.reconcile_startup_for_boot("boot", &[hello(&pane)], &[])?;
+    assert_eq!(f.state()?, Some(SleepState::Waking));
+    assert!(f.sleep.is_up(&f.pane.pane_key, &pane.instance_id)?);
+
+    // It was to be ended, and nobody has asked it to.
+    let f = Fixture::new()?;
+    f.begin()?.unwrap();
+    f.tree
+        .reconcile_startup_for_boot("boot", &[hello(&f.pane)], &[])?;
+    assert!(f.sleep.stay(&f.pane.pane_key, &f.pane.instance_id)?);
+    assert_eq!(f.state()?, None);
+    assert_eq!(f.tree.snapshot()?.pane_instances.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_sleeping_pane_can_be_moved_and_closed() -> Result<()> {
+    let f = Fixture::new()?;
+    f.tree
+        .split_pane("w", 1, "p", "side", SplitAxis::Vertical, 0.5)?;
+    f.asleep()?;
+    f.tree.break_pane(("w", 2), "p", "w2", "Alone")?;
+    assert_eq!(f.sleep.get(&f.pane.pane_key)?.unwrap().window_id, "w2");
+    let revision = |id: &str| -> Result<u64> {
+        let windows = f.tree.snapshot()?.windows;
+        let mut windows = windows.into_iter();
+        let window = windows.find(|w| w.summary.window_id == id);
+        Ok(window.ok_or(Error::NotFound)?.revision)
+    };
+    let closing = f.tree.close_window("w2", revision("w2")?)?;
+    assert!(closing.is_empty());
+    assert_eq!(f.state()?, None);
+    assert_eq!(f.tree.snapshot()?.windows.len(), 1);
+    // The ID can be used again.
+    f.tree.create_window("s", "w3", "New", "p")?;
+
+    // One that is just waking up is ended like any other.
+    let f = Fixture::new()?;
+    f.asleep()?;
+    let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
+    let closing = f.tree.close_window("w", 1)?;
+    assert_eq!(closing.len(), 1);
+    f.tree.record_exit(&exit(&pane, None, "closed"))?;
+    assert_eq!(f.state()?, None);
+    assert!(f.tree.snapshot()?.windows.is_empty());
+    Ok(())
+}

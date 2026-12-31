@@ -68,10 +68,14 @@ fn single_pane_window(
     Ok(tx
         .query_row(
             "SELECT w.window_id,w.revision,w.window_name
-             FROM pane_instances p JOIN windows w USING(window_id)
-             WHERE p.pane_id=? AND p.pane_key=? AND p.lifecycle_state IN ('creating','live')
-             AND w.closed_at IS NULL AND (SELECT count(*) FROM pane_instances
-                 WHERE window_id=w.window_id AND lifecycle_state IN ('creating','live'))=1",
+             FROM (SELECT window_id FROM pane_instances
+                   WHERE pane_id=?1 AND pane_key=?2 AND lifecycle_state IN ('creating','live')
+                   UNION SELECT window_id FROM sleeping_agents
+                   WHERE pane_id=?1 AND pane_key=?2) p JOIN windows w USING(window_id)
+             WHERE w.closed_at IS NULL AND (SELECT count(*) FROM (
+                 SELECT pane_key FROM pane_instances
+                 WHERE window_id=w.window_id AND lifecycle_state IN ('creating','live')
+                 UNION SELECT pane_key FROM sleeping_agents WHERE window_id=w.window_id))=1",
             params![key.pane_id(), key.to_string()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -377,9 +381,12 @@ fn update(
     if kind == "pane.meta" {
         let names = tx
             .query_row(
-                "SELECT w.window_name,s.name FROM pane_instances p JOIN windows w USING(window_id)
-                     JOIN workspace_sessions s USING(session_id)
-                     WHERE p.pane_key=? AND p.lifecycle_state IN ('creating','live')",
+                "SELECT w.window_name,s.name FROM (
+                         SELECT window_id FROM pane_instances
+                         WHERE pane_key=?1 AND lifecycle_state IN ('creating','live')
+                         UNION SELECT window_id FROM sleeping_agents WHERE pane_key=?1) p
+                     JOIN windows w USING(window_id)
+                     JOIN workspace_sessions s USING(session_id)",
                 [key.to_string()],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )

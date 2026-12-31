@@ -180,7 +180,8 @@ kept AS MATERIALIZED (
     SELECT pane_key FROM latest WHERE lifecycle_state <> 'exited' OR ended > ?1 AND (
         reason IN ('host_rebooted','reboot_restore','shim_lost','spawn_timeout')
         OR ?2 <> '' AND boot NOT IN ('', ?2))
-    UNION SELECT pane_key FROM persisted_agents),
+    UNION SELECT pane_key FROM persisted_agents
+    UNION SELECT pane_key FROM sleeping_agents),
 talks AS MATERIALIZED (
     SELECT provider, native_session_id AS id FROM sessions
     WHERE native_session_id <> '' AND pane_key IN (SELECT pane_key FROM kept)

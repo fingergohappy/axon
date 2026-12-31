@@ -82,6 +82,7 @@ const INDEXES: &[&str] = &[
     outbox::BY_DISPATCH,
     crate::session::BY_PANE,
     crate::referrals::SCHEMA,
+    crate::sleep::SCHEMA,
 ];
 
 /// The events are a queue to the clients and peers that are connected, not a
@@ -395,7 +396,8 @@ impl Store {
         self.read(|tx| {
             let pending_restore_pane_keys = {
                 let mut stmt = tx.prepare(
-                    "SELECT pane_key FROM persisted_agents WHERE pending_restore = 1 ORDER BY pane_key",
+                    "SELECT pane_key FROM persisted_agents WHERE pending_restore = 1
+                     UNION SELECT pane_key FROM sleeping_agents ORDER BY pane_key",
                 )?;
                 stmt.query_map([], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?

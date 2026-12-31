@@ -265,6 +265,10 @@ fn accept_exit(tx: &Transaction<'_>, exit: &ShimExitRecord, current_boot_id: &st
             exit.instance_id.as_str()
         ],
     )?;
+    // Its window keeps the leaf, and what waits for it stays.
+    if crate::sleep::accept_end(tx, &pane, exit)? {
+        return Ok(true);
+    }
     emit(
         tx,
         "pane.exited",

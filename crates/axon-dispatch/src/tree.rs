@@ -81,6 +81,9 @@ pub struct WorkspaceSnapshot {
     pub windows: Vec<WindowRecord>,
     /// Includes detached closing instances. Exited history is accessed by instance ID.
     pub pane_instances: Vec<PaneInstance>,
+    /// Agents that were put to sleep. Their panes may have no instance.
+    #[serde(skip)]
+    pub sleepers: Vec<crate::sleep::Sleeper>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -445,17 +448,21 @@ impl WorkspaceTreeService {
         })
     }
 
+    /// None if there was no launch to end, because the agent sleeps.
     pub fn close_pane(
         &self,
         window_id: &str,
         revision: u64,
         pane_id: &str,
-    ) -> Result<PaneInstance> {
+    ) -> Result<Option<PaneInstance>> {
         validate_id(pane_id)?;
         self.store.write(|tx| {
             let mut window = load_window(tx, window_id, Some(revision))?;
             window.remove(pane_id)?;
-            let pane = begin_close(tx, window_id, pane_id)?;
+            let pane = match crate::sleep::forget(tx, pane_id)? {
+                true => None,
+                false => Some(begin_close(tx, window_id, pane_id)?),
+            };
             save_window(tx, window)?;
             Ok(pane)
         })
@@ -465,13 +472,12 @@ impl WorkspaceTreeService {
     pub fn close_window(&self, window_id: &str, revision: u64) -> Result<Vec<PaneInstance>> {
         self.store.write(|tx| {
             let window = load_window(tx, window_id, Some(revision))?;
-            let panes = window
-                .summary
-                .split_tree
-                .pane_ids()
-                .iter()
-                .map(|id| begin_close(tx, window_id, id))
-                .collect::<Result<_>>()?;
+            let mut panes = Vec::new();
+            for id in window.summary.split_tree.pane_ids() {
+                if !crate::sleep::forget(tx, &id)? {
+                    panes.push(begin_close(tx, window_id, &id)?);
+                }
+            }
             retire_window(tx, &window)?;
             Ok(panes)
         })
@@ -544,7 +550,8 @@ fn relocate(tx: &Transaction<'_>, pane_id: &str, from: &str, to: &str) -> Result
         "UPDATE pane_instances SET window_id=?1,updated_at=unixepoch()
          WHERE pane_id=?2 AND window_id=?3 AND lifecycle_state IN ('creating','live')",
         params![to, pane_id, from],
-    )? != 1
+    )? + usize::from(crate::sleep::move_window(tx, pane_id, from, to)?)
+        == 0
     {
         return Err(Error::NotFound);
     }
@@ -690,6 +697,24 @@ fn reserve(tx: &Transaction<'_>, key: &PaneKey, window_id: &str) -> Result<PaneI
     Ok(pane)
 }
 
+/// Another launch for a leaf whose last one has ended.
+pub(crate) fn reserve_again(
+    tx: &Transaction<'_>,
+    key: &PaneKey,
+    window_id: &str,
+) -> Result<PaneInstance> {
+    let window = load_window(tx, window_id, None)?;
+    let ids = window.summary.split_tree.pane_ids();
+    let index = ids.iter().position(|id| id == key.pane_id());
+    let index = index.ok_or(Error::NotFound)?;
+    let pane = reserve(tx, key, window_id)?;
+    tx.execute(
+        "UPDATE pane_instances SET pane_index=?1 WHERE instance_id=?2",
+        params![index, pane.instance_id.as_str()],
+    )?;
+    load_instance(tx, &pane.instance_id)?.ok_or(Error::NotFound)
+}
+
 fn begin_close(tx: &Transaction<'_>, window_id: &str, pane_id: &str) -> Result<PaneInstance> {
     let mut stmt = tx.prepare("UPDATE pane_instances SET lifecycle_state='closing',operation_id=?1,updated_at=unixepoch()
                       WHERE window_id=?2 AND pane_id=?3 AND lifecycle_state IN ('creating','live') RETURNING *")?;
@@ -729,6 +754,12 @@ fn instance_row(r: &Row<'_>) -> Result<PaneInstance> {
     })
 }
 
+/// Whether this launch has not ended.
+pub(crate) fn is_there(tx: &Transaction<'_>, id: &InstanceId) -> Result<bool> {
+    let pane = load_instance(tx, id)?;
+    Ok(pane.is_some_and(|p| p.lifecycle_state != PaneLifecycleState::Exited))
+}
+
 fn load_instance(tx: &Transaction<'_>, id: &InstanceId) -> Result<Option<PaneInstance>> {
     let mut stmt = tx.prepare_cached("SELECT * FROM pane_instances WHERE instance_id=?1")?;
     let mut rows = stmt.query([id.as_str()])?;
@@ -749,6 +780,8 @@ pub(crate) fn allows_delivery(
         ) AND NOT EXISTS(
             SELECT 1 FROM pane_instances WHERE pane_id=?3 AND pane_key=?2
             AND lifecycle_state<>'exited' AND instance_id<>?1
+        ) AND NOT EXISTS(
+            SELECT 1 FROM sleeping_agents WHERE instance_id=?1 AND state<>'waking'
         )",
         params![instance.as_str(), key.to_string(), key.pane_id()],
         |row| row.get(0),
@@ -784,5 +817,6 @@ pub(crate) fn snapshot(tx: &Transaction<'_>) -> Result<WorkspaceSnapshot> {
     while let Some(row) = rows.next()? {
         result.pane_instances.push(instance_row(row)?);
     }
+    result.sleepers = crate::sleep::list(tx)?;
     Ok(result)
 }

@@ -652,7 +652,23 @@ impl SessionService {
         {
             return Err(Error::Invalid("session identity"));
         }
+        // What an agent says while it is being ended does not count. The user can
+        // still give the conversation another name, or mark it as read.
+        let is_silent = crate::sleep::is_silent(tx, &record.pane_key, &record.instance_id)?;
+        if is_silent {
+            let old = records(tx, "id=?", params![s.id], 1)?.pop();
+            let is_same = old.is_some_and(|old| {
+                old.active == record.active
+                    && old.run_id == record.run_id
+                    && old.native_session_id == record.native_session_id
+                    && old.session.status == record.session.status
+            });
+            if !is_same {
+                return Err(Error::Conflict("the agent is asleep"));
+            }
+        }
         if record.active
+            && !is_silent
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pane_instances WHERE pane_key=?1)
                  AND NOT EXISTS(SELECT 1 FROM pane_instances WHERE pane_key=?1 AND instance_id=?2

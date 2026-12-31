@@ -278,7 +278,7 @@ fn restart_recovers_applying_reconnects_and_only_acks_matching_exits() -> Result
         let (tree, first) = workspace(store.clone())?;
         let side = tree.split_pane("w", 1, "p", "side", Horizontal, 0.5)?;
         tree.split_pane("w", 2, "side", "closing", Vertical, 0.5)?;
-        let closing = tree.close_pane("w", 3, "closing")?;
+        let closing = tree.close_pane("w", 3, "closing")?.unwrap();
         tree.mark_live(&handshake(&first))?;
         let svc = crate::DispatchService::new(store);
         let req = DispatchRequest {

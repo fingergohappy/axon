@@ -355,6 +355,11 @@ impl PersistService {
             };
             let mut report = ReconcilePersistReport::default();
             for row in rows {
+                // It stays asleep. Waking it brings it back.
+                if crate::sleep::is_of(tx, &row.pane_key.to_string(), &row.instance_id)? {
+                    report.kept_live += 1;
+                    continue;
+                }
                 if row.pending_restore {
                     if live_ids.contains(row.instance_id.as_str()) {
                         tx.execute(
@@ -526,8 +531,9 @@ impl PersistService {
                 chrono::Utc::now().timestamp(),
             )?;
             let remaining: i64 = tx.query_row(
-                "SELECT count(*) FROM pane_instances
-                 WHERE window_id=?1 AND lifecycle_state <> 'exited'",
+                "SELECT (SELECT count(*) FROM pane_instances
+                         WHERE window_id=?1 AND lifecycle_state <> 'exited')
+                      + (SELECT count(*) FROM sleeping_agents WHERE window_id=?1)",
                 [window_id],
                 |r| r.get(0),
             )?;
@@ -1013,7 +1019,7 @@ pub(crate) fn sync_session_info_in_tx(
     Ok(())
 }
 
-fn provider_str(p: ProviderId) -> &'static str {
+pub(crate) fn provider_str(p: ProviderId) -> &'static str {
     match p {
         ProviderId::Claude => "claude",
         ProviderId::Codex => "codex",
@@ -1023,7 +1029,7 @@ fn provider_str(p: ProviderId) -> &'static str {
     }
 }
 
-fn parse_provider(s: &str) -> Result<ProviderId> {
+pub(crate) fn parse_provider(s: &str) -> Result<ProviderId> {
     match s {
         "claude" => Ok(ProviderId::Claude),
         "codex" => Ok(ProviderId::Codex),

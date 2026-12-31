@@ -536,6 +536,8 @@ impl DispatchService {
                      UNION
                      SELECT pane_key FROM persisted_agents WHERE pending_restore = 1
                      UNION
+                     SELECT pane_key FROM sleeping_agents
+                     UNION
                      SELECT worker_key FROM headless_workers
                      WHERE state NOT IN ('stopped','promoted')
                      UNION
