@@ -885,7 +885,7 @@ pub(crate) fn plan_remote_create(
     };
     // Nobody gives a session such a name: it is the ID of one that is closed by now.
     // Its host knows it.
-    let old_id = uuid::Uuid::parse_str(&desired).is_ok();
+    let old_id = uuid::Uuid::parse_str(desired).is_ok_and(|id| id.to_string() == desired);
     let existing = existing.map(|s| s.session_id.clone());
     if let Some(id) = existing.or_else(|| old_id.then(|| desired.to_string())) {
         let mut body = serde_json::Map::new();
@@ -1200,6 +1200,10 @@ pub(crate) mod tests {
             plan(&topo, old).unwrap().sub_path,
             format!("/machines/ffl/sessions/{old}/windows")
         );
+        // A checksum is a name like any other.
+        let sum = "d41d8cd98f00b204e9800998ecf8427e";
+        let plan = plan(&topo, sum).unwrap();
+        assert_eq!(plan.sub_path, "/machines/ffl/sessions");
     }
 
     #[test]
