@@ -213,7 +213,15 @@ impl Notes {
         loop {
             match self.try_lock()? {
                 None if start.elapsed() < LOCK_LIMIT => std::thread::sleep(POLL),
-                lock => return Ok(lock),
+                None => return Ok(None),
+                Some(lock) => {
+                    // What it holds the lock for need not be an update, so the
+                    // notes of the last one must not look like one that runs.
+                    if let Some(last) = self.last().filter(Progress::is_running) {
+                        self.write(&self.interrupted(last))?;
+                    }
+                    return Ok(Some(lock));
+                }
             }
         }
     }
@@ -274,15 +282,25 @@ impl Notes {
         lines.next_back().unwrap_or_default().into()
     }
 
-    pub fn read(&self) -> Option<Progress> {
-        let text = fs::read(self.progress_file()).ok()?;
-        let mut progress: Progress = serde_json::from_slice(&text).ok()?;
-        if progress.is_running() && matches!(self.try_lock(), Ok(Some(_))) {
-            progress.stage = Stage::Failed;
-            progress.reason = Some(Reason::Interrupted);
-            progress.error = self.last_words();
+    fn last(&self) -> Option<Progress> {
+        serde_json::from_slice(&fs::read(self.progress_file()).ok()?).ok()
+    }
+
+    fn interrupted(&self, last: Progress) -> Progress {
+        Progress {
+            stage: Stage::Failed,
+            version: last.version,
+            reason: Some(Reason::Interrupted),
+            error: self.last_words(),
         }
-        Some(progress)
+    }
+
+    pub fn read(&self) -> Option<Progress> {
+        let progress = self.last()?;
+        match progress.is_running() && matches!(self.try_lock(), Ok(Some(_))) {
+            true => Some(self.interrupted(progress)),
+            false => Some(progress),
+        }
     }
 }
 

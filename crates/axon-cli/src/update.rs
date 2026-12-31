@@ -57,16 +57,30 @@ pub(crate) fn settle_later(db: PathBuf) {
         return;
     };
     std::thread::spawn(move || {
-        std::thread::sleep(SETTLED);
         let notes = Notes::beside(&db.to_string_lossy());
-        // Another update looks after its own.
-        if let Ok(Some(_lock)) = notes.lock()
-            && let Some(backup) = Backup::left(&exe, &db)
-            && !backup.is_half_back()
-        {
-            backup.done();
+        loop {
+            std::thread::sleep(SETTLED);
+            let Some(backup) = Backup::left(&exe, &db) else {
+                return;
+            };
+            // Whoever has the lock can need it.
+            if let Ok(Some(_lock)) = notes.lock() {
+                backup.done();
+                return;
+            }
         }
     });
+}
+
+/// Half of what is there can be of the other version, and the new one would change
+/// the only database that the old one can read.
+pub(crate) fn ensure_whole(db: &Path) -> Result<()> {
+    let backup = Backup::left(&env::current_exe()?, db);
+    ensure!(
+        !backup.is_some_and(|backup| backup.is_half_back()),
+        "an update was cut off while the old version came back. Run this to go on: axon update"
+    );
+    Ok(())
 }
 
 /// The daemon ends and starts several times while an update runs, and nobody else
@@ -195,14 +209,18 @@ impl Update {
 
     /// An update that was cut off has stopped the service, and nothing starts it
     /// again. If the user has stopped it, there is no backup.
-    fn finish_last(&self) -> Result<()> {
-        let Some(service) = &self.service else {
+    fn finish_last(&mut self) -> Result<()> {
+        self.version = update::version().into();
+        let Some(service) = self.service.as_ref().filter(|_| self.kind == Kind::Own) else {
             return Ok(());
         };
         let Some(backup) = Backup::left(&self.exe, &self.db) else {
             return Ok(());
         };
-        if self.running(service).is_some() {
+        if let Some(runs) = self.running(service) {
+            if runs == self.version {
+                backup.done();
+            }
             return Ok(());
         }
         println!("The last update was cut off");
@@ -529,8 +547,14 @@ fn version_of(program: &Path) -> Result<String> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let said = child.wait_with_output()?.stdout;
-    let said = String::from_utf8_lossy(&said);
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "{}: {}",
+        program.display(),
+        out.status
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
     // Before the version there is a name, which is up to that program.
     Ok(said
         .split_whitespace()
@@ -585,8 +609,7 @@ impl Backup {
     /// Of an update that was cut off.
     fn left(program: &Path, db: &Path) -> Option<Self> {
         let backup = Self::at(program, db);
-        let is_there = backup.program.exists() || backup.dir.is_dir();
-        is_there.then_some(backup)
+        backup.dir.is_dir().then_some(backup)
     }
 
     /// Some of it is in its place again, and some may not be.
@@ -676,6 +699,13 @@ impl Backup {
             }
         }
         let new = self.new_db();
+        // If it was cut off after this, the one in its place is the old one.
+        let is_back = !has_copy && !self.had_none().exists();
+        ensure!(
+            !is_back || new.join("db").exists(),
+            "there is no database in {}",
+            self.dir.display()
+        );
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -697,8 +727,6 @@ impl Backup {
             back("-wal"),
             (self.program.clone(), self.place.clone()),
         ];
-        // Then the one in its place is not that of the new version.
-        let is_back = !has_copy && !self.had_none().exists();
         for (n, (from, to)) in steps.iter().enumerate() {
             if is_back && n < 3 {
                 continue;
@@ -723,7 +751,10 @@ impl Backup {
                             _ => {}
                         }
                     }
-                    let _ = fs::remove_dir_all(&new);
+                    // It can still have the same file as the place of the database.
+                    if let Err(torn) = fs::remove_dir_all(&new) {
+                        return Err(error.context(torn).context(Torn));
+                    }
                     self.sync();
                     return Err(error);
                 }
@@ -966,6 +997,22 @@ mod tests {
             assert!(Backup::left(&place.program, &place.db).is_none());
         }
         assert_eq!(steps, 6);
+    }
+
+    /// Somebody has thrown it away. The old program could not read the new one.
+    #[test]
+    fn without_the_old_database_the_old_program_does_not_come_back() {
+        let (place, conn) = Place::new();
+        let backup = Backup::new(&place.program, &place.db, true).unwrap();
+        drop(conn);
+        place.change_well();
+        fs::remove_file(backup.copy_of("")).unwrap();
+        fs::remove_file(backup.copy_of("-wal")).unwrap();
+        assert!(backup.put_back().is_err());
+        assert_eq!(place.finds(&place.db), ("new".into(), "new".into()));
+        assert!(!backup.is_half_back());
+        fs::remove_dir_all(&backup.dir).unwrap();
+        assert!(Backup::left(&place.program, &place.db).is_none());
     }
 
     /// As after a loss of power: nobody has put anything back.

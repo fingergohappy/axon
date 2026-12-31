@@ -542,6 +542,7 @@ async fn run(cli: Cli) -> Result<()> {
         })
         .await??;
         axon_mesh::language::settle(cfg.language).await;
+        update::ensure_whole(cfg.db_path.as_ref())?;
         tokio::task::spawn_blocking(update::introduce_daemon).await?;
         let stop = asked_to_stop()?;
         update::settle_later(cfg.db_path.clone().into());
