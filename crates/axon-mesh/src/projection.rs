@@ -163,15 +163,16 @@ impl Mesh {
                             m.store.topology_revision()?,
                             m.adapters.lock().unwrap().surfaces(),
                             m.attachments.lock().unwrap().clone(),
+                            m.shown.lock().unwrap().revision,
                         ))
                     })
                     .await?;
                 if last.as_ref() != Some(&state) {
                     let view = self.local_topology().await?;
                     let event = delta(previous.as_ref(), &view);
-                    let rev = state.0;
+                    let (rev, seen) = (state.0, view.latest_seq);
                     if self
-                        .db(move |m| Ok(m.store.publish_topology(rev, event)?))
+                        .db(move |m| Ok(m.store.publish_topology(rev, seen, event)?))
                         .await?
                     {
                         previous = Some(merge_baseline(previous.take(), view));

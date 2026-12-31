@@ -210,13 +210,7 @@ impl Mesh {
                 && let Some(root) = ps.get(pane.pane_pid)
             {
                 let rows = ps.pane_processes(pane.pane_pid, &root.tty);
-                let fg = rows
-                    .iter()
-                    .rev()
-                    .find(|r| {
-                        r.tty == root.tty && r.stat.contains('+') && r.holds_tty != Some(false)
-                    })
-                    .unwrap_or(root);
+                let fg = gate::in_front(&rows).unwrap_or(root);
                 pane.pane_tty = root.tty.clone();
                 pane.fg_command = fg.comm.clone();
                 let mut started = pane.pane_pid;

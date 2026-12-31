@@ -21,7 +21,7 @@ use tokio::{
 };
 use tracing::warn;
 
-use super::provider;
+use super::{provider, shown::Shown};
 use crate::{
     Mesh,
     workers::gate::{self, Foreground},
@@ -93,6 +93,20 @@ fn pane_processes(
     Some(snapshot.pane_processes(pid, &root.tty))
 }
 
+/// None if it is not clear what is in front.
+fn shown(rows: &[ProcessInfo]) -> Option<Shown> {
+    let root = rows.first()?;
+    match gate::foreground(rows) {
+        Foreground::Agent(agent) | Foreground::Busy(agent) => {
+            Some(Shown::Agent(agent.provider_id, agent.pid))
+        }
+        Foreground::Shell | Foreground::Unknown => Some(Shown::Shell {
+            command: gate::in_front(rows).unwrap_or(root).comm.clone(),
+            cwd: super::process_cwd(root.pid),
+        }),
+    }
+}
+
 impl Mesh {
     pub(super) async fn scan_screens(&self) {
         let mut wake = self.store.subscribe_owner();
@@ -116,7 +130,7 @@ impl Mesh {
         }
     }
 
-    async fn scan_once(&self) -> Result<Option<SessionStatus>> {
+    pub(crate) async fn scan_once(&self) -> Result<Option<SessionStatus>> {
         let (panes, mut sessions, persisted_keys) = self
             .db(|m| {
                 let mut panes = WorkspaceTreeService::new(m.store.clone())
@@ -140,6 +154,8 @@ impl Mesh {
             .await?;
         if panes.is_empty() {
             self.providers.persisted_launch_pid.lock().unwrap().clear();
+            let now = std::time::Instant::now();
+            self.shown.lock().unwrap().look(vec![], now);
             return Ok(None);
         }
         {
@@ -157,20 +173,23 @@ impl Mesh {
             .find(|s| *s != SessionStatus::Idle)
             .unwrap_or(SessionStatus::Idle);
 
-        let samples = tokio::task::spawn_blocking(move || {
+        let (samples, shown) = tokio::task::spawn_blocking(move || {
             let boot = boot_id();
             let snapshot = ProcessSnapshot::capture_cached(Duration::from_millis(350)).ok();
-            panes
-                .into_iter()
-                .map(|pane| {
-                    let processes = snapshot
-                        .as_ref()
-                        .and_then(|ps| pane_processes(ps, &boot, &pane));
-                    (pane, processes)
-                })
-                .collect::<Vec<_>>()
+            let sample = |pane: PaneInstance| {
+                let processes = snapshot
+                    .as_ref()
+                    .and_then(|ps| pane_processes(ps, &boot, &pane));
+                let shown = processes.as_deref().and_then(shown);
+                let id = pane.instance_id.clone();
+                ((pane, processes), (id, shown))
+            };
+            panes.into_iter().map(sample).unzip::<_, _, Vec<_>, _>()
         })
         .await?;
+        if (self.shown.lock().unwrap()).look(shown, std::time::Instant::now()) {
+            self.topology_wake.notify_one();
+        }
         stream::iter(samples)
             .for_each_concurrent(4, |(pane, processes)| {
                 let before = sessions.remove(pane.instance_id.as_str());
@@ -677,6 +696,58 @@ fn update_usage(record: &mut SessionRecord, screen: &str, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_change_that_only_processes_show_makes_the_panes_be_told_again() -> Result<()> {
+        use futures_util::FutureExt;
+        let f = crate::agent_fixture::AgentFixture::new().await?;
+        let revision = || f.mesh.shown.lock().unwrap().revision;
+        let is_woken = || f.mesh.topology_wake.notified().now_or_never().is_some();
+        // It may be from before this pane was opened.
+        ProcessSnapshot::invalidate_cache();
+        f.mesh.scan_once().await?;
+        assert_eq!((revision(), is_woken()), (1, true));
+        f.mesh.scan_once().await?;
+        assert_eq!((revision(), is_woken()), (1, false), "nothing has changed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_shell_is_shown_with_its_command_and_an_agent_without() {
+        let pid = std::process::id();
+        let row = |pid, ppid, comm: &str, stat: &str| ProcessInfo {
+            pid,
+            ppid,
+            pgid: pid,
+            stat: stat.into(),
+            tty: "pts/1".into(),
+            comm: comm.into(),
+            args: comm.into(),
+            argv: vec![comm.into()],
+            holds_tty: Some(true),
+            tty_raw: Some(false),
+            modes: None,
+        };
+        let command = |rows: &[ProcessInfo]| match shown(rows) {
+            Some(Shown::Shell { command, cwd }) => {
+                assert!(cwd.is_some());
+                command
+            }
+            other => panic!("{other:?}"),
+        };
+        let shell = row(pid, 1, "zsh", "Ss+");
+        assert_eq!(command(std::slice::from_ref(&shell)), "zsh");
+        let waits = row(pid, 1, "zsh", "Ss");
+        let rows = [waits.clone(), row(pid + 1, pid, "nvim", "S+")];
+        assert_eq!(command(&rows), "nvim");
+        let agent = row(pid + 1, pid, "claude", "S+");
+        let expected = Some(Shown::Agent(axon_proto::v1::ProviderId::Claude, pid + 1));
+        assert_eq!(shown(&[waits.clone(), agent.clone()]), expected);
+        // Its tools come and go.
+        let tool = row(pid + 2, pid + 1, "cargo", "S");
+        assert_eq!(shown(&[waits, agent, tool]), expected);
+        assert_eq!(shown(&[]), None);
+    }
 
     #[test]
     fn another_process_has_another_model() {
