@@ -515,6 +515,10 @@ mod tests {
             Ok(serde_json::from_value(json!(view.panes))?)
         }
 
+        async fn owner_panes(&self) -> Result<usize> {
+            Ok(self.owner.local_topology().await?.panes.len())
+        }
+
         /// The clients see what is, and how often the owner was asked for it.
         async fn compare(&self, what: &str) -> Result<usize> {
             // The owner may yet have to tell of its processes.
@@ -597,8 +601,8 @@ mod tests {
         let before = pair.asked.load(SeqCst);
         tree.create_window("s", "w2", "two", "p2")?;
         pair.told().await?;
-        pair.seen().await?;
         assert!(pair.asked.load(SeqCst) > before);
+        assert_eq!(pair.seen().await?.len(), pair.owner_panes().await?);
 
         // Conversation that ended: the shell has another directory and title.
         let mut pair = Pair::new().await?;
@@ -857,10 +861,12 @@ mod tests {
         // What a request does whose peer does not answer.
         let looks = async {
             loop {
-                let known = gateway.db(|m| Ok(m.store.projected_cursor("owner")?));
-                let known = known.await?.context("no cursor")?.seq;
-                let seen = gateway.topologies.lock().unwrap()["owner"].latest_seq;
-                assert!(seen >= known, "{seen} is older than {known}");
+                let look = gateway.db(|m| {
+                    let known = m.store.projected_cursor("owner")?.map(|c| c.seq);
+                    Ok((known, m.topologies.lock().unwrap()["owner"].latest_seq))
+                });
+                let (known, seen) = look.await?;
+                assert!(Some(seen) >= known, "{seen} is older than {known:?}");
                 tokio::task::yield_now().await;
             }
         };
@@ -891,6 +897,16 @@ mod tests {
         // This request was on its way before.
         pair.gateway.follow_answer("owner", asked, || late, seq);
         assert!(!pair.seen().await?[0].unread_done);
+
+        // The other way that a request of a client takes to a peer.
+        assert!(pair.gateway.followed_topology("owner").is_some());
+        let request = Request::patch(format!("/sessions/{}", pair.record.session.id))
+            .header("content-type", "application/json")
+            .body(json!({"title": "Another"}).to_string().into())?;
+        let answer = crate::rest::relay(&pair.gateway, "owner", request).await;
+        let answer = answer.map_err(|_| anyhow::anyhow!("not relayed"))?;
+        assert!(answer.status().is_success(), "{}", answer.status());
+        assert_eq!(pair.seen().await?[0].title, "Another");
         Ok(())
     }
 

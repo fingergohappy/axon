@@ -324,7 +324,7 @@ async fn route(m: &Mesh, mut path: HashMap<String, String>, req: Request) -> Res
 
 // Authenticate exactly the bytes sent to the owner. Header allowlists are
 // intentional. Cookies, authorization and query tokens must stay on this hop.
-async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
+pub(super) async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
     ensure!(
         req.extensions().get::<auth::Sender>().is_none(),
         "wrong owner"
