@@ -426,10 +426,10 @@ impl Mesh {
             self.db(move |m| {
                 m.store.project_peer(&owner, expected, next, &to_project)?;
                 m.follow_events(&owner, expected, next, &all, asked);
+                m.apply_bootstrap_events(&owner, next, &events);
                 Ok(())
             })
             .await?;
-            self.apply_bootstrap_events(node, next, &events);
         }
         if dispatch_or_exit {
             let owner = node.to_owned();

@@ -31,9 +31,81 @@ pub(crate) struct CachedBootstrap {
 #[derive(Default)]
 pub(crate) struct Bootstraps {
     pub(crate) kept: HashMap<String, CachedBootstrap>,
+    asked: HashMap<String, Asked>,
     /// Peers whose clients were given something incomplete. They are told once
     /// there is more.
     owed: HashSet<String>,
+}
+
+/// While a peer is asked, its events come in on another way. The answer can be
+/// older than some of them.
+#[derive(Default)]
+struct Asked {
+    requests: usize,
+    /// What was asked for before the log of the peer began anew is not kept.
+    round: u64,
+    events: Vec<(HostCursor, Vec<EventEnvelope>)>,
+}
+
+impl Bootstraps {
+    fn forget(&mut self, node: &str) {
+        self.kept.remove(node);
+        if let Some(asked) = self.asked.get_mut(node) {
+            asked.round += 1;
+            asked.events.clear();
+        }
+    }
+}
+
+/// A request to a peer that is under way.
+struct Asking<'a> {
+    mesh: &'a Mesh,
+    node: &'a str,
+    round: u64,
+}
+
+impl<'a> Asking<'a> {
+    fn new(mesh: &'a Mesh, node: &'a str) -> Self {
+        let mut all = mesh.bootstraps.lock().unwrap();
+        let asked = all.asked.entry(node.into()).or_default();
+        asked.requests += 1;
+        let round = asked.round;
+        Self { mesh, node, round }
+    }
+
+    /// Keeps the answer, with all that the peer has told since.
+    fn keep(
+        &self,
+        b: BootstrapResponse,
+        epoch: u64,
+        boot_id: String,
+        rtt_ms: i64,
+    ) -> BootstrapResponse {
+        let node = self.node;
+        let all = &mut *self.mesh.bootstraps.lock().unwrap();
+        let asked = &all.asked[node];
+        if asked.round != self.round {
+            let mut once = HashMap::new();
+            return merge_remote_response(&mut once, node, b, epoch, boot_id, rtt_ms);
+        }
+        let b = merge_remote_response(&mut all.kept, node, b, epoch, boot_id, rtt_ms);
+        for (next, events) in &asked.events {
+            apply_events_to_cache(&mut all.kept, node, *next, events);
+        }
+        all.kept.get(node).map_or(b, |kept| kept.response.clone())
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let mut all = self.mesh.bootstraps.lock().unwrap();
+        if let Some(asked) = all.asked.get_mut(self.node) {
+            asked.requests -= 1;
+            if asked.requests == 0 {
+                all.asked.remove(self.node);
+            }
+        }
+    }
 }
 
 fn pane_info(node: &str, p: &PaneSummary) -> PaneInfo {
@@ -327,7 +399,8 @@ fn reconcile_topology_in_cache(
     if entry.boot_id.is_empty() && !host.boot_id.is_empty() {
         entry.boot_id = host.boot_id.clone();
     }
-    if host.latest_seq < entry.topology_seq {
+    // A session of a later event may not have been there yet.
+    if host.latest_seq < entry.topology_seq.max(entry.event_seq) {
         return;
     }
     let live_native: HashMap<&str, &PaneSummary> = view
@@ -364,6 +437,7 @@ fn reconcile_topology_in_cache(
 }
 
 impl Mesh {
+    /// To be called before clients can know these events.
     pub(crate) fn apply_bootstrap_events(
         &self,
         node: &str,
@@ -372,6 +446,9 @@ impl Mesh {
     ) {
         let mut all = self.bootstraps.lock().unwrap();
         apply_events_to_cache(&mut all.kept, node, next, events);
+        if let Some(asked) = all.asked.get_mut(node) {
+            asked.events.push((next, events.to_vec()));
+        }
     }
 
     pub(crate) fn reconcile_bootstrap_topology(&self, node: &str, view: &TopologyResponse) {
@@ -380,13 +457,13 @@ impl Mesh {
     }
 
     pub(crate) fn evict_bootstrap(&self, node: &str) {
-        self.bootstraps.lock().unwrap().kept.remove(node);
+        self.bootstraps.lock().unwrap().forget(node);
     }
 
     pub(crate) fn invalidate_bootstrap_on_reboot(&self, node: &str, boot_id: &str) {
         let mut all = self.bootstraps.lock().unwrap();
         if all.kept.get(node).is_some_and(|e| e.boot_id != boot_id) {
-            all.kept.remove(node);
+            all.forget(node);
         }
     }
 }
@@ -594,6 +671,7 @@ async fn announce(m: &Mesh, node: String) -> Result<()> {
 async fn fetch(m: Mesh, node: String) -> Option<BootstrapResponse> {
     let node = node.as_str();
     let started = Instant::now();
+    let asking = Asking::new(&m, node);
     let request = m.get::<BootstrapResponse>(node, "/peer/v1/bootstrap");
     let b = tokio::time::timeout(ANSWER, request).await.ok()?.ok()?;
     let valid = b.machines.len() == 1
@@ -621,14 +699,7 @@ async fn fetch(m: Mesh, node: String) -> Option<BootstrapResponse> {
         .map(|h| (h.log_epoch, h.boot_id.clone()))
         .unwrap_or_default();
     let rtt_ms = started.elapsed().as_millis() as i64;
-    Some(merge_remote_response(
-        &mut m.bootstraps.lock().unwrap().kept,
-        node,
-        b,
-        known_epoch,
-        known_boot_id,
-        rtt_ms,
-    ))
+    Some(asking.keep(b, known_epoch, known_boot_id, rtt_ms))
 }
 
 /// What the peer said last. Old data is marked by a peer that is not online.
@@ -1277,6 +1348,69 @@ mod tests {
             .await?;
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_undo_what_the_peer_has_told_since() -> Result<()> {
+        let (_dir, m, _stop) = node("gateway", "owner", "http://127.0.0.1:0".into())?;
+        let session = |id: &str| sample_session("owner", id, id);
+        let tell = |seq, id: &str| {
+            let next = HostCursor { log_epoch: 1, seq };
+            let sid = format!("owner:{id}");
+            let new = json!({"session": session(id)});
+            m.apply_bootstrap_events(
+                "owner",
+                next,
+                &[envelope(seq, "session.upsert", Some(&sid), new)],
+            );
+        };
+        let kept = || {
+            let all = m.bootstraps.lock().unwrap();
+            let kept = all.kept.get("owner")?;
+            let ids = kept.response.sessions.iter().map(|s| s.pane_id.clone());
+            Some((kept.event_seq, ids.collect::<Vec<_>>()))
+        };
+        let answer = |seq| seed_bootstrap("owner", seq, vec![session("s1")], vec![]);
+
+        let asking = Asking::new(&m, "owner");
+        tell(6, "s2");
+        let b = asking.keep(answer(5), 1, "boot-a".into(), 1);
+        drop(asking);
+        assert_eq!(b.sessions.len(), 2);
+        assert_eq!(kept(), Some((6, vec!["s1".into(), "s2".into()])));
+        assert!(m.bootstraps.lock().unwrap().asked.is_empty());
+
+        // The log has begun anew: events in between are not coming any more.
+        let asking = Asking::new(&m, "owner");
+        m.evict_bootstrap("owner");
+        let b = asking.keep(answer(7), 1, "boot-a".into(), 1);
+        assert_eq!((b.sessions.len(), kept()), (1, None));
+        Ok(())
+    }
+
+    #[test]
+    fn panes_from_before_a_conversation_do_not_remove_it() {
+        let mut cache = HashMap::new();
+        let old = seed_bootstrap("owner", 5, vec![], vec![]);
+        merge_remote_response(&mut cache, "owner", old, 1, String::new(), 5);
+        let next = HostCursor {
+            log_epoch: 1,
+            seq: 7,
+        };
+        let new = json!({"session": sample_session("owner", "s1", "p1")});
+        let events = [envelope(7, "session.upsert", Some("owner:s1"), new)];
+        apply_events_to_cache(&mut cache, "owner", next, &events);
+        let mut view = TopologyResponse {
+            hosts: vec![host(true, 0)],
+            panes: vec![sample_pane("owner", "p1", AgentProvider::Shell, "zsh")],
+            ..Default::default()
+        };
+        view.hosts[0].latest_seq = 6;
+        reconcile_topology_in_cache(&mut cache, "owner", &view);
+        assert_eq!(cache["owner"].response.sessions.len(), 1);
+        view.hosts[0].latest_seq = 8;
+        reconcile_topology_in_cache(&mut cache, "owner", &view);
+        assert!(cache["owner"].response.sessions.is_empty());
     }
 
     #[tokio::test]

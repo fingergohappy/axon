@@ -327,6 +327,7 @@ mod tests {
 
     use super::*;
     use crate::peers::tests::node;
+    use crate::rest::bootstrap::CachedBootstrap;
 
     /// Two machines. The second one has a window with an agent.
     struct Pair {
@@ -851,6 +852,21 @@ mod tests {
         pair.follow().await?;
         pair.gateway.unfollow("owner");
         let gateway = pair.gateway.clone();
+        let next = gateway
+            .store
+            .projected_cursor("owner")?
+            .context("no cursor")?;
+        let kept = CachedBootstrap {
+            response: Default::default(),
+            log_epoch: next.log_epoch,
+            boot_id: String::new(),
+            event_seq: next.seq,
+            topology_seq: next.seq,
+            answered: chrono::Utc::now(),
+        };
+        let mut all = gateway.bootstraps.lock().unwrap();
+        all.kept.insert("owner".into(), kept);
+        drop(all);
         let turns = async {
             for _ in 0..100 {
                 pair.turn(SessionStatus::Idle, true)?;
@@ -863,10 +879,13 @@ mod tests {
             loop {
                 let look = gateway.db(|m| {
                     let known = m.store.projected_cursor("owner")?.map(|c| c.seq);
-                    Ok((known, m.topologies.lock().unwrap()["owner"].latest_seq))
+                    let panes = m.topologies.lock().unwrap()["owner"].latest_seq;
+                    let sessions = m.bootstraps.lock().unwrap().kept["owner"].event_seq;
+                    Ok((known, panes, sessions))
                 });
-                let (known, seen) = look.await?;
-                assert!(Some(seen) >= known, "{seen} is older than {known:?}");
+                let (known, panes, sessions) = look.await?;
+                assert!(Some(panes) >= known, "{panes} is older than {known:?}");
+                assert!(Some(sessions) >= known, "{sessions}, not {known:?}");
                 tokio::task::yield_now().await;
             }
         };
