@@ -610,7 +610,11 @@ mod tests {
             );
         };
         let haiku = "claude --model haiku --effort high --resume id";
-        check(haiku, vec![], "--model haiku --effort high ");
+        // Nothing has answered yet.
+        assert_eq!(
+            now(ProviderId::Claude, haiku, &auto()).unwrap(),
+            "claude --model haiku --permission-mode auto --effort high --resume id"
+        );
         check(
             haiku,
             vec![answer("h", "low")],

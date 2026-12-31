@@ -677,7 +677,13 @@ fn timestamp(seconds: i64) -> Result<chrono::DateTime<Utc>> {
 /// Whether there is nothing yet that has the name of this machine in it. So any
 /// table counts that is not known to be without it, also a later one.
 fn is_unused(tx: &Transaction<'_>) -> Result<bool> {
-    const WITHOUT: [&str; 4] = ["meta", "peers_cache", "projection_cursors", "devices"];
+    const WITHOUT: [&str; 5] = [
+        "meta",
+        "peers_cache",
+        "projection_cursors",
+        "devices",
+        "sleep_settings",
+    ];
     let tables = tx
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")?
         .query_map([], |r| r.get::<_, String>(0))?
