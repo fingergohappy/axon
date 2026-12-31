@@ -382,7 +382,7 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
     }
     let resp = m
         .http
-        .request(parts.method, url)
+        .request(parts.method.clone(), url)
         .headers(headers)
         .body(bytes)
         .timeout(Duration::from_secs(
@@ -393,8 +393,9 @@ async fn relay(m: &Mesh, node: &str, req: Request) -> Result<Response> {
             },
         ))
         .send()
-        .await
-        .map_err(|_| offline())?;
+        .await;
+    m.has_changed(node, &parts.method, &path);
+    let resp = resp.map_err(|_| offline())?;
     if resp.status().is_redirection() || resp.status() == StatusCode::UNAUTHORIZED {
         return Err(offline());
     }
