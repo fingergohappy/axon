@@ -156,9 +156,10 @@ fn claude(
     // Without the option Claude goes on with the model that has answered last. While
     // Haiku plans, that is another one, and it would stay with that.
     let given = take(&mut argv, &["--model"], true);
+    let has_two = |name: &str| name.contains("haiku") || name.contains("plan");
     let model = match (chosen, given) {
         (Some(chosen), _) => is_name(&chosen).then_some(chosen),
-        (None, Some(given)) if used.len() > 1 && !given.contains("haiku") => None,
+        (None, Some(given)) if used.len() > 1 && !has_two(&given) => None,
         (None, given) => given,
     };
     if let Some(model) = model {
@@ -379,6 +380,9 @@ mod tests {
         // It plans with another one.
         let plans = vec![answer("s", "low"), answer("h", "low")];
         check(haiku, plans, "--model haiku --effort low ");
+        let both = vec![answer("o", "low"), answer("s", "low")];
+        let line = "claude --model opusplan --resume id";
+        check(line, both, "--model opusplan --effort low ");
         let opus = "claude --model opus --resume id";
         check(
             opus,
