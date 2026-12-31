@@ -498,11 +498,10 @@ struct Inner {
     running_quiet_notify_secs: std::sync::atomic::AtomicU64,
     providers: runtime::Providers,
     topologies: Mutex<HashMap<String, axon_proto::topology::TopologyResponse>>,
-    /// To be locked before `topologies`.
+    /// To be locked before `topologies` and `bootstraps`, and after the database.
     followed: Mutex<HashMap<String, followed::Followed>>,
     shown: Mutex<runtime::shown::ShownPanes>,
-    /// When a peer has last answered.
-    heard: Mutex<HashMap<String, std::time::Instant>>,
+    heard: Mutex<HashMap<String, peers::Heard>>,
     attachments: Mutex<HashMap<axon_proto::address::InstanceId, usize>>,
     presence: events::Presence,
     desktop_presence: presence::DesktopPresence,

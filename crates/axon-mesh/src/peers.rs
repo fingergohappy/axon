@@ -134,6 +134,21 @@ pub(super) async fn panes(State(m): State<Mesh>) -> Api<Vec<Value>> {
     views.extend(others);
     Ok(Json(views))
 }
+/// When a peer has last answered.
+#[derive(Clone, Copy)]
+pub(crate) struct Heard {
+    /// It stands still while this host sleeps.
+    at: Instant,
+    pub(crate) time: chrono::DateTime<Utc>,
+}
+
+impl Heard {
+    pub(crate) fn now() -> Self {
+        let (at, time) = (Instant::now(), Utc::now());
+        Self { at, time }
+    }
+}
+
 impl Mesh {
     fn snapshot(&self) -> Result<Value> {
         let s = self.store.snapshot()?;
@@ -202,7 +217,7 @@ impl Mesh {
             }) {
             Ok(h) => {
                 let mut heard = self.heard.lock().unwrap();
-                heard.insert(node.into(), Instant::now());
+                heard.insert(node.into(), Heard::now());
                 drop(heard);
                 h
             }
@@ -450,7 +465,7 @@ impl Mesh {
         };
         let silence = || {
             let heard = self.heard.lock().unwrap();
-            heard.get(node).map_or(quiet, |at| at.elapsed())
+            heard.get(node).map_or(quiet, |last| last.at.elapsed())
         };
         let mut is_lost = false;
         loop {
