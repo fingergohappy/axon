@@ -312,11 +312,18 @@ fn is_of_sandbox(profile: &Value, sandbox: &str, limits: &serde_json::Map<String
 /// a sandbox can be gone then.
 fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(), String> {
     let mut last = None;
+    // While it plans, that is another one, and would stay when it does not any more.
+    let mut effort = None;
     each_line(lines, &["\"turn_context\""], |_, line| {
         let record: Option<Value> = serde_json::from_slice(line).ok();
-        last = record
-            .filter(|r| r["type"] == "turn_context")
-            .or(last.take());
+        let Some(record) = record.filter(|r| r["type"] == "turn_context") else {
+            return;
+        };
+        let turn = &record["payload"];
+        if turn["collaboration_mode"]["mode"] != "plan" {
+            effort = turn["effort"].as_str().map(str::to_owned);
+        }
+        last = Some(record);
     })?;
     let turn = last.ok_or(UNKNOWN)?;
     let at = DateTime::parse_from_rfc3339(turn["timestamp"].as_str().unwrap_or_default());
@@ -385,20 +392,15 @@ fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(),
         "approvals_reviewer",
         "sandbox_mode",
         "sandbox_workspace_write",
-        // While it plans, that is another one. It brings that back by itself.
-        "model_reasoning_effort",
     ];
     if let Some(model) = turn["model"].as_str().filter(|name| is_name(name)) {
         command.take(&["-m", "--model"]);
         gone.push("model");
         settings.push(("model".into(), model.to_owned()));
     }
-    let plans = turn["collaboration_mode"]["mode"] == "plan";
-    let effort = turn["effort"]
-        .as_str()
-        .filter(|name| is_name(name) && !plans);
-    if let Some(effort) = effort {
-        settings.push(("model_reasoning_effort".into(), effort.to_owned()));
+    if let Some(effort) = effort.filter(|name| is_name(name)) {
+        gone.push("model_reasoning_effort");
+        settings.push(("model_reasoning_effort".into(), effort));
     }
     let is_config = |part: &Part| ["-c", "--config"].contains(&part.flag.as_str());
     (command.parts).retain(|part| !(is_config(part) && gone.contains(&setting(&part.value))));
@@ -726,19 +728,18 @@ mod tests {
             &last,
             Some("2026-12-31T11:00:00.6Z")
         ));
-        // Its effort while it plans is not the one that it has otherwise. Without a
-        // reviewer it is the user.
+        // Without a reviewer it is the user.
         let mut plans = last.clone();
         plans["payload"]["collaboration_mode"] = json!({"mode":"plan"});
         plans["payload"]["approvals_reviewer"] = Value::Null;
         assert_eq!(
-            woken(
-                "codex resume -m old -c model_reasoning_effort=low id",
-                &[plans]
-            )
-            .unwrap(),
+            woken("codex resume -m old id", &[plans.clone()]).unwrap(),
             "codex resume -a never -s read-only -c approvals_reviewer=user -c model=gpt-x id"
         );
+        // Its effort while it plans is not the one that it has otherwise.
+        plans["payload"]["effort"] = "xhigh".into();
+        let found = woken("codex resume id", &[last.clone(), plans]).unwrap();
+        assert!(found.contains("model_reasoning_effort=high"), "{found}");
         let root = json!({"path":{"type":"special","value":{"kind":"root"}},"access":"read"});
         let path = |path: &str, access: &str| json!({"path":{"path":path},"access":access});
         let with_profile = |network: &str, entries: Vec<Value>| {

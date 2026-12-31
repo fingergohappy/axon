@@ -35,6 +35,8 @@ pub(crate) struct Boxed {
     begun_at: chrono::DateTime<chrono::Utc>,
     /// The same words went before it, and their report has not come yet.
     is_repeated: bool,
+    /// The agent has it already, and Enter is only about to be noted.
+    is_noted: bool,
 }
 
 /// What stood in the box before a message.
@@ -79,6 +81,34 @@ impl DraftState {
             return;
         };
         if !message.is_disturbed && message.entered_at.is_some_and(is_recent) {
+            self.tracker.emptied();
+            self.dialog = Default::default();
+            self.interrupted = false;
+        }
+    }
+
+    /// The conversation has this prompt. If it is the message and nothing else, the box
+    /// was empty before it, and is empty now.
+    pub(crate) fn prompt_noted(&mut self, prompt: &str, at: Option<chrono::DateTime<chrono::Utc>>) {
+        // Some note only the second.
+        let second = chrono::Duration::seconds(1);
+        let Some(message) = self.boxed.as_mut().filter(|message| {
+            !message.text.is_empty()
+                && message.text == without_space(prompt)
+                && !message.is_repeated
+                && at.is_some_and(|at| at + second > message.begun_at)
+        }) else {
+            return;
+        };
+        message.is_noted = true;
+        self.settle_noted();
+    }
+
+    fn settle_noted(&mut self) {
+        let is_over = |message: &mut Boxed| {
+            message.is_noted && message.entered_at.is_some() && !message.is_disturbed
+        };
+        if self.boxed.take_if(is_over).is_some() {
             self.tracker.emptied();
             self.dialog = Default::default();
             self.interrupted = false;
@@ -215,6 +245,7 @@ impl Mesh {
             begun_at: chrono::Utc::now(),
             text,
             entered_at: None,
+            is_noted: false,
             is_disturbed: self.has_keys_under_way(instance) || !draft.tracker.is_between_keys(),
             may_be_alone: draft.tracker.may_be_empty() && !may_be_late,
         });
@@ -231,6 +262,7 @@ impl Mesh {
             draft.boxed.take_if(|message| message.id == id);
         } else if let Some(message) = draft.boxed.as_mut().filter(|m| m.id == id) {
             message.entered_at = Some(Instant::now());
+            draft.settle_noted();
         }
     }
 }

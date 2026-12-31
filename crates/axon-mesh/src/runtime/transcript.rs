@@ -414,6 +414,11 @@ impl Mesh {
                 }
                 continue;
             }
+            if entry.role == "user" {
+                self.settle_input(&pane.instance_id, |d| {
+                    d.prompt_noted(&entry.text, written(&entry));
+                })?;
+            }
             record.state_known = true;
             let end = self.providers.turns.entry(&run, &entry);
             let is_old = self.providers.turns.has_gone_on(&run, &entry);

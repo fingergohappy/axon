@@ -520,6 +520,50 @@ async fn a_turn_settles_a_message_that_was_alone_in_the_box() -> Result<()> {
     Ok(())
 }
 
+/// What is in the conversation tells it, also just after another message, and before
+/// Enter is noted.
+#[tokio::test]
+async fn the_conversation_settles_the_message_that_it_has() -> Result<()> {
+    let f = resting("agy").await?;
+    let id = &f.pane.instance_id;
+    let is_open = || f.mesh.drafts.lock().unwrap()[id].boxed.is_some();
+    let noted = |text: &str, seconds: i64| {
+        let at = chrono::Utc::now() - chrono::TimeDelta::seconds(seconds);
+        f.mesh.settle_input(id, |d| d.prompt_noted(text, Some(at)))
+    };
+    let send = |text: &str| {
+        let (number, _) = f.mesh.message_begins(id, text).expect("a draft");
+        f.mesh.message_ended(id, number, true);
+    };
+    sent_before(&f, 5);
+    send("do it");
+    // Another one, more than this one, and one from before.
+    for (text, seconds) in [("do", 0), ("so do it", 0), ("", 0), ("do it", 60)] {
+        noted(text, seconds)?;
+        assert!(is_open(), "{text}");
+    }
+    noted("do  it\n", 0)?;
+    assert!(!is_open());
+    let (number, _) = f.mesh.message_begins(id, "faster").expect("a draft");
+    noted("faster", 0)?;
+    assert!(is_open());
+    f.mesh.message_ended(id, number, true);
+    assert!(!is_open());
+    // Something was typed since, which is still there.
+    send("one");
+    types(&f, "x").await?;
+    noted("one", 0)?;
+    assert!(is_open());
+    f.mesh.settle_input(id, |d| d.boxed = None)?;
+    // Nobody knows which of the two it is.
+    send("twice");
+    send("twice");
+    noted("twice", 0)?;
+    assert!(is_open());
+    f.close().await;
+    Ok(())
+}
+
 /// Claude tells which command is over, as after the phone has changed the model.
 #[tokio::test]
 async fn the_end_of_a_command_settles_the_one_that_was_sent() -> Result<()> {
