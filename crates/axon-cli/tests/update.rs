@@ -475,15 +475,28 @@ impl Machine {
         agent
     }
 
+    fn document(&self, name: &str) -> PathBuf {
+        self.path(&format!("docs/axon-channel/{name}.md"))
+    }
+
     /// Its ID. The agent gets it as soon as it rests.
     fn dispatch(&self, agent: &Agent, name: &str) -> String {
-        let document = self.path(&format!("docs/axon-channel/{name}.md"));
+        let document = self.document(name);
         fs::create_dir_all(document.parent().unwrap()).unwrap();
         fs::write(&document, format!("# {name}\n\n## Task\n\n{name}\n")).unwrap();
         let receipt = self.said(&["dispatch", &agent.key, document.to_str().unwrap(), name]);
-        assert!(receipt.contains("queued"), "{receipt}");
+        assert!(!receipt.contains("blocked"), "{receipt}");
         let sql = "SELECT dispatch_id FROM dispatches ORDER BY rowid DESC LIMIT 1";
         self.db().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Whether its report is still to come, and how many alerts there were about it.
+    fn is_open(&self, dispatch: &str) -> (bool, u32) {
+        let sql = "SELECT watch_closed=0,(SELECT count(*) FROM watchdog_dedup AS alert
+                                         WHERE alert.dispatch_id=task.dispatch_id)
+                   FROM dispatches AS task WHERE dispatch_id=? AND status='delivered'";
+        let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+        self.db().query_row(sql, [dispatch], row).unwrap()
     }
 
     fn status_of(&self, dispatch: &str) -> String {
@@ -612,7 +625,16 @@ fn an_update_keeps_the_windows_and_the_messages() {
     let machine = Machine::new("studio", &releases);
     let agent = machine.busy_agent();
     let before = agent.row().unwrap();
+    // It works on one task, and another one waits for the end of that.
+    agent.hook("Stop");
+    let task = machine.dispatch(&agent, "under-way");
+    eventually("the task", || {
+        (machine.status_of(&task) == "delivered").then_some(())
+    });
+    agent.hook("UserPromptSubmit");
     let message = machine.dispatch(&agent, "before-the-update");
+    assert_eq!(machine.status_of(&message), "queued");
+    assert_eq!(machine.is_open(&task), (true, 0));
     // Of somebody else, whatever it is called.
     fs::create_dir(machine.state("update-backup")).unwrap();
     fs::write(machine.state("update-backup/file"), "mine").unwrap();
@@ -654,6 +676,12 @@ fn an_update_keeps_the_windows_and_the_messages() {
     // The same process in the same window, and the message arrives.
     assert_eq!(agent.row().unwrap(), before);
     assert_eq!(machine.status_of(&message), "queued");
+    // Its report is still awaited, and the update was no sign that something is wrong.
+    assert_eq!(machine.is_open(&task), (true, 0));
+    let document = machine.document("under-way");
+    let report = ["reply", "-", document.to_str().unwrap(), "DONE: it goes on"];
+    machine.said(&[&report[..], &["--dispatch-id", &task]].concat());
+    assert_eq!(machine.is_open(&task), (false, 0));
     agent.hook("Stop");
     eventually("the message", || {
         let shown = machine.said(&["peek", &agent.key]);
