@@ -999,7 +999,7 @@ async fn one_that_hides_its_command_tells_its_conversation() -> Result<()> {
         let hook = json!({"hook_event_name":"session_start","sessionId":talk,
             "paneId":key.pane_id(),"transcript_path":file});
         anyhow::ensure!(
-            crate::runtime::hook_from_agent(mesh, &pane, hook)?,
+            crate::runtime::hook_from(mesh, &pane, "pi", hook)?,
             "ignored"
         );
         anyhow::Ok(())

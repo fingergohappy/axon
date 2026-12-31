@@ -804,7 +804,8 @@ mod tests {
         plans["payload"]["approvals_reviewer"] = Value::Null;
         assert_eq!(
             woken("codex resume -m old id", &[plans.clone()]).unwrap(),
-            "codex resume -a never -s read-only -c approvals_reviewer=user -c model=gpt-x id"
+            "codex resume -a never -s read-only -c approvals_reviewer=user -c model=gpt-x \
+             -c plan_mode_reasoning_effort=high id"
         );
         // Its effort while it plans is not the one that it has otherwise, and it has both.
         plans["payload"]["effort"] = "xhigh".into();
