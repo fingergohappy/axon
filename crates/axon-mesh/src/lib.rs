@@ -89,6 +89,10 @@ struct DraftState {
     /// What was typed into a dialog, which is not in the box. It counts if the
     /// dialog is gone: maybe it was gone already when the user typed.
     dialog: axon_mux::draft::DraftTracker,
+    /// All keys, wherever they went, for those that change the mode of the agent.
+    all_keys: axon_mux::draft::DraftTracker,
+    /// When one of those was last pressed.
+    mode_key: Option<chrono::DateTime<chrono::Utc>>,
     last_key: Option<chrono::DateTime<chrono::Utc>>,
     /// How often the box had been sent when a message last came past it. Some
     /// agents report only that a turn begins, not with which prompt.
@@ -129,6 +133,8 @@ impl DraftState {
             draws_since: None,
             supposed_end: None,
             dialog: Default::default(),
+            all_keys: Default::default(),
+            mode_key: None,
             last_key: None,
             passed: None,
             steps: [None; 2],
@@ -1397,6 +1403,16 @@ impl Mesh {
             state.last_key = Some(chrono::Utc::now());
             state.disturb();
             let before = state.stored();
+            let mode_keys = state.all_keys.mode_keys();
+            state.all_keys.feed(bytes);
+            if state.all_keys.mode_keys() != mode_keys {
+                state.mode_key = state.last_key;
+                let (id, at) = (instance.clone(), chrono::Utc::now());
+                self.in_background(move |m| {
+                    let sleep = axon_dispatch::sleep::SleepService::new(m.store.clone());
+                    Ok(sleep.note_mode_key(id.as_str(), at)?)
+                });
+            }
             if axon_mux::draft::has_esc(bytes) {
                 state.last_esc = state.last_key;
             }

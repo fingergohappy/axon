@@ -21,6 +21,11 @@ fn notes_itself(dir: &str) -> String {
     )
 }
 
+const TALK: &str = r#"{"type":"user"}
+{"type":"assistant"}
+{"type":"permission-mode","permissionMode":"plan"}
+"#;
+
 /// An agent with a conversation, and the daemon at work.
 struct Nap {
     f: AgentFixture,
@@ -49,7 +54,7 @@ impl Nap {
         let project = dir.join("config/projects").join(name);
         std::fs::create_dir_all(&project)?;
         let file = project.join("talk.jsonl");
-        std::fs::write(&file, "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n")?;
+        std::fs::write(&file, TALK)?;
         let sessions = SessionService::new(f.mesh.store.clone());
         let mut record = sessions
             .by_instance(f.pane.instance_id.as_str())?
@@ -184,7 +189,7 @@ async fn it_sleeps_and_goes_on_in_the_same_place() -> Result<()> {
     nap.again(&format!("abc\r\x1b[A{paste}")).await?;
     assert!(!mesh.hold_keys(key, &id, b"x").await?);
     let args = std::fs::read_to_string(nap.f.dir().join("args"))?;
-    assert_eq!(args.trim(), "--resume talk");
+    assert_eq!(args.trim(), "--permission-mode plan --resume talk");
     // The text is known to stand there, so nothing is put behind it.
     assert!(mesh.has_unsent_text(&id).await?);
     let windows = mesh.local_topology().await?.windows;
@@ -486,18 +491,16 @@ fn a_shell_comes_back_as_it_was() {
     ] {
         assert_eq!(plain_shell(&words(other)), None, "{other}");
     }
-    let launch = Launch {
-        argv: vec![
-            "claude".into(),
-            "--name=it's".into(),
-            "--x".into(),
-            "a b".into(),
-            "{\"trust\":[\"/w\"]}".into(),
-        ],
-        env: [("K".to_owned(), "$(v)".to_owned())].into(),
-        needs: vec![],
-    };
-    let argv = in_shell(&words("/usr/bin/zsh -i"), &launch).unwrap();
+    let command = [
+        "claude",
+        "--name=it's",
+        "--x",
+        "a b",
+        "{\"trust\":[\"/w\"]}",
+    ]
+    .map(String::from);
+    let env = [("K".to_owned(), "$(v)".to_owned())].into();
+    let argv = in_shell(&words("/usr/bin/zsh -i"), &env, &command).unwrap();
     assert_eq!(argv[..3], ["/usr/bin/zsh", "-i", "-ic"]);
     assert_eq!(
         argv[3],
@@ -505,7 +508,7 @@ fn a_shell_comes_back_as_it_was() {
     );
     // The next time it is still known what the shell was.
     assert_eq!(plain_shell(&argv), Some(words("/usr/bin/zsh -i")));
-    assert!(in_shell(&words("fish"), &launch).is_err());
+    assert!(in_shell(&words("fish"), &env, &command).is_err());
 }
 
 #[test]
@@ -759,5 +762,27 @@ async fn a_reply_from_an_agent_that_was_woken_is_taken() -> Result<()> {
     let now = service.receipt("d-woken")?;
     assert_eq!(now.status, DispatchStatus::Delivered);
     assert_eq!(now.target_instance_id, Some("woken".parse()?));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_that_changes_the_mode_is_noted() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, id) = (&nap.f.mesh, &nap.f.pane.instance_id);
+    let begun = Some(chrono::Utc::now() - chrono::Duration::milliseconds(1));
+    let sleep = SleepService::new(mesh.store.clone());
+    mesh.note_input(id, b"text").await?;
+    assert_eq!(mesh.drafts.lock().unwrap()[id].mode_key, None);
+    // Also when it comes in two pieces, and whatever is open.
+    nap.f.report(SessionStatus::Waiting)?;
+    mesh.note_input(id, b"\x1b[").await?;
+    mesh.note_input(id, b"Z").await?;
+    assert!(mesh.drafts.lock().unwrap()[id].mode_key >= begun);
+    // The next daemon has to know it, too.
+    let limit = Instant::now() + Duration::from_secs(5);
+    while sleep.mode_key(id.as_str(), begun)?.is_none() {
+        anyhow::ensure!(Instant::now() < limit, "not stored");
+        tokio::time::sleep(LOOK).await;
+    }
     Ok(())
 }

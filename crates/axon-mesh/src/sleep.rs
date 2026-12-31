@@ -397,10 +397,31 @@ fn quoted(word: &str) -> String {
     }
 }
 
+/// The command of it as it has to be now. Reads the transcript, so not for a thread
+/// that others wait for.
+fn command_now(
+    provider: ProviderId,
+    launch: &Launch,
+    mode_key: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Vec<String>, String> {
+    let file = std::fs::File::open(&launch.transcript)
+        .map_err(|_| "its conversation is not there".to_owned())?;
+    let lines = std::io::BufReader::new(file);
+    let argv = wake::as_it_was(provider, &launch.argv, launch.begun_at, mode_key, lines)?;
+    match launch.shell.is_empty() {
+        true => Ok(argv),
+        false => in_shell(&launch.shell, &launch.env, &argv),
+    }
+}
+
 /// `env` as a program, so that an alias of the shell does not take part.
-fn in_shell(shell: &[String], launch: &Launch) -> Result<Vec<String>, String> {
-    let env = launch.env.iter().map(|(k, v)| format!("{k}={v}"));
-    let words: Vec<String> = env.chain(launch.argv.iter().cloned()).collect();
+fn in_shell(
+    shell: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    argv: &[String],
+) -> Result<Vec<String>, String> {
+    let env = env.iter().map(|(k, v)| format!("{k}={v}"));
+    let words: Vec<String> = env.chain(argv.iter().cloned()).collect();
     if base(&shell[0]) == "fish" && words.iter().any(|w| w.contains(['\'', '\\'])) {
         return Err("fish would read its command in another way".into());
     }
@@ -841,7 +862,7 @@ impl Mesh {
                 return Ok(Err(Awake::Busy.into()));
             }
         }
-        let launch = match self.launch_of(&found, &record).await? {
+        let launch = match self.launch_of(id, &found, &record).await? {
             Ok(launch) => launch,
             Err(why) => return Ok(Err(Refused::Again(why))),
         };
@@ -870,6 +891,7 @@ impl Mesh {
     /// The command that brings the same agent back, and its folder.
     async fn launch_of(
         &self,
+        instance_id: &InstanceId,
         found: &Found<'_>,
         record: &SessionRecord,
     ) -> Result<Result<(Launch, String), String>> {
@@ -942,6 +964,12 @@ impl Mesh {
             },
             env: kept.collect(),
             needs: needs.map(|name| (*name).to_owned()).collect(),
+            shell: match &found.root {
+                Root::Agent => vec![],
+                Root::Shell(shell) => shell.to_vec(),
+            },
+            transcript: record.transcript_path.clone(),
+            begun_at: axon_mux::proc::started_at(pid).map(Into::into),
         };
         if provider == ProviderId::Codex
             && !launch.argv.iter().any(|arg| arg == "--no-daemon")
@@ -959,12 +987,25 @@ impl Mesh {
                 launch.env.insert(name.into(), "1000000000".into());
             }
         }
-        if let Root::Shell(shell) = &found.root {
-            launch.argv = match in_shell(shell, &launch) {
-                Ok(argv) => argv,
-                Err(why) => return Ok(Err(why)),
-            };
-            launch.env.clear();
+        // Whether it can be told at all. What it is then comes out when it has ended.
+        let (begun_at, instance) = (launch.begun_at, instance_id.clone());
+        let stored = self
+            .db(move |m| {
+                let sleep = SleepService::new(m.store.clone());
+                Ok(sleep.mode_key(instance.as_str(), begun_at)?)
+            })
+            .await?;
+        let drafts = self
+            .drafts
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .and_then(|d| d.mode_key);
+        let mode_key = stored.max(drafts);
+        let tried = launch.clone();
+        let command = tokio::task::spawn_blocking(move || command_now(provider, &tried, mode_key));
+        if let Err(why) = command.await? {
+            return Ok(Err(why));
         }
         Ok(Ok((launch, folder)))
     }
@@ -1015,18 +1056,28 @@ impl Mesh {
     ) -> Result<Option<SleepState>> {
         let env = &self.providers.env;
         let missing = (row.launch.needs.iter()).find(|name| !env.contains_key(name.as_str()));
-        let was_tried = missing.is_none() && Path::new(&row.cwd).is_dir();
+        let (provider, launch) = (row.provider, row.launch.clone());
+        let command =
+            tokio::task::spawn_blocking(move || command_now(provider, &launch, None)).await?;
+        let has_folder = Path::new(&row.cwd).is_dir();
+        let was_tried = missing.is_none() && has_folder && command.is_ok();
         let started = match missing {
             Some(name) => Err(anyhow::anyhow!("{name} is not set any more")),
-            None if !was_tried => Err(anyhow::anyhow!("its folder {} is not there", row.cwd)),
-            None => {
-                let mut request = SpawnRequest::new(key.pane_id(), row.launch.argv.clone());
-                request.instance_id = pane.instance_id.clone();
-                request.env = row.launch.env.clone();
-                request.cwd = Some(row.cwd.clone().into());
-                (request.cols, request.rows) = (row.cols, row.rows);
-                self.start(request).await
-            }
+            None if !has_folder => Err(anyhow::anyhow!("its folder {} is not there", row.cwd)),
+            None => match command {
+                Err(why) => Err(anyhow::anyhow!(why)),
+                Ok(argv) => {
+                    let mut request = SpawnRequest::new(key.pane_id(), argv);
+                    request.instance_id = pane.instance_id.clone();
+                    // A shell gives it to the agent alone.
+                    if row.launch.shell.is_empty() {
+                        request.env = row.launch.env.clone();
+                    }
+                    request.cwd = Some(row.cwd.clone().into());
+                    (request.cols, request.rows) = (row.cols, row.rows);
+                    self.start(request).await
+                }
+            },
         };
         let id = pane.instance_id.clone();
         let target = key.clone();

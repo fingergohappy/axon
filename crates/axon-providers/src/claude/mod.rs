@@ -19,6 +19,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 mod tools;
+pub(crate) use history::command_of;
 
 pub(crate) use history::clean_user;
 pub use session::resolve_config_dirs;

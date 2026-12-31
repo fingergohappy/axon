@@ -2,6 +2,9 @@
 //! that it had, and in the conversation that it had.
 use crate::{ProviderId, detect::provider_command_index, valid_native_session_id};
 
+mod now;
+pub use now::as_it_was;
+
 /// What the user has started, without what only concerns the start of the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Again {
@@ -135,9 +138,9 @@ fn option(provider: ProviderId, flag: &str) -> Option<(Takes, Then)> {
             _ => return None,
         },
         ProviderId::Pi => match flag {
-            "--provider"
-            | "--model"
-            | "--system-prompt"
+            // The conversation has its own, which the user may have changed.
+            "--provider" | "--model" | "--thinking" => (One, Drop),
+            "--system-prompt"
             | "--append-system-prompt"
             | "--session-dir"
             | "--agent-dir"
@@ -146,7 +149,6 @@ fn option(provider: ProviderId, flag: &str) -> Option<(Takes, Then)> {
             | "-t"
             | "--exclude-tools"
             | "-xt"
-            | "--thinking"
             | "--extension"
             | "-e"
             | "--skill"
@@ -418,7 +420,7 @@ mod tests {
             (
                 Pi,
                 "node /usr/lib/node_modules/pi/pi --model deepseek/x -nt --session old",
-                "pi --model deepseek/x -nt --session /s/id-1.jsonl",
+                "pi -nt --session /s/id-1.jsonl",
             ),
         ] {
             assert_eq!(woken(provider, line).as_deref(), Ok(now), "{line}");

@@ -4,7 +4,6 @@ use axon_proto::{
     layout::SplitAxis,
     v2::{DispatchStatus, GateObservation, GateState, SHIM_PROTOCOL_VERSION, ShimHandshake},
 };
-use chrono::Utc;
 
 struct Fixture {
     store: Store,
@@ -582,5 +581,31 @@ fn alerts_about_its_own_dispatches_go_to_the_new_launch() -> Result<()> {
         )?)
     })?;
     assert_eq!(sender, pane.instance_id.as_str());
+    Ok(())
+}
+
+#[test]
+fn a_key_that_changes_the_mode_is_remembered() -> Result<()> {
+    let bed = Fixture::new()?;
+    let id = bed.pane.instance_id.as_str();
+    let now = Utc::now();
+    let at = |seconds| now + chrono::Duration::seconds(seconds);
+    let last = |begun| -> Result<Option<i64>> {
+        Ok(bed.sleep.mode_key(id, begun)?.map(|at| at.timestamp()))
+    };
+    assert_eq!(last(Some(at(10)))?, None);
+    // Nobody has noted what was pressed before.
+    assert!(last(Some(at(-60)))?.is_some());
+    assert!(last(None)?.is_some());
+    bed.sleep.note_mode_key(id, at(20))?;
+    bed.sleep.note_mode_key(id, at(15))?;
+    assert_eq!(last(Some(at(10)))?, Some(at(20).timestamp()));
+    // That was another agent in the same terminal.
+    assert_eq!(last(Some(at(30)))?, None);
+    bed.sleep.prune()?;
+    assert!(last(Some(at(10)))?.is_some());
+    bed.asleep()?;
+    bed.sleep.prune()?;
+    assert_eq!(last(Some(at(10)))?, None);
     Ok(())
 }

@@ -215,7 +215,7 @@ pub(super) fn parse_indexed(lines: &[crate::transcript_io::RawLine]) -> Vec<Chat
 }
 
 /// The command that a record of one is about, as it was typed.
-fn command_of(content: &str) -> String {
+pub(crate) fn command_of(content: &str) -> String {
     let part = |tag: &str| {
         let (_, rest) = content.split_once(&format!("<{tag}>"))?;
         Some(rest.split_once(&format!("</{tag}>"))?.0.trim())

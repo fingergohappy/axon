@@ -37,6 +37,8 @@ pub struct DraftTracker {
     submits: u32,
     exits: u32,
     free_escs: u32,
+    /// How often a key was pressed that may change what the agent does by itself.
+    mode_keys: u32,
     /// An escape sequence that continues in the next chunk.
     pending: Vec<u8>,
 }
@@ -59,6 +61,7 @@ impl Default for DraftTracker {
             submits: 0,
             exits: 0,
             free_escs: 0,
+            mode_keys: 0,
             pending: Vec::new(),
         }
     }
@@ -170,6 +173,11 @@ impl DraftTracker {
     /// How often Esc was pressed with nothing open that it would close.
     pub fn free_escs(&self) -> u32 {
         self.free_escs
+    }
+
+    /// How often Shift+Tab was pressed, or Alt with a sign.
+    pub fn mode_keys(&self) -> u32 {
+        self.mode_keys
     }
 
     pub fn during_turn(&mut self, turn: bool) {
@@ -417,7 +425,9 @@ impl DraftTracker {
             Escape::Alt(b'\r' | b'\n') => self.new_line(),
             Escape::Alt(b'b' | b'B') => self.moved(),
             Escape::Alt(0x08 | 0x7f) => self.delete_some(),
+            Escape::Alt(b) if b.is_ascii_punctuation() => self.mode_key(),
             Escape::Alt(_) | Escape::Other => {}
+            Escape::Csi(_, b'Z') => self.mode_key(),
             Escape::Ss3(last) => self.arrow(last),
             Escape::Csi(params, b'u') => self.kitty(params),
             Escape::Csi(params, b'~') if released(params) => {}
@@ -468,6 +478,10 @@ impl DraftTracker {
         }
     }
 
+    fn mode_key(&mut self) {
+        self.mode_keys = self.mode_keys.wrapping_add(1);
+    }
+
     fn key(&mut self, code: u32, modifiers: u32) {
         let code = keypad(code);
         // Caps Lock and Num Lock do not change what a key does.
@@ -480,12 +494,17 @@ impl DraftTracker {
             // With Alt or Ctrl it deletes a word.
             8 | 127 if mods & !shift != 0 => self.delete_some(),
             8 | 127 => self.backspace(),
-            9 if mods == shift => {}
+            9 if mods == shift => self.mode_key(),
             9 => self.unsure(),
             // Keys without text, such as a modifier on its own.
             0xe000..=0xf8ff => {}
             _ if mods == ctrl && (0x40..0x80).contains(&code) => self.byte(code as u8 & 0x1f),
-            _ if mods & !shift != 0 => {}
+            _ if mods & !shift != 0 => {
+                let is_sign = char::from_u32(code).is_some_and(|c| c.is_ascii_punctuation());
+                if is_sign {
+                    self.mode_key();
+                }
+            }
             _ => {
                 self.command |= code == u32::from(b'/') && self.typed == Some(0);
                 self.add(code == u32::from(b' '));
@@ -831,6 +850,27 @@ mod tests {
             assert!(!has_text(&[keys]), "{keys:?}");
             assert!(has_text(&["draft", keys]), "{keys:?}");
         }
+    }
+
+    #[test]
+    fn notices_keys_that_change_the_mode() {
+        let count = |chunks: &[&str]| {
+            let mut draft = DraftTracker::default();
+            chunks.iter().for_each(|c| draft.feed(c.as_bytes()));
+            draft.mode_keys()
+        };
+        for keys in ["\x1b[Z", "\x1b[9;2u", "\x1b[27;2;9~", "\x1b.", "\x1b[44;3u"] {
+            assert_eq!(count(&["a", keys]), 1, "{keys:?}");
+        }
+        assert_eq!(count(&["\x1b[", "Z\x1b[Z"]), 2);
+        let others = [
+            "a.\t\r",
+            "\x1bb",
+            "\x1b[A",
+            "\x1b[9;2:3u",
+            "\x1b[200~\x1b[Z\x1b[201~",
+        ];
+        assert_eq!(count(&others), 0);
     }
 
     #[test]

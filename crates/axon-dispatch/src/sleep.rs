@@ -12,6 +12,7 @@ use axon_proto::{
     v1::ProviderId,
     v2::{GateObservation, GateState, PaneLifecycleState, ShimExitRecord},
 };
+use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -55,7 +56,13 @@ CREATE TABLE IF NOT EXISTS pane_use (
 CREATE TABLE IF NOT EXISTS sleep_settings (
     name TEXT PRIMARY KEY NOT NULL,
     value INTEGER NOT NULL
-) STRICT;";
+) STRICT;
+CREATE TABLE IF NOT EXISTS mode_keys (
+    instance_id TEXT PRIMARY KEY NOT NULL,
+    at INTEGER NOT NULL
+) STRICT;
+INSERT OR IGNORE INTO sleep_settings
+    VALUES('mode_keys_since',CAST(unixepoch('subsec')*1000 AS INTEGER));";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +108,14 @@ pub struct Launch {
     /// of them is missing, it might come back with another account.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
+    /// The shell that it was started in, and that comes back after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell: Vec<String>,
+    /// Its transcript, which tells what the user has chosen since `begun_at`.
+    #[serde(default)]
+    pub transcript: String,
+    #[serde(default)]
+    pub begun_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +149,7 @@ impl Sleeper {
             error: self.error.clone(),
             cols: self.cols,
             rows: self.rows,
-            since: chrono::DateTime::from_timestamp(self.slept_at, 0).unwrap_or_default(),
+            since: DateTime::from_timestamp(self.slept_at, 0).unwrap_or_default(),
         })
     }
 }
@@ -388,7 +403,7 @@ impl SleepService {
             exit_code: None,
             exit_reason: "spawn_failed".into(),
             final_offset: 0,
-            exited_at: chrono::Utc::now(),
+            exited_at: Utc::now(),
         };
         if tree.instance(instance)?.lifecycle_state != PaneLifecycleState::Exited {
             tree.record_exit(&end)?;
@@ -530,7 +545,7 @@ impl SleepService {
                      WHERE pane_key=?1 AND instance_id=?2",
                     params![key.to_string(), instance.as_str()],
                 )?;
-                used(tx, key, chrono::Utc::now().timestamp())?;
+                used(tx, key, Utc::now().timestamp())?;
                 tell(tx, key)?;
             }
             Ok(gone > 0)
@@ -584,9 +599,47 @@ impl SleepService {
         })
     }
 
+    /// Note that a key was pressed that may change what the agent does by itself.
+    pub fn note_mode_key(&self, instance: &str, at: DateTime<Utc>) -> Result<()> {
+        self.0.write(|tx| {
+            tx.execute(
+                "INSERT INTO mode_keys VALUES(?1,?2)
+                 ON CONFLICT(instance_id) DO UPDATE SET at=max(at,excluded.at)",
+                params![instance, at.timestamp_millis()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// When that may have been last, for an agent that has begun then. Of what came
+    /// before anybody noted it, nothing is known.
+    pub fn mode_key(
+        &self,
+        instance: &str,
+        begun: Option<DateTime<Utc>>,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let (noted, since): (Option<i64>, i64) = self.0.read(|tx| {
+            Ok(tx.query_row(
+                "SELECT (SELECT at FROM mode_keys WHERE instance_id=?1),
+                     (SELECT value FROM sleep_settings WHERE name='mode_keys_since')",
+                [instance],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })?;
+        let begun = begun.map_or(0, |at| at.timestamp_millis());
+        let unknown = (begun < since).then_some(since);
+        let last = noted.filter(|at| *at >= begun).max(unknown);
+        Ok(last.and_then(DateTime::from_timestamp_millis))
+    }
+
     /// Forget the use of panes that are gone.
     pub fn prune(&self) -> Result<usize> {
         self.0.write(|tx| {
+            tx.execute(
+                "DELETE FROM mode_keys WHERE instance_id NOT IN
+                 (SELECT instance_id FROM pane_instances WHERE lifecycle_state IN ('creating','live'))",
+                [],
+            )?;
             Ok(tx.execute(
                 "DELETE FROM pane_use WHERE pane_key NOT IN
                  (SELECT pane_key FROM pane_instances WHERE lifecycle_state<>'exited'
@@ -803,7 +856,7 @@ pub(crate) fn seen_now(
             source: "asleep".into(),
             state: GateState::Running,
             run_id: None,
-            observed_at: chrono::Utc::now(),
+            observed_at: Utc::now(),
         },
         None => gate.clone(),
     })
@@ -844,7 +897,7 @@ pub(crate) fn forget(tx: &Transaction<'_>, pane_id: &str) -> Result<bool> {
     if tree::is_there(tx, &instance)? {
         return Ok(false);
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = Utc::now().timestamp();
     // What the end of its launch would have done if it had not been asleep.
     crate::dispatch::retire_exited_instance(tx, &key, instance.as_str(), "", now)?;
     emit(
