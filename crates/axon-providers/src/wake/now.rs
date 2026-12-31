@@ -5,7 +5,7 @@ use std::io::BufRead;
 use chrono::{DateTime, Utc};
 use memchr::memmem;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Part, parts};
 use crate::ProviderId;
@@ -125,8 +125,14 @@ struct Answer {
 
 #[derive(Default)]
 struct Claude {
-    /// The last mode that is noted, and where.
-    mode: Option<(u64, String)>,
+    /// The last mode that is noted, and when it had last answered before that.
+    mode: Option<String>,
+    noted_at: Option<DateTime<Utc>>,
+    answered_at: Option<DateTime<Utc>>,
+    /// It has gone into its plan mode or out of it by itself since then.
+    has_planned: bool,
+    /// It has noted all that it notes at its end. This comes after the mode.
+    has_ended: bool,
     effort: Option<String>,
     /// What `/model` was told, or an empty word if the user has chosen from its list.
     chosen: Option<String>,
@@ -137,13 +143,29 @@ struct Claude {
 }
 
 impl Claude {
-    fn line(&mut self, at: u64, line: &[u8], begun: Option<DateTime<Utc>>) {
+    /// Whether its mode may be another one than what is noted.
+    fn may_have_changed(&self, known: Known) -> bool {
+        let is_later = |key| self.noted_at.is_none_or(|noted| key >= noted);
+        self.has_planned || known.mode_key.is_some_and(is_later)
+    }
+
+    fn line(&mut self, at: u64, line: &[u8], known: Known) {
         let Ok(head) = serde_json::from_slice::<Head>(line) else {
             return;
         };
-        let is_since = (head.timestamp).is_some_and(|at| begun.is_none_or(|begun| at >= begun));
+        let is_since =
+            (head.timestamp).is_some_and(|at| known.begun.is_none_or(|begun| at >= begun));
+        if head.kind == "assistant" {
+            self.answered_at = head.timestamp.or(self.answered_at);
+            self.has_planned |= memmem::find(line, b"PlanMode\"").is_some();
+        }
         match head.kind.as_str() {
-            "permission-mode" => self.mode = head.permission_mode.map(|mode| (at, mode)),
+            "permission-mode" => {
+                self.mode = head.permission_mode;
+                self.noted_at = self.answered_at;
+                self.has_planned = false;
+            }
+            "cost-state" => self.has_ended |= known.ended_at.is_some_and(|end| at >= end),
             "assistant" if is_since && !head.is_sidechain => {
                 let answered = head.message.and_then(|answer| answer.model);
                 // Claude itself has written the others, such as errors.
@@ -189,14 +211,12 @@ fn claude(command: &mut Command, known: Known, lines: impl BufRead) -> Result<()
     let wanted = [
         "\"permission-mode\"",
         "\"assistant\"",
+        "\"cost-state\"",
         "<command-name>",
         "<local-command-stdout>",
     ];
-    let mut size = 0;
-    let lines = Counted(lines, &mut size);
-    each_line(lines, &wanted, |at, line| now.line(at, line, known.begun))?;
-    let (_, mode) = now.mode.ok_or(UNKNOWN)?;
-    let mode = match mode.as_str() {
+    each_line(lines, &wanted, |at, line| now.line(at, line, known))?;
+    let mode = match now.mode.as_deref().ok_or(UNKNOWN)? {
         // Older versions do not know the other name.
         "default" | "manual" => "default",
         "acceptEdits" => "acceptEdits",
@@ -206,14 +226,10 @@ fn claude(command: &mut Command, known: Known, lines: impl BufRead) -> Result<()
         "plan" => "plan",
         _ => return Err(UNKNOWN.into()),
     };
-    // At its end Claude always notes something, and its mode if that was changed. If
-    // it was killed instead, the mode may have been another one, so it has to ask.
-    let was_killed = known.ended_at.is_some_and(|before| size <= before);
-    let mode = match mode {
-        "plan" => "plan",
-        _ if was_killed => "default",
-        mode => mode,
-    };
+    // It notes a change of its mode only at its end. If it was killed before that, the
+    // mode may have been any other, and nothing may be done in this one.
+    let is_noted = known.ended_at.is_none() || now.has_ended || !now.may_have_changed(known);
+    let mode = if is_noted { mode } else { "plan" };
     command.take(&["--permission-mode"]);
     command.add(0, &["--permission-mode", mode]);
     // The user can still go back to that, but it does not begin with it.
@@ -240,31 +256,56 @@ fn claude(command: &mut Command, known: Known, lines: impl BufRead) -> Result<()
     Ok(())
 }
 
-/// Counts what is read.
-struct Counted<'a, R>(R, &'a mut u64);
-
-impl<R: BufRead> std::io::Read for Counted<'_, R> {
-    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
-        let size = self.0.read(into)?;
-        *self.1 += size as u64;
-        Ok(size)
-    }
-}
-
-impl<R: BufRead> BufRead for Counted<'_, R> {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        self.0.fill_buf()
-    }
-    fn consume(&mut self, size: usize) {
-        *self.1 += size as u64;
-        self.0.consume(size);
-    }
-}
-
 /// The name of a setting of Codex, without quotes and what is below it.
 fn setting(value: &str) -> &str {
     let name = value.split(['=', '.']).next().unwrap_or_default();
     name.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+}
+
+/// Whether this profile is what the sandbox makes by itself. Only the sandbox can be
+/// given back, so any other limit would be gone.
+fn is_of_sandbox(profile: &Value, sandbox: &str, limits: &serde_json::Map<String, Value>) -> bool {
+    let has_only = |value: &Value, names: &[&str]| {
+        let all = value.as_object();
+        all.is_some_and(|all| all.keys().all(|name| names.contains(&name.as_str())))
+    };
+    match profile["type"].as_str() {
+        // Older versions have none.
+        None => profile.is_null(),
+        Some("disabled") => sandbox == "danger-full-access" && has_only(profile, &["type"]),
+        Some("managed") if sandbox != "danger-full-access" => {
+            let files = &profile["file_system"];
+            let is_open = limits.get("network_access") == Some(&Value::Bool(true));
+            let has_network = match profile["network"].as_str() {
+                Some("restricted") => !is_open,
+                Some("enabled") => is_open,
+                _ => false,
+            };
+            // It keeps these in a folder where it may write from being written.
+            let kept = ["/.git", "/.agents", "/.codex", "/.aws"];
+            let is_usual = |entry: &Value| {
+                let path = entry["path"]["path"].as_str();
+                match entry["access"].as_str() {
+                    Some("write") => sandbox == "workspace-write",
+                    Some("read") if path.is_none() => entry["path"]["value"]["kind"] == "root",
+                    Some("read") => {
+                        path.is_some_and(|path| kept.iter().any(|name| path.ends_with(name)))
+                    }
+                    _ => false,
+                }
+            };
+            let entries = files["entries"].as_array();
+            let reads_all = |entry: &Value| {
+                entry["access"] == "read" && entry["path"]["value"]["kind"] == "root"
+            };
+            has_only(profile, &["type", "file_system", "network"])
+                && has_only(files, &["type", "entries"])
+                && files["type"] == "restricted"
+                && has_network
+                && entries.is_some_and(|all| all.iter().all(is_usual) && all.iter().any(reads_all))
+        }
+        _ => false,
+    }
 }
 
 /// Codex notes with each turn what it had. By itself it does not bring all of that back:
@@ -303,30 +344,37 @@ fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(),
     for (name, value) in limits {
         match (name.as_str(), value) {
             ("type", _) => {}
-            ("network_access" | "exclude_tmpdir_env_var" | "exclude_slash_tmp", Value::Bool(_))
+            ("network_access", Value::Bool(false)) if sandbox != "workspace-write" => {}
+            ("network_access" | "writable_roots", _) if sandbox == "workspace-write" => {}
+            ("exclude_tmpdir_env_var" | "exclude_slash_tmp", Value::Bool(_))
                 if sandbox == "workspace-write" =>
             {
                 settings.push((format!("sandbox_workspace_write.{name}"), value.to_string()));
             }
-            ("writable_roots", Value::Array(roots)) if sandbox == "workspace-write" => {
-                if !roots.is_empty() {
-                    settings.push((format!("sandbox_workspace_write.{name}"), value.to_string()));
-                }
-            }
-            (_, Value::Bool(false)) => {}
             // It may be a limit that would be gone.
             _ => return Err(UNKNOWN.into()),
         }
     }
-    // Neither can a profile be given back that keeps it from reading something.
-    let profile = &turn["permission_profile"];
-    let entries = profile["file_system"]["entries"].as_array();
-    let is_plain = matches!(
-        profile["type"].as_str(),
-        None | Some("managed" | "disabled")
-    ) && (entries.into_iter().flatten())
-        .all(|entry| matches!(entry["access"].as_str(), Some("read" | "write")));
-    if !is_plain {
+    if sandbox == "workspace-write" {
+        // Also what is not there, or the settings of the user would add to it.
+        let network = match &limits.get("network_access") {
+            Some(Value::Bool(is_open)) => *is_open,
+            None => false,
+            _ => return Err(UNKNOWN.into()),
+        };
+        let roots = match limits.get("writable_roots") {
+            Some(Value::Array(roots)) if roots.iter().all(Value::is_string) => json!(roots),
+            None => json!([]),
+            _ => return Err(UNKNOWN.into()),
+        };
+        for (name, value) in [
+            ("network_access", json!(network)),
+            ("writable_roots", roots),
+        ] {
+            settings.push((format!("sandbox_workspace_write.{name}"), value.to_string()));
+        }
+    }
+    if !is_of_sandbox(&turn["permission_profile"], sandbox, limits) {
         return Err(UNKNOWN.into());
     }
     command.take(&["-a", "--ask-for-approval", "-s", "--sandbox"]);
@@ -404,8 +452,6 @@ fn agy(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(), S
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn now(provider: ProviderId, line: &str, records: &[Value]) -> Result<String, String> {
@@ -481,23 +527,38 @@ mod tests {
     }
 
     #[test]
-    fn claude_has_to_ask_after_it_was_killed() {
+    fn claude_does_nothing_if_it_was_killed_in_another_mode() {
         let argv = ["claude", "--dangerously-skip-permissions"].map(String::from);
-        let before = format!("{}\n", mode("bypassPermissions"));
-        let woken = |before: &str, more: &str| {
+        let answers = answer("m", "low");
+        let before = format!("{answers}\n{}\n", mode("bypassPermissions"));
+        let woken = |key: Option<&str>, more: &[Value]| {
             let known = Known {
                 ended_at: Some(before.len() as u64),
+                mode_key: key.map(|at| at.parse().unwrap()),
                 ..Default::default()
             };
+            let more: String = more.iter().map(|record| format!("{record}\n")).collect();
             let file = format!("{before}{more}");
             let argv = as_it_was(ProviderId::Claude, &argv, known, file.as_bytes()).unwrap();
             argv.last().unwrap().clone()
         };
-        // It has noted something at its end, and no other mode.
-        assert_eq!(woken(&before, "{}\n"), "bypassPermissions");
-        assert_eq!(woken(&before, &mode("plan").to_string()), "plan");
-        assert_eq!(woken(&before, ""), "default");
-        assert_eq!(woken(&mode("plan").to_string(), ""), "plan");
+        let (other, end) = (json!({"type":"other"}), json!({"type":"cost-state"}));
+        let (early, late) = (Some("2026-12-31T10:59:00Z"), Some("2026-12-31T11:01:00Z"));
+        for key in [None, early, late] {
+            assert_eq!(
+                woken(key, &[other.clone(), end.clone()]),
+                "bypassPermissions"
+            );
+            assert_eq!(woken(key, &[mode("auto"), end.clone()]), "auto");
+        }
+        // It was killed, but has had no other mode since that was noted.
+        assert_eq!(woken(None, &[]), "bypassPermissions");
+        assert_eq!(woken(early, &[]), "bypassPermissions");
+        assert_eq!(woken(late, &[]), "plan");
+        assert_eq!(woken(late, &[other]), "plan");
+        let mut plans = answer("m", "low");
+        plans["message"]["content"] = json!([{"type":"tool_use","name":"EnterPlanMode"}]);
+        assert_eq!(woken(None, &[plans]), "plan");
     }
 
     #[test]
@@ -646,6 +707,7 @@ mod tests {
                 "model_reasoning_effort=high",
                 "sandbox_workspace_write.exclude_slash_tmp=true",
                 "sandbox_workspace_write.network_access=false",
+                "sandbox_workspace_write.writable_roots=[]",
             ]
         );
         let last = turn("never", json!({"type":"read-only"}));
@@ -673,15 +735,38 @@ mod tests {
             .unwrap(),
             "codex resume -a never -s read-only -c approvals_reviewer=user -c model=gpt-x id"
         );
+        let root = json!({"path":{"type":"special","value":{"kind":"root"}},"access":"read"});
+        let path = |path: &str, access: &str| json!({"path":{"path":path},"access":access});
+        let with_profile = |network: &str, entries: Vec<Value>| {
+            let limits = json!({"type":"workspace-write","writable_roots":["/w x"]});
+            let mut turn = turn("on-request", limits);
+            turn["payload"]["permission_profile"] = json!({"type":"managed","network":network,
+                "file_system":{"type":"restricted","entries":entries}});
+            woken("codex resume id", &[turn])
+        };
+        let usual = vec![root.clone(), path("/w", "write"), path("/w/.git", "read")];
+        let found = with_profile("restricted", usual.clone()).unwrap();
+        assert!(found.contains("sandbox_workspace_write.writable_roots=[\"/w x\"]"));
+        assert!(with_profile("enabled", usual.clone()).is_err());
+        // None of these limits could be given back.
+        assert!(with_profile("restricted", vec![path("/w", "read")]).is_err());
+        for more in [path("/w/secret", "read"), path("/s", "none")] {
+            let entries = [usual.clone(), vec![more]].concat();
+            assert!(with_profile("restricted", entries).is_err());
+        }
         let mut profile = last.clone();
-        profile["payload"]["permission_profile"] =
-            json!({"type":"managed","file_system":{"entries":[{"access":"none"}]}});
+        profile["payload"]["permission_profile"] = json!({"file_system":{"read":["/only"]}});
         for turns in [
             vec![],
             vec![profile],
             vec![turn("a-new-one", json!({"type":"read-only"}))],
             vec![turn("never", json!({"type":"a-new-one"}))],
             vec![turn("never", json!({"type":"read-only","only":["/w"]}))],
+            vec![turn("never", json!({"type":"read-only","reads_all":false}))],
+            vec![turn(
+                "never",
+                json!({"type":"workspace-write","writable_roots":[{}]}),
+            )],
         ] {
             assert!(woken("codex resume id", &turns).is_err(), "{turns:?}");
         }

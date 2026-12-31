@@ -119,6 +119,9 @@ pub struct Launch {
     /// How long that was just before the end.
     #[serde(default)]
     pub transcript_size: u64,
+    /// When something was last done that may have changed its mode.
+    #[serde(default)]
+    pub mode_key: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

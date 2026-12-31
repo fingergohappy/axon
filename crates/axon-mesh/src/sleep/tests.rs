@@ -781,6 +781,12 @@ async fn a_key_that_changes_the_mode_is_noted() -> Result<()> {
     assert!(noted >= begun);
     // The next daemon has to know it, too, so it is stored before the key is written.
     assert!(sleep.mode_key(id.as_str(), begun)?.is_some());
+    // In one piece it is also a key of the dialog.
+    mesh.drafts.lock().unwrap().get_mut(id).unwrap().dialog = Default::default();
+    mesh.note_input(id, b"\x1b[Z").await?;
+    let again = mesh.drafts.lock().unwrap()[id].mode_key;
+    assert!(again > noted);
+    let noted = again;
     nap.f.report(SessionStatus::Idle)?;
     mesh.note_input(id, b"\x15/permissions").await?;
     assert_eq!(mesh.drafts.lock().unwrap()[id].mode_key, noted);

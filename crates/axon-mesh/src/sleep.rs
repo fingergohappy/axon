@@ -975,6 +975,7 @@ impl Mesh {
             transcript: record.transcript_path.clone(),
             begun_at: axon_mux::proc::started_at(pid).map(Into::into),
             transcript_size: 0,
+            mode_key: None,
         };
         if provider == ProviderId::Codex
             && !launch.argv.iter().any(|arg| arg == "--no-daemon")
@@ -1013,9 +1014,11 @@ impl Mesh {
         };
         let tried = launch.clone();
         let looked = tokio::task::spawn_blocking(move || {
-            let size = std::fs::metadata(&tried.transcript).map_or(0, |file| file.len());
+            let file = std::fs::metadata(&tried.transcript);
+            let size = file.map_err(|error| error.to_string())?.len();
             command_now(provider, &tried, known).map(|_| size)
         });
+        launch.mode_key = known.mode_key;
         launch.transcript_size = match looked.await? {
             Ok(size) => size,
             Err(why) => return Ok(Err(why)),
@@ -1042,15 +1045,19 @@ impl Mesh {
         }
         // Others wait for the lock, and this can take a moment. Nothing changes any more
         // in the conversation of one that sleeps.
-        let (provider, launch) = (row.provider, row.launch);
-        let command = tokio::task::spawn_blocking(move || {
-            let known = wake::Known {
-                ended_at: Some(launch.transcript_size),
-                ..Default::default()
-            };
-            command_now(provider, &launch, known)
-        })
-        .await?;
+        let command_of = |row: &Sleeper| {
+            let (provider, launch) = (row.provider, row.launch.clone());
+            tokio::task::spawn_blocking(move || {
+                let known = wake::Known {
+                    mode_key: launch.mode_key,
+                    ended_at: Some(launch.transcript_size),
+                    ..Default::default()
+                };
+                command_now(provider, &launch, known)
+            })
+        };
+        let launch = row.launch.clone();
+        let mut command = command_of(&row).await?;
         let _guard = self.lifecycle.lock().await;
         let target = key.clone();
         let reserved = self
@@ -1060,6 +1067,10 @@ impl Mesh {
             // Somebody else was faster.
             return Ok(self.sleeper(key).await?.map(|row| row.state));
         };
+        if row.launch != launch {
+            // It has been awake meanwhile.
+            command = command_of(&row).await?;
+        }
         self.forget_status(&pane.instance_id);
         self.now_wakes(&pane.instance_id);
         self.topology_wake.notify_one();

@@ -350,6 +350,7 @@ impl DraftTracker {
 
     fn byte(&mut self, b: u8) {
         self.command |= b == b'/' && self.typed == Some(0);
+        self.slash(b.into());
         if self.in_paste {
             if matches!(b, b'\r' | b'\n') {
                 self.new_line();
@@ -492,6 +493,12 @@ impl DraftTracker {
         }
     }
 
+    /// It may stand at the front, although nobody can tell how much is there.
+    fn slash(&mut self, code: u32) {
+        let may_be_first = self.at_least == 0 || self.cursor_moved;
+        self.recalled |= code == u32::from(b'/') && may_be_first;
+    }
+
     fn recall(&mut self) {
         self.recalled = true;
         self.unsure();
@@ -526,6 +533,7 @@ impl DraftTracker {
             }
             _ => {
                 self.command |= code == u32::from(b'/') && self.typed == Some(0);
+                self.slash(code);
                 self.add(code == u32::from(b' '));
                 self.after_backslash = code == u32::from(b'\\');
             }
@@ -895,6 +903,8 @@ mod tests {
             "\x1b[A\r",
             "\x12x\r",
             "\x10\r",
+            "hello\x17/plan\r",
+            "plan\x1b[H/\r",
         ] {
             assert_eq!(count(&[keys]), 1, "{keys:?}");
         }

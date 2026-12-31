@@ -1378,6 +1378,25 @@ impl Mesh {
         Ok(*statuses.entry(instance.clone()).or_insert(stored))
     }
 
+    /// Something is done to the agent that may change what it does without asking.
+    async fn note_mode_key(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
+            draft.mode_key = draft.mode_key.max(Some(at));
+        }
+        let id = instance.clone();
+        let stored = self.db(move |m| {
+            let sleep = axon_dispatch::sleep::SleepService::new(m.store.clone());
+            Ok(sleep.note_mode_key(id.as_str(), at)?)
+        });
+        if let Err(error) = stored.await {
+            tracing::warn!(%error, "cannot note what may change the mode of an agent");
+        }
+    }
+
     /// Call before the keys are written, so that no message can slip in
     /// behind text that is on its way.
     pub(crate) async fn note_input(
@@ -1415,6 +1434,8 @@ impl Mesh {
                 if state.dialog.is_clean()
                     && let Some(keys) = menu_keys(bytes)
                 {
+                    // Shift+Tab is one of them.
+                    feed(&mut DraftTracker::default());
                     let takes = |k: &&MenuKey| matches!(k, MenuKey::Enter | MenuKey::Number(1..=3));
                     choices = keys.iter().filter(takes).count();
                     refuses = keys.contains(&MenuKey::No).then_some(false);
@@ -1485,20 +1506,15 @@ impl Mesh {
             state.stored() != before
         };
         if is_mode_key {
-            let (id, at) = (instance.clone(), chrono::Utc::now());
-            let store = move |m: &Mesh| {
-                let sleep = axon_dispatch::sleep::SleepService::new(m.store.clone());
-                Ok(sleep.note_mode_key(id.as_str(), at)?)
-            };
+            let at = chrono::Utc::now();
             match status {
                 // Before it is written, or the next daemon would not know of it.
-                Some(_) => {
-                    if let Err(error) = self.db(store).await {
-                        tracing::warn!(%error, "cannot note a key that may change the mode");
-                    }
-                }
+                Some(_) => self.note_mode_key(instance, at).await,
                 // Most likely a command of a shell, which should not have to wait.
-                None => self.in_background(store),
+                None => {
+                    let (mesh, id) = (self.clone(), instance.clone());
+                    tokio::spawn(async move { mesh.note_mode_key(&id, at).await });
+                }
             }
         }
         if sends {
