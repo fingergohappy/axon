@@ -222,7 +222,9 @@ launchctl)
     bootstrap) [ -e "$state/on" ] && exit 37; start ;;
     bootout) [ -e "$state/on" ] || exit 113; stop ;;
     print) [ -e "$state/on" ] || exit 113 ;;
-    kickstart) exit 113 ;;
+    kickstart)
+        [ -e "$state/on" ] || exit 113
+        if [ "$2" = -k ]; then stop; start; fi ;;
     esac ;;
 esac
 exit 0
