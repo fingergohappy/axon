@@ -136,31 +136,36 @@ fn time(seconds: i64) -> Result<DateTime<Utc>> {
     DateTime::from_timestamp(seconds, 0).ok_or(Error::Invalid("worker time"))
 }
 
-const WORKER: &str = "SELECT worker_key,name,provider,profile_name,cwd,channel_id,state,
+/// What there is to list: the steps of all workers are several megabytes.
+const SUMMARY: &str = "SELECT worker_key,name,provider,profile_name,cwd,channel_id,state,
     parent_pane_key,provider_session_id,model,effort,last_error,created_at,updated_at,
     (SELECT count(*) FROM headless_turns t
-     WHERE t.worker_key=headless_workers.worker_key AND t.status='queued'),
-    instance_id,launch_env_json,fed_sections,recent_steps_json,fed_digest FROM headless_workers";
+     WHERE t.worker_key=headless_workers.worker_key AND t.status='queued')";
+const REST: &str = "instance_id,launch_env_json,fed_sections,recent_steps_json,fed_digest";
+
+fn summary(row: &Row<'_>) -> Result<WorkerSummary> {
+    Ok(WorkerSummary {
+        worker_key: row.get::<_, String>(0)?.parse()?,
+        name: row.get(1)?,
+        provider: unliteral(row.get(2)?)?,
+        profile: row.get(3)?,
+        cwd: row.get(4)?,
+        channel_id: row.get::<_, String>(5)?.parse()?,
+        state: unliteral(row.get(6)?)?,
+        parent_pane_key: parse(row.get(7)?)?,
+        provider_session_id: row.get(8)?,
+        model: row.get(9)?,
+        effort: row.get(10)?,
+        last_error: row.get(11)?,
+        created_at: time(row.get(12)?)?,
+        updated_at: time(row.get(13)?)?,
+        queued: row.get(14)?,
+    })
+}
 
 fn worker(row: &Row<'_>) -> Result<Worker> {
     Ok(Worker {
-        summary: WorkerSummary {
-            worker_key: row.get::<_, String>(0)?.parse()?,
-            name: row.get(1)?,
-            provider: unliteral(row.get(2)?)?,
-            profile: row.get(3)?,
-            cwd: row.get(4)?,
-            channel_id: row.get::<_, String>(5)?.parse()?,
-            state: unliteral(row.get(6)?)?,
-            parent_pane_key: parse(row.get(7)?)?,
-            provider_session_id: row.get(8)?,
-            model: row.get(9)?,
-            effort: row.get(10)?,
-            last_error: row.get(11)?,
-            created_at: time(row.get(12)?)?,
-            updated_at: time(row.get(13)?)?,
-            queued: row.get(14)?,
-        },
+        summary: summary(row)?,
         instance_id: row.get::<_, String>(15)?.parse()?,
         env: serde_json::from_str(&row.get::<_, String>(16)?)?,
         fed_sections: row.get(17)?,
@@ -170,11 +175,13 @@ fn worker(row: &Row<'_>) -> Result<Worker> {
 }
 
 fn load(tx: &Transaction<'_>, key: &str) -> Result<Worker> {
-    tx.prepare(&format!("{WORKER} WHERE worker_key=?"))?
-        .query([key])?
-        .and_then(worker)
-        .next()
-        .ok_or(Error::NotFound)?
+    tx.prepare_cached(&format!(
+        "{SUMMARY},{REST} FROM headless_workers WHERE worker_key=?"
+    ))?
+    .query([key])?
+    .and_then(worker)
+    .next()
+    .ok_or(Error::NotFound)?
 }
 
 const TURN: &str = "SELECT worker_key,request_json,document,pid,start_time,boot_id,read_offset,
@@ -240,9 +247,10 @@ impl HeadlessService {
     /// Newest first.
     pub fn list(&self) -> Result<Vec<WorkerSummary>> {
         self.0.read(|tx| {
-            tx.prepare(&format!("{WORKER} ORDER BY created_at DESC,rowid DESC"))?
+            let newest = "FROM headless_workers ORDER BY created_at DESC,rowid DESC";
+            tx.prepare_cached(&format!("{SUMMARY} {newest}"))?
                 .query([])?
-                .and_then(|row| Ok(worker(row)?.summary))
+                .and_then(summary)
                 .collect()
         })
     }
