@@ -87,7 +87,7 @@ jobs:
           mkdir -p dist
           for TARGET in ${{ matrix.targets }}; do
             echo "=== Building ${TARGET} ==="
-            cargo build --release --features quic --target "${TARGET}" -p axon-cli
+            cargo build --locked --release --features quic --target "${TARGET}" -p axon-cli
             BIN="target/${TARGET}/release/axon"
             ls -lh "$BIN"
             file "$BIN"
@@ -109,7 +109,7 @@ jobs:
           MUSL_TARGET="${{ matrix.musl_target }}"
           mkdir -p dist
           echo "=== Building static ${MUSL_TARGET} ==="
-          cargo zigbuild --release --features quic --target "${MUSL_TARGET}" -p axon-cli
+          cargo zigbuild --locked --release --features quic --target "${MUSL_TARGET}" -p axon-cli
           BIN="target/${MUSL_TARGET}/release/axon"
           ls -lh "$BIN"
           file "$BIN"
@@ -168,14 +168,16 @@ jobs:
           else
             RPM_RELEASE="1"
           fi
-          mkdir -p dist
+          mkdir -p dist rpm-out
+          # It must not reach the other packages: all of them get our signature.
           docker run --rm \
-            -v "$PWD:/work" \
+            -v "$PWD:/work:ro" \
+            -v "$PWD/rpm-out:/out" \
             -w /work \
             -e RPM_VERSION="$RPM_VERSION" \
             -e RPM_RELEASE="$RPM_RELEASE" \
             -e TARGET="$TARGET" \
-            fedora:latest \
+            fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c \
             bash -euo pipefail -c '
               dnf install -y --setopt=install_weak_deps=False rpm-build
               rpmbuild -bb \
@@ -185,11 +187,12 @@ jobs:
                 --define "bin_path /work/target/${TARGET}/release/axon" \
                 --define "src_dir /work" \
                 /work/packaging/rpm/axon.spec
-              cp /tmp/rpmbuild/RPMS/*/*.rpm /work/dist/
-              dnf install -y /work/dist/*.rpm
+              cp /tmp/rpmbuild/RPMS/*/*.rpm /out/
+              dnf install -y /out/*.rpm
               /usr/bin/axon --version
-              rpm -qip /work/dist/*.rpm
+              rpm -qip /out/*.rpm
             '
+          cp rpm-out/*.rpm dist/
 
       # release-macos.sh signs only what has this.
       - name: Say where the packages come from

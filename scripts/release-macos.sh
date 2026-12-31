@@ -86,7 +86,7 @@ rm -f "$all"/*.sig "$all"/*-apple-darwin.tar.gz
 cp "${files[@]}" "$all/"
 cd "$all"
 rm SHA256SUMS.txt
-shopt -s nullglob
+shopt -s nullglob dotglob
 for wanted in axon-"$tag"-{aarch64,x86_64}-{apple-darwin,unknown-linux-gnu,unknown-linux-musl}.tar.gz \
     "axon_$version${rest}_amd64.deb" "axon_$version${rest}_arm64.deb" "axon-$version-*.aarch64.rpm" "axon-$version-*.x86_64.rpm"; do
     found=($wanted)
@@ -99,8 +99,11 @@ packages=(*)
 for file in "${packages[@]}"; do
     [[ $file == *-apple-darwin.tar.gz ]] && continue
     gh attestation verify "$file" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
-        --source-ref "refs/tags/$tag" --source-digest "$built" --signer-digest "$built" --deny-self-hosted-runners > /dev/null ||
+        --source-ref "refs/tags/$tag" --source-digest "$built" --signer-digest "$built" --deny-self-hosted-runners \
+        --format json --jq '.[].verificationResult.statement.subject[] | .digest.sha256 + "  " + .name' > "$work/origin" ||
         fail "our workflow has not built $file from $tag"
+    # Another package of the same build has an origin as well.
+    grep -qxF -- "$(shasum -a 256 "$file")" "$work/origin" || fail "our workflow has built $file under another name"
 done
 shasum -a 256 "${packages[@]}" > "$work/sums"
 
