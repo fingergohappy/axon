@@ -30,10 +30,14 @@ if [[ $publish ]]; then
     [[ -x $sign_update ]] || fail "there is no $sign_update"
     is_draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft) || fail "there is no draft of $tag"
     [[ $is_draft == true ]] || fail "$tag is public already"
+    built=$(gh api "repos/$repo/commits/$tag" --jq .sha) || fail "GitHub does not know $tag"
+    [[ $built == "$(git rev-parse "refs/tags/$tag^{commit}")" ]] || fail "$tag is another commit on GitHub"
 fi
 
 # The tag is built, whatever is checked out here.
 git archive "refs/tags/$tag" | tar -x -C "$work"
+# `axon update` installs only a program that says it has the version of the release.
+grep -qx "version = \"${tag#v}\"" "$work/Cargo.toml" || fail "the version in Cargo.toml is not that of $tag"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
 export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=symbols
 mkdir -p "$out"
@@ -71,7 +75,8 @@ shasum -a 256 "${files[@]}"
 
 all=$work/assets
 # The packages of Linux write the rest of a test version in their own way, or leave it out.
-version=${tag#v} version=${version%%-*}
+version=${tag#v} rest=
+if [[ $version == *-* ]]; then version=${version%%-*} rest='*'; fi
 mkdir "$all"
 gh release download "$tag" --repo "$repo" --dir "$all"
 # What an earlier run has left.
@@ -82,7 +87,7 @@ cd "$all"
 rm SHA256SUMS.txt
 shopt -s nullglob
 for wanted in axon-"$tag"-{aarch64,x86_64}-{apple-darwin,unknown-linux-gnu,unknown-linux-musl}.tar.gz \
-    "axon_$version*_amd64.deb" "axon_$version*_arm64.deb" "axon-$version-*.aarch64.rpm" "axon-$version-*.x86_64.rpm"; do
+    "axon_$version${rest}_amd64.deb" "axon_$version${rest}_arm64.deb" "axon-$version-*.aarch64.rpm" "axon-$version-*.x86_64.rpm"; do
     found=($wanted)
     [[ ${#found[@]} == 1 && -f ${found[0]} ]] || fail "the release has no $wanted"
 done
@@ -100,6 +105,8 @@ xcrun swift "$work/scripts/check_signatures.swift" "$key" "${packages[@]}" || fa
 mv "$work/sums" SHA256SUMS.txt
 
 gh release upload "$tag" --repo "$repo" --clobber ./*
-there=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name' | sort)
-[[ $there == "$(ls | sort)" ]] || fail "the draft does not have all files. Run this again"
+# What the others will get, and nothing else.
+mkdir "$work/there"
+gh release download "$tag" --repo "$repo" --dir "$work/there"
+diff -r "$all" "$work/there" || fail "the files of the draft are not those that were signed here. Run this again"
 gh release edit "$tag" --repo "$repo" --draft=false
