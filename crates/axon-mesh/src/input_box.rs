@@ -131,7 +131,7 @@ impl Mesh {
         }
     }
 
-    fn has_keys_under_way(&self, instance: &InstanceId) -> bool {
+    pub(crate) fn has_keys_under_way(&self, instance: &InstanceId) -> bool {
         let mut all = self.keys_under_way.lock().unwrap();
         let now = Instant::now();
         all.retain(|_, keys| {

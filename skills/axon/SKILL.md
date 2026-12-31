@@ -87,7 +87,11 @@ axon rename-window <target> <new-name>
 axon rename-session [--host <host>] <session> <new-name>
 axon interrupt <target> [--kind esc|ctrl_c]
 axon kill <target>
+axon sleep <target>             # ends the process of an unused agent, keeps window and conversation
+axon wake <target>
 ```
+
+`axon sleep` is refused while the agent works, waits for an answer, has unsent text, runs something or is shown somewhere. A message to a sleeping agent wakes it: dispatch as usual. Only put panes to sleep that you created, unless the user asked.
 
 ## Headless workers
 

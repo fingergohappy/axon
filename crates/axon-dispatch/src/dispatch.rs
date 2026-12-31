@@ -195,6 +195,10 @@ impl DispatchService {
                 return Ok(receipt);
             }
             let now = Utc::now().timestamp();
+            let gate = gate
+                .map(|g| crate::sleep::seen_now(tx, &req.target, g))
+                .transpose()?;
+            let gate = gate.as_ref();
             let state = gate.map(|g| effective_gate(g, now));
             let status = if req.sender_pane_key.as_ref() == Some(&req.target) {
                 Status::RejectedSelf
@@ -336,6 +340,7 @@ impl DispatchService {
             {
                 return Ok((Decision::Known, None));
             }
+            let gate = &crate::sleep::seen_now(tx, target, gate)?;
             let decision = prompt_decision(
                 prompt.delivery_mode,
                 effective_gate(gate, Utc::now().timestamp()),

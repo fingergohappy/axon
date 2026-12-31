@@ -73,6 +73,12 @@ pub(super) fn routes() -> Router<Mesh> {
             post(panes::split).delete(panes::close_split),
         )
         .route("/panes/{key}/window", post(move_pane))
+        .route("/panes/{key}/sleep", post(crate::sleep::put_to_sleep))
+        .route("/panes/{key}/wake", post(crate::sleep::wake_up))
+        .route(
+            "/machines/{host}/sleep",
+            get(crate::sleep::setting).post(crate::sleep::set),
+        )
         .route("/panes/{key}/read", post(panes::read))
         .route("/panes/{key}/focus", post(focus))
         .route("/panes/{key}/interrupt", post(interrupt))
@@ -370,7 +376,7 @@ async fn patch_pane(
     }
     let result = m
         .db(move |m| {
-            let pane = m.lookup(&key)?;
+            let pane = m.place(&key)?;
             let window = m.window(&key)?;
             let snapshot = WorkspaceTreeService::new(m.store.clone()).snapshot()?;
             let session_name = snapshot
@@ -608,6 +614,10 @@ async fn interrupt(
             .await?,
         ));
     }
+    if m.sleeper(&key).await?.is_some() {
+        // There is nothing to stop, and while it starts this would end it.
+        return Err(Error::Conflict("the agent is asleep").into());
+    }
     if req.kind == InterruptKind::Esc {
         let instance = m.live_pane(&key).await?.instance_id;
         let esc = m.esc_key(&key, &instance).await;
@@ -719,6 +729,19 @@ async fn peek(
             )
             .await?,
         ));
+    }
+    if let Some(row) = m.sleeper(&key).await?
+        && row.state != axon_dispatch::sleep::SleepState::Waking
+    {
+        // What it showed last. Looking does not wake it.
+        let text = match ansi {
+            1 => row.screen,
+            _ => crate::sleep::without_colours(&row.screen),
+        };
+        let skipped = text.lines().count().saturating_sub(lines);
+        let last: Vec<&str> = text.lines().skip(skipped).collect();
+        let text = last.join("\n");
+        return Ok(Json(PeekResponse { text }));
     }
     let _guard = m.lifecycle.lock().await;
     m.checked_pid(&key).await?;

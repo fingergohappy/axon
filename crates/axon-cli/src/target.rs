@@ -9,6 +9,15 @@ use axon_proto::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use unicode_width::UnicodeWidthStr;
 
+/// The process of a sleeping agent is not there, so it has no state of its own.
+fn label(pane: &PaneSummary) -> String {
+    match &pane.sleep {
+        Some(sleep) if sleep.state == "failed" => "wake-failed".into(),
+        Some(sleep) => sleep.state.clone(),
+        None => state_label(pane.state, pane.unread_done),
+    }
+}
+
 fn state_label(state: AgentState, unread_done: bool) -> String {
     let base = match state {
         AgentState::Waiting => "waiting",
@@ -107,7 +116,7 @@ pub(crate) fn format_panes_table(
             non_empty_or_dash(&p.window_name),
             non_empty_or_dash(&p.display_name),
             p.provider.as_str().to_owned(),
-            state_label(p.state, p.unread_done),
+            label(p),
             abbreviate_home(&p.cwd, home),
         ]);
     }
@@ -200,7 +209,7 @@ fn format_tree_pane(p: &PaneSummary, is_active: bool, home: Option<&str>) -> Str
     let mut line = format!(
         "{pane_id}  {}  {}  {}",
         p.provider.as_str(),
-        state_label(p.state, p.unread_done),
+        label(p),
         abbreviate_home(&p.cwd, home),
     );
     let mut flags = Vec::new();
@@ -691,6 +700,7 @@ mod tests {
             persisted: false,
             parent_pane_key: None,
             attached: false,
+            sleep: None,
         }
     }
 

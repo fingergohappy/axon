@@ -182,6 +182,23 @@ pub struct PaneSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_pane_key: Option<PaneKey>,
     pub attached: bool,
+    /// The process of its agent was ended to free memory, or is just being started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep: Option<PaneSleep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneSleep {
+    /// `ending`, `asleep`, `waking` or `failed`.
+    pub state: String,
+    /// Why it did not wake up.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    /// The size of the screen that `peek` gives.
+    pub cols: u16,
+    pub rows: u16,
+    pub since: DateTime<Utc>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

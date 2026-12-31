@@ -84,7 +84,22 @@ fn pane_summary(
         persisted: meta.is_some_and(|m| m.persisted),
         parent_pane_key: meta.and_then(|m| m.parent_pane_key.clone()),
         attached: false,
+        sleep: None,
     }
+}
+
+fn describe(pane: &mut PaneSummary, s: &axon_proto::v1::AgentSession) {
+    pane.provider = runtime::provider(s.provider);
+    pane.state = runtime::state(s.status, pane.unread_done);
+    pane.hook_msg = s.preview.clone();
+    pane.summary = s.preview.clone();
+    pane.title = s.title.clone();
+    pane.cwd = s.cwd.clone();
+    pane.model_id = s.model_id.clone();
+    pane.model_label = s.model_label.clone();
+    pane.ctx_pct = s.ctx_pct as i32;
+    pane.quota_text = s.quota_text.clone();
+    pane.quota_pct = s.quota_pct as i32;
 }
 
 fn fill_missing_cwd(cwd: &mut String, pid: u32) {
@@ -174,13 +189,21 @@ impl Mesh {
             .then(|| ProcessSnapshot::capture_cached(Duration::from_millis(350)))
             .and_then(Result::ok);
         let mut panes = vec![];
+        let mut sleepers: HashMap<_, _> = (workspace.sleepers.into_iter())
+            .map(|s| (s.pane_key.clone(), s))
+            .collect();
         for p in workspace.pane_instances {
+            // While it ends or starts, its pane is shown as one that sleeps.
+            if sleepers.contains_key(&p.pane_key) && p.lifecycle_state != PaneLifecycleState::Live {
+                continue;
+            }
             if p.lifecycle_state != PaneLifecycleState::Live {
                 host.snapshot_complete = false;
                 continue;
             }
             let window = windows.get(&p.window_id).context("missing window")?;
             let name = names.get(&window.session_id).context("missing session")?;
+            let sleeper = sleepers.remove(&p.pane_key);
             let mut pane = pane_summary(p.pane_key, name, window, &meta);
             pane.pane_index = p.pane_index;
             pane.pane_pid = p.child_pid.unwrap_or_default();
@@ -190,18 +213,9 @@ impl Mesh {
                 .unwrap()
                 .contains_key(&p.instance_id);
             if let Some(s) = agents.get(p.instance_id.as_str()) {
-                pane.provider = runtime::provider(s.provider);
-                pane.state = runtime::state(s.status, pane.unread_done);
-                pane.hook_msg = s.preview.clone();
-                pane.summary = s.preview.clone();
-                pane.title = s.title.clone();
-                pane.cwd = s.cwd.clone();
-                pane.model_id = s.model_id.clone();
-                pane.model_label = s.model_label.clone();
-                pane.ctx_pct = s.ctx_pct as i32;
-                pane.quota_text = s.quota_text.clone();
-                pane.quota_pct = s.quota_pct as i32;
+                describe(&mut pane, s);
             }
+            pane.sleep = sleeper.and_then(|s| s.for_clients());
             // A ps row alone cannot establish the pane identity.
             if let Some(ps) = &processes
                 && p.boot_id.as_deref() == Some(host.boot_id.as_str())
@@ -234,6 +248,24 @@ impl Mesh {
             }
             pane.dir_name = dir_name(&pane.cwd);
             pane.instance_id = Some(p.instance_id);
+            panes.push(pane);
+        }
+        for (key, sleeper) in sleepers {
+            let window = windows.get(&sleeper.window_id).context("missing window")?;
+            let name = names.get(&window.session_id).context("missing session")?;
+            let mut pane = pane_summary(key, name, window, &meta);
+            let ids = window.split_tree.pane_ids();
+            let index = ids.iter().position(|id| *id == pane.pane_id);
+            pane.pane_index = index.unwrap_or_default() as u32;
+            pane.provider = runtime::provider(sleeper.provider);
+            if let Some(s) = agents.get(&sleeper.instance_id) {
+                describe(&mut pane, s);
+            }
+            if pane.cwd.is_empty() {
+                pane.cwd.clone_from(&sleeper.cwd);
+            }
+            pane.dir_name = dir_name(&pane.cwd);
+            pane.sleep = sleeper.for_clients();
             panes.push(pane);
         }
 

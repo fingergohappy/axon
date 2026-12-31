@@ -232,6 +232,26 @@ enum Command {
         #[arg(long, default_value = "esc", value_parser = ["esc", "ctrl_c"])]
         kind: String,
     },
+    /// End the process of an unused agent to free its memory. Its window and conversation stay.
+    ///
+    /// It goes on where it was when its window is opened or a message arrives.
+    /// An agent that works, waits for an answer or has unsent text stays awake.
+    #[command(group(clap::ArgGroup::new("what").args(["target", "auto"]).required(true)))]
+    Sleep {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: Option<String>,
+        /// Do that by itself after so long without use, e.g. 2h, 8h, 1d or 3d. `off`: never.
+        #[arg(long, value_name = "TIME|off", value_parser = unused_for)]
+        auto: Option<Unused>,
+        /// The machine that --auto is for (default: this one).
+        #[arg(long, requires = "auto")]
+        host: Option<String>,
+    },
+    /// Start a sleeping agent again with its conversation.
+    Wake {
+        /// Target pane (exact key, unique prefix, or [host:]session/window).
+        target: String,
+    },
     /// Move a split pane to a new or existing window without stopping it.
     MovePane {
         /// Target pane (exact key, unique prefix, or [host:]session/window).
@@ -492,6 +512,30 @@ fn asked_to_stop() -> Result<oneshot::Receiver<()>> {
 
 fn rows(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
+}
+
+/// Seconds without use. None: never.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Unused(Option<i64>);
+
+fn unused_for(raw: &str) -> Result<Unused, String> {
+    if raw == "off" {
+        return Ok(Unused(None));
+    }
+    let at = raw.char_indices().next_back().map_or(0, |(at, _)| at);
+    let (count, unit) = raw.split_at(at);
+    let unit = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 24 * 3600,
+        _ => return Err("expected a time such as 30m, 8h or 3d, or off".into()),
+    };
+    let count = count
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (1..=10_000).contains(n));
+    let count = count.ok_or("expected a time such as 30m, 8h or 3d, or off")?;
+    Ok(Unused(Some(count * unit)))
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -796,6 +840,24 @@ async fn run(cli: Cli) -> Result<()> {
                 json!({"kind": kind}),
             )
             .await?;
+        }
+        Sleep { target, auto, host } => {
+            if let Some(Unused(after)) = auto {
+                let host = host.unwrap_or(node);
+                let path = format!("/machines/{host}/sleep");
+                let body = json!({"after": after});
+                api.control_request(Method::POST, &path, body).await?;
+            } else if let Some(target) = target {
+                let key = resolve_target(&api, &node, &target).await?;
+                let path = format!("/panes/{key}/sleep");
+                api.control_request(Method::POST, &path, json!({})).await?;
+            }
+        }
+        Wake { target } => {
+            let key = resolve_target(&api, &node, &target).await?;
+            let path = format!("/panes/{key}/wake");
+            let data = api.control_request(Method::POST, &path, json!({})).await?;
+            ensure!(data["sleep"] != "failed", "it does not wake up");
         }
         RenamePane(options) => options.run(&api, &node).await?,
         RenameSession {
@@ -1129,6 +1191,19 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_without_use_is_read() {
+        for (raw, after) in [("off", None), ("2h", Some(7200)), ("3d", Some(259_200))] {
+            assert_eq!(unused_for(raw), Ok(Unused(after)), "{raw}");
+        }
+        for raw in ["", "h", "0h", "-1h", "8", "8 h", "1w", "天"] {
+            assert!(unused_for(raw).is_err(), "{raw:?}");
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from([&["axon", "sleep"], args].concat());
+        assert!(parse(&["window"]).is_ok() && parse(&["--auto", "1d", "--host", "b"]).is_ok());
+        assert!(parse(&[]).is_err() && parse(&["window", "--auto", "1d"]).is_err());
+    }
 
     #[test]
     fn rename_pane_help_shows_target_before_name_or_clear() {

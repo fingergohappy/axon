@@ -46,6 +46,7 @@ mod refusal;
 mod rest;
 mod runtime;
 mod search;
+mod sleep;
 mod takes_draft;
 #[cfg(test)]
 mod takes_draft_tests;
@@ -515,6 +516,7 @@ struct Inner {
     outbox_result: tokio::sync::broadcast::Sender<(ChannelId, String)>,
     lifecycle: tokio::sync::Mutex<()>,
     restore_lock: tokio::sync::Mutex<()>,
+    sleep: sleep::Sleep,
     observer: Option<Arc<dyn Observer>>,
 }
 
@@ -588,10 +590,14 @@ impl IntoResponse for ApiError {
                 }
             };
         }
-        // Another machine knows best why it has not started a program.
+        if let Some(why) = self.0.downcast_ref::<sleep::Refused>() {
+            let body = json!({"error": why.to_string(), "awake": why.code()});
+            return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+        }
+        // Another machine knows best why it has not started a program, or not ended one.
         if let Some(peer) = self.0.downcast_ref::<auth::PeerHttpError>()
             && let Ok(body) = serde_json::from_str::<serde_json::Value>(&peer.body)
-            && body["createOutcome"] == "not_created"
+            && (body["createOutcome"] == "not_created" || body["awake"].is_string())
         {
             return (peer.status, axum::Json(body)).into_response();
         }
@@ -826,6 +832,7 @@ impl Mesh {
             outbox_result: tokio::sync::broadcast::channel(128).0,
             lifecycle: tokio::sync::Mutex::default(),
             restore_lock: tokio::sync::Mutex::default(),
+            sleep: Default::default(),
             observer,
         }));
         Ok((mesh, worker))
@@ -1713,6 +1720,9 @@ impl Mesh {
             Err(error) => {
                 tracing::warn!(%error, "persisted agent startup reconciliation failed");
             }
+        }
+        if let Err(error) = self.resume_sleepers().await {
+            tracing::warn!(%error, "cannot go on with agents that wake up");
         }
         match self.db(|m| Ok(m.channels.recover_pending()?)).await {
             Ok(report) => {

@@ -29,6 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 toml.workspace = true
@@ -47,6 +48,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 percent-encoding = "2"
 
 [dev-dependencies]
+rusqlite.workspace = true
 ring = "0.17"
 tokio = { workspace = true, features = ["test-util"] }
 axum = { workspace = true, features = ["http2"] }

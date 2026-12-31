@@ -90,8 +90,9 @@ impl Fixture {
             run_id: "run".into(),
             launch: Launch {
                 argv: ["claude", "--resume", "native"].map(String::from).into(),
-                env: BTreeMap::new(),
+                ..Default::default()
             },
+            cwd: "/tmp".into(),
             screen: "last \x1b[1mpicture".into(),
             cols: 100,
             rows: 30,
@@ -284,8 +285,10 @@ fn a_message_at_the_same_time_is_not_lost() -> Result<()> {
     let f = Fixture::new()?;
     let dispatches = DispatchService::new(f.store.clone());
     let request = |id: &str| {
-        serde_json::from_value(json!({"dispatchId":id,"target":"owner:p","channelId":"o/task",
-            "headline":"check","senderNodeId":"o","senderPaneKey":"o:s"}))
+        serde_json::from_value(
+            json!({"dispatchId":id,"target":"owner:p","channelId":"o/task",
+            "headline":"check","senderNodeId":"o","senderPaneKey":"o:s"}),
+        )
     };
     f.begin()?.unwrap();
     // The gate was looked at before it was put to sleep.
@@ -305,8 +308,20 @@ fn a_message_at_the_same_time_is_not_lost() -> Result<()> {
     let receipt = dispatches.receipt("d")?;
     assert_eq!(receipt.status, DispatchStatus::Queued);
     assert_eq!(receipt.target_instance_id, Some(pane.instance_id.clone()));
+    // This one was looked at before all that, and is stored only now.
+    let late = dispatches.submit(&request("late")?, Some(&old))?;
+    assert_eq!(late.status, DispatchStatus::Queued);
+    assert_eq!(late.target_instance_id, Some(pane.instance_id.clone()));
     let new = f.gate(&pane.instance_id);
-    assert!(dispatches.claim(&f.pane.pane_key, &new)?.is_some());
+    for _ in 0..2 {
+        let claim = dispatches.claim(&f.pane.pane_key, &new)?.unwrap();
+        dispatches.finish(
+            &claim,
+            crate::dispatch::WriteOutcome::Delivered,
+            Utc::now().timestamp(),
+        )?;
+    }
+    assert!(dispatches.pending(&f.pane.pane_key)?.is_empty());
     Ok(())
 }
 
@@ -341,6 +356,37 @@ fn one_that_does_not_wake_up_can_be_tried_again() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn keys_wait_for_the_input_box_whatever_happens() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = &f.pane.pane_key;
+    f.asleep()?;
+    let (_, first) = f.sleep.wake(key)?.unwrap();
+    assert!(f.sleep.hold_keys(key, &first.instance_id, b"one")?);
+    // It does not come up. The next launch gets them.
+    f.tree.mark_live(&hello(&first))?;
+    f.tree.record_exit(&exit(&first, Some(1), "exited"))?;
+    assert!(!f.sleep.hold_keys(key, &first.instance_id, b"lost?")?);
+    let (_, second) = f.sleep.wake(key)?.unwrap();
+    let id = &second.instance_id;
+    f.tree.mark_live(&hello(&second))?;
+    assert!(f.sleep.hold_keys(key, id, b" two\r")?);
+    assert!(!f.sleep.is_up(key, id)?);
+    assert_eq!(f.sleep.held_keys(key, id)?, b"one two\r");
+    f.sleep.drop_keys(key, id, 7)?;
+    f.sleep.hold_keys(key, id, b"three")?;
+    f.sleep.return_keys(key, b"one two")?;
+    assert_eq!(f.sleep.held_keys(key, id)?, b"one two\rthree");
+    // Now the user sees the terminal and types there.
+    assert!(f.sleep.show(key, id)?);
+    assert!(!f.sleep.show(key, id)?);
+    assert!(!f.sleep.hold_keys(key, id, b"four")?);
+    f.sleep.drop_keys(key, id, 13)?;
+    assert!(f.sleep.is_up(key, id)?);
+    assert!(!f.sleep.hold_keys(key, id, b"five")?);
+    Ok(())
+}
+
 /// The machine starts again at each point.
 #[test]
 fn it_still_sleeps_after_a_restart_of_the_machine() -> Result<()> {
@@ -370,7 +416,8 @@ fn a_restart_of_the_daemon_changes_nothing() -> Result<()> {
     let f = Fixture::new()?;
     f.asleep()?;
     let (_, pane) = f.sleep.wake(&f.pane.pane_key)?.unwrap();
-    f.tree.reconcile_startup_for_boot("boot", &[hello(&pane)], &[])?;
+    f.tree
+        .reconcile_startup_for_boot("boot", &[hello(&pane)], &[])?;
     assert_eq!(f.state()?, Some(SleepState::Waking));
     assert!(f.sleep.is_up(&f.pane.pane_key, &pane.instance_id)?);
 

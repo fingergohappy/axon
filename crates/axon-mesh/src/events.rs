@@ -128,6 +128,8 @@ pub(crate) fn validate_device_id(raw: &str) -> axon_dispatch::Result<String> {
 #[derive(Clone, Default)]
 pub(super) struct Presence {
     local: Arc<Mutex<HashMap<String, usize>>>,
+    /// The sessions that each connection in the foreground shows.
+    open: Arc<Mutex<HashMap<Uuid, HashSet<String>>>>,
     changed: tokio::sync::watch::Sender<()>,
     peers: Arc<Mutex<HashMap<String, Lease>>>,
 }
@@ -136,12 +138,16 @@ pub(super) struct Presence {
 pub(super) struct PresenceSource {
     #[serde(default)]
     boot_id: String,
+    /// The sessions of this machine that are open there, separated by commas.
+    #[serde(default)]
+    open: String,
 }
 
 struct Lease {
     boot_id: String,
     until: Instant,
     devices: HashSet<String>,
+    open: HashSet<String>,
 }
 
 const LEASE_TTL: Duration = Duration::from_secs(45);
@@ -159,7 +165,9 @@ pub(super) async fn presence(
             return Err(axon_dispatch::Error::Invalid("invalid device_id").into());
         }
     }
-    m.presence.replace(node, source.boot_id, devices);
+    let open = focus::parse(source.open.split(',').map(String::from).collect())?;
+    m.note_sessions_shown(open.clone());
+    m.presence.replace(node, source.boot_id, devices, open);
     Ok(Json(json!({"ok":true})))
 }
 
@@ -173,7 +181,7 @@ impl Mesh {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("boot_id", &axon_mux::boot_id())
             .finish();
-        let path = format!("/peer/v1/presence?{query}");
+        let path = format!("/peer/v1/presence?{query}&open=");
         futures_util::future::join_all(
             self.peers
                 .keys()
@@ -198,9 +206,17 @@ impl Mesh {
                 .keys()
                 .cloned()
                 .collect();
+            // Only a name that is safe in a URL can belong to a session.
+            let mut open = self.presence.open();
+            open.retain(|id| {
+                id.strip_prefix(node).is_some_and(|id| id.starts_with(':'))
+                    && (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b":-_.~".contains(&b))
+            });
+            let open: Vec<_> = open.into_iter().collect();
+            let path = format!("{path}{}", open.join(","));
             let _ = timeout(
                 Duration::from_secs(1),
-                self.post::<Value>(node, path, &local),
+                self.post::<Value>(node, &path, &local),
             )
             .await;
         }
@@ -212,6 +228,8 @@ pub(crate) struct Client {
     device: String,
     foreground: bool,
     focus: mpsc::Sender<HashSet<String>>,
+    id: Uuid,
+    open: HashSet<String>,
 }
 impl Presence {
     #[cfg(test)]
@@ -228,12 +246,35 @@ impl Presence {
         }
     }
 
-    fn replace(&self, node: String, boot_id: String, devices: HashSet<String>) {
+    /// The sessions that the clients of this machine show.
+    fn open(&self) -> HashSet<String> {
+        let open = self.open.lock().unwrap();
+        open.values().flatten().cloned().collect()
+    }
+
+    /// The sessions that any client shows, as far as this machine knows.
+    pub(crate) fn sessions_shown(&self) -> HashSet<String> {
+        let mut all = self.open();
+        let now = Instant::now();
+        let peers = self.peers.lock().unwrap();
+        let leases = peers.values().filter(|lease| now < lease.until);
+        all.extend(leases.flat_map(|lease| lease.open.iter().cloned()));
+        all
+    }
+
+    fn replace(
+        &self,
+        node: String,
+        boot_id: String,
+        devices: HashSet<String>,
+        open: HashSet<String>,
+    ) {
         self.peers.lock().unwrap().insert(
             node,
             Lease {
                 boot_id,
                 devices,
+                open,
                 until: Instant::now() + LEASE_TTL,
             },
         );
@@ -259,6 +300,8 @@ impl Presence {
             foreground: false,
             // Replaced when it subscribes.
             focus: mpsc::channel(1).0,
+            id: Uuid::new_v4(),
+            open: HashSet::new(),
         };
         client.foreground(true);
         client
@@ -283,7 +326,11 @@ impl Client {
             Some("events.focus") => {
                 let open = serde_json::from_value(msg["sessionIds"].clone());
                 match open.ok().and_then(|open| focus::parse(open).ok()) {
-                    Some(open) => self.focus.send(open).await?,
+                    Some(open) => {
+                        self.show(open.clone());
+                        m.note_sessions_shown(open.clone());
+                        self.focus.send(open).await?
+                    }
                     // The list from before stays.
                     None => {
                         let error = json!({"code":"invalid_focus","message":"invalid sessionIds"});
@@ -307,11 +354,31 @@ impl Client {
         Ok(())
     }
 
+    /// What it shows counts while it is in the foreground.
+    fn show(&mut self, open: HashSet<String>) {
+        self.open = open;
+        let mut all = self.presence.open.lock().unwrap();
+        let before = all.remove(&self.id).unwrap_or_default();
+        let now = match self.foreground {
+            true => self.open.clone(),
+            false => HashSet::new(),
+        };
+        let has_changed = before != now;
+        if !now.is_empty() {
+            all.insert(self.id, now);
+        }
+        drop(all);
+        if has_changed {
+            self.presence.changed.send_replace(());
+        }
+    }
+
     pub(crate) fn foreground(&mut self, active: bool) {
         if self.device.is_empty() || self.foreground == active {
             return;
         }
         self.foreground = active;
+        self.show(self.open.clone());
         let mut devices = self.presence.local.lock().unwrap();
         self.presence.changed.send_replace(());
         let n = devices.entry(self.device.clone()).or_default();
@@ -327,6 +394,7 @@ impl Client {
 }
 impl Drop for Client {
     fn drop(&mut self) {
+        self.show(HashSet::new());
         self.foreground(false)
     }
 }
@@ -373,6 +441,10 @@ pub(crate) async fn subscribe(
     let mut client = m.presence.connect(device);
     let (changes, focus) = mpsc::channel(8);
     client.focus = changes;
+    if let Some(open) = &open {
+        client.show(open.clone());
+        m.note_sessions_shown(open.clone());
+    }
     let feed = Feed {
         live,
         latest,
@@ -552,13 +624,37 @@ mod tests {
         assert!(presence.local.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn a_session_is_shown_while_its_client_is_in_the_foreground() {
+        let presence = Presence::default();
+        let one = || HashSet::from(["a:1".to_owned()]);
+        let mut phone = presence.connect("phone".into());
+        assert!(presence.sessions_shown().is_empty());
+        phone.show(one());
+        assert_eq!(presence.sessions_shown(), one());
+        phone.foreground(false);
+        assert!(presence.sessions_shown().is_empty());
+        phone.foreground(true);
+        assert_eq!(presence.sessions_shown(), one());
+        phone.show(HashSet::new());
+        assert!(presence.sessions_shown().is_empty());
+        phone.show(one());
+        drop(phone);
+        assert!(presence.sessions_shown().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn peer_leases_expire_and_withdraw_independently() {
         let p = Presence::default();
         for node in ["one", "two"] {
-            p.replace(node.into(), "first".into(), HashSet::from(["phone".into()]));
+            let (phone, open) = (
+                HashSet::from(["phone".into()]),
+                HashSet::from(["a:1".into()]),
+            );
+            p.replace(node.into(), "first".into(), phone, open);
         }
-        p.replace("one".into(), "first".into(), HashSet::new());
+        p.replace("one".into(), "first".into(), HashSet::new(), HashSet::new());
+        assert_eq!(p.sessions_shown(), HashSet::from(["a:1".into()]));
         assert!(p.active(Some("phone")));
         assert!(!p.active(Some("other")));
         assert!(p.active(None));
@@ -567,6 +663,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(!p.active(Some("phone")));
         assert!(!p.active(None));
+        assert!(p.sessions_shown().is_empty());
     }
 
     #[test]
@@ -576,12 +673,14 @@ mod tests {
             "other".into(),
             "old".into(),
             HashSet::from(["tablet".into()]),
+            HashSet::new(),
         );
         for boot in ["", "old", "new"] {
             p.replace(
                 "gateway".into(),
                 boot.into(),
                 HashSet::from(["phone".into()]),
+                HashSet::new(),
             );
             p.peer_rebooted("gateway", "new");
             assert_eq!(p.active(Some("phone")), boot == "new");

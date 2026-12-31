@@ -678,6 +678,7 @@ mod tests {
             persisted: false,
             parent_pane_key: None,
             attached: false,
+            sleep: None,
         }
     }
 

@@ -22,6 +22,7 @@ pub mod transcript_io;
 pub mod turn_diff;
 pub mod types;
 pub mod usage;
+pub mod wake;
 pub mod watcher;
 
 pub use background_tasks::BackgroundTaskTracker;

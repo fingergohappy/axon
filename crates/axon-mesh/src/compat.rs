@@ -240,7 +240,16 @@ pub(crate) async fn handle(
                 }
                 (Method::POST, Some("keys" | "run")) => {
                     let args = body(req).await?;
+                    if operation == Some("keys")
+                        && m.keys_wake(&key, &encode_keys(&args.keys, &args.text)?)
+                            .await?
+                    {
+                        return Ok(Json(json!({"ok":true})).into_response());
+                    }
                     let launch = m.live_pane(&key).await?.instance_id;
+                    if m.wakes_up(&launch) {
+                        return Err(bad("its agent wakes up"));
+                    }
                     if operation == Some("keys") {
                         let bytes = encode_keys(&args.keys, &args.text)?;
                         let write = interaction::input(m, &key, &launch, &bytes);

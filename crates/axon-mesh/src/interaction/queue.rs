@@ -276,6 +276,9 @@ async fn submit(
     };
     let paste = checked_paste(&paste)?;
     let key = r.pane_key.parse()?;
+    if let Some(gate) = m.gate_of_sleeper(&key).await? {
+        return wait_for_sleeper(m, r, item, paste, gate, message_id, mode).await;
+    }
     let (way, no_esc) = Box::pin(make_way(m, &r, esc, &paste, mode, on_computer)).await?;
     // An ordinary message may get there without Esc.
     let mut refusal = no_esc.filter(|_| purpose(mode) != Purpose::OwnMenu);
@@ -420,6 +423,66 @@ async fn submit(
     let refusal = why(m, &record, mode, refusal.or(no_esc)).await?;
     let session = record.session.clone();
     waits(m, &record, session, &id, refusal).await
+}
+
+/// It wakes the agent, which gets it once its input box is there.
+async fn wait_for_sleeper(
+    m: &Mesh,
+    r: SessionRecord,
+    item: TimelineItem,
+    paste: String,
+    gate: GateObservation,
+    message_id: String,
+    mode: PromptDeliveryMode,
+) -> Result<Value> {
+    let prompt = Prompt {
+        text: paste,
+        delivery_mode: PromptDeliveryMode::Queue,
+    };
+    let again = r.clone();
+    let accepted = m
+        .db(move |m| {
+            let key = r.pane_key.parse()?;
+            // It may have been woken since this request came in.
+            let now = SessionService::new(m.store.clone())
+                .get(&r.session.id)?
+                .filter(|now| now.active && now.run_id == r.run_id)
+                .ok_or_else(|| error(ERR_CONFLICT, "session run changed"))?;
+            let gate = GateObservation {
+                instance_id: now.instance_id.parse()?,
+                ..gate
+            };
+            let context = PromptContext {
+                session_id: now.session.id.clone(),
+                run_id: now.run_id.clone(),
+                item,
+            };
+            let d = DispatchService::new(m.store.clone());
+            let (decision, id) = d.submit_session_prompt(&key, &prompt, &gate, Some(&context))?;
+            if decision == Decision::Known {
+                return Ok(None);
+            }
+            let id = id.ok_or_else(|| error(ERR_CONFLICT, "agent waiting or unavailable"))?;
+            let session = SessionService::new(m.store.clone()).get(&now.session.id)?;
+            let session = session.unwrap_or(now).session;
+            Ok(Some(queued(
+                session,
+                &id.to_string(),
+                Some(Refusal::Starting),
+            )))
+        })
+        .await?;
+    m.notify.notify_one();
+    m.try_again(&again.pane_key.parse()?);
+    match accepted {
+        Some(result) => Ok(result),
+        None => {
+            let delivery = json!(mode);
+            let delivery = delivery.as_str().unwrap_or_default();
+            let earlier = earlier_result(m, &again, &message_id, delivery).await?;
+            earlier.ok_or_else(|| error(ERR_CONFLICT, "message is gone"))
+        }
+    }
 }
 
 /// Every client can see then that the user has to be asked.

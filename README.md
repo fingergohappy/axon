@@ -312,6 +312,12 @@ axon attach <target>
 axon rename <target> "backend-agent"
 axon interrupt <target> --kind esc
 axon kill <target>
+
+# Free the memory of an unused agent. Its window and conversation stay, and it goes on
+# when the window is opened or a message arrives
+axon sleep <target>
+axon wake <target>
+axon sleep --auto 8h            # by itself after 8 hours without use (default: off)
 ```
 
 ### 6. Cross-Machine Dispatch, Search, History & Persistence

@@ -312,6 +312,11 @@ axon attach <target>
 axon rename <target> "backend-agent"
 axon interrupt <target> --kind esc
 axon kill <target>
+
+# 释放闲置 agent 的内存：窗口和对话都保留，打开窗口或有消息到达时接着原来的对话继续
+axon sleep <target>
+axon wake <target>
+axon sleep --auto 8h            # 8 小时没用就自动休眠（默认 off，关闭）
 ```
 
 ### 6. 跨机派单、全局搜索、历史续聊与持久化

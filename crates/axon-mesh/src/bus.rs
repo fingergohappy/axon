@@ -1181,7 +1181,9 @@ impl Mesh {
                 let gate = self.gate_settled(&req.target, &p.instance_id, sender);
                 Some(gate.await)
             }
-            Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::NotFound)) => None,
+            Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::NotFound)) => {
+                self.gate_of_sleeper(&req.target).await?
+            }
             Err(e) => return Err(e),
         };
         let request = req.clone();
@@ -1199,6 +1201,7 @@ impl Mesh {
             return Ok(receipt);
         }
         self.notify.notify_one();
+        self.try_again(&req.target);
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(15)).await;
             let id = req.dispatch_id.clone();

@@ -70,7 +70,12 @@ const CLEAN_AFTER: Duration = Duration::from_secs(5);
 
 impl Mesh {
     pub(crate) async fn workers(&self) {
-        tokio::join!(self.drain(), self.supervise(), self.headless());
+        tokio::join!(
+            self.drain(),
+            self.supervise(),
+            self.headless(),
+            self.tend_sleepers()
+        );
     }
 
     fn pending_work(&self) -> Result<HashMap<Destination, Vec<AlertDelivery>>> {
@@ -891,6 +896,11 @@ impl Mesh {
             return Ok(false);
         };
         held.instance = Some(physical.instance_id.clone());
+        if self.wakes_up(&physical.instance_id) {
+            // What the user has typed goes first.
+            held.reason = Some(WaitsFor::Starting);
+            return Ok(false);
+        }
         if self.is_starting(&physical.instance_id) {
             // It has just been given another one.
             held.reason = Some(WaitsFor::Turn);

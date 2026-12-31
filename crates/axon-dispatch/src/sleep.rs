@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 
 use axon_proto::{
     address::{InstanceId, PaneKey},
+    topology::PaneSleep,
     v1::ProviderId,
-    v2::{PaneLifecycleState, ShimExitRecord},
+    v2::{GateObservation, GateState, PaneLifecycleState, ShimExitRecord},
 };
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,9 @@ use crate::{
     persist::parse_provider,
     tree::{self, PaneInstance},
 };
+
+/// More than anybody types while an agent starts.
+const MAX_KEYS: usize = 4 << 20;
 
 /// Not a migration: an older version does not know of it, and shows the other panes.
 pub(crate) const SCHEMA: &str = "
@@ -37,12 +41,18 @@ CREATE TABLE IF NOT EXISTS sleeping_agents (
     cols INTEGER NOT NULL,
     rows INTEGER NOT NULL,
     error TEXT NOT NULL DEFAULT '',
+    keys BLOB NOT NULL DEFAULT x'',
+    shown INTEGER NOT NULL DEFAULT 0,
     slept_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS pane_use (
     pane_key TEXT PRIMARY KEY NOT NULL,
     used_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS sleep_settings (
+    name TEXT PRIMARY KEY NOT NULL,
+    value INTEGER NOT NULL
 ) STRICT;";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +68,7 @@ pub enum SleepState {
 }
 
 impl SleepState {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Ending => "ending",
             Self::Asleep => "asleep",
@@ -85,6 +95,10 @@ pub struct Launch {
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Names of variables that it had from the daemon and that are not stored. If one
+    /// of them is missing, it might come back with another account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +117,22 @@ pub struct Sleeper {
     pub cols: u16,
     pub rows: u16,
     pub error: String,
+    /// Clients show its terminal, though its input box is not there yet.
+    pub is_shown: bool,
     pub slept_at: i64,
+}
+
+impl Sleeper {
+    /// None if clients shall show its terminal.
+    pub fn for_clients(&self) -> Option<PaneSleep> {
+        (!self.is_shown).then(|| PaneSleep {
+            state: self.state.as_str().into(),
+            error: self.error.clone(),
+            cols: self.cols,
+            rows: self.rows,
+            since: chrono::DateTime::from_timestamp(self.slept_at, 0).unwrap_or_default(),
+        })
+    }
 }
 
 /// Why an agent has to stay awake.
@@ -127,6 +156,22 @@ pub enum Awake {
     Changed,
 }
 
+impl Awake {
+    /// For programs, which word it themselves.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NoAgent => "no_agent",
+            Self::Busy => "busy",
+            Self::Task => "task",
+            Self::Request => "request",
+            Self::Queue => "queue",
+            Self::Dispatch => "dispatch",
+            Self::Conversation => "conversation",
+            Self::Changed => "changed",
+        }
+    }
+}
+
 /// What was true when everything outside of the database was looked at.
 #[derive(Debug, Clone)]
 pub struct Bedtime {
@@ -134,6 +179,8 @@ pub struct Bedtime {
     pub session_id: String,
     pub run_id: String,
     pub launch: Launch,
+    /// Where it finds its conversation again.
+    pub cwd: String,
     pub screen: String,
     pub cols: u16,
     pub rows: u16,
@@ -171,14 +218,12 @@ impl SleepService {
             if let Some(why) = keeps_awake(tx, pane)? {
                 return Ok(Err(why));
             }
-            let (id, run, native, provider, cwd): (String, String, String, String, String) = tx
-                .query_row(
-                    "SELECT id,run_id,native_session_id,session_json ->> '$.provider',
-                            session_json ->> '$.cwd'
+            let (id, run, native, provider): (String, String, String, String) = tx.query_row(
+                "SELECT id,run_id,native_session_id,session_json ->> '$.provider'
                      FROM sessions WHERE active=1 AND pane_key=?1 AND instance_id=?2",
-                    params![pane.pane_key.to_string(), pane.instance_id.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )?;
+                params![pane.pane_key.to_string(), pane.instance_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
             if id != bed.session_id || run != bed.run_id {
                 return Ok(Err(Awake::Changed));
             }
@@ -193,7 +238,7 @@ impl SleepService {
                     pane.instance_id.as_str(),
                     provider,
                     native,
-                    cwd,
+                    bed.cwd,
                     serde_json::to_string(&bed.launch)?,
                     bed.screen,
                     bed.cols,
@@ -231,9 +276,10 @@ impl SleepService {
             let pane = tree::reserve_again(tx, key, &row.window_id)?;
             let (old, new) = (row.instance_id.clone(), pane.instance_id.as_str());
             let name = key.to_string();
-            // Without a process: the new one is no other agent.
+            // Without a process: the new one is no other agent. It has not reported
+            // anything yet.
             tx.execute(
-                "UPDATE sessions SET instance_id=?3,process='',hook_at=NULL
+                "UPDATE sessions SET instance_id=?3,process='',hook_at=NULL,state_known=0
                  WHERE pane_key=?1 AND instance_id=?2 AND active=1",
                 params![name, old, new],
             )?;
@@ -270,16 +316,138 @@ impl SleepService {
         })
     }
 
-    /// It has come as far as its input box.
+    /// It could not even be started.
+    pub fn fail(&self, key: &PaneKey, instance: &InstanceId, why: &str) -> Result<()> {
+        let end = ShimExitRecord {
+            pane_id: key.pane_id().into(),
+            instance_id: instance.clone(),
+            exit_code: None,
+            exit_reason: "spawn_failed".into(),
+            final_offset: 0,
+            exited_at: chrono::Utc::now(),
+        };
+        crate::WorkspaceTreeService::new(self.0.clone()).record_exit(&end)?;
+        self.0.write(|tx| {
+            let row = load(tx, key)?.ok_or(Error::NotFound)?;
+            if row.instance_id != instance.as_str() {
+                return Ok(());
+            }
+            set_state(tx, key, SleepState::Failed, None, why)
+        })
+    }
+
+    /// Keep what the user types until there is an input box. False if the agent takes
+    /// the keys itself.
+    pub fn hold_keys(&self, key: &PaneKey, instance: &InstanceId, bytes: &[u8]) -> Result<bool> {
+        self.0.write(|tx| {
+            let held: Option<Vec<u8>> = tx
+                .prepare_cached(
+                    "SELECT keys FROM sleeping_agents
+                     WHERE pane_key=? AND instance_id=? AND state='waking' AND shown=0",
+                )?
+                .query_row([&key.to_string(), instance.as_str()], |r| r.get(0))
+                .optional()?;
+            let Some(mut held) = held else {
+                return Ok(false);
+            };
+            if held.len() + bytes.len() > MAX_KEYS {
+                return Err(Error::Invalid("too much text for an agent that wakes up"));
+            }
+            held.extend_from_slice(bytes);
+            set_keys(tx, key, &held)?;
+            Ok(true)
+        })
+    }
+
+    pub fn held_keys(&self, key: &PaneKey, instance: &InstanceId) -> Result<Vec<u8>> {
+        self.0.read(|tx| {
+            let keys = tx
+                .prepare_cached(
+                    "SELECT keys FROM sleeping_agents WHERE pane_key=? AND instance_id=?",
+                )?
+                .query_row([&key.to_string(), instance.as_str()], |r| r.get(0))
+                .optional()?;
+            Ok(keys.unwrap_or_default())
+        })
+    }
+
+    /// The first `count` of them are about to be written. They are dropped before
+    /// that: a key that arrives twice can answer something that nobody has seen.
+    pub fn drop_keys(&self, key: &PaneKey, instance: &InstanceId, count: usize) -> Result<()> {
+        self.0.write(|tx| {
+            let held: Vec<u8> = tx.query_row(
+                "SELECT keys FROM sleeping_agents WHERE pane_key=? AND instance_id=?",
+                [&key.to_string(), instance.as_str()],
+                |r| r.get(0),
+            )?;
+            set_keys(tx, key, held.get(count..).unwrap_or_default())
+        })
+    }
+
+    /// They could not be written.
+    pub fn return_keys(&self, key: &PaneKey, bytes: &[u8]) -> Result<()> {
+        self.0.write(|tx| {
+            let after: Vec<u8> = tx.query_row(
+                "SELECT keys FROM sleeping_agents WHERE pane_key=?",
+                [key.to_string()],
+                |r| r.get(0),
+            )?;
+            set_keys(tx, key, &[bytes, &after].concat())
+        })
+    }
+
+    /// It has no input box yet, but may show something that the user has to see. New
+    /// keys go there. Those that were held wait for the box.
+    pub fn show(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
+        self.0.write(|tx| {
+            let n = tx.execute(
+                "UPDATE sleeping_agents SET shown=1
+                 WHERE pane_key=?1 AND instance_id=?2 AND state='waking' AND shown=0",
+                params![key.to_string(), instance.as_str()],
+            )?;
+            if n > 0 {
+                tell(tx, key)?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    /// How long an agent may be unused until it is put to sleep, in seconds. None if
+    /// that is not wanted.
+    pub fn sleeps_after(&self) -> Result<Option<i64>> {
+        self.0.read(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT value FROM sleep_settings WHERE name='after' AND value>0",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn set_sleeps_after(&self, seconds: Option<i64>) -> Result<()> {
+        self.0.write(|tx| {
+            tx.execute(
+                "INSERT INTO sleep_settings VALUES('after',?1)
+                 ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                [seconds.unwrap_or(0)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Its input box is there, and no keys are left. False if some have come since.
     pub fn is_up(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
         self.0.write(|tx| {
             let gone = tx.execute(
-                "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='waking'",
+                "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='waking'
+                 AND length(keys)=0",
                 params![key.to_string(), instance.as_str()],
             )?;
             if gone > 0 {
                 used(tx, key, chrono::Utc::now().timestamp())?;
-                tell(tx, key, None, "")?;
+                tell(tx, key)?;
             }
             Ok(gone > 0)
         })
@@ -308,6 +476,20 @@ impl SleepService {
             .write(|tx| keys.iter().try_for_each(|key| used(tx, key, now)))
     }
 
+    /// The same for panes of which nothing is known yet.
+    pub fn note_first(&self, keys: &[PaneKey], now: i64) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.0.write(|tx| {
+            let mut stmt = tx.prepare_cached("INSERT OR IGNORE INTO pane_use VALUES(?1,?2)")?;
+            for key in keys {
+                stmt.execute(params![key.to_string(), now])?;
+            }
+            Ok(())
+        })
+    }
+
     /// When each pane was last used, as far as anybody has noted it.
     pub fn last_use(&self) -> Result<BTreeMap<String, i64>> {
         self.0.read(|tx| {
@@ -329,6 +511,12 @@ impl SleepService {
             )?)
         })
     }
+}
+
+fn set_keys(tx: &Transaction<'_>, key: &PaneKey, keys: &[u8]) -> Result<()> {
+    tx.prepare_cached("UPDATE sleeping_agents SET keys=?2 WHERE pane_key=?1")?
+        .execute(params![key.to_string(), keys])?;
+    Ok(())
 }
 
 fn used(tx: &Transaction<'_>, key: &PaneKey, now: i64) -> Result<()> {
@@ -354,6 +542,7 @@ fn row(r: &Row<'_>) -> Result<Sleeper> {
         cols: r.get("cols")?,
         rows: r.get("rows")?,
         error: r.get("error")?,
+        is_shown: r.get("shown")?,
         slept_at: r.get("slept_at")?,
     })
 }
@@ -455,17 +644,10 @@ fn keeps_awake(tx: &Transaction<'_>, pane: &PaneInstance) -> Result<Option<Awake
     Ok(is_open.then_some(Awake::Dispatch))
 }
 
-fn tell(
-    tx: &Transaction<'_>,
-    key: &PaneKey,
-    state: Option<SleepState>,
-    error: &str,
-) -> Result<()> {
-    emit(
-        tx,
-        "pane.sleep",
-        json!({"paneKey":key,"sleep":state,"error":error}),
-    )
+/// The same as in the list of panes, so that a client need not ask for that.
+fn tell(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
+    let sleep = load(tx, key)?.and_then(|row| row.for_clients());
+    emit(tx, "pane.sleep", json!({"paneKey":key,"sleep":sleep}))
 }
 
 fn set_state(
@@ -476,11 +658,11 @@ fn set_state(
     error: &str,
 ) -> Result<()> {
     tx.execute(
-        "UPDATE sleeping_agents SET state=?2,instance_id=coalesce(?3,instance_id),error=?4,
+        "UPDATE sleeping_agents SET state=?2,shown=0,instance_id=coalesce(?3,instance_id),error=?4,
          updated_at=unixepoch() WHERE pane_key=?1",
         params![key.to_string(), state.as_str(), instance, error],
     )?;
-    tell(tx, key, Some(state), error)
+    tell(tx, key)
 }
 
 /// The end of a launch that was put to sleep, or that did not come up again. True if
@@ -514,6 +696,30 @@ pub(crate) fn accept_end(
         SleepState::Asleep | SleepState::Failed => {}
     }
     Ok(true)
+}
+
+/// What was seen of an agent before this transaction, for the launch that it has now.
+/// It may have been put to sleep since, or woken, and a message for a launch that
+/// has ended would be lost.
+pub(crate) fn seen_now(
+    tx: &Transaction<'_>,
+    key: &PaneKey,
+    gate: &GateObservation,
+) -> Result<GateObservation> {
+    let instance: Option<String> = tx
+        .prepare_cached("SELECT instance_id FROM sleeping_agents WHERE pane_key=?")?
+        .query_row([key.to_string()], |r| r.get(0))
+        .optional()?;
+    Ok(match instance {
+        Some(instance) => GateObservation {
+            instance_id: instance.parse()?,
+            source: "asleep".into(),
+            state: GateState::Running,
+            run_id: None,
+            observed_at: chrono::Utc::now(),
+        },
+        None => gate.clone(),
+    })
 }
 
 /// Whether this launch is ending to sleep, sleeps or wakes up.
@@ -562,7 +768,12 @@ pub(crate) fn forget(tx: &Transaction<'_>, pane_id: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn move_window(tx: &Transaction<'_>, pane_id: &str, from: &str, to: &str) -> Result<bool> {
+pub(crate) fn move_window(
+    tx: &Transaction<'_>,
+    pane_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<bool> {
     Ok(tx.execute(
         "UPDATE sleeping_agents SET window_id=?3 WHERE pane_id=?1 AND window_id=?2",
         [pane_id, from, to],

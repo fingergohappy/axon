@@ -588,6 +588,17 @@ impl Stream {
         // Only return `pane_not_found` when the database confirms the pane is
         // absent, exited, or closing; DB errors or a temporarily missing shim
         // controller must yield `reconnecting` so reconnecting clients retry.
+        if let Some(row) = mesh.sleeper(&sub.pane_key).await? {
+            use axon_dispatch::sleep::SleepState;
+            // Whoever only looks does not wake it. One that did not wake up is tried
+            // again by a request of its own, not by every client that comes back.
+            let is_asked = sub.is_owner && row.state != SleepState::Failed;
+            if row.state != SleepState::Waking
+                && (!is_asked || mesh.wake(&sub.pane_key).await? == Some(SleepState::Failed))
+            {
+                return error(&self.out, self.id, "pane_asleep").await;
+            }
+        }
         let pane = match mesh.pane_state(&sub.pane_key).await? {
             Some(pane) if pane.lifecycle_state == axon_proto::v2::PaneLifecycleState::Live => pane,
             Some(pane) if pane.lifecycle_state == axon_proto::v2::PaneLifecycleState::Creating => {
@@ -611,19 +622,37 @@ impl Stream {
         mesh.topology_wake.notify_one();
         let instance = pane.instance_id.clone();
         let _attachment = Attachment(mesh.clone(), pane.instance_id);
+        let key = pane.pane_key;
+        let mut watch = Some(mesh.watch(&key, &instance));
+        // It may have been put to sleep since the first look.
+        let sleeper = mesh.sleeper(&key).await?;
+        ensure!(
+            !sleeper.is_some_and(|s| s.state == axon_dispatch::sleep::SleepState::Ending),
+            "it falls asleep"
+        );
         self.state(stream.ack.clone()).await?;
         loop {
             tokio::select! {
                 result = stream.recv() => {
                     let frame = result?.frame;
                     let exited = matches!(&frame.payload, Payload::StreamState(s) if s.state == StreamStatus::Exited);
+                    if exited && mesh.sleeper(&key).await?.is_some() {
+                        // Its pane is still there.
+                        return error(&self.out, self.id, "pane_asleep").await;
+                    }
                     self.send(frame).await?;
                     if exited { return Ok(()); }
                 }
                 Some(cmd) = self.rx.recv() => {
                     match cmd.payload {
-                        Payload::Pause => self.state(stream.pause().await?).await?,
-                        Payload::Resume => self.state(stream.resume().await?).await?,
+                        Payload::Pause => {
+                            watch = None;
+                            self.state(stream.pause().await?).await?
+                        }
+                        Payload::Resume => {
+                            watch.get_or_insert_with(|| mesh.watch(&key, &instance));
+                            self.state(stream.resume().await?).await?
+                        }
                         payload => {
                             let Some(lease) = stream.lease().filter(|l| l.lease_gen == cmd.generation) else {
                                 error(&self.out, self.id, "lease_required").await?;
@@ -631,6 +660,9 @@ impl Stream {
                             };
                             match payload {
                                 Payload::Input(bytes) => {
+                                    if mesh.hold_keys(&key, &instance, &bytes).await? {
+                                        continue;
+                                    }
                                     let write = stream.input(&lease, &bytes);
                                     mesh.write_keys(&instance, &bytes, write).await?
                                 }

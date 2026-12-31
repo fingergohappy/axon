@@ -256,6 +256,19 @@ impl Mesh {
         })
         .await
     }
+    /// The pane, also if its agent sleeps. It has no process then.
+    pub(super) fn place(&self, key: &PaneKey) -> Result<PaneInstance> {
+        let sleeper = axon_dispatch::SleepService::new(self.store.clone()).get(key)?;
+        match sleeper {
+            Some(row) => Ok(WorkspaceTreeService::new(self.store.clone())
+                .instance(&row.instance_id.parse()?)?)
+            .map(|pane| PaneInstance {
+                window_id: row.window_id,
+                ..pane
+            }),
+            None => self.lookup(key),
+        }
+    }
     pub(super) fn lookup(&self, key: &PaneKey) -> Result<PaneInstance> {
         WorkspaceTreeService::new(self.store.clone())
             .snapshot()?
@@ -310,7 +323,7 @@ impl Mesh {
         self.db(move |m| m.caller_pane_sync(pid, false)).await
     }
     pub(super) fn window(&self, key: &PaneKey) -> Result<WindowRecord> {
-        let id = self.lookup(key)?.window_id;
+        let id = self.place(key)?.window_id;
         WorkspaceTreeService::new(self.store.clone())
             .snapshot()?
             .windows
@@ -421,10 +434,47 @@ impl Mesh {
         launch.instance_id = intent.instance_id.clone();
         let id = &intent.instance_id;
         let pane = intent.pane_key.pane_id();
-        let hello = match self.mux.spawn_pane(launch).await {
+        let hello = self.start(launch).await?;
+        let result = self
+            .db(move |m| {
+                let p = WorkspaceTreeService::new(m.store.clone()).mark_live(&hello)?;
+                ensure!(p.lifecycle_state == Life::Live, "pane already closing");
+                let mut value = json!(p);
+                value["sessionId"] = json!(session_id);
+                if display_name.is_some() || parent_pane_key.is_some() {
+                    let metadata = ReadStateService::new(m.store.clone());
+                    let updated =
+                        metadata.set_initial_meta(&p.pane_key, display_name, parent_pane_key)?;
+                    if let Some(name) = updated.custom_name {
+                        value["displayName"] = json!(name);
+                    }
+                    if let Some(parent) = updated.parent_pane_key {
+                        value["parentPaneKey"] = json!(parent);
+                    }
+                }
+                Ok(value)
+            })
+            .await;
+        if let Err(err) = result {
+            let _ = self
+                .mux
+                .kill_pane_tree(pane, id, Duration::from_millis(300))
+                .await;
+            return Err(uncertain(http::StatusCode::INTERNAL_SERVER_ERROR, err));
+        }
+        result
+    }
+    /// Starts a launch that is reserved. The caller holds the lifecycle lock.
+    pub(crate) async fn start(
+        &self,
+        launch: SpawnRequest,
+    ) -> Result<axon_proto::v2::ShimHandshake> {
+        let (pane, id) = (launch.pane_id.clone(), launch.instance_id.clone());
+        let (pane, id) = (pane.as_str(), &id);
+        match self.mux.spawn_pane(launch).await {
             Ok(h) => {
                 axon_mux::ProcessSnapshot::invalidate_cache();
-                h
+                Ok(h)
             }
             Err(e) => {
                 let pre_exec_validation = matches!(
@@ -458,7 +508,7 @@ impl Mesh {
                     .iter()
                     .find(|h| &h.instance_id == id && h.pane_id == pane)
                 {
-                    h.clone()
+                    Ok(h.clone())
                 } else {
                     if let Some(exit) = evidence
                         .exits
@@ -492,35 +542,7 @@ impl Mesh {
                     return Err(uncertain(status, e));
                 }
             }
-        };
-        let result = self
-            .db(move |m| {
-                let p = WorkspaceTreeService::new(m.store.clone()).mark_live(&hello)?;
-                ensure!(p.lifecycle_state == Life::Live, "pane already closing");
-                let mut value = json!(p);
-                value["sessionId"] = json!(session_id);
-                if display_name.is_some() || parent_pane_key.is_some() {
-                    let metadata = ReadStateService::new(m.store.clone());
-                    let updated =
-                        metadata.set_initial_meta(&p.pane_key, display_name, parent_pane_key)?;
-                    if let Some(name) = updated.custom_name {
-                        value["displayName"] = json!(name);
-                    }
-                    if let Some(parent) = updated.parent_pane_key {
-                        value["parentPaneKey"] = json!(parent);
-                    }
-                }
-                Ok(value)
-            })
-            .await;
-        if let Err(err) = result {
-            let _ = self
-                .mux
-                .kill_pane_tree(pane, id, Duration::from_millis(300))
-                .await;
-            return Err(uncertain(http::StatusCode::INTERNAL_SERVER_ERROR, err));
         }
-        result
     }
     async fn record_exit(&self, exit: ShimExitRecord) -> Result<()> {
         self.db(move |m| {
@@ -656,14 +678,18 @@ pub(crate) async fn close_checked(
                 }
             }
             let snap = tree.snapshot()?;
-            let existing = snap
+            let live = snap
                 .pane_instances
                 .into_iter()
-                .find(|p| p.pane_key == key && p.lifecycle_state != Life::Exited)
-                .ok_or(Error::NotFound)?;
+                .find(|p| p.pane_key == key && p.lifecycle_state != Life::Exited);
+            let existing = match live {
+                Some(pane) => pane,
+                None if snap.sleepers.iter().any(|s| s.pane_key == key) => m.place(&key)?,
+                None => return Err(Error::NotFound.into()),
+            };
             let was_creating = existing.lifecycle_state == Life::Creating;
             let pane = if existing.lifecycle_state == Life::Closing {
-                existing
+                Some(existing)
             } else {
                 let w = snap
                     .windows
@@ -674,9 +700,7 @@ pub(crate) async fn close_checked(
                     if split_only {
                         return Err(Error::Conflict("last pane requires killTree").into());
                     }
-                    tree.close_window(&w.summary.window_id, w.revision)?
-                        .pop()
-                        .context("empty window")?
+                    tree.close_window(&w.summary.window_id, w.revision)?.pop()
                 } else {
                     tree.close_pane(&w.summary.window_id, w.revision, key.pane_id())?
                 }
@@ -685,6 +709,10 @@ pub(crate) async fn close_checked(
             Ok((pane, was_creating))
         })
         .await?;
+    let Some(pane) = pane else {
+        // It has slept, so there was nothing to end.
+        return Ok(Json(json!(axon_mux::ReapReport::default())));
+    };
     let grace = Duration::from_millis(500);
     let report = match m
         .mux
