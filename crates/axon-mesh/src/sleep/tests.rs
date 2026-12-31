@@ -32,6 +32,7 @@ const TALK: &str = r#"{"type":"user"}
 /// An agent with a conversation, and the daemon at work.
 struct Nap {
     f: AgentFixture,
+    program: &'static str,
     work: tokio::task::JoinHandle<()>,
 }
 
@@ -48,7 +49,11 @@ fn at_work(f: &AgentFixture) -> tokio::task::JoinHandle<()> {
 
 impl Nap {
     async fn new() -> Result<Self> {
-        let f = AgentFixture::new().await?;
+        Self::of("claude", ProviderId::Claude).await
+    }
+
+    async fn of(program: &'static str, provider: ProviderId) -> Result<Self> {
+        let f = AgentFixture::of(program).await?;
         f.report(SessionStatus::Idle)?;
         let dir = f.dir().canonicalize()?;
         let name: String = (dir.to_string_lossy().chars())
@@ -65,6 +70,7 @@ impl Nap {
         record.native_session_id = "talk".into();
         record.transcript_path = file.display().to_string();
         record.session.cwd = dir.display().to_string();
+        record.session.provider = provider;
         sessions.upsert(&record)?;
         let pid = f.pane.child_pid.context("no process")?;
         let notes = notes_itself(&dir.display().to_string());
@@ -76,7 +82,7 @@ impl Nap {
         anyhow::ensure!(done.success(), "no state");
         f.draw("the last picture").await?;
         let work = at_work(&f);
-        Ok(Self { f, work })
+        Ok(Self { f, program, work })
     }
 
     /// The program that the next launch finds. It needs so long for its input box.
@@ -84,19 +90,20 @@ impl Nap {
         let dir = self.f.dir().display().to_string();
         std::fs::create_dir_all(self.f.dir().join("real"))?;
         std::fs::create_dir_all(self.f.dir().join("config/sessions"))?;
-        let real = self.f.dir().join("real/claude");
+        let program = self.program;
+        let real = self.f.dir().join("real").join(program);
         if !real.exists() {
             crate::tests::copy_cat(&real)?;
         }
         let script = format!(
             "#!/bin/sh\necho \"$@\" >> '{dir}/args'\necho $$ > '{dir}/pid'\nstty raw -echo\n\
-             sleep {seconds}\n{}\nprintf '\\033[?2004h'\nexec '{dir}/real/claude' >> '{dir}/again'\n",
+             sleep {seconds}\n{}\nprintf '\\033[?2004h'\nexec '{dir}/real/{program}' >> '{dir}/again'\n",
             notes_itself(&dir)
         );
         let new = self.f.dir().join("new");
         std::fs::write(&new, script)?;
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
-        Ok(std::fs::rename(new, self.f.dir().join("claude"))?)
+        Ok(std::fs::rename(new, self.f.dir().join(program))?)
     }
 
     async fn state(&self) -> Result<Option<SleepState>> {
@@ -958,6 +965,56 @@ async fn whoever_comes_late_does_not_end_the_next_launch() -> Result<()> {
     assert_eq!(nap.state().await?, Some(SleepState::Ending));
     assert_eq!(nap.launch().await?, second);
     assert!(axon_mux::read_start_time(nap.pid().await?).is_some());
+    nap.end().await;
+    Ok(())
+}
+
+/// pi gives itself a title, so its command does not tell which conversation it has. Its
+/// hook does.
+#[tokio::test]
+async fn one_that_hides_its_command_tells_its_conversation() -> Result<()> {
+    let nap = Nap::of("pi", ProviderId::Pi).await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    nap.install("0")?;
+    let kept = mesh.kept(key).await?.context("no row")?;
+    nap.wake().await?;
+    let id = nap.launch().await?;
+    assert!(mesh.hold_keys(key, &id, b"typed").await?);
+    let limit = Instant::now() + LONG;
+    while !nap.f.dir().join("again").exists() {
+        anyhow::ensure!(Instant::now() < limit, "it does not start");
+        sleep(Duration::from_millis(50)).await;
+    }
+    sleep(Duration::from_millis(600)).await;
+    // Nobody knows yet where this would go.
+    assert_eq!(nap.state().await?, Some(SleepState::Waking));
+    assert_eq!(nap.again("").await?, "");
+    let tells = async |talk: &str| {
+        let pane = mesh.live_pane(key).await?;
+        let file = kept
+            .launch
+            .transcript
+            .replace("talk.jsonl", &format!("{talk}.jsonl"));
+        let hook = json!({"hook_event_name":"session_start","sessionId":talk,
+            "paneId":key.pane_id(),"transcript_path":file});
+        anyhow::ensure!(
+            crate::runtime::hook_from_agent(mesh, &pane, hook)?,
+            "ignored"
+        );
+        anyhow::Ok(())
+    };
+    tells("talk").await?;
+    nap.until(None).await?;
+    nap.again("typed").await?;
+    let what = async || {
+        mesh.what_is_there(key, &id, &kept.row, Duration::ZERO)
+            .await
+    };
+    assert!(matches!(what().await, There::Box(_)));
+    // The user has begun another one in it.
+    tells("other").await?;
+    assert!(matches!(what().await, There::Moved));
     nap.end().await;
     Ok(())
 }

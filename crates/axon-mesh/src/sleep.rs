@@ -1806,11 +1806,13 @@ impl Mesh {
         let native = row.native_session_id.as_str();
         let argv = rows.iter().find(|r| r.pid == agent.pid).map(|r| &r.argv);
         let was_told = argv.is_some_and(|argv| argv.iter().any(|arg| arg.contains(native)));
+        // pi gives itself a title, and nothing is left of its command.
+        let has_told = (record.hook_at.is_some()).then(|| record.native_session_id == native);
         let is_it = match &own {
             Some(own) => own.session_id == native,
-            None => was_told,
+            None => was_told || has_told == Some(true),
         };
-        if !is_it && own.is_none() {
+        if !is_it && own.is_none() && has_told.is_none() {
             return There::Unknown;
         }
         let Some(root) = rows.first().filter(|r| r.tty_raw != Some(false)) else {
