@@ -519,3 +519,34 @@ async fn a_turn_settles_a_message_that_was_alone_in_the_box() -> Result<()> {
     f.close().await;
     Ok(())
 }
+
+/// Claude only tells that a command is over, as after the phone has changed the model.
+#[tokio::test]
+async fn the_end_of_a_command_settles_the_one_that_was_sent() -> Result<()> {
+    let f = resting("claude").await?;
+    let id = &f.pane.instance_id;
+    let is_open = || f.mesh.drafts.lock().unwrap()[id].boxed.is_some();
+    // Seconds since the last message, what is sent, whether keys came in between,
+    // whether it is settled.
+    for (seconds, text, is_disturbed, settles) in [
+        (31, "/model sonnet", false, true),
+        (31, "/model sonnet", true, false),
+        (5, "/model sonnet", false, false),
+        (31, "no command", false, false),
+    ] {
+        sent_before(&f, seconds);
+        let (number, _) = f.mesh.message_begins(id, text).expect("a draft");
+        let over = |d: &mut crate::DraftState| d.command_reported();
+        // That was another one.
+        f.mesh.settle_input(id, over)?;
+        assert!(is_open());
+        f.mesh.message_ended(id, number, true);
+        if is_disturbed {
+            f.mesh.settle_input(id, |d| d.disturb())?;
+        }
+        f.mesh.settle_input(id, over)?;
+        assert_eq!(is_open(), !settles, "{seconds} {text} {is_disturbed}");
+    }
+    f.close().await;
+    Ok(())
+}

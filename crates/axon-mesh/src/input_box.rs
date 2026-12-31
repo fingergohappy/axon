@@ -81,6 +81,17 @@ impl DraftState {
             self.interrupted = false;
         }
     }
+
+    /// The agent has carried out a command, and does not say which. It is the one that
+    /// was sent if nothing else can have been.
+    pub(crate) fn command_reported(&mut self) {
+        self.boxed.take_if(|message| {
+            message.text.starts_with('/')
+                && message.may_be_alone
+                && !message.is_disturbed
+                && (message.entered_at).is_some_and(|at| at.elapsed() < REPORTED_WITHIN)
+        });
+    }
 }
 
 /// Whether Esc may put the prompt back into the box.

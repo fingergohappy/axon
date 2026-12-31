@@ -268,6 +268,18 @@ fn what_it_says_while_it_ends_changes_nothing() -> Result<()> {
     let f = Fixture::new()?;
     f.begin()?.unwrap();
     let sessions = SessionService::new(f.store.clone());
+    // Until it is asked to end, its hooks count, and then it is not asked.
+    let mut reports = record(&f.pane)?;
+    reports.hook_at = Some(5);
+    sessions.upsert(&reports)?;
+    assert!(!f.sleep.ask(&f.pane, None)?);
+    let mut works = reports.clone();
+    works.session.status = axon_proto::v1::SessionStatus::Running;
+    sessions.upsert(&works)?;
+    assert!(!f.sleep.ask(&f.pane, Some(5))?);
+    sessions.upsert(&reports)?;
+    assert!(f.sleep.ask(&f.pane, Some(5))?);
+    assert!(!f.sleep.stay(&f.pane.pane_key, &f.pane.instance_id)?);
     for asleep in [false, true] {
         if asleep {
             f.tree.record_exit(&exit(&f.pane, None, "signal 15"))?;
