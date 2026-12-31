@@ -443,7 +443,8 @@ mod tests {
             let tree = WorkspaceTreeService::new(owner.store.clone());
             let pane =
                 tree.create_initial_window("s", Some("default"), "w", "one", "p", (80, 24))?;
-            let program = Command::new("/bin/sh").stdin(Stdio::piped()).spawn()?;
+            // The /bin/sh of macOS becomes another program after it has begun.
+            let program = Command::new("/bin/bash").stdin(Stdio::piped()).spawn()?;
             let pid = program.id();
             tree.mark_live(&ShimHandshake {
                 min_protocol_version: SHIM_PROTOCOL_VERSION,
@@ -988,8 +989,7 @@ mod tests {
             let view = pair.gateway.followed_topology("owner")?;
             Some(view.panes[0].fg_command.clone())
         };
-        // On macOS it becomes the shell that it stands for.
-        assert!(matches!(command().as_deref(), Some("sh" | "bash")));
+        assert_eq!(command().as_deref(), Some("bash"));
         let mut line = pair.program.stdin.take().context("no input")?;
         writeln!(line, "exec sleep 60")?;
         let pid = pair.program.id();
