@@ -129,6 +129,8 @@ pub(crate) struct Sleep {
     pub(crate) went_on: Mutex<HashMap<InstanceId, chrono::DateTime<Utc>>>,
     /// When an agent was found that has to stay awake.
     refused: Mutex<HashMap<PaneKey, Instant>>,
+    /// Somebody is looking for unused agents.
+    looks: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A client that shows a launch.
@@ -402,12 +404,14 @@ fn quoted(word: &str) -> String {
 fn command_now(
     provider: ProviderId,
     launch: &Launch,
-    mode_key: Option<chrono::DateTime<chrono::Utc>>,
+    known: wake::Known,
 ) -> Result<Vec<String>, String> {
     let file = std::fs::File::open(&launch.transcript)
         .map_err(|_| "its conversation is not there".to_owned())?;
     let lines = std::io::BufReader::new(file);
-    let argv = wake::as_it_was(provider, &launch.argv, launch.begun_at, mode_key, lines)?;
+    let begun = launch.begun_at;
+    let known = wake::Known { begun, ..known };
+    let argv = wake::as_it_was(provider, &launch.argv, known, lines)?;
     match launch.shell.is_empty() {
         true => Ok(argv),
         false => in_shell(&launch.shell, &launch.env, &argv),
@@ -970,6 +974,7 @@ impl Mesh {
             },
             transcript: record.transcript_path.clone(),
             begun_at: axon_mux::proc::started_at(pid).map(Into::into),
+            transcript_size: 0,
         };
         if provider == ProviderId::Codex
             && !launch.argv.iter().any(|arg| arg == "--no-daemon")
@@ -1000,13 +1005,21 @@ impl Mesh {
             .lock()
             .unwrap()
             .get(instance_id)
-            .and_then(|d| d.mode_key);
-        let mode_key = stored.max(drafts);
+            .and_then(|d| d.mode_key)
+            .filter(|at| begun_at.is_none_or(|begun| *at >= begun));
+        let known = wake::Known {
+            mode_key: stored.max(drafts),
+            ..Default::default()
+        };
         let tried = launch.clone();
-        let command = tokio::task::spawn_blocking(move || command_now(provider, &tried, mode_key));
-        if let Err(why) = command.await? {
-            return Ok(Err(why));
-        }
+        let looked = tokio::task::spawn_blocking(move || {
+            let size = std::fs::metadata(&tried.transcript).map_or(0, |file| file.len());
+            command_now(provider, &tried, known).map(|_| size)
+        });
+        launch.transcript_size = match looked.await? {
+            Ok(size) => size,
+            Err(why) => return Ok(Err(why)),
+        };
         Ok(Ok((launch, folder)))
     }
 
@@ -1027,6 +1040,17 @@ impl Mesh {
         if row.state == SleepState::Waking {
             return Ok(Some(row.state));
         }
+        // Others wait for the lock, and this can take a moment. Nothing changes any more
+        // in the conversation of one that sleeps.
+        let (provider, launch) = (row.provider, row.launch);
+        let command = tokio::task::spawn_blocking(move || {
+            let known = wake::Known {
+                ended_at: Some(launch.transcript_size),
+                ..Default::default()
+            };
+            command_now(provider, &launch, known)
+        })
+        .await?;
         let _guard = self.lifecycle.lock().await;
         let target = key.clone();
         let reserved = self
@@ -1040,7 +1064,7 @@ impl Mesh {
         self.now_wakes(&pane.instance_id);
         self.topology_wake.notify_one();
         let id = pane.instance_id.clone();
-        let started = self.start_again(key, row, pane).await;
+        let started = self.start_again(key, row, pane, command).await;
         if started.is_err() {
             // Whatever has become of it, somebody has to follow it.
             self.bring_up_later(key.clone(), id);
@@ -1053,12 +1077,10 @@ impl Mesh {
         key: &PaneKey,
         row: Sleeper,
         pane: PaneInstance,
+        command: Result<Vec<String>, String>,
     ) -> Result<Option<SleepState>> {
         let env = &self.providers.env;
         let missing = (row.launch.needs.iter()).find(|name| !env.contains_key(name.as_str()));
-        let (provider, launch) = (row.provider, row.launch.clone());
-        let command =
-            tokio::task::spawn_blocking(move || command_now(provider, &launch, None)).await?;
         let has_folder = Path::new(&row.cwd).is_dir();
         let was_tried = missing.is_none() && has_folder && command.is_ok();
         let started = match missing {
@@ -1497,8 +1519,15 @@ impl Mesh {
             }
             if looked.elapsed() >= TIDY {
                 looked = Instant::now();
-                if let Err(error) = self.sleep_unused().await {
-                    tracing::warn!(%error, "cannot look for unused agents");
+                // Others want to wake up meanwhile.
+                if let Ok(turn) = self.sleep.looks.clone().try_lock_owned() {
+                    let mesh = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = mesh.sleep_unused().await {
+                            tracing::warn!(%error, "cannot look for unused agents");
+                        }
+                        drop(turn);
+                    });
                 }
             }
         }

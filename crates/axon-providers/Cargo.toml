@@ -10,6 +10,7 @@ axon-proto = { path = "../axon-proto" }
 anyhow.workspace = true
 chrono.workspace = true
 async-trait.workspace = true
+memchr = "2.8.4"
 notify.workspace = true
 regex.workspace = true
 serde.workspace = true

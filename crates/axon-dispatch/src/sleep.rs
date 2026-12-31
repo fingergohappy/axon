@@ -116,6 +116,9 @@ pub struct Launch {
     pub transcript: String,
     #[serde(default)]
     pub begun_at: Option<DateTime<Utc>>,
+    /// How long that was just before the end.
+    #[serde(default)]
+    pub transcript_size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

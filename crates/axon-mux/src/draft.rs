@@ -37,8 +37,10 @@ pub struct DraftTracker {
     submits: u32,
     exits: u32,
     free_escs: u32,
-    /// How often a key was pressed that may change what the agent does by itself.
+    /// How often something was done that may change what the agent does by itself.
     mode_keys: u32,
+    /// The text may be an earlier one, and so a command.
+    recalled: bool,
     /// An escape sequence that continues in the next chunk.
     pending: Vec<u8>,
 }
@@ -62,6 +64,7 @@ impl Default for DraftTracker {
             exits: 0,
             free_escs: 0,
             mode_keys: 0,
+            recalled: false,
             pending: Vec::new(),
         }
     }
@@ -175,7 +178,8 @@ impl DraftTracker {
         self.free_escs
     }
 
-    /// How often Shift+Tab was pressed, or Alt with a sign.
+    /// How often Shift+Tab was pressed, or Alt with a sign, or Enter for what may be a
+    /// command or a choice in its menu.
     pub fn mode_keys(&self) -> u32 {
         self.mode_keys
     }
@@ -264,6 +268,7 @@ impl DraftTracker {
         self.blanks = 0;
         self.escaped = false;
         self.command = false;
+        self.recalled = false;
         self.menu = false;
         self.lines = false;
         self.after_backslash = false;
@@ -278,6 +283,9 @@ impl DraftTracker {
             self.new_line();
         } else {
             let unsure = self.menu || self.command || self.typed.is_none();
+            if self.menu || self.command || self.recalled {
+                self.mode_key();
+            }
             self.clear();
             self.menu = unsure;
             self.submits = self.submits.wrapping_add(1);
@@ -360,12 +368,14 @@ impl DraftTracker {
             }
             0x15 => self.delete_line(),
             0x08 | 0x7f => self.backspace(),
-            // Tab accepts a suggestion, Ctrl+P recalls, Ctrl+Y inserts.
-            b'\t' | 0x10 | 0x19 => self.unsure(),
+            // Tab accepts a suggestion, which completes what is there.
+            b'\t' if self.typed != Some(0) => self.unsure(),
+            // Ctrl+P recalls, Ctrl+Y inserts.
+            b'\t' | 0x10 | 0x19 => self.recall(),
             // Ctrl+O shows the transcript instead of the box, or hides it.
             0x0f => self.transcript = !self.transcript,
             // Ctrl+R searches the history, Ctrl+G opens an editor.
-            0x07 | 0x12 => self.unsure(),
+            0x07 | 0x12 => self.recall(),
             // Ctrl+W deletes a word.
             0x17 => self.delete_some(),
             // Ctrl+K deletes what is behind the cursor.
@@ -407,6 +417,9 @@ impl DraftTracker {
         match last {
             // Up recalls an earlier prompt, Right accepts a suggestion.
             b'A' | b'C' => {
+                if last == b'A' || self.typed == Some(0) {
+                    self.recalled = true;
+                }
                 self.unsure();
                 self.after_backslash = false;
             }
@@ -420,6 +433,8 @@ impl DraftTracker {
         match seq {
             Escape::Csi(b"200", b'~') => self.in_paste = true,
             Escape::Csi(b"201", b'~') => self.in_paste = false,
+            // Not in a paste either. That may have lost its end.
+            Escape::Csi(_, b'Z') => self.mode_key(),
             _ if self.in_paste => {}
             Escape::Key => self.esc(),
             Escape::Alt(b'\r' | b'\n') => self.new_line(),
@@ -427,7 +442,6 @@ impl DraftTracker {
             Escape::Alt(0x08 | 0x7f) => self.delete_some(),
             Escape::Alt(b) if b.is_ascii_punctuation() => self.mode_key(),
             Escape::Alt(_) | Escape::Other => {}
-            Escape::Csi(_, b'Z') => self.mode_key(),
             Escape::Ss3(last) => self.arrow(last),
             Escape::Csi(params, b'u') => self.kitty(params),
             Escape::Csi(params, b'~') if released(params) => {}
@@ -476,6 +490,11 @@ impl DraftTracker {
         if let Some(code) = code {
             self.key(code, modifiers);
         }
+    }
+
+    fn recall(&mut self) {
+        self.recalled = true;
+        self.unsure();
     }
 
     fn mode_key(&mut self) {
@@ -863,14 +882,23 @@ mod tests {
             assert_eq!(count(&["a", keys]), 1, "{keys:?}");
         }
         assert_eq!(count(&["\x1b[", "Z\x1b[Z"]), 2);
-        let others = [
-            "a.\t\r",
-            "\x1bb",
-            "\x1b[A",
-            "\x1b[9;2:3u",
-            "\x1b[200~\x1b[Z\x1b[201~",
-        ];
-        assert_eq!(count(&others), 0);
+        // Nor does a paste that has lost its end hide it.
+        assert_eq!(count(&["\x1b[200~a", "\x1b[Z"]), 1);
+        let others = ["a/.\t\r", "\x1bb", "\x1b[9;2:3u", "x\x1b[C\r"];
+        for keys in others {
+            assert_eq!(count(&[keys]), 0, "{keys:?}");
+        }
+        // A command, a choice in its menu, and what may be an earlier command.
+        for keys in [
+            "/permissions\r",
+            "/per\t\r",
+            "\x1b[A\r",
+            "\x12x\r",
+            "\x10\r",
+        ] {
+            assert_eq!(count(&[keys]), 1, "{keys:?}");
+        }
+        assert_eq!(count(&["/permissions\r", "\x1b[B\r", "\x1b"]), 2);
     }
 
     #[test]

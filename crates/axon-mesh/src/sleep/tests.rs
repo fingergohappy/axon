@@ -777,12 +777,14 @@ async fn a_key_that_changes_the_mode_is_noted() -> Result<()> {
     nap.f.report(SessionStatus::Waiting)?;
     mesh.note_input(id, b"\x1b[").await?;
     mesh.note_input(id, b"Z").await?;
-    assert!(mesh.drafts.lock().unwrap()[id].mode_key >= begun);
-    // The next daemon has to know it, too.
-    let limit = Instant::now() + Duration::from_secs(5);
-    while sleep.mode_key(id.as_str(), begun)?.is_none() {
-        anyhow::ensure!(Instant::now() < limit, "not stored");
-        tokio::time::sleep(LOOK).await;
-    }
+    let noted = mesh.drafts.lock().unwrap()[id].mode_key;
+    assert!(noted >= begun);
+    // The next daemon has to know it, too, so it is stored before the key is written.
+    assert!(sleep.mode_key(id.as_str(), begun)?.is_some());
+    nap.f.report(SessionStatus::Idle)?;
+    mesh.note_input(id, b"\x15/permissions").await?;
+    assert_eq!(mesh.drafts.lock().unwrap()[id].mode_key, noted);
+    mesh.note_input(id, b"\r").await?;
+    assert!(mesh.drafts.lock().unwrap()[id].mode_key > noted);
     Ok(())
 }

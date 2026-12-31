@@ -89,9 +89,7 @@ struct DraftState {
     /// What was typed into a dialog, which is not in the box. It counts if the
     /// dialog is gone: maybe it was gone already when the user typed.
     dialog: axon_mux::draft::DraftTracker,
-    /// All keys, wherever they went, for those that change the mode of the agent.
-    all_keys: axon_mux::draft::DraftTracker,
-    /// When one of those was last pressed.
+    /// When something was last done that may have changed the mode of the agent.
     mode_key: Option<chrono::DateTime<chrono::Utc>>,
     last_key: Option<chrono::DateTime<chrono::Utc>>,
     /// How often the box had been sent when a message last came past it. Some
@@ -133,7 +131,6 @@ impl DraftState {
             draws_since: None,
             supposed_end: None,
             dialog: Default::default(),
-            all_keys: Default::default(),
             mode_key: None,
             last_key: None,
             passed: None,
@@ -1397,22 +1394,19 @@ impl Mesh {
         let mut refuses = None;
         // Whether they send text.
         let mut sends = false;
+        // Whether they may change what the agent does without asking.
+        let mut is_mode_key = false;
         let changed = {
             let mut drafts = self.drafts.lock().unwrap();
             let state = drafts.entry(instance.clone()).or_default();
             state.last_key = Some(chrono::Utc::now());
             state.disturb();
             let before = state.stored();
-            let mode_keys = state.all_keys.mode_keys();
-            state.all_keys.feed(bytes);
-            if state.all_keys.mode_keys() != mode_keys {
-                state.mode_key = state.last_key;
-                let (id, at) = (instance.clone(), chrono::Utc::now());
-                self.in_background(move |m| {
-                    let sleep = axon_dispatch::sleep::SleepService::new(m.store.clone());
-                    Ok(sleep.note_mode_key(id.as_str(), at)?)
-                });
-            }
+            let mut feed = |tracker: &mut DraftTracker| {
+                let before = tracker.mode_keys();
+                tracker.feed(bytes);
+                is_mode_key |= tracker.mode_keys() != before;
+            };
             if axon_mux::draft::has_esc(bytes) {
                 state.last_esc = state.last_key;
             }
@@ -1427,7 +1421,7 @@ impl Mesh {
                 } else {
                     let typed = state.dialog.holds_text();
                     let submits = state.dialog.submits();
-                    state.dialog.feed(bytes);
+                    feed(&mut state.dialog);
                     // The dialog may be gone already.
                     sends = state.dialog.submits() != submits;
                     // The text belongs to the choice.
@@ -1458,7 +1452,7 @@ impl Mesh {
                 let (submits, menu) = (state.tracker.submits(), state.tracker.has_menu());
                 let exits = state.tracker.exits();
                 let escs = state.tracker.free_escs();
-                state.tracker.feed(bytes);
+                feed(&mut state.tracker);
                 sends |= keys.is_none() && state.tracker.submits() != submits;
                 if state.tracker.exits() != exits {
                     state.menu_closed = state.last_key;
@@ -1485,8 +1479,24 @@ impl Mesh {
                     state.draws_since = None;
                 }
             }
+            if is_mode_key {
+                state.mode_key = state.last_key;
+            }
             state.stored() != before
         };
+        if is_mode_key {
+            let (id, at) = (instance.clone(), chrono::Utc::now());
+            let store = move |m: &Mesh| {
+                let sleep = axon_dispatch::sleep::SleepService::new(m.store.clone());
+                Ok(sleep.note_mode_key(id.as_str(), at)?)
+            };
+            match status {
+                // Before it is written, or the next daemon would not know of it.
+                Some(_) => self.db(store).await?,
+                // Most likely a command of a shell, which should not have to wait.
+                None => self.in_background(store),
+            }
+        }
         if sends {
             let mut last = self.last_sent.lock().unwrap();
             last.insert(instance.clone(), chrono::Utc::now());

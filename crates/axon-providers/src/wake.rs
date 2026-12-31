@@ -3,7 +3,7 @@
 use crate::{ProviderId, detect::provider_command_index, valid_native_session_id};
 
 mod now;
-pub use now::as_it_was;
+pub use now::{Known, as_it_was};
 
 /// What the user has started, without what only concerns the start of the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +188,60 @@ fn option(provider: ProviderId, flag: &str) -> Option<(Takes, Then)> {
     })
 }
 
+/// An option with what belongs to it, or a word on its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Part {
+    /// Empty for a word.
+    flag: String,
+    /// The first value of the option.
+    value: String,
+    words: Vec<String>,
+}
+
+/// `args` is what `again` has let through, so every option is known, or has no value.
+fn parts(provider: ProviderId, args: &[String]) -> Vec<Part> {
+    let mut all = Vec::new();
+    let mut words = args.iter().peekable();
+    while let Some(word) = words.next() {
+        if !word.starts_with('-') || word.len() == 1 {
+            all.push(Part {
+                words: vec![word.clone()],
+                ..Default::default()
+            });
+            continue;
+        }
+        let (flag, value) = match word.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (word.as_str(), None),
+        };
+        let takes = option(provider, flag).map_or(Nothing, |(takes, _)| takes);
+        let mut own = vec![word.clone()];
+        if value.is_none() {
+            own.extend(values(takes, &mut words).into_iter().cloned());
+        }
+        all.push(Part {
+            flag: flag.to_owned(),
+            value: value.or(own.get(1).cloned()).unwrap_or_default(),
+            words: own,
+        });
+    }
+    all
+}
+
+/// The words that belong to an option.
+fn values<'a>(
+    takes: Takes,
+    words: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
+) -> Vec<&'a String> {
+    let mut next_word = || words.next_if(|next| !next.starts_with('-'));
+    match takes {
+        Nothing => vec![],
+        Maybe => next_word().into_iter().collect(),
+        Many => std::iter::from_fn(next_word).collect(),
+        One => words.next().into_iter().collect(),
+    }
+}
+
 /// Whether it may hold a password or a token, which must not be stored.
 fn may_be_secret(flag: &str, value: &str) -> bool {
     let value = value.trim_start();
@@ -280,31 +334,23 @@ pub fn again(provider: ProviderId, argv: &[String]) -> Result<Again, String> {
             Some((flag, value)) => (flag, Some(value)),
             None => (word.as_str(), None),
         };
-        let next_is_word = |words: &mut std::iter::Peekable<std::slice::Iter<'_, String>>| {
-            words.peek().is_some_and(|next| !next.starts_with('-'))
-        };
         let Some((takes, then)) = option(provider, flag) else {
             // Whether the next word belongs to it cannot be told, nor whether a value
             // is a secret.
-            if value.is_some() || next_is_word(&mut words) {
+            let next_is_word = words.peek().is_some_and(|next| !next.starts_with('-'));
+            // `-anever` is `-a never`. Agy has long options with one dash.
+            let is_joined =
+                provider != ProviderId::Agy && !flag.starts_with("--") && flag.len() > 2;
+            if value.is_some() || next_is_word || is_joined {
                 return Err(format!("its option {flag} is not known"));
             }
             kept.push(word.clone());
             continue;
         };
-        let mut values = Vec::new();
-        match takes {
-            _ if value.is_some() => {}
-            Nothing => {}
-            One => values.extend(words.next()),
-            Maybe if next_is_word(&mut words) => values.extend(words.next()),
-            Maybe => {}
-            Many => {
-                while next_is_word(&mut words) {
-                    values.extend(words.next());
-                }
-            }
-        }
+        let values = match value {
+            Some(_) => vec![],
+            None => values(takes, &mut words),
+        };
         match then {
             Refuse => return Err(format!("it was started with {flag}")),
             Drop => {}
@@ -440,6 +486,8 @@ mod tests {
             (Claude, "claude --some-new-token=abc"),
             (Codex, "codex --remote ws://host"),
             (Codex, "codex exec hello"),
+            (Codex, "codex -anever"),
+            (Codex, "codex -sdanger-full-access --search"),
             (Agy, "agy --hub"),
             (Pi, "pi --no-session"),
             (OpenCode, "opencode"),

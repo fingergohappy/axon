@@ -250,6 +250,7 @@ dependencies = [
  "axon-proto",
  "chrono",
  "libc",
+ "memchr",
  "notify",
  "regex",
  "serde",

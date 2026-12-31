@@ -1261,7 +1261,16 @@ impl Mesh {
                     })
                     .await
                     .unwrap_or((true, false, true));
+                let id = instance.clone();
+                let stored = self.db(move |m| {
+                    let sleep = axon_dispatch::sleep::SleepService::new(m.store.clone());
+                    Ok(sleep.note_mode_key(id.as_str(), begins)?)
+                });
+                if let Err(error) = stored.await {
+                    tracing::warn!(%error, "cannot note a command");
+                }
                 if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
+                    draft.mode_key = Some(begins);
                     if opens {
                         draft.commanded = Some(begins);
                     }
