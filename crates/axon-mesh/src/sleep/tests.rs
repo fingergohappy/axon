@@ -962,6 +962,15 @@ async fn whoever_comes_late_does_not_end_the_next_launch() -> Result<()> {
     Ok(())
 }
 
+/// The shell greets the user before the agent and after it. Neither is why it ended.
+#[test]
+fn a_greeting_is_not_why_it_ended() {
+    let screen = "Welcome to this machine\ncannot find that talk\n\n\
+        Welcome to this machine\nme@here ~ $ ";
+    assert_eq!(last_words(screen), Some("cannot find that talk"));
+    assert_eq!(last_words("Welcome back\nWelcome back\n$ "), None);
+}
+
 /// The command that brings it back ends at once, and only the shell is left. That is
 /// not the agent, so nobody writes to it, and nothing that waits is lost.
 #[tokio::test]

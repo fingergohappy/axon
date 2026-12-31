@@ -361,15 +361,17 @@ impl<'a> Place<'a> {
 fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(), String> {
     let mut last = None;
     // While it plans, that is another one, and would stay when it does not any more.
-    let mut effort = None;
+    let (mut effort, mut planning) = (None, None);
     each_line(lines, &["\"turn_context\""], |_, line| {
         let record: Option<Value> = serde_json::from_slice(line).ok();
         let Some(record) = record.filter(|r| r["type"] == "turn_context") else {
             return;
         };
         let turn = &record["payload"];
-        if turn["collaboration_mode"]["mode"] != "plan" {
-            effort = turn["effort"].as_str().map(str::to_owned);
+        let level = turn["effort"].as_str().map(str::to_owned);
+        match turn["collaboration_mode"]["mode"] == "plan" {
+            true => planning = level,
+            false => effort = level,
         }
         last = Some(record);
     })?;
@@ -462,9 +464,14 @@ fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(),
         gone.push("model");
         settings.push(("model".into(), model.to_owned()));
     }
-    if let Some(effort) = effort.filter(|name| is_name(name)) {
-        gone.push("model_reasoning_effort");
-        settings.push(("model_reasoning_effort".into(), effort));
+    for (name, effort) in [
+        ("model_reasoning_effort", effort),
+        ("plan_mode_reasoning_effort", planning),
+    ] {
+        if let Some(effort) = effort.filter(|name| is_name(name)) {
+            gone.push(name);
+            settings.push((name.into(), effort));
+        }
     }
     (command.parts).retain(|part| !(is_config(part) && gone.contains(&setting(&part.value))));
     let resume = |part: &Part| part.words == ["resume"];
@@ -799,10 +806,16 @@ mod tests {
             woken("codex resume -m old id", &[plans.clone()]).unwrap(),
             "codex resume -a never -s read-only -c approvals_reviewer=user -c model=gpt-x id"
         );
-        // Its effort while it plans is not the one that it has otherwise.
+        // Its effort while it plans is not the one that it has otherwise, and it has both.
         plans["payload"]["effort"] = "xhigh".into();
-        let found = woken("codex resume id", &[last.clone(), plans]).unwrap();
-        assert!(found.contains("model_reasoning_effort=high"), "{found}");
+        let line = "codex resume -c plan_mode_reasoning_effort=low id";
+        for turns in [[last.clone(), plans.clone()], [plans, last.clone()]] {
+            let found = woken(line, &turns).unwrap();
+            assert!(found.contains(" model_reasoning_effort=high"), "{found}");
+            let planning = " plan_mode_reasoning_effort=xhigh";
+            assert!(found.contains(planning), "{found}");
+            assert!(!found.contains("=low"), "{found}");
+        }
         let root = json!({"path":{"type":"special","value":{"kind":"root"}},"access":"read"});
         let path = |path: &str, access: &str| json!({"path":{"path":path},"access":access});
         let special =

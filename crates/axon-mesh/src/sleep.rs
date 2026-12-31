@@ -567,10 +567,28 @@ fn in_shell(
         let words: Vec<String> = words.iter().map(|w| quoted(w)).collect();
         words.join(" ")
     };
-    let script = format!("env {}; exec {}", line(&words), line(shell));
+    // On macOS, bash says with each start that it is old. That would stand below what
+    // the agent says when it cannot start.
+    let quiet = match base(&shell[0]) == "bash" {
+        true => "env BASH_SILENCE_DEPRECATION_WARNING=1 ",
+        false => "",
+    };
+    let script = format!("env {}; exec {quiet}{}", line(&words), line(shell));
     // With the same options, or it would not read the same files.
     let run = ["-ic".to_owned(), script, WAKER.to_owned()];
     Ok(shell.iter().cloned().chain(run).collect())
+}
+
+/// What was said last before only the shell was left. The shell has started twice, before
+/// the agent and after it, so what stands there twice is its greeting.
+fn last_words(screen: &str) -> Option<&str> {
+    let lines: Vec<&str> = screen.lines().map(str::trim).collect();
+    let is_said = |line: &&&str| {
+        // Not the prompt of the shell, if it is there already.
+        line.chars().filter(|c| c.is_alphabetic()).count() > 8
+            && lines.iter().filter(|other| other == line).count() == 1
+    };
+    lines.iter().rfind(is_said).copied()
 }
 
 /// The folder that Claude looks for the conversation in is that of the project, and
@@ -1561,11 +1579,7 @@ impl Mesh {
     async fn give_up(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
         let screen = self.mux.peek_capture(key.pane_id(), 24, false).await;
         let screen = screen.unwrap_or_default();
-        let last = screen.lines().map(str::trim).rfind(|line| {
-            // Not the prompt of the shell, if it is there already.
-            line.chars().filter(|c| c.is_alphabetic()).count() > 8
-        });
-        let why = match last {
+        let why = match last_words(&screen) {
             Some(line) => format!(
                 "it has ended at once: {}",
                 axon_providers::clip_line(line, 200)
