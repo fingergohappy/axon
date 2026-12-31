@@ -208,6 +208,13 @@
 
 `Session`、`Window`（含 `SplitTree` 与 `revision`）及 `pane_instances`（`creating → live → closing → exited` + `operation_id`）全部持久化在 `axon daemon` 的 SQLite 中；先持久化意图再执行外部 spawn/kill，启动时与 shim 运行目录双向对账，关闭最后一个叶节点显式走关窗操作。`axon-shim` 始终只管自己那一个 PTY（保持 ~400–600 行零业务逻辑）。
 
+**Session 随最后一个窗口结束**（与 `tmux` 相同）：关窗口、程序自己退出、关整个 session，都在同一个事务里让它从快照和拓扑中消失，并发出 `session.closed`。规则只有一条，写在 `tree.rs` 的 `IS_OPEN`：有没关的窗口，或有持久化的 agent（正在运行、等着恢复、恢复失败待重试），或还从没有过窗口，就算在；否则就是没了。
+
+- 只看窗口有没有关，不看进程：daemon 刚启动、shim 还没连上时窗口没有关，所以 session 不会消失。机器重启时先结束所有窗格，再决定哪些 agent 要恢复；这两步之间靠持久化记录留住 session。
+- **数据库的行不删**，也没有清理步骤：旧的空 session 按同一条规则直接不再列出。关掉的窗口用外键指着它，历史、未读和搜索还要用；误判也不丢东西，窗口一来它就回来；退回旧版 Axon 时，看到的和以前一样。
+- 客户端拿着旧编号开窗口：同名的 session 只有一个开着，就进那一个；否则旧的回来，编号不变，并发出 `session.created`。用同一个名字新建时，也是最近关掉的那个回来，所以模板和客户端记住的编号一直有效。手机按名字操作，关掉之后和以前一样返回 404。
+- `session.remove` 说的是 agent 的对话，不是这里的 session。
+
 1. **`NativePtyBackend`（唯一主力后端）**：
    - 采用 **`axon-shim` 单会话保活模式**（类似 `containerd-shim` / `shpool`）：
      - 每个会话对应一个极薄（零业务逻辑）的 `axon-shim` 子进程，自行 `setsid` 脱离控制终端与继承 FD，独自持有 POSIX PTY / Windows ConPTY（`portable-pty`）的 `master_fd`。
@@ -434,6 +441,7 @@ url = "http://100.z.z.z:7420"
   - `pane.state`（`paneKey`, `provider`, `state`, `unreadDone`, `hookMsg`, `updatedAt`）
   - `pane.layout`（`hostId`, `windowId`, `splitTree`, `paneRects`, `activePaneId`, `windowWidth`, `windowHeight`）
   - `pane.exited`（`paneKey`, `exitCode`, `reason`）
+  - `session.closed`（`hostId`, `sessionId`, `name`）：最后一个窗口没了。只由它自己的主机发出，网关转给客户端
   - `pane.read`（`paneKey`, `unreadDone: false`, `readAt`）
   - `pane.meta`（`paneKey`, `displayName`, `pinned`, `windowName`, `session`）
 - `POST /v1/panes/{key}/read`：标记已读（跨端广播 `pane.read`）。

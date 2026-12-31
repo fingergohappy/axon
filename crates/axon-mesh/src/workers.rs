@@ -1252,10 +1252,12 @@ impl Mesh {
                     if counts[&exit.instance_id] != 1 {
                         continue;
                     }
-                    if tree.record_exit(exit).is_ok() {
+                    let ended =
+                        axon_dispatch::PersistService::new(m.store.clone()).record_exit(exit);
+                    // What is stored of the agent must not keep its pane.
+                    if ended.is_ok() || tree.record_exit(exit).is_ok() {
                         if let Ok(axon_dispatch::persist::ExitPersistOutcome::PreservedFailedRestore) =
-                            axon_dispatch::PersistService::new(m.store.clone())
-                                .handle_instance_exit(exit)
+                            ended
                         {
                             warn!(
                                 pane_id = %exit.pane_id,

@@ -272,35 +272,15 @@ impl PersistService {
     /// preserve the record with `restore_failed=1, pending_restore=0` instead
     /// of deleting it (avoiding data loss while preventing infinite retries).
     pub fn handle_instance_exit(&self, exit: &ShimExitRecord) -> Result<ExitPersistOutcome> {
+        self.0.write(|tx| instance_exit_in_tx(tx, exit))
+    }
+
+    /// The end of a pane, and what it means for the agent in it, at once. Otherwise
+    /// its session would still be there for a moment.
+    pub fn record_exit(&self, exit: &ShimExitRecord) -> Result<ExitPersistOutcome> {
         self.0.write(|tx| {
-            let row: Option<PersistedAgentRow> = tx
-                .query_row(
-                    "SELECT pane_key, instance_id, boot_id, session_id, session_name,
-                            window_id, window_name, window_index, split_tree_json,
-                            display_name, pinned, provider, native_session_id, cwd,
-                            pending_restore, updated_at, restored_at, restore_failed,
-                            launch_env_json, launch_args_json, restore_error
-                     FROM persisted_agents
-                     WHERE instance_id=?1 AND pending_restore=0",
-                    [exit.instance_id.as_str()],
-                    |r| decode_row(r).map_err(|_| rusqlite::Error::InvalidQuery),
-                )
-                .optional()?;
-            let Some(row) = row else {
-                return Ok(ExitPersistOutcome::NotPersisted);
-            };
-            if is_fast_restore_failure(&row, exit) {
-                let reason = fast_restore_exit_reason(exit);
-                tx.execute(
-                    "UPDATE persisted_agents
-                     SET restore_failed=1, pending_restore=0, restore_error=?2, updated_at=unixepoch()
-                     WHERE pane_key=?1",
-                    params![row.pane_key.to_string(), reason],
-                )?;
-                return Ok(ExitPersistOutcome::PreservedFailedRestore);
-            }
-            clear_for_pane_in_tx(tx, &row.pane_key)?;
-            Ok(ExitPersistOutcome::Cleared)
+            crate::tree::record_exit_in_tx(tx, exit)?;
+            instance_exit_in_tx(tx, exit)
         })
     }
 
@@ -532,11 +512,17 @@ impl PersistService {
                 |r| r.get(0),
             )?;
             if remaining == 0 {
-                tx.execute(
-                    "UPDATE windows SET closed_at=unixepoch(), revision=revision+1
-                     WHERE window_id=?1 AND closed_at IS NULL",
-                    [window_id],
-                )?;
+                let closed: Option<String> = tx
+                    .query_row(
+                        "UPDATE windows SET closed_at=unixepoch(), revision=revision+1
+                         WHERE window_id=?1 AND closed_at IS NULL RETURNING session_id",
+                        [window_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(session) = closed {
+                    crate::tree::tell_if_closed(tx, &session)?;
+                }
             }
             Ok(())
         })
@@ -555,6 +541,37 @@ impl PersistService {
         self.0
             .write(|tx| complete_restore_in_tx(tx, old_pane_key, new_row))
     }
+}
+
+fn instance_exit_in_tx(tx: &Transaction<'_>, exit: &ShimExitRecord) -> Result<ExitPersistOutcome> {
+    let row: Option<PersistedAgentRow> = tx
+        .query_row(
+            "SELECT pane_key, instance_id, boot_id, session_id, session_name,
+                    window_id, window_name, window_index, split_tree_json,
+                    display_name, pinned, provider, native_session_id, cwd,
+                    pending_restore, updated_at, restored_at, restore_failed,
+                    launch_env_json, launch_args_json, restore_error
+             FROM persisted_agents
+             WHERE instance_id=?1 AND pending_restore=0",
+            [exit.instance_id.as_str()],
+            |r| decode_row(r).map_err(|_| rusqlite::Error::InvalidQuery),
+        )
+        .optional()?;
+    let Some(row) = row else {
+        return Ok(ExitPersistOutcome::NotPersisted);
+    };
+    if is_fast_restore_failure(&row, exit) {
+        let reason = fast_restore_exit_reason(exit);
+        tx.execute(
+            "UPDATE persisted_agents
+             SET restore_failed=1, pending_restore=0, restore_error=?2, updated_at=unixepoch()
+             WHERE pane_key=?1",
+            params![row.pane_key.to_string(), reason],
+        )?;
+        return Ok(ExitPersistOutcome::PreservedFailedRestore);
+    }
+    clear_for_pane_in_tx(tx, &row.pane_key)?;
+    Ok(ExitPersistOutcome::Cleared)
 }
 
 /// It cannot come back. Whoever has persisted it expects to find it.
@@ -787,6 +804,13 @@ fn migrate_restored_pane_in_tx(
 pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Result<()> {
     let launch_env_json = serde_json::to_string(&row.launch_env)?;
     let launch_args_json = serde_json::to_string(&row.launch_args)?;
+    let before: Option<String> = tx
+        .query_row(
+            "SELECT session_id FROM persisted_agents WHERE pane_key=?",
+            [row.pane_key.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
     tx.execute(
         "INSERT INTO persisted_agents(
             pane_key, instance_id, boot_id, session_id, session_name,
@@ -845,7 +869,11 @@ pub(crate) fn upsert_in_tx(tx: &Transaction<'_>, row: &PersistedAgentRow) -> Res
             row.restore_error,
         ],
     )?;
-    Ok(())
+    // It may have come back in another session of the same name.
+    match before.filter(|id| *id != row.session_id) {
+        Some(session) => crate::tree::tell_if_closed(tx, &session),
+        None => Ok(()),
+    }
 }
 
 pub const NO_CONVERSATION: &str =
@@ -884,10 +912,13 @@ fn fast_restore_exit_reason(exit: &ShimExitRecord) -> String {
 }
 
 pub(crate) fn clear_for_pane_in_tx(tx: &Transaction<'_>, key: &PaneKey) -> Result<bool> {
-    let removed = tx.execute(
-        "DELETE FROM persisted_agents WHERE pane_key=?1",
-        [key.to_string()],
-    )? > 0;
+    let session: Option<String> = tx
+        .query_row(
+            "DELETE FROM persisted_agents WHERE pane_key=?1 RETURNING session_id",
+            [key.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
     let current = crate::read_state::load_in_tx(tx, key)?;
     if current.persisted {
         crate::read_state::patch_in_tx(
@@ -902,7 +933,10 @@ pub(crate) fn clear_for_pane_in_tx(tx: &Transaction<'_>, key: &PaneKey) -> Resul
             },
         )?;
     }
-    Ok(removed)
+    if let Some(session) = &session {
+        crate::tree::tell_if_closed(tx, session)?;
+    }
+    Ok(session.is_some())
 }
 
 pub(crate) fn sync_meta_in_tx(
