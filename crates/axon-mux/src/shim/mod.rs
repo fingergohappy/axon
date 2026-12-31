@@ -31,9 +31,10 @@ use terminal::Terminal;
 use tokio::{
     io::unix::AsyncFd,
     net::{UnixListener, UnixStream},
-    sync::{Mutex, mpsc, watch},
+    signal::unix::{Signal, SignalKind, signal},
+    sync::{Mutex, Notify, mpsc, watch},
     task::{LocalSet, spawn_blocking, spawn_local},
-    time::{Instant, interval, timeout},
+    time::{Instant, MissedTickBehavior, interval, timeout},
 };
 use uuid::Uuid;
 
@@ -69,6 +70,8 @@ struct Pane {
     closing: Cell<bool>,
     exit: watch::Sender<Option<String>>,
     reaped: Cell<Option<crate::ReapReport>>,
+    /// `reaped` or `closing` has changed, which no signal tells.
+    reap_ended: Notify,
 }
 
 /// Of the shim itself. Another one can have the same path by the time this ends.
@@ -134,6 +137,8 @@ async fn run(cfg: ShimConfig) -> Result<()> {
         portable_pty::native_pty_system().openpty(crate::layout::size(req.cols, req.rows)?)?;
     let fd = nonblocking(&*pty.master)?;
     let null = File::options().read(true).write(true).open("/dev/null")?;
+    // Before there is a child, so that none can end unnoticed.
+    let child_ended = signal(SignalKind::child())?;
     let mut cmd = CommandBuilder::new(&req.argv[0]);
     if std::env::var_os("TERM").is_none_or(|value| value.is_empty() || value == "dumb") {
         cmd.env("TERM", "xterm-256color");
@@ -218,6 +223,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
         closing: Cell::new(false),
         exit: watch::channel(None).0,
         reaped: Cell::new(None),
+        reap_ended: Notify::new(),
     });
     // The launching daemon may have gone away already.
     {
@@ -236,7 +242,7 @@ async fn run(cfg: ShimConfig) -> Result<()> {
     }
     drop(null);
     let started = Instant::now();
-    let (status, exit_reason) = pane.serve(&listener, &mut *child).await?;
+    let (status, exit_reason) = pane.serve(&listener, &mut *child, child_ended).await?;
     // Whoever has just started it wants to know why it is not there.
     let failed_early = !status.success() && started.elapsed() < EARLY;
     let last_output = match failed_early {
@@ -264,6 +270,8 @@ async fn run(cfg: ShimConfig) -> Result<()> {
     )
 }
 
+/// How often a shim looks for ended children that it was not told of.
+const LOOK: Duration = Duration::from_secs(3);
 /// A program that fails so soon has not been of any use.
 const EARLY: Duration = Duration::from_secs(5);
 const LAST_LINES: usize = 6;
@@ -352,9 +360,12 @@ impl Pane {
         self: &Rc<Self>,
         listener: &UnixListener,
         child: &mut dyn Child,
+        mut child_ended: Signal,
     ) -> Result<(ExitStatus, String)> {
-        let mut tick = interval(Duration::from_millis(50));
-        tick.tick().await;
+        // Its first tick comes at once. The others are only for what no signal
+        // tells, as the end of a program whose first thread has ended before.
+        let mut look = interval(LOOK);
+        look.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
         let pane = self.clone();
         spawn_local(async move {
@@ -383,7 +394,14 @@ impl Pane {
                         }
                     }
                 }
-                _=tick.tick()=>{
+                // Signals become one while they wait, so each look is for all.
+                _=async{
+                    tokio::select!{
+                        _=child_ended.recv()=>{}
+                        _=self.reap_ended.notified()=>{}
+                        _=look.tick()=>{}
+                    }
+                }=>{
                     #[cfg(target_os = "linux")]
                     if !self.closing.get() {
                         reap_adopted_orphans(self.hello.child_pid);
@@ -427,6 +445,7 @@ impl Pane {
                     spawn_local(async move {
                         let report = pane.reap(Duration::from_millis(100)).await;
                         pane.reaped.set(Some(report));
+                        pane.reap_ended.notify_one();
                     });
                 }
                 // Some kernels stop exposing metadata for zombies.
@@ -571,6 +590,11 @@ impl Pane {
                 }
                 send(&mut s, &rows).await
             }
+            Action::Terminal => {
+                let raw = proc::is_pty_raw(self.fd.get_ref().as_raw_fd());
+                let modes = self.term.borrow().modes();
+                send(&mut s, &(raw, modes)).await
+            }
             Action::Kill(id, grace) => {
                 if id != self.hello.instance_id
                     || grace > Duration::from_secs(60)
@@ -584,7 +608,11 @@ impl Pane {
                 } else {
                     self.reaped.set(Some(report.clone()));
                 }
-                send(&mut s, &report).await
+                let told = timeout(TIMEOUT, send(&mut s, &report)).await;
+                // The shim may end now. Even if the cleanup has failed: an end
+                // in the meantime was passed over.
+                self.reap_ended.notify_one();
+                told?
             }
         }
     }

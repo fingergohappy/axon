@@ -11,9 +11,10 @@ use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     time::Instant,
 };
+use tokio::task::JoinHandle;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachedBootstrap {
@@ -25,6 +26,121 @@ pub(crate) struct CachedBootstrap {
     /// When the peer itself last answered. Events keep the rest up to date.
     /// By the clock: an `Instant` stands still while this host sleeps.
     pub(crate) answered: DateTime<Utc>,
+}
+
+#[derive(Default)]
+pub(crate) struct Bootstraps {
+    pub(crate) kept: HashMap<String, CachedBootstrap>,
+    asked: HashMap<String, Asked>,
+    /// Peers whose clients were given something incomplete. They are told once
+    /// there is more.
+    owed: HashSet<String>,
+}
+
+/// While a peer is asked, its events come in on another way. The answer can be
+/// older than some of them.
+#[derive(Default)]
+struct Asked {
+    /// What was asked for before the log of the peer began anew is not kept.
+    round: u64,
+    events: VecDeque<(HostCursor, Vec<EventEnvelope>)>,
+    /// How many were dropped before the first of these.
+    dropped: usize,
+    /// Which is the first one that each request needs.
+    needed: Vec<usize>,
+}
+
+impl Asked {
+    fn end(&self) -> usize {
+        self.dropped + self.events.len()
+    }
+
+    fn drop_until(&mut self, first: usize) {
+        while self.dropped < first && self.events.pop_front().is_some() {
+            self.dropped += 1;
+        }
+    }
+}
+
+impl Bootstraps {
+    fn forget(&mut self, node: &str) {
+        self.kept.remove(node);
+        if let Some(asked) = self.asked.get_mut(node) {
+            asked.round += 1;
+            asked.drop_until(asked.end());
+        }
+    }
+}
+
+/// A request to a peer that is under way.
+struct Asking<'a> {
+    mesh: &'a Mesh,
+    node: &'a str,
+    /// The log and the start of the peer, as far as they were known.
+    known: (u64, String),
+    round: u64,
+    first: usize,
+}
+
+impl<'a> Asking<'a> {
+    fn new(mesh: &'a Mesh, node: &'a str) -> Self {
+        let known = known(mesh, node);
+        let mut all = mesh.bootstraps.lock().unwrap();
+        let asked = all.asked.entry(node.into()).or_default();
+        let (round, first) = (asked.round, asked.end());
+        asked.needed.push(first);
+        Self {
+            mesh,
+            node,
+            known,
+            round,
+            first,
+        }
+    }
+
+    /// Keeps the answer, with all that the peer has told since.
+    fn keep(&self, b: BootstrapResponse, rtt_ms: i64) -> BootstrapResponse {
+        let node = self.node;
+        let known = known(self.mesh, node);
+        let all = &mut *self.mesh.bootstraps.lock().unwrap();
+        let asked = &all.asked[node];
+        let is_same = asked.round == self.round && known == self.known;
+        let (epoch, boot_id) = known;
+        if !is_same {
+            // It may be from before a restart of the peer.
+            let mut once = HashMap::new();
+            return merge_remote_response(&mut once, node, b, epoch, boot_id, rtt_ms);
+        }
+        let b = merge_remote_response(&mut all.kept, node, b, epoch, boot_id, rtt_ms);
+        for (next, events) in asked.events.iter().skip(self.first - asked.dropped) {
+            apply_events_to_cache(&mut all.kept, node, *next, events);
+        }
+        all.kept.get(node).map_or(b, |kept| kept.response.clone())
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let mut all = self.mesh.bootstraps.lock().unwrap();
+        let Some(asked) = all.asked.get_mut(self.node) else {
+            return;
+        };
+        if let Some(at) = asked.needed.iter().position(|first| *first == self.first) {
+            asked.needed.swap_remove(at);
+        }
+        if let Some(first) = asked.needed.iter().min().copied() {
+            asked.drop_until(first);
+        } else {
+            all.asked.remove(self.node);
+        }
+    }
+}
+
+fn known(m: &Mesh, node: &str) -> (u64, String) {
+    let views = m.topologies.lock().unwrap();
+    let host = views.get(node).and_then(|view| view.hosts.first());
+    host.map(|h| (h.log_epoch, h.boot_id.clone()))
+        .unwrap_or_default()
 }
 
 fn pane_info(node: &str, p: &PaneSummary) -> PaneInfo {
@@ -318,7 +434,8 @@ fn reconcile_topology_in_cache(
     if entry.boot_id.is_empty() && !host.boot_id.is_empty() {
         entry.boot_id = host.boot_id.clone();
     }
-    if host.latest_seq < entry.topology_seq {
+    // A session of a later event may not have been there yet.
+    if host.latest_seq < entry.topology_seq.max(entry.event_seq) {
         return;
     }
     let live_native: HashMap<&str, &PaneSummary> = view
@@ -355,29 +472,37 @@ fn reconcile_topology_in_cache(
 }
 
 impl Mesh {
+    /// To be called before clients can know these events.
     pub(crate) fn apply_bootstrap_events(
         &self,
         node: &str,
         next: HostCursor,
         events: &[EventEnvelope],
     ) {
-        let mut cache = self.bootstraps.lock().unwrap();
-        apply_events_to_cache(&mut cache, node, next, events);
+        let mut all = self.bootstraps.lock().unwrap();
+        apply_events_to_cache(&mut all.kept, node, next, events);
+        if let Some(asked) = all.asked.get_mut(node) {
+            asked.events.push_back((next, events.to_vec()));
+        }
     }
 
     pub(crate) fn reconcile_bootstrap_topology(&self, node: &str, view: &TopologyResponse) {
-        let mut cache = self.bootstraps.lock().unwrap();
-        reconcile_topology_in_cache(&mut cache, node, view);
+        let mut all = self.bootstraps.lock().unwrap();
+        let was_kept = all.kept.contains_key(node);
+        reconcile_topology_in_cache(&mut all.kept, node, view);
+        if was_kept && !all.kept.contains_key(node) {
+            all.forget(node);
+        }
     }
 
     pub(crate) fn evict_bootstrap(&self, node: &str) {
-        self.bootstraps.lock().unwrap().remove(node);
+        self.bootstraps.lock().unwrap().forget(node);
     }
 
     pub(crate) fn invalidate_bootstrap_on_reboot(&self, node: &str, boot_id: &str) {
-        let mut cache = self.bootstraps.lock().unwrap();
-        if cache.get(node).is_some_and(|e| e.boot_id != boot_id) {
-            cache.remove(node);
+        let mut all = self.bootstraps.lock().unwrap();
+        if all.kept.get(node).is_none_or(|e| e.boot_id != boot_id) {
+            all.forget(node);
         }
     }
 }
@@ -448,6 +573,19 @@ fn reach(heard: Option<&HostSummary>, view: Option<&HostSummary>, now: i64) -> R
     }
 }
 
+/// Whether a peer has answered lately, and after it seemed to be lost. That is
+/// only known by the second.
+fn has_spoken(
+    last: Option<DateTime<Utc>>,
+    lost: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    last.is_some_and(|last| {
+        (0..HEARD).contains(&(now - last).num_seconds())
+            && lost.is_none_or(|lost| last >= lost + chrono::TimeDelta::seconds(1))
+    })
+}
+
 /// How long a client waits for a peer.
 fn patience(reach: Reach, cached: bool) -> Duration {
     match (reach, cached) {
@@ -459,48 +597,117 @@ fn patience(reach: Reach, cached: bool) -> Duration {
 }
 
 async fn remote(m: &Mesh, node: &str, heard: Option<&HostSummary>) -> BootstrapResponse {
-    let mut reach = {
+    let (mut reach, lost) = {
         let views = m.topologies.lock().unwrap();
         let view = views.get(node).and_then(|view| view.hosts.first());
-        reach(heard, view, Utc::now().timestamp())
+        let lost = [heard, view].into_iter().flatten().filter(|h| !h.online);
+        let lost = lost.map(|h| h.updated_at).max();
+        (reach(heard, view, Utc::now().timestamp()), lost)
     };
-    let answered = m.bootstraps.lock().unwrap().get(node).map(|c| c.answered);
+    let answered = {
+        let all = m.bootstraps.lock().unwrap();
+        all.kept.get(node).map(|kept| kept.answered)
+    };
+    let last = m.heard.lock().unwrap().get(node).map(|last| last.time);
+    let has_spoken = has_spoken(last, lost, Utc::now());
     if reach == Reach::Unsure
         && answered.is_some_and(|at| (0..HEARD).contains(&(Utc::now() - at).num_seconds()))
     {
         // A slow peer would be announced again and again.
         reach = Reach::Online;
     }
-    if reach == Reach::Offline {
+    if reach == Reach::Offline && !has_spoken {
         // It may have come back a moment ago.
         m.heartbeat_wake.notify_one();
-        return last_known(m, node, false);
+        return last_known(m, node);
     }
     let mut request = tokio::spawn(fetch(m.clone(), node.to_owned()));
-    let wait = patience(reach, answered.is_some());
+    let wait = match has_spoken {
+        true => patience(Reach::Online, answered.is_some()),
+        false => patience(reach, answered.is_some()),
+    };
     match tokio::time::timeout(wait, &mut request).await {
         Ok(Ok(Some(b))) => return b,
         Ok(_) => {
+            // The next heartbeat tells the clients if it is gone.
             m.heartbeat_wake.notify_one();
-            return last_known(m, node, false);
+            tell_later(m, node, None);
+            return last_known(m, node);
         }
         Err(_) => {}
     }
-    // The next heartbeat tells the clients if it is gone.
     m.heartbeat_wake.notify_one();
-    if reach == Reach::Online && answered.is_some() {
-        return last_known(m, node, true);
+    if reach == Reach::Online
+        && let Some(b) = kept(m, node)
+    {
+        return b;
     }
-    let old = last_known(m, node, false);
+    tell_later(m, node, Some(request));
+    last_known(m, node)
+}
+
+/// The client of now was not given all of this peer. Asks on until it has
+/// answered, and then tells the clients to ask again.
+fn tell_later(m: &Mesh, node: &str, request: Option<JoinHandle<Option<BootstrapResponse>>>) {
+    if !m.bootstraps.lock().unwrap().owed.insert(node.into()) {
+        return;
+    }
     let (m, node) = (m.clone(), node.to_owned());
     tokio::spawn(async move {
-        if let Ok(Some(_)) = request.await
-            && let Err(error) = announce(&m, node).await
-        {
+        let mut stop = m.stop.clone();
+        let done = tokio::select! {
+            _ = stop.wait_for(|v| *v) => return,
+            done = answer_or_loss(&m, &node, request) => done,
+        };
+        if let Err(error) = match done {
+            Ok(false) => Ok(()),
+            done => {
+                // Who comes from now on is not told by this.
+                m.bootstraps.lock().unwrap().owed.remove(&node);
+                match done {
+                    Ok(_) => announce(&m, node).await,
+                    Err(error) => Err(error),
+                }
+            }
+        } {
             tracing::warn!(%error, "cannot announce a slow peer");
         }
     });
-    old
+}
+
+/// Whether there is an answer now. If not, nothing is owed any more: the clients
+/// hear of the peer when it is back.
+async fn answer_or_loss(
+    m: &Mesh,
+    node: &str,
+    request: Option<JoinHandle<Option<BootstrapResponse>>>,
+) -> Result<bool> {
+    if let Some(request) = request
+        && let Ok(Some(_)) = request.await
+    {
+        return Ok(true);
+    }
+    let mut pause = Duration::from_secs(1);
+    loop {
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(15));
+        let owner = node.to_owned();
+        let is_lost = m.db(move |m| {
+            let peers = m.store.peers()?;
+            let is_lost = !peers.iter().any(|p| p.id == owner && p.online);
+            if is_lost {
+                // Before it can be written that it is back.
+                m.bootstraps.lock().unwrap().owed.remove(&owner);
+            }
+            Ok(is_lost)
+        });
+        if is_lost.await? {
+            return Ok(false);
+        }
+        if fetch(m.clone(), node.to_owned()).await.is_some() {
+            return Ok(true);
+        }
+    }
 }
 
 /// Tells the clients that were given an old state to ask again.
@@ -520,6 +727,7 @@ async fn announce(m: &Mesh, node: String) -> Result<()> {
 async fn fetch(m: Mesh, node: String) -> Option<BootstrapResponse> {
     let node = node.as_str();
     let started = Instant::now();
+    let asking = Asking::new(&m, node);
     let request = m.get::<BootstrapResponse>(node, "/peer/v1/bootstrap");
     let b = tokio::time::timeout(ANSWER, request).await.ok()?.ok()?;
     let valid = b.machines.len() == 1
@@ -537,46 +745,31 @@ async fn fetch(m: Mesh, node: String) -> Option<BootstrapResponse> {
     if !valid {
         return None;
     }
-    // Copy topology metadata and release `topologies` before locking `bootstraps`.
-    let (known_epoch, known_boot_id) = m
-        .topologies
-        .lock()
-        .unwrap()
-        .get(node)
-        .and_then(|view| view.hosts.first())
-        .map(|h| (h.log_epoch, h.boot_id.clone()))
-        .unwrap_or_default();
-    Some(merge_remote_response(
-        &mut m.bootstraps.lock().unwrap(),
-        node,
-        b,
-        known_epoch,
-        known_boot_id,
-        started.elapsed().as_millis() as i64,
-    ))
+    let rtt_ms = started.elapsed().as_millis() as i64;
+    Some(asking.keep(b, rtt_ms))
 }
 
-/// What the peer said last. Old data is marked by a peer that is not online.
-fn last_known(m: &Mesh, node: &str, online: bool) -> BootstrapResponse {
-    let cache = m.bootstraps.lock().unwrap();
-    let mut b = cache
-        .get(node)
-        .map(|c| c.response.clone())
-        .unwrap_or_else(|| BootstrapResponse {
-            machines: vec![MachineInfo {
-                id: node.into(),
-                name: node.into(),
-                role: "node".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
+fn kept(m: &Mesh, node: &str) -> Option<BootstrapResponse> {
+    let all = m.bootstraps.lock().unwrap();
+    let mut b = all.kept.get(node)?.response.clone();
     sync_session_count(&mut b);
-    if !online {
-        b.machines[0].online = false;
-        for p in &mut b.bare_panes {
-            p.can_launch = false;
-        }
+    Some(b)
+}
+
+/// What the peer said last. That it is old is marked by a peer that is not online.
+fn last_known(m: &Mesh, node: &str) -> BootstrapResponse {
+    let mut b = kept(m, node).unwrap_or_else(|| BootstrapResponse {
+        machines: vec![MachineInfo {
+            id: node.into(),
+            name: node.into(),
+            role: "node".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    b.machines[0].online = false;
+    for p in &mut b.bare_panes {
+        p.can_launch = false;
     }
     b
 }
@@ -1063,8 +1256,8 @@ mod tests {
     fn know(m: &Mesh, age: u64) {
         let sessions = vec![sample_session("owner", "s1", "p1")];
         let b = seed_bootstrap("owner", 5, sessions, vec![]);
-        let mut cache = m.bootstraps.lock().unwrap();
-        merge_remote_response(&mut cache, "owner", b, 1, "boot-a".into(), 5);
+        let cache = &mut m.bootstraps.lock().unwrap().kept;
+        merge_remote_response(cache, "owner", b, 1, "boot-a".into(), 5);
         cache.get_mut("owner").unwrap().answered =
             Utc::now() - chrono::TimeDelta::seconds(age as i64);
     }
@@ -1101,6 +1294,270 @@ mod tests {
             assert_eq!(owner.session_count, 1);
         }
         Ok(())
+    }
+
+    /// `delay` says how long the owner takes for this request for its sessions.
+    /// It fails without one.
+    async fn with_owner(
+        delay: impl Fn(usize) -> Option<Duration> + Clone + Send + Sync + 'static,
+        test: impl AsyncFnOnce(&Mesh) -> Result<()>,
+    ) -> Result<()> {
+        use axum::{extract::Request, middleware::Next};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (_owner_dir, owner, _stop_owner) =
+            node("owner", "gateway", "http://127.0.0.1:0".into())?;
+        let (_dir, gateway, _stop) = node("gateway", "owner", url)?;
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let watch = move |r: Request, next: Next| {
+            let delay = match r.uri().path() {
+                "/peer/v1/bootstrap" => delay(asked.fetch_add(1, SeqCst)),
+                _ => Some(Duration::ZERO),
+            };
+            async move {
+                let Some(delay) = delay else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                tokio::time::sleep(delay).await;
+                next.run(r).await
+            }
+        };
+        let routes = owner.routes(false).layer(axum::middleware::from_fn(watch));
+        tokio::select! {
+            _ = axum::serve(listener, routes) => anyhow::bail!("server stopped early"),
+            result = test(&gateway) => result,
+        }
+    }
+
+    fn is_online(b: &BootstrapResponse) -> bool {
+        b.machines.iter().any(|h| h.id == "owner" && h.online)
+    }
+
+    #[tokio::test]
+    async fn clients_that_miss_a_peer_are_told_when_it_has_answered() -> Result<()> {
+        with_owner(
+            |n| (n >= 2).then_some(Duration::ZERO),
+            async |gateway| {
+                gateway.heartbeat("owner").await?;
+                let (first, _) = ask(gateway).await?;
+                assert!(!is_online(&first), "it must not look complete");
+                let (second, _) = ask(gateway).await?;
+                assert!(!is_online(&second));
+                // To the heartbeats, nothing has changed.
+                gateway.heartbeat("owner").await?;
+                let told = async {
+                    loop {
+                        let page = gateway.store.events_after(second.latest_seq, 10)?;
+                        if let Some(event) = page.events.last() {
+                            return Ok::<_, anyhow::Error>(event.clone());
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                let event = tokio::time::timeout(Duration::from_secs(8), told).await??;
+                assert_eq!(event.event_type, "host.status");
+                assert_eq!(event.payload["online"], true);
+                assert_eq!(event.payload["hostId"], "owner");
+                assert!(is_online(&ask(gateway).await?.0));
+                assert!(gateway.bootstraps.lock().unwrap().owed.is_empty());
+                // Once is enough for both of them.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let page = gateway.store.events_after(second.latest_seq, 10)?;
+                assert_eq!(page.events.len(), 1);
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_has_just_answered_is_waited_for() -> Result<()> {
+        // A heartbeat has failed, or another request.
+        for by_heartbeat in [true, false] {
+            with_owner(
+                |_| Some(Duration::from_millis(1300)),
+                async |gateway| {
+                    hear(gateway, !by_heartbeat, 5)?;
+                    let mut down = host(by_heartbeat, 0);
+                    down.updated_at = Utc::now() - chrono::TimeDelta::seconds(5);
+                    down.boot_id = "boot-b".into();
+                    let view = TopologyResponse {
+                        hosts: vec![down],
+                        ..Default::default()
+                    };
+                    {
+                        let mut views = gateway.topologies.lock().unwrap();
+                        views.insert("owner".into(), view);
+                    }
+                    assert!(!is_online(&ask(gateway).await?.0));
+                    let _: Value = gateway.get("owner", "/peer/v1/snapshot").await?;
+                    gateway.evict_bootstrap("owner");
+                    assert!(is_online(&ask(gateway).await?.0), "{by_heartbeat}");
+                    Ok(())
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_late_sign_of_life_makes_up_for_a_loss() {
+        let now = Utc::now();
+        let ago = |ms| Some(now - chrono::TimeDelta::milliseconds(ms));
+        for (last, lost, expected) in [
+            (None, None, false),
+            (ago(100), None, true),
+            (ago(HEARD * 1000 + 100), None, false),
+            (ago(3000), ago(5000), true),
+            (ago(5000), ago(3000), false),
+            // The time of the loss has no fractions, so this is not sure.
+            (ago(4100), ago(5000), false),
+            // This host has slept since.
+            (ago(3_600_000), ago(3_605_000), false),
+        ] {
+            assert_eq!(has_spoken(last, lost, now), expected, "{last:?} {lost:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_peer_is_not_online_because_it_has_answered_something() -> Result<()> {
+        // It takes connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (_dir, m, _stop) = node("gateway", "owner", url)?;
+        hear(&m, false, 5)?;
+        know(&m, 60);
+        {
+            let mut heard = m.heard.lock().unwrap();
+            heard.insert("owner".into(), crate::peers::Heard::now());
+        }
+        let (b, took) = ask(&m).await?;
+        assert!((2000..2900).contains(&took.as_millis()), "{took:?}");
+        assert!(!is_online(&b));
+        assert_eq!(b.sessions.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nothing_is_owed_for_a_peer_that_is_known_to_be_lost() -> Result<()> {
+        let (_dir, m, _stop) = node("gateway", "owner", "http://127.0.0.1:0".into())?;
+        hear(&m, false, 0)?;
+        m.bootstraps.lock().unwrap().owed.insert("owner".into());
+        // Whoever asks after its return has to be told by somebody else.
+        assert!(!answer_or_loss(&m, "owner", None).await?);
+        assert!(m.bootstraps.lock().unwrap().owed.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_undo_what_the_peer_has_told_since() -> Result<()> {
+        let (_dir, m, _stop) = node("gateway", "owner", "http://127.0.0.1:0".into())?;
+        let session = |id: &str| sample_session("owner", id, id);
+        let tell = |seq, id: &str| {
+            let next = HostCursor { log_epoch: 1, seq };
+            let sid = format!("owner:{id}");
+            let new = json!({"session": session(id)});
+            let events = [envelope(seq, "session.upsert", Some(&sid), new)];
+            m.apply_bootstrap_events("owner", next, &events);
+        };
+        let boot = |id: &str| {
+            let mut up = host(true, 0);
+            up.boot_id = id.into();
+            let view = TopologyResponse {
+                hosts: vec![up],
+                ..Default::default()
+            };
+            m.topologies.lock().unwrap().insert("owner".into(), view);
+        };
+        let kept = || {
+            let all = m.bootstraps.lock().unwrap();
+            let kept = all.kept.get("owner")?;
+            let ids = kept.response.sessions.iter().map(|s| s.pane_id.clone());
+            Some((kept.event_seq, ids.collect::<Vec<_>>()))
+        };
+        let events = || {
+            let all = m.bootstraps.lock().unwrap();
+            all.asked.get("owner").map(|asked| asked.events.len())
+        };
+        let answer = |seq| seed_bootstrap("owner", seq, vec![session("s1")], vec![]);
+
+        boot("boot-a");
+        let first = Asking::new(&m, "owner");
+        tell(6, "s2");
+        let second = Asking::new(&m, "owner");
+        tell(7, "s3");
+        assert_eq!(events(), Some(2));
+        assert_eq!(first.keep(answer(5), 1).sessions.len(), 3);
+        assert_eq!(kept().context("nothing")?.0, 7);
+        // Requests that overlap do not hold on to everything.
+        drop(first);
+        assert_eq!(events(), Some(1));
+        m.bootstraps.lock().unwrap().kept.clear();
+        second.keep(answer(6), 1);
+        assert_eq!(kept(), Some((7, vec!["s1".into(), "s3".into()])));
+        drop(second);
+        assert_eq!(events(), None);
+
+        // The log has begun anew. Requests from before and after do not mix.
+        for old_ends_first in [true, false] {
+            m.bootstraps.lock().unwrap().kept.clear();
+            let old = Asking::new(&m, "owner");
+            tell(8, "s4");
+            m.evict_bootstrap("owner");
+            let new = Asking::new(&m, "owner");
+            tell(9, "s5");
+            assert_eq!(old.keep(answer(7), 1).sessions.len(), 1);
+            assert_eq!(kept(), None);
+            let mut old = Some(old);
+            if old_ends_first {
+                old = None;
+            }
+            new.keep(answer(8), 1);
+            assert_eq!(kept(), Some((9, vec!["s1".into(), "s5".into()])));
+            drop(new);
+            drop(old);
+            assert_eq!(events(), None);
+        }
+        m.evict_bootstrap("owner");
+
+        // The peer has started again, and its sessions are gone.
+        let asking = Asking::new(&m, "owner");
+        boot("boot-b");
+        assert_eq!(asking.keep(answer(8), 1).sessions.len(), 1);
+        assert_eq!(kept(), None);
+        drop(asking);
+        let asking = Asking::new(&m, "owner");
+        m.invalidate_bootstrap_on_reboot("owner", "boot-b");
+        asking.keep(answer(8), 1);
+        assert_eq!(kept(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn panes_from_before_a_conversation_do_not_remove_it() {
+        let mut cache = HashMap::new();
+        let old = seed_bootstrap("owner", 5, vec![], vec![]);
+        merge_remote_response(&mut cache, "owner", old, 1, String::new(), 5);
+        let next = HostCursor {
+            log_epoch: 1,
+            seq: 7,
+        };
+        let new = json!({"session": sample_session("owner", "s1", "p1")});
+        let events = [envelope(7, "session.upsert", Some("owner:s1"), new)];
+        apply_events_to_cache(&mut cache, "owner", next, &events);
+        let mut view = TopologyResponse {
+            hosts: vec![host(true, 0)],
+            panes: vec![sample_pane("owner", "p1", AgentProvider::Shell, "zsh")],
+            ..Default::default()
+        };
+        view.hosts[0].latest_seq = 6;
+        reconcile_topology_in_cache(&mut cache, "owner", &view);
+        assert_eq!(cache["owner"].response.sessions.len(), 1);
+        view.hosts[0].latest_seq = 8;
+        reconcile_topology_in_cache(&mut cache, "owner", &view);
+        assert!(cache["owner"].response.sessions.is_empty());
     }
 
     #[tokio::test]

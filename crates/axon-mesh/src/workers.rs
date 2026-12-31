@@ -93,6 +93,10 @@ impl Mesh {
             let dest = if alert.sender_node_id != self.store.owner() {
                 Destination::Push(alert.alert.dispatch_id.clone())
             } else if let Some(key) = alert.sender_pane_key.clone() {
+                if alert.sender_instance.is_none() {
+                    // It can never be claimed, and each try looks at the pane.
+                    continue;
+                }
                 Destination::Pane(key)
             } else {
                 // External senders have no PTY. Keep the inbox durable.
@@ -1781,6 +1785,27 @@ async fn held_back_dispatch_says_why_and_arrives_by_itself() -> Result<()> {
     assert_eq!(dispatches.receipt("d-1")?.status, DispatchStatus::Delivered);
     assert!(f.received().await?.ends_with("\x1b[201~\r"));
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_alert_without_a_known_sender_does_not_keep_its_pane_busy() -> Result<()> {
+    use crate::way_out_tests::alert_for;
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    assert!(alert_for(&f, None)?[0].sender_instance.is_none());
+    assert!(f.mesh.pending_work()?.is_empty());
+    // It is not lost: whoever looks at the inbox still finds it.
+    let watchdog = WatchdogService::new(f.mesh.store.clone());
+    assert_eq!(watchdog.pending()?.len(), 1);
+
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    alert_for(&f, Some(f.pane.instance_id.clone()))?;
+    let work = f.mesh.pending_work()?;
+    let alerts = &work[&Destination::Pane(f.pane.pane_key.clone())];
+    assert_eq!(
+        alerts[0].sender_instance.as_ref(),
+        Some(&f.pane.instance_id)
+    );
     Ok(())
 }
 

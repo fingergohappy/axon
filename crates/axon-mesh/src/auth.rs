@@ -267,11 +267,19 @@ impl Mesh {
         body: Vec<u8>,
         req_timeout: Duration,
     ) -> Result<T> {
-        send_json_with_get_retry(&self.http, method.clone(), node, path, req_timeout, || {
-            let (url, headers) = self.signed_request(node, method.clone(), path, &body)?;
-            Ok((url, headers, body.clone()))
-        })
-        .await
+        let answer =
+            send_json_with_get_retry(&self.http, method.clone(), node, path, req_timeout, || {
+                let (url, headers) = self.signed_request(node, method.clone(), path, &body)?;
+                Ok((url, headers, body.clone()))
+            })
+            .await;
+        self.has_changed(node, &method, path);
+        // Whether that one is from the peer is still to be looked at.
+        if answer.is_ok() && path != crate::refusal::HEALTH {
+            let mut heard = self.heard.lock().unwrap();
+            heard.insert(node.into(), crate::peers::Heard::now());
+        }
+        answer
     }
     pub(crate) async fn get<T: DeserializeOwned>(&self, node: &str, path: &str) -> Result<T> {
         self.rpc(node, Method::GET, path, vec![]).await

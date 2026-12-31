@@ -8,6 +8,8 @@ use crate::{
     wire::*,
 };
 use async_trait::async_trait;
+#[cfg(target_os = "linux")]
+use axon_proto::v2::SHIM_PROTOCOL_TERMINAL;
 use axon_proto::{
     address::{InstanceId, PaneBackend, PaneKey, validate_id, validate_node_name},
     term_frame::{CURSOR_VISIBLE, Payload, StreamStatus, Subscribe},
@@ -120,6 +122,30 @@ impl Endpoint {
             receive(&mut s).await
         })
         .await?
+    }
+    /// A shim runs as long as its pane, so an old one goes on doing this in the
+    /// way of its time, which can be to start `ps` for each question. What the
+    /// system tells needs no shim. What only the terminal knows still does:
+    /// one that is too old says nothing of it here, see `terminal_modes`.
+    #[cfg(target_os = "linux")]
+    async fn inspect(&self) -> Result<Vec<ProcessInfo>> {
+        let (pid, start) = (self.hello.child_pid, self.hello.child_start_time);
+        let tells = negotiated_protocol(&self.hello) >= SHIM_PROTOCOL_TERMINAL;
+        let rows =
+            tokio::task::spawn_blocking(move || crate::proc::inspect_program(pid, start, !tells));
+        let mut rows = rows
+            .await
+            .map_err(|e| MuxError::Rejected(e.to_string()))??;
+        if tells && let Some(root) = rows.first_mut() {
+            let (raw, modes) = self.rpc(Action::Terminal).await?;
+            root.tty_raw = raw;
+            root.modes = Some(modes);
+        }
+        Ok(rows)
+    }
+    #[cfg(not(target_os = "linux"))]
+    async fn inspect(&self) -> Result<Vec<ProcessInfo>> {
+        self.rpc(Action::Inspect).await
     }
     async fn rpc_with_offset<T: DeserializeOwned>(&self, action: Action) -> Result<(T, u64)> {
         let budget = match &action {
@@ -603,7 +629,7 @@ impl Mux for NativePtyBackend {
         ep.rpc(Action::Kill(id.clone(), grace)).await
     }
     async fn inspect_pane_processes(&self, pane: &str) -> Result<Vec<ProcessInfo>> {
-        self.endpoint(pane)?.rpc(Action::Inspect).await
+        self.endpoint(pane)?.inspect().await
     }
     async fn subscribe_stream(&self, stream_id: u32, request: Subscribe) -> Result<Subscription> {
         let ep = self.endpoint(request.pane_key.pane_id())?;

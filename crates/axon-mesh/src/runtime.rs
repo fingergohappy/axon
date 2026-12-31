@@ -4,6 +4,7 @@ mod hook;
 pub(crate) mod pages;
 pub(crate) mod reply;
 pub(crate) mod screen;
+pub(crate) mod shown;
 pub(crate) mod transcript;
 
 #[cfg(any(test, target_os = "linux"))]

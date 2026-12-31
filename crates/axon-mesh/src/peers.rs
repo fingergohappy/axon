@@ -134,6 +134,21 @@ pub(super) async fn panes(State(m): State<Mesh>) -> Api<Vec<Value>> {
     views.extend(others);
     Ok(Json(views))
 }
+/// When a peer has last answered.
+#[derive(Clone, Copy)]
+pub(crate) struct Heard {
+    /// It stands still while this host sleeps.
+    at: Instant,
+    pub(crate) time: chrono::DateTime<Utc>,
+}
+
+impl Heard {
+    pub(crate) fn now() -> Self {
+        let (at, time) = (Instant::now(), Utc::now());
+        Self { at, time }
+    }
+}
+
 impl Mesh {
     fn snapshot(&self) -> Result<Value> {
         let s = self.store.snapshot()?;
@@ -183,22 +198,29 @@ impl Mesh {
         Ok(view)
     }
     pub(crate) async fn heartbeat(&self, node: &str) -> Result<bool> {
+        let health = self.ask_health(node, Duration::from_secs(5)).await;
+        self.take_health(node, health).await
+    }
+
+    async fn ask_health(&self, node: &str, patience: Duration) -> PeerHealth {
         let start = Instant::now();
-        let mut h = match timeout(
-            Duration::from_secs(5),
-            self.get::<PeerHealth>(node, refusal::HEALTH),
-        )
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|answer| answer)
-        .and_then(|h| {
-            ensure!(
-                h.node_id == node && h.online,
-                "the answer of another machine"
-            );
-            Ok(h)
-        }) {
-            Ok(h) => h,
+        let mut h = match timeout(patience, self.get::<PeerHealth>(node, refusal::HEALTH))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|answer| answer)
+            .and_then(|h| {
+                ensure!(
+                    h.node_id == node && h.online,
+                    "the answer of another machine"
+                );
+                Ok(h)
+            }) {
+            Ok(h) => {
+                let mut heard = self.heard.lock().unwrap();
+                heard.insert(node.into(), Heard::now());
+                drop(heard);
+                h
+            }
             Err(error) => PeerHealth {
                 node_id: node.into(),
                 online: false,
@@ -214,9 +236,14 @@ impl Mesh {
                 ),
             },
         };
-        self.noted.heartbeat(node, &h.error);
         h.rtt_ms = start.elapsed().as_millis() as u64;
         h.updated_at = Utc::now();
+        h
+    }
+
+    /// Whether to ask again soon.
+    async fn take_health(&self, node: &str, h: PeerHealth) -> Result<bool> {
+        self.noted.heartbeat(node, &h.error);
         let pre_queued = {
             let target_node = node.to_owned();
             self.db(move |m| {
@@ -412,6 +439,66 @@ impl Mesh {
         })
         .await
     }
+
+    /// A peer that sleeps or has lost its network does not say so. If nothing
+    /// was heard of one for a while, it is asked whether it is there, with the
+    /// smallest request there is.
+    pub(super) async fn watch_peers(&self) {
+        const SILENCE: Duration = Duration::from_secs(4);
+        const PATIENCE: Duration = Duration::from_secs(2);
+        let watches = self.peers.keys();
+        let watches = watches.map(|node| self.watch_peer(node, SILENCE, PATIENCE));
+        let mut stop = self.stop.clone();
+        tokio::select! {
+            _ = stop.wait_for(|v| *v) => {}
+            _ = join_all(watches) => {}
+        }
+        // The others end by themselves.
+        std::future::pending().await
+    }
+
+    pub(crate) async fn watch_peer(&self, node: &str, quiet: Duration, patience: Duration) {
+        let is_online = || {
+            let views = self.topologies.lock().unwrap();
+            let host = views.get(node).and_then(|view| view.hosts.first());
+            host.is_some_and(|host| host.online)
+        };
+        let silence = || {
+            let heard = self.heard.lock().unwrap();
+            heard.get(node).map_or(quiet, |last| last.at.elapsed())
+        };
+        let mut is_lost = false;
+        loop {
+            tokio::time::sleep(quiet.saturating_sub(silence()).max(patience / 2)).await;
+            if !is_online() {
+                // Whoever follows its events asks it again and again.
+                continue;
+            }
+            if std::mem::take(&mut is_lost) {
+                self.heartbeat_wake.notify_one();
+            }
+            let start = tokio::time::Instant::now();
+            if silence() < quiet || self.ask_health(node, patience).await.online {
+                continue;
+            }
+            // One lost packet is no reason, and neither is a network that is
+            // changing: then a request can fail at once.
+            tokio::time::sleep_until(start + patience).await;
+            if silence() < quiet {
+                continue;
+            }
+            let health = self.ask_health(node, patience).await;
+            // Something else may have come through in the meantime.
+            if health.online || silence() < quiet {
+                continue;
+            }
+            is_lost = true;
+            if let Err(error) = self.take_health(node, health).await {
+                tracing::warn!(node, %error, "cannot note that a peer is gone");
+            }
+        }
+    }
+
     pub(super) async fn heartbeats(&self) {
         let mut ticks = tokio::time::interval(Duration::from_secs(15));
         let mut recheck = false;
@@ -684,7 +771,7 @@ pub(crate) mod tests {
                 tokio::time::resume();
                 owner
                     .store
-                    .append_event("pane.read", None, json!({"paneKey":"owner:p"}))?;
+                    .append_event("timeline.append", None, json!({}))?;
                 let second = polls.recv().await.unwrap();
                 let Query(query) = Query::<Page>::try_from_uri(&second)?;
                 assert_eq!(query.after_seq, 1);

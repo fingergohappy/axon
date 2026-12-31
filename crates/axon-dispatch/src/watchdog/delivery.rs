@@ -17,6 +17,9 @@ pub struct AlertDelivery {
     pub alert: WatchdogAlert,
     pub sender_node_id: String,
     pub sender_pane_key: Option<PaneKey>,
+    /// The launch that has sent the task. No other one gets the alert, and
+    /// nobody does while it is not known.
+    pub sender_instance: Option<InstanceId>,
     pub attempts: u64,
     /// An uncertain local PTY write must be reconciled before retrying.
     pub in_flight: bool,
@@ -108,8 +111,10 @@ impl WatchdogService {
     pub fn pending(&self) -> Result<Vec<AlertDelivery>> {
         self.store.read(|tx| {
             let mut stmt = tx.prepare_cached(
-                "SELECT alert_json,sender_node_id,sender_pane_key,attempts,in_flight
+                "SELECT alert_json,sender_node_id,sender_pane_key,attempts,in_flight,
+                        state_json ->> 'sender_instance'
                  FROM watchdog_dedup w JOIN dispatches USING(dispatch_id)
+                 LEFT JOIN watchdog_state USING(dispatch_id)
                  WHERE delivery_status='pending_inbox' ORDER BY w.rowid",
             )?;
             let mut rows = stmt.query([])?;
@@ -124,6 +129,10 @@ impl WatchdogService {
                         .transpose()?,
                     attempts: row.get(3)?,
                     in_flight: row.get(4)?,
+                    sender_instance: row
+                        .get::<_, Option<String>>(5)?
+                        .map(|v| v.parse())
+                        .transpose()?,
                 });
             }
             Ok(items)

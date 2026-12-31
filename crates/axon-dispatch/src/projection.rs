@@ -51,9 +51,28 @@ impl Store {
     /// Reject a stale process snapshot and retry after the next lifecycle
     /// change. A short-lived pane may exit entirely between snapshots, or
     /// while the gateway is restarting. Include committed exits too.
-    pub fn publish_topology(&self, expected: i64, mut delta: TopologyDeltaEvent) -> Result<bool> {
+    ///
+    /// `seen` is the last event that the panes contain. They must not undo what
+    /// a later one has told, such as the end of a turn.
+    pub fn publish_topology(
+        &self,
+        expected: i64,
+        seen: i64,
+        mut delta: TopologyDeltaEvent,
+    ) -> Result<bool> {
         self.write(|tx| {
             if revision(tx)? != expected {
+                return Ok(false);
+            }
+            let is_old = !delta.upserted_panes.is_empty()
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE seq>? AND origin_node IS NULL
+                     AND type IN ('pane.state','pane.done','pane.read','pane.meta',
+                                  'session.upsert','session.remove','window.renamed'))",
+                    [seen],
+                    |r| r.get(0),
+                )?;
+            if is_old {
                 return Ok(false);
             }
             let mut stmt = tx.prepare(
@@ -196,13 +215,40 @@ mod tests {
         };
         let stale = db.topology_revision()?;
         db.append_event("pane.exited", None, json!({"paneKey":"owner:p"}))?;
-        assert!(!db.publish_topology(stale, empty())?);
+        assert!(!db.publish_topology(stale, i64::MAX, empty())?);
         let rev = db.topology_revision()?;
-        assert!(db.publish_topology(rev, empty())?);
-        assert!(db.publish_topology(rev, empty())?);
+        assert!(db.publish_topology(rev, i64::MAX, empty())?);
+        assert!(db.publish_topology(rev, i64::MAX, empty())?);
         let events = db.events_after(0, 10)?.events;
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].payload["removedPaneKeys"], json!(["owner:p"]));
+        Ok(())
+    }
+
+    #[test]
+    fn panes_that_were_read_before_a_turn_ended_are_not_published() -> Result<()> {
+        let db = Store::open(":memory:", "owner")?;
+        let pane = json!({
+            "key":"owner:p","backend":"native","paneId":"p","session":"s","windowId":"w",
+            "windowIndex":0,"windowName":"w","paneIndex":0,"windowPaneCount":1,"panePid":1,
+            "paneTty":"","fgCommand":"","cwd":"","title":"","provider":"claude",
+            "state":"running","unreadDone":false,"doneRev":0,"readThrough":0,"hookMsg":"",
+            "displayName":"","dirName":"","summary":"","ctxPct":0,"modelId":"",
+            "modelLabel":"","quotaText":"","quotaPct":0,"pinned":false,"attached":false,
+        });
+        let panes = || -> Result<TopologyDeltaEvent> {
+            Ok(serde_json::from_value(json!({
+                "upsertedPanes":[pane],"removedPaneKeys":[],"reason":"pane_closed"
+            }))?)
+        };
+        let rev = db.topology_revision()?;
+        let seen = db.cursor()?.seq;
+        db.append_event("timeline.append", None, json!({}))?;
+        assert!(db.publish_topology(rev, seen, panes()?)?);
+        let seen = db.cursor()?.seq;
+        db.append_event("pane.done", None, json!({"paneKey":"owner:p"}))?;
+        assert!(!db.publish_topology(rev, seen, panes()?)?);
+        assert!(db.publish_topology(rev, db.cursor()?.seq, panes()?)?);
         Ok(())
     }
 
@@ -339,17 +385,17 @@ mod tests {
         assert!(db.prune_events_before(t0 + 1)? > 0);
         assert_eq!(db.topology_revision()?, 0);
         let cursor = db.cursor()?.seq;
-        assert!(db.publish_topology(0, empty())?);
+        assert!(db.publish_topology(0, i64::MAX, empty())?);
         assert!(db.events_after(cursor, 10)?.events.is_empty());
 
         // 2. Already-published exited pane: pruning both pane.exited and topology.delta does not re-emit.
         db.append_event("pane.exited", None, json!({"paneKey":"owner:old"}))?;
         let rev = db.topology_revision()?;
-        assert!(db.publish_topology(rev, empty())?);
+        assert!(db.publish_topology(rev, i64::MAX, empty())?);
         set_all_ts(t0)?;
         assert!(db.prune_events_before(t0 + 1)? >= 2);
         let cursor = db.cursor()?.seq;
-        assert!(db.publish_topology(0, empty())?);
+        assert!(db.publish_topology(0, i64::MAX, empty())?);
         assert!(db.events_after(cursor, 10)?.events.is_empty());
 
         // 3. Earlier topology.delta pruned while newer unpublished pane.exited remains: never misses close.
@@ -374,20 +420,20 @@ mod tests {
         assert_eq!(db.prune_events_before(t0 + 3600)?, 1);
         let rev = db.topology_revision()?;
         let before_pub = db.cursor()?.seq;
-        assert!(db.publish_topology(rev, empty())?);
+        assert!(db.publish_topology(rev, i64::MAX, empty())?);
         let emitted = db.events_after(before_pub, 10)?.events;
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].event_type, "topology.delta");
         assert_eq!(emitted[0].payload["removedPaneKeys"], json!(["owner:new"]));
         let after_pub = db.cursor()?.seq;
-        assert!(db.publish_topology(rev, empty())?);
+        assert!(db.publish_topology(rev, i64::MAX, empty())?);
         assert!(db.events_after(after_pub, 10)?.events.is_empty());
 
         // 4. Reopened pane key with a live instance is never falsely reported closed.
         db.append_event("pane.exited", None, json!({"paneKey":"owner:live"}))?;
         let rev = db.topology_revision()?;
         let before_pub = db.cursor()?.seq;
-        assert!(db.publish_topology(rev, empty())?);
+        assert!(db.publish_topology(rev, i64::MAX, empty())?);
         assert!(db.events_after(before_pub, 10)?.events.is_empty());
         Ok(())
     }
