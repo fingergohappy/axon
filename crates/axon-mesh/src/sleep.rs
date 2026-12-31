@@ -339,6 +339,18 @@ fn find(rows: &[ProcessInfo]) -> Result<Found<'_>, Refused> {
     })
 }
 
+/// Axon's own hook that Claude starts after each turn, and that only waits for a message
+/// for it. If there is one, it is no longer idle.
+fn waits_for_messages(row: &ProcessInfo) -> bool {
+    match row.argv.as_slice() {
+        [axon, hook, rest @ ..] if base(axon) == "axon" => {
+            hook == "hook" && rest.iter().any(|arg| arg == "--wait")
+        }
+        [shell, script, ..] => is_shell(shell) && base(script) == "axon-hook.sh.wait",
+        _ => false,
+    }
+}
+
 /// The first process that is neither the agent nor one of the helpers that it has
 /// started with itself.
 fn child(
@@ -348,7 +360,8 @@ fn child(
 ) -> Option<&ProcessInfo> {
     let begun = started(agent);
     rows.iter().find(|row| {
-        if row.pid == agent || row.pid == rows[0].pid || row.stat.starts_with('Z') {
+        let is_known = row.pid == agent || row.pid == rows[0].pid;
+        if is_known || row.stat.starts_with('Z') || waits_for_messages(row) {
             return false;
         }
         // The one that the agent itself has started, which this one belongs to.

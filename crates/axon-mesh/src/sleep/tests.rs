@@ -442,6 +442,28 @@ fn only_its_own_helpers_do_not_count_as_work() {
     // A command, however early.
     let command = with(vec![row(11, 10, "zsh -c make"), row(12, 11, "make")]);
     assert_eq!(found(&command, &[(10, 0), (11, 1), (12, 1)]), Some(11));
+    // Axon's own hook waits for messages after each turn, in both ways to start it.
+    let mut waiting = with(vec![
+        row(11, 10, "/bin/sh /s/axon-hook.sh.wait --provider claude"),
+        row(12, 11, "axon hook --wait --provider claude"),
+        row(13, 10, "axon hook --provider claude --wait --json"),
+    ]);
+    let late = [(10, 0), (11, 900), (12, 900), (13, 900), (14, 901)];
+    assert_eq!(found(&waiting, &late), None);
+    // What runs below it is work all the same.
+    waiting.push(row(14, 13, "make"));
+    assert_eq!(found(&waiting, &late), Some(14));
+    // This one asks the user, and others only have a similar name.
+    for other in [
+        "axon hook --provider claude",
+        "axon dispatch --wait",
+        "/bin/sh /s/axon-hook.sh --provider claude",
+        "/bin/sh -c /s/axon-hook.sh.wait;make",
+        "make axon-hook.sh.wait",
+    ] {
+        let rows = with(vec![row(11, 10, other)]);
+        assert_eq!(found(&rows, &[(10, 0), (11, 900)]), Some(11), "{other}");
+    }
     // Nobody knows who has started this one.
     let orphan = with(vec![row(20, 1, "node server")]);
     assert_eq!(found(&orphan, &[(10, 0), (20, 1)]), Some(20));
