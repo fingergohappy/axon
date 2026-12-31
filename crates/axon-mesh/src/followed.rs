@@ -306,7 +306,7 @@ mod tests {
         process::{Child, Command, Stdio},
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+            atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::SeqCst},
         },
     };
 
@@ -327,6 +327,7 @@ mod tests {
 
     use super::*;
     use crate::peers::tests::node;
+    use crate::rest::bootstrap::CachedBootstrap;
 
     /// Two machines. The second one has a window with an agent.
     struct Pair {
@@ -388,7 +389,8 @@ mod tests {
     struct Health {
         asked: AtomicUsize,
         /// So many of the next ones get no answer.
-        to_lose: AtomicUsize,
+        /// Below zero if more were asked than were to be lost.
+        to_lose: AtomicIsize,
         /// They fail at once, as when there is no way to the owner.
         is_refused: AtomicBool,
     }
@@ -419,12 +421,7 @@ mod tests {
                         if health.is_refused.load(SeqCst) {
                             return http::StatusCode::BAD_GATEWAY.into_response();
                         }
-                        let one_less = |n: usize| n.checked_sub(1);
-                        if health
-                            .to_lose
-                            .fetch_update(SeqCst, SeqCst, one_less)
-                            .is_ok()
-                        {
+                        if health.to_lose.fetch_sub(1, SeqCst) > 0 {
                             std::future::pending::<()>().await;
                         }
                     }
@@ -888,6 +885,22 @@ mod tests {
         pair.follow().await?;
         pair.gateway.unfollow("owner");
         let gateway = pair.gateway.clone();
+        let next = gateway
+            .store
+            .projected_cursor("owner")?
+            .context("no cursor")?;
+        let kept = CachedBootstrap {
+            response: Default::default(),
+            log_epoch: next.log_epoch,
+            boot_id: String::new(),
+            event_seq: next.seq,
+            topology_seq: next.seq,
+            answered: chrono::Utc::now(),
+        };
+        {
+            let mut all = gateway.bootstraps.lock().unwrap();
+            all.kept.insert("owner".into(), kept);
+        }
         let turns = async {
             for _ in 0..100 {
                 pair.turn(SessionStatus::Idle, true)?;
@@ -900,10 +913,13 @@ mod tests {
             loop {
                 let look = gateway.db(|m| {
                     let known = m.store.projected_cursor("owner")?.map(|c| c.seq);
-                    Ok((known, m.topologies.lock().unwrap()["owner"].latest_seq))
+                    let panes = m.topologies.lock().unwrap()["owner"].latest_seq;
+                    let sessions = m.bootstraps.lock().unwrap().kept["owner"].event_seq;
+                    Ok((known, panes, sessions))
                 });
-                let (known, seen) = look.await?;
-                assert!(Some(seen) >= known, "{seen} is older than {known:?}");
+                let (known, panes, sessions) = look.await?;
+                assert!(Some(panes) >= known, "{panes} is older than {known:?}");
+                assert!(Some(sessions) >= known, "{sessions}, not {known:?}");
                 tokio::task::yield_now().await;
             }
         };
@@ -972,7 +988,8 @@ mod tests {
             let view = pair.gateway.followed_topology("owner")?;
             Some(view.panes[0].fg_command.clone())
         };
-        assert_eq!(command().as_deref(), Some("sh"));
+        // On macOS it becomes the shell that it stands for.
+        assert!(matches!(command().as_deref(), Some("sh" | "bash")));
         let mut line = pair.program.stdin.take().context("no input")?;
         writeln!(line, "exec sleep 60")?;
         let pid = pair.program.id();
@@ -1075,7 +1092,7 @@ mod tests {
         health.to_lose.store(1, SeqCst);
         timeout(SILENCE * 5, asked(1)).await?;
         stays(SILENCE * 2).await;
-        assert_eq!(health.to_lose.load(SeqCst), 0);
+        assert!(health.to_lose.load(SeqCst) <= 0);
         // For a moment there is no way to it, so a request fails at once.
         health.is_refused.store(true, SeqCst);
         timeout(SILENCE * 5, asked(1)).await?;

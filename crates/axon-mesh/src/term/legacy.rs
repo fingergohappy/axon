@@ -259,6 +259,7 @@ async fn session_shortcuts(mesh: &Mesh, id: &str) -> Vec<Shortcut> {
             mesh.bootstraps
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .kept
                 .get(owner)
                 .and_then(|b| {
                     b.response

@@ -428,10 +428,10 @@ impl Mesh {
             self.db(move |m| {
                 m.store.project_peer(&owner, expected, next, &to_project)?;
                 m.follow_events(&owner, expected, next, &all, asked);
+                m.apply_bootstrap_events(&owner, next, &events);
                 Ok(())
             })
             .await?;
-            self.apply_bootstrap_events(node, next, &events);
         }
         if dispatch_or_exit {
             let owner = node.to_owned();
@@ -628,7 +628,7 @@ mod tests {
                 seq: initial_seq,
             },
         );
-        gw.bootstraps.lock().unwrap().insert(
+        gw.bootstraps.lock().unwrap().kept.insert(
             "owner".into(),
             crate::rest::bootstrap::CachedBootstrap {
                 response: axon_proto::v1::BootstrapResponse::default(),
@@ -681,7 +681,7 @@ mod tests {
             "boot_id change with same log_epoch must keep incremental pulling"
         );
         assert!(
-            !gw.bootstraps.lock().unwrap().contains_key("owner"),
+            !gw.bootstraps.lock().unwrap().kept.contains_key("owner"),
             "stale bootstrap cache must be evicted on boot_id change"
         );
         assert_eq!(
