@@ -171,7 +171,9 @@ fn offline_cache_is_incomplete_and_preserves_last_watermark() -> Result<()> {
     assert_eq!(db.peers()?[0].snapshot_rev, 9);
     health.online = false;
     health.error = "timeout".into();
+    health.version.clear();
     db.cache_peer(&health, None)?;
+    assert_eq!(db.peer_versions()?["other"], "1");
     let host = db.peers()?.pop().unwrap();
     assert!(!host.online && !host.snapshot_complete);
     assert_eq!(host.boot_id, "b");

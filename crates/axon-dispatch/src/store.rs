@@ -157,6 +157,21 @@ impl Store {
         Ok(conn.query_row("SELECT owner_node_id FROM meta", [], |r| r.get(0))?)
     }
 
+    /// For a database that was put back as it was some time ago. What has come
+    /// after that is gone, and its numbers will be given again: with a new epoch
+    /// those who follow the events do not take the new ones for the old.
+    pub fn begin_epoch(path: impl AsRef<Path>) -> Result<()> {
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute(
+            "UPDATE meta SET log_epoch=max(log_epoch+1,?)",
+            [Utc::now().timestamp_micros()],
+        )?;
+        Ok(())
+    }
+
     pub fn open(path: impl AsRef<Path>, owner: &str) -> Result<Self> {
         validate_node_name(owner)?;
         let mut path = path.as_ref();
@@ -593,7 +608,8 @@ impl Store {
                 "INSERT INTO peers_cache(node_id,online,rtt_ms,boot_id,version,snapshot_complete,snapshot_rev,
                     log_epoch,latest_seq,error,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(node_id) DO UPDATE SET online=excluded.online,rtt_ms=excluded.rtt_ms,
-                    boot_id=coalesce(nullif(excluded.boot_id,''),boot_id),version=excluded.version,
+                    boot_id=coalesce(nullif(excluded.boot_id,''),boot_id),
+                    version=coalesce(nullif(excluded.version,''),version),
                     snapshot_complete=excluded.snapshot_complete,
                     snapshot_rev=CASE WHEN excluded.snapshot_complete THEN excluded.snapshot_rev ELSE snapshot_rev END,
                     log_epoch=CASE WHEN excluded.snapshot_complete THEN excluded.log_epoch ELSE log_epoch END,
@@ -634,6 +650,15 @@ impl Store {
                 return Ok(rebooted);
             }
             Ok(false)
+        })
+    }
+
+    /// The version that each machine had when it last answered.
+    pub fn peer_versions(&self) -> Result<std::collections::HashMap<String, String>> {
+        self.read(|tx| {
+            let mut stmt = tx.prepare("SELECT node_id,version FROM peers_cache")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 

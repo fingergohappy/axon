@@ -81,15 +81,22 @@ pub(super) async fn health(State(m): State<Mesh>) -> Json<PeerHealth> {
         online: true,
         rtt_ms: 0,
         boot_id: axon_mux::boot_id(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::update::version().into(),
         updated_at: Utc::now(),
         error: String::new(),
     })
 }
 pub(super) async fn list(State(m): State<Mesh>) -> Api<Value> {
-    let mut peers = m.db(|m| Ok(m.store.peers()?)).await?;
+    let (mut peers, versions) = m
+        .db(|m| Ok((m.store.peers()?, m.store.peer_versions()?)))
+        .await?;
     peers.retain(|p| m.peers.contains_key(&p.id));
-    Ok(Json(json!(peers)))
+    let peers = peers.iter().map(|peer| {
+        let mut row = json!(peer);
+        row["version"] = json!(versions.get(&peer.id));
+        row
+    });
+    Ok(Json(peers.collect()))
 }
 /// What a peer still runs: panes, and headless workers, which are in no
 /// workspace. Older peers do not list the latter.

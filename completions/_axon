@@ -206,6 +206,7 @@ _axon_subcommands() {
     'send:Publish a message and optional files to the Nekox timeline'
     'daemon:Run the axon peer daemon in the foreground'
     'service:Manage the user service for this daemon'
+    'update:Replace Axon by its newest version'
     'pair:Connect a phone with a link or QR code'
     'hook:Forward a provider hook from stdin over the private daemon socket'
     'setup:Install or remove agent hooks without contacting the daemon'

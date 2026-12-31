@@ -52,6 +52,7 @@ mod takes_draft_tests;
 mod templates;
 mod term;
 mod tls;
+pub mod update;
 #[cfg(test)]
 mod waits_tests;
 mod way_out;
@@ -677,7 +678,7 @@ fn bind_local(path: &Path) -> Result<(Local, SocketGuard)> {
 async fn health(State(m): State<Mesh>) -> Api<HealthResponse> {
     Ok(Json(HealthResponse {
         ok: true,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: update::version().into(),
         protocol_version: 1,
         latest_seq: m.db(|m| Ok(m.store.cursor()?.seq)).await?,
         adapter_capabilities: ADAPTER_CAPABILITIES.iter().map(|&c| c.into()).collect(),
