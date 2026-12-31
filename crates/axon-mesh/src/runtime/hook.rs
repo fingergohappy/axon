@@ -526,17 +526,16 @@ impl Mesh {
             record.session.status = SessionStatus::Running;
         }
         let status = record.session.status;
-        if event.provider_id == ProviderId::Agy {
-            let is_over = kind == Event::TurnDone
-                && event.fully_idle == Some(true)
-                && !super::reply::is_interruption(&event.summary);
-            // A subagent that has ended may still wake it, until it does.
-            let is_woken = kind == Event::UserPrompt && status == SessionStatus::Idle;
-            if is_over || is_woken {
-                self.providers.track_tasks(&mut record, |tasks| {
-                    tasks.end_reported(is_over, Utc::now());
-                });
-            }
+        // Nothing goes on any more. No other hook of the agent says that of its subagents: it may end
+        // its turn to wait for one that has just ended.
+        if event.provider_id == ProviderId::Agy
+            && kind == Event::TurnDone
+            && event.fully_idle == Some(true)
+            && !super::reply::is_interruption(&event.summary)
+        {
+            self.providers.track_tasks(&mut record, |tasks| {
+                tasks.end_all_subagents(Utc::now());
+            });
         }
         let done = apply_hook(&mut record, &event);
         // Only a subagent goes on.

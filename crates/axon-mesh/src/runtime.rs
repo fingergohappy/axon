@@ -1594,6 +1594,72 @@ mod agy_background_done_tests {
         Ok(())
     }
 
+    /// The last subagent has ended, and agy is woken by the user or by that subagent.
+    #[tokio::test]
+    async fn agy_may_be_woken_and_end_its_turn_right_after_the_last_subagent() -> Result<()> {
+        use SessionStatus::{Idle, Running};
+        for is_user in [false, true] {
+            let mut agy = Agy::new()?;
+            agy.hook("a", "SessionStart", json!({}))?;
+            agy.log("start", "a")?;
+            agy.stop("main", false)?;
+            agy.stop("a", true)?;
+            assert_eq!(agy.state().await?, (Running, 0));
+            if is_user {
+                let prompt = ChatEntry {
+                    source_id: "s8:0".into(),
+                    role: "user".into(),
+                    text: "And this?".into(),
+                    ..Default::default()
+                };
+                agy.mesh.ingest_for_test(&agy.record()?, prompt)?;
+            } else {
+                agy.log("finish", "a")?;
+            }
+            agy.hook("main", "PreInvocation", json!({"initialNumSteps": 9}))?;
+            assert_eq!(agy.state().await?, (Running, 0));
+            agy.stop("main", false)?;
+            assert_eq!(agy.state().await?, (Running, 0), "{is_user}");
+            agy.passes(4, "a", Some(BackgroundTaskStatus::Done))?;
+            assert_eq!(agy.state().await?, (Running, 0), "{is_user}");
+            agy.passes(6, "a", Some(BackgroundTaskStatus::Done))?;
+            assert_eq!(agy.state().await?, (Idle, 1), "{is_user}");
+            assert_eq!(agy.state().await?, (Idle, 1), "{is_user}");
+            assert_eq!(agy.told()?, ["idle", "running", "done"], "{is_user}");
+        }
+        Ok(())
+    }
+
+    /// Then it waits for the command as if there had been no subagent.
+    #[tokio::test]
+    async fn agy_may_wait_for_a_command_right_after_the_last_subagent() -> Result<()> {
+        use SessionStatus::{Idle, Running};
+        let mut agy = Agy::new()?;
+        agy.hook("a", "SessionStart", json!({}))?;
+        let command = ChatEntry {
+            role: "bg_event".into(),
+            background_events: vec![BackgroundTaskEvent {
+                action: "start".into(),
+                id: "command".into(),
+                kind: Some(BackgroundTaskKind::Shell),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        agy.mesh.ingest_for_test(&agy.record()?, command)?;
+        agy.stop("main", false)?;
+        agy.stop("a", true)?;
+        agy.hook("main", "PreInvocation", json!({"initialNumSteps": 8}))?;
+        agy.stop("main", false)?;
+        assert_eq!(agy.state().await?, (Running, 0));
+        agy.passes(6, "a", Some(BackgroundTaskStatus::Done))?;
+        assert_eq!(agy.state().await?, (Idle, 0));
+        agy.passes(AGY_BG_DONE_FALLBACK_SECS, "", None)?;
+        assert_eq!(agy.state().await?, (Idle, 1));
+        assert_eq!(agy.state().await?, (Idle, 1));
+        Ok(())
+    }
+
     /// Then its steps are counted from there again. The hook of the end is lost.
     #[tokio::test]
     async fn a_reply_after_a_rewind_ends_the_turn() -> Result<()> {

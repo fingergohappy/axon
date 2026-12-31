@@ -228,10 +228,9 @@ impl BackgroundTaskTracker {
         self.end_subagents(now, is_over) && has_waited.is_some() && !self.has_subagent()
     }
 
-    /// Ends the subagents that have reported their end, without a delay. `all`: also the others,
-    /// because the agent says that nothing goes on any more.
-    pub fn end_reported(&mut self, all: bool, now: Time) {
-        self.end_subagents(now, |s| all || matches!(s.report, Some(Report::Ended(_))));
+    /// The agent says that nothing goes on any more.
+    pub fn end_all_subagents(&mut self, now: Time) {
+        self.end_subagents(now, |_| true);
     }
 
     fn has_subagent(&self) -> bool {
