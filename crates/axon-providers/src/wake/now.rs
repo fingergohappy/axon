@@ -133,7 +133,7 @@ fn claude(
         }
     }
     let mode = match mode.as_deref() {
-        Some("default" | "manual") => "manual",
+        Some("default" | "manual") => "default",
         Some("acceptEdits") => "acceptEdits",
         Some("auto") => "auto",
         Some("bypassPermissions") => "bypassPermissions",
@@ -334,7 +334,7 @@ mod tests {
         for (now_in, is) in [
             ("bypassPermissions", "bypassPermissions"),
             ("auto", "auto"),
-            ("default", "manual"),
+            ("manual", "default"),
         ] {
             let records = [mode("bypassPermissions"), mode(now_in)];
             assert_eq!(
