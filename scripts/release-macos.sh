@@ -32,6 +32,7 @@ if [[ $publish ]]; then
     [[ $is_draft == true ]] || fail "$tag is public already"
     built=$(gh api "repos/$repo/commits/$tag" --jq .sha) || fail "GitHub does not know $tag"
     [[ $built == "$(git rev-parse "refs/tags/$tag^{commit}")" ]] || fail "$tag is another commit on GitHub"
+    gh attestation verify --help > /dev/null 2>&1 || fail "this gh is too old for gh attestation"
 fi
 
 # The tag is built, whatever is checked out here.
@@ -93,6 +94,14 @@ for wanted in axon-"$tag"-{aarch64,x86_64}-{apple-darwin,unknown-linux-gnu,unkno
 done
 packages=(*)
 [[ ${#packages[@]} == 10 ]] || fail "there are other files than the packages: ${packages[*]}"
+# Whoever can write to the draft could have changed a package and its sum. Only our workflow, for this tag and this
+# commit, can have said that it built this very file.
+for file in "${packages[@]}"; do
+    [[ $file == *-apple-darwin.tar.gz ]] && continue
+    gh attestation verify "$file" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+        --source-ref "refs/tags/$tag" --source-digest "$built" --signer-digest "$built" --deny-self-hosted-runners > /dev/null ||
+        fail "our workflow has not built $file from $tag"
+done
 shasum -a 256 "${packages[@]}" > "$work/sums"
 
 # The key of the programs that are being published, not of what is checked out here.
