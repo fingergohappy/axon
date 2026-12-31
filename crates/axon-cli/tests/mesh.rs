@@ -24,6 +24,8 @@ mod nekox;
 mod priority;
 #[path = "mesh/retention.rs"]
 mod retention;
+#[path = "mesh/sessions.rs"]
+mod sessions;
 #[path = "mesh/shutdown.rs"]
 mod shutdown;
 #[path = "mesh/templates.rs"]

@@ -60,12 +60,7 @@ impl WorkspaceTreeService {
 
     /// Safe to ACK the mux record after success, including an exact replay.
     pub fn record_exit(&self, record: &ShimExitRecord) -> Result<()> {
-        self.store.write(|tx| {
-            if !accept_exit(tx, record, "")? {
-                return Err(Error::Conflict("unmatched shim exit"));
-            }
-            Ok(())
-        })
+        self.store.write(|tx| record_exit_in_tx(tx, record))
     }
 
     /// The end of a pane whose shim has not told of it. A persisted agent comes
@@ -192,6 +187,13 @@ impl WorkspaceTreeService {
             Ok(report)
         })
     }
+}
+
+pub(crate) fn record_exit_in_tx(tx: &Transaction<'_>, record: &ShimExitRecord) -> Result<()> {
+    if !accept_exit(tx, record, "")? {
+        return Err(Error::Conflict("unmatched shim exit"));
+    }
+    Ok(())
 }
 
 /// The instance that this handshake is of, unless they contradict each other.
