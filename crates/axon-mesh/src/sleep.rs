@@ -19,6 +19,7 @@ use axon_dispatch::{
 use axon_mux::{Mux, MuxError, ProcessInfo, ProcessSnapshot, SpawnRequest};
 use axon_proto::{
     address::{InstanceId, PaneKey},
+    topology::EnvChange,
     v1::ERR_CONFLICT,
     v2::{GateObservation, GateState, PaneLifecycleState},
 };
@@ -44,9 +45,6 @@ mod tests;
 
 /// It may write out what it has in memory.
 const GRACE: Duration = Duration::from_secs(8);
-/// Helpers start their own first, `npx` after a download. What comes later, such as a
-/// browser, may be in use.
-const HELPERS_OF_HELPERS_WITHIN: chrono::Duration = chrono::Duration::seconds(60);
 const LOOK: Duration = Duration::from_millis(100);
 /// It has drawn its input box and nothing more for this long.
 const QUIET: Duration = Duration::from_millis(250);
@@ -60,9 +58,6 @@ const NOT_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// The name that a shell has if it was started here to wake an agent.
 const WAKER: &str = "axon-wake";
 const MOST_AT_ONCE: usize = 256 * 1024;
-/// With this begins why an agent is not woken in another environment. Whoever has read
-/// that and asks again gets it all the same.
-const ENV_CHANGED: &str = "its environment has changed";
 
 /// Settings of agents that are no secrets. They are stored.
 const SETTINGS: &[&str] = &[
@@ -85,7 +80,6 @@ const SETTINGS: &[&str] = &[
 /// These may be secrets, or name an account or a place. They are only compared: the
 /// new launch must get them from where the old one had them.
 const COMPARED: &[&str] = &[
-    "HOME",
     "PATH",
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
@@ -99,24 +93,54 @@ const COMPARED: &[&str] = &[
     "no_proxy",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
     "ANTHROPIC_CUSTOM_HEADERS",
     "CLAUDE_CODE_OAUTH_TOKEN",
-    "AWS_PROFILE",
-    "AWS_REGION",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_API_KEY",
     "GEMINI_API_KEY",
     "OPENAI_API_KEY",
-    "OPENAI_BASE_URL",
     "DEEPSEEK_API_KEY",
     "OPENROUTER_API_KEY",
 ];
+
+/// These say which account it has, and where it gets its answers. They are compared, too,
+/// but are no secrets, so another value is noticed later as well.
+const ACCOUNTS: &[&str] = &[
+    "HOME",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "CLOUD_ML_REGION",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_GEMINI_BASE_URL",
+    "OPENAI_BASE_URL",
+    "DEEPSEEK_BASE_URL",
+    "OPENROUTER_BASE_URL",
+];
+
+/// What is stored, so that the next launch gets the same again.
+fn stored_names(provider: ProviderId) -> impl Iterator<Item = &'static str> {
+    let folders = axon_providers::config_dir_env_keys(provider);
+    folders.iter().chain(SETTINGS).copied()
+}
+
+fn compared_names() -> impl Iterator<Item = &'static str> {
+    COMPARED.iter().chain(ACCOUNTS).copied()
+}
+
+/// A shell can need long for its files while the machine is busy, above all after it has
+/// started.
+const SHELL_WITHIN: Duration = Duration::from_secs(5);
+const SHELL_WITHIN_TO_WAKE: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct Sleep {
@@ -190,6 +214,8 @@ struct Follow {
     begun: Instant,
     /// Its input box was there once.
     was_ready: bool,
+    /// The user has its terminal since before the daemon started, and may have typed.
+    was_shown: bool,
 }
 
 /// What stands in the terminal of an agent that wakes up.
@@ -276,18 +302,32 @@ pub(crate) async fn put_to_sleep(
     Ok(Json(json!({"paneKey":key,"sleep":SleepState::Asleep})))
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Wanted {
+    /// The code of a change of its environment that the user has seen and accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    despite: Option<String>,
+}
+
 pub(crate) async fn wake_up(
     State(m): State<Mesh>,
     peer: Peer,
     UrlPath(key): UrlPath<PaneKey>,
+    Json(req): Json<Wanted>,
 ) -> Api<Value> {
     if m.remote(peer, &key)? {
         let path = format!("/peer/v1/panes/{key}/wake");
-        return Ok(Json(m.post(key.node_id(), &path, &json!({})).await?));
+        return Ok(Json(m.post(key.node_id(), &path, &req).await?));
     }
-    let target = key.clone();
-    let state = m.wake_for(&target, true).await?;
-    Ok(Json(json!({"paneKey":key,"sleep":state})))
+    let state = m.wake_for(&key, req.despite).await?;
+    let mut answer = json!({"paneKey":key,"sleep":state});
+    if state == Some(SleepState::Failed)
+        && let Some(row) = m.sleeper(&key).await?
+    {
+        answer["error"] = json!(row.error);
+        answer["change"] = json!(row.change);
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -384,8 +424,7 @@ fn is_alone(rows: &[ProcessInfo], agent: u32, helpers: &Helpers) -> Result<(), R
     if find(rows)?.agent.pid != agent {
         return Err(Awake::Changed.into());
     }
-    let started = |pid| Some(axon_mux::proc::started_at(pid)?.into());
-    match child(rows, agent, helpers, started) {
+    match child(rows, agent, helpers) {
         Some(child) => Err(Refused::Child(base(&child.comm).into())),
         None => Ok(()),
     }
@@ -485,13 +524,9 @@ fn is_same(agent: &ProcessInfo, row: &ProcessInfo) -> bool {
         && agent.argv[2..] == row.argv[1..]
 }
 
-/// The first process that is neither the agent nor certainly one of its own helpers.
-fn child<'a>(
-    rows: &'a [ProcessInfo],
-    agent: u32,
-    helpers: &Helpers,
-    started: impl Fn(u32) -> Option<chrono::DateTime<Utc>>,
-) -> Option<&'a ProcessInfo> {
+/// The first process that is neither the agent nor certainly one of its own helpers. What
+/// a helper has started, such as a browser, may be in use.
+fn child<'a>(rows: &'a [ProcessInfo], agent: u32, helpers: &Helpers) -> Option<&'a ProcessInfo> {
     let own = rows.iter().find(|row| row.pid == agent);
     let own: Vec<u32> = (rows.iter())
         .filter(|row| row.pid == agent || own.is_some_and(|own| is_same(own, row)))
@@ -502,25 +537,24 @@ fn child<'a>(
         if is_known || row.stat.starts_with('Z') || waits_for_messages(row) {
             return false;
         }
-        // The one that the agent itself has started, which this one belongs to.
-        let mut top = *row;
+        // From here up to the agent, each of them has to be known.
+        let mut one = *row;
         for _ in 0..rows.len() {
-            if own.contains(&top.ppid) {
-                break;
+            if own.contains(&one.ppid) {
+                return !helpers.knows(&one.argv);
             }
-            match rows.iter().find(|p| p.pid == top.ppid) {
-                Some(parent) => top = parent,
-                None => return true,
+            let Some(parent) = rows.iter().find(|p| p.pid == one.ppid) else {
+                return true;
+            };
+            let is_only = rows.iter().filter(|p| p.ppid == parent.pid).count() == 1;
+            let is_started = is_only && axon_providers::helpers::only_starts(&parent.argv);
+            let is_named = helpers.is_part(&parent.argv) && helpers.knows(&one.argv);
+            if !is_started && !is_named {
+                return true;
             }
+            one = parent;
         }
-        let is_early = || {
-            let limit = HELPERS_OF_HELPERS_WITHIN;
-            matches!((started(row.pid), started(top.pid)), (Some(at), Some(from)) if at - from <= limit)
-        };
-        let is_helper = own.contains(&top.ppid)
-            && helpers.knows(&top.argv)
-            && (top.pid == row.pid || is_early());
-        !is_helper
+        true
     })
 }
 
@@ -713,18 +747,25 @@ fn size_of_tty(tty: &str) -> Option<(u16, u16)> {
 
 /// What a new shell of this kind has. It reads its files anew, which may set
 /// variables that the daemon does not have.
-async fn env_of_shell(shell: &[String], env: &EnvMap) -> Option<HashMap<String, String>> {
+async fn env_of_shell(
+    shell: &[String],
+    env: &EnvMap,
+    folder: &str,
+    within: Duration,
+) -> Option<HashMap<String, String>> {
     let mut command = tokio::process::Command::new(&shell[0]);
     command
         .args(&shell[1..])
         .args(["-ic", "env -0"])
         .env_clear()
         .envs(env.iter())
+        // Its files can do something else there.
+        .current_dir(folder)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(5), command.output());
+    let out = tokio::time::timeout(within, command.output());
     let out = out.await.ok()?.ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
     let pairs = text.split('\0').filter_map(|line| {
@@ -1129,9 +1170,7 @@ impl Mesh {
         };
         let file = record.transcript_path.clone();
         let here = record.session.cwd.clone();
-        let mut names = axon_providers::config_dir_env_keys(provider).to_vec();
-        names.extend(SETTINGS);
-        names.extend(COMPARED);
+        let names: Vec<_> = stored_names(provider).chain(compared_names()).collect();
         let looked = tokio::task::spawn_blocking(move || {
             let begun = crate::runtime::process_cwd(pid).unwrap_or_default();
             let folder = match provider {
@@ -1157,24 +1196,29 @@ impl Mesh {
             Root::Agent => &[],
             Root::Shell(shell) => shell,
         };
-        let Some(next) = self.env_of_next(shell).await else {
+        let Some(next) = self.env_of_next(shell, &folder, SHELL_WITHIN).await else {
             return Ok(Err("what its shell sets cannot be read".into()));
         };
-        let mut other: Vec<&&str> = (COMPARED.iter())
-            .filter(|name| env.get(**name) != next.get(**name))
-            .collect();
-        if !shell.is_empty() {
+        let mut other = compared_names()
             // The user may have changed the path since, like everybody does.
-            other.retain(|name| **name != "PATH");
-        }
-        if let Some(name) = other.first() {
+            .filter(|name| shell.is_empty() || *name != "PATH")
+            .filter(|name| env.get(*name) != next.get(*name));
+        if let Some(name) = other.next() {
             return Ok(Err(format!("{name} was set for it alone")));
         }
-        let kept = axon_providers::config_dir_env_keys(provider)
-            .iter()
-            .chain(SETTINGS);
-        let kept = kept.filter_map(|name| Some(((*name).to_owned(), env.get(*name)?.clone())));
-        let needs = COMPARED.iter().filter(|name| env.contains_key(**name));
+        let mut new = stored_names(provider)
+            .filter(|name| *name != axon_mux::proc::LAUNCH_COMMAND_ENV)
+            .filter(|name| !env.contains_key(*name) && next.contains_key(*name));
+        if let Some(name) = new.next() {
+            return Ok(Err(format!("{name} was not set for it")));
+        }
+        let kept = stored_names(provider)
+            .filter_map(|name| Some((name.to_owned(), env.get(name)?.clone())));
+        let needs = compared_names().filter(|name| env.contains_key(*name));
+        let checks = ACCOUNTS.iter().filter_map(|name| {
+            let check = self.check_of(name, env.get(*name)?)?;
+            Some(((*name).to_owned(), check))
+        });
         let argv = wake::resumed(
             provider,
             &again,
@@ -1188,7 +1232,8 @@ impl Mesh {
                 Err(why) => return Ok(Err(why)),
             },
             env: kept.collect(),
-            needs: needs.map(|name| (*name).to_owned()).collect(),
+            needs: needs.map(str::to_owned).collect(),
+            checks: checks.collect(),
             shell: match &found.root {
                 Root::Agent => vec![],
                 Root::Shell(shell) => shell.to_vec(),
@@ -1248,28 +1293,83 @@ impl Mesh {
     }
 
     /// What a new launch gets by itself, from the daemon or from a new shell.
-    async fn env_of_next(&self, shell: &[String]) -> Option<HashMap<String, String>> {
+    async fn env_of_next(
+        &self,
+        shell: &[String],
+        folder: &str,
+        within: Duration,
+    ) -> Option<HashMap<String, String>> {
         match shell.is_empty() {
             true => Some(self.providers.env.clone().into_iter().collect()),
-            false => env_of_shell(shell, &self.providers.env).await,
+            false => env_of_shell(shell, &self.providers.env, folder, within).await,
         }
     }
 
-    /// Whether variables have come or gone since it was put to sleep. Their values are
-    /// not kept anywhere, as they can be secrets, so another value is not noticed.
-    async fn env_change(&self, launch: &Launch) -> Option<String> {
-        let now = self.env_of_next(&launch.shell).await?;
-        COMPARED.iter().find_map(|name| {
-            let (before, now) = (
-                launch.needs.iter().any(|needed| needed == name),
-                now.contains_key(*name),
-            );
-            match (before, now) {
-                (true, false) => Some(format!("{ENV_CHANGED}: {name} is not set any more")),
-                (false, true) => Some(format!("{ENV_CHANGED}: {name} is set now")),
-                _ => None,
-            }
-        })
+    /// Stands for the value of a variable without telling it. None: this machine has no
+    /// secret, and without one the value could be found by trying.
+    fn check_of(&self, name: &str, value: &str) -> Option<String> {
+        let config = &self.config;
+        let secrets = [
+            &config.auth_token,
+            &config.cluster_secret,
+            &config.hook_secret,
+        ];
+        if secrets.iter().all(|secret| secret.is_empty()) {
+            return None;
+        }
+        let key = format!("{secrets:?}");
+        let text = format!("sleep\0{name}\0{value}");
+        Some(axon_proto::auth::compute_hmac(&key, text))
+    }
+
+    /// In what the next launch would differ from the one that was put to sleep, and in
+    /// words why it is not woken because of that. Of a secret, only whether it is there
+    /// is known.
+    async fn env_change(&self, row: &Sleeper, launch: &Launch) -> Option<(EnvChange, String)> {
+        let within = SHELL_WITHIN_TO_WAKE;
+        let now = self.env_of_next(&launch.shell, &row.cwd, within).await;
+        let Some(now) = now else {
+            let change = EnvChange {
+                names: vec![],
+                code: "unread".into(),
+            };
+            return Some((change, "its environment cannot be read".into()));
+        };
+        let had = |name: &str| launch.needs.iter().any(|needed| needed == name);
+        let compared = compared_names().map(|name| (name, had(name)));
+        let stored = stored_names(row.provider)
+            .filter(|name| *name != axon_mux::proc::LAUNCH_COMMAND_ENV)
+            // It gets those that it had.
+            .filter(|name| !launch.env.contains_key(*name))
+            .map(|name| (name, false));
+        let (mut names, mut said, mut all) = (vec![], vec![], String::new());
+        for (name, before) in compared.chain(stored) {
+            let value = now.get(name);
+            let check = value
+                .filter(|_| ACCOUNTS.contains(&name))
+                .and_then(|value| self.check_of(name, value));
+            let was = launch.checks.get(name);
+            let what = match (before, value.is_some()) {
+                (true, false) => "is not set any more",
+                (false, true) => "is set now",
+                (true, true) if was.is_some() && was != check.as_ref() => "has another value",
+                _ => continue,
+            };
+            all += &format!("{name} {what} {}\n", check.unwrap_or_default());
+            said.push(format!("{name} {what}"));
+            names.push(name.to_owned());
+        }
+        if names.is_empty() {
+            return None;
+        }
+        // Only to tell one change from another.
+        let code = axon_proto::auth::compute_hmac("change", all);
+        let change = EnvChange {
+            names,
+            code: code[code.len() - 12..].to_owned(),
+        };
+        let why = format!("its environment has changed: {}", said.join(", "));
+        Some((change, why))
     }
 
     /// Starts it again, unless that is under way. Returns once its terminal is there,
@@ -1277,20 +1377,20 @@ impl Mesh {
     ///
     /// What has begun goes on if whoever asked for it does not wait any longer.
     pub(crate) async fn wake(&self, key: &PaneKey) -> Result<Option<SleepState>> {
-        self.wake_for(key, false).await
+        self.wake_for(key, None).await
     }
 
-    /// `insists`: the user has asked for just this, and so gets it in another environment,
-    /// too, if he was told of that.
-    async fn wake_for(&self, key: &PaneKey, insists: bool) -> Result<Option<SleepState>> {
+    /// `despite`: the user has seen this change of its environment, and wants it all the
+    /// same. That is for this one time.
+    async fn wake_for(&self, key: &PaneKey, despite: Option<String>) -> Result<Option<SleepState>> {
         if !SleepService::new(self.store.clone()).may_be(&key.to_string()) {
             return Ok(None);
         }
         let (mesh, key) = (self.clone(), key.clone());
-        tokio::spawn(async move { mesh.wake_it(&key, insists).await }).await?
+        tokio::spawn(async move { mesh.wake_it(&key, despite).await }).await?
     }
 
-    async fn wake_it(&self, key: &PaneKey, insists: bool) -> Result<Option<SleepState>> {
+    async fn wake_it(&self, key: &PaneKey, despite: Option<String>) -> Result<Option<SleepState>> {
         self.update_is_over().await;
         let limit = Instant::now() + 2 * GRACE;
         let kept = loop {
@@ -1320,23 +1420,30 @@ impl Mesh {
             })
         };
         let launch = kept.launch.clone();
-        let is_told = insists && kept.row.error.starts_with(ENV_CHANGED);
-        let (command, change) = tokio::join!(command_of(&kept), async {
-            match is_told {
-                true => None,
-                false => self.env_change(&launch).await,
-            }
-        });
-        let mut command = command?;
-        if let Some(change) = change {
-            command = Err(change);
+        let (command, other) = tokio::join!(command_of(&kept), self.env_change(&kept.row, &launch));
+        let (mut command, mut change) = (command?, None);
+        // What is wrong with the command comes first: nobody can want that.
+        if command.is_ok()
+            && let Some((other, why)) = other
+            && despite.as_ref() != Some(&other.code)
+        {
+            (command, change) = (Err(why), Some(other));
         }
         // Until somebody follows it, or has noted that it does not start.
         let _starting = Starting::new(self, key);
         let _guard = self.lifecycle.lock().await;
         let target = key.clone();
         let reserved = self
-            .db(move |m| Ok(SleepService::new(m.store.clone()).wake(&target)?))
+            .db(move |m| {
+                let sleep = SleepService::new(m.store.clone());
+                match sleep.wake(&target) {
+                    Err(axon_dispatch::Error::Conflict(why)) => {
+                        sleep.cannot(&target, why)?;
+                        Ok(None)
+                    }
+                    woken => Ok(woken?),
+                }
+            })
             .await?;
         let Some((kept, pane)) = reserved else {
             // Somebody else was faster.
@@ -1344,7 +1451,7 @@ impl Mesh {
         };
         if kept.launch != launch {
             // It has been awake meanwhile.
-            command = command_of(&kept).await?;
+            (command, change) = (command_of(&kept).await?, None);
         }
         self.forget_status(&pane.instance_id);
         self.now_wakes(&pane.instance_id);
@@ -1352,7 +1459,7 @@ impl Mesh {
         #[cfg(test)]
         self.pause("before it is started").await;
         let id = pane.instance_id.clone();
-        let started = self.start_again(key, kept, pane, command).await;
+        let started = self.start_again(key, kept, pane, command, change).await;
         if started.is_err() {
             // Whatever has become of it, somebody has to follow it.
             self.bring_up_later(key.clone(), id);
@@ -1366,8 +1473,10 @@ impl Mesh {
         Kept { row, launch, .. }: Kept,
         pane: PaneInstance,
         command: Result<Vec<String>, String>,
+        change: Option<EnvChange>,
     ) -> Result<Option<SleepState>> {
         let has_folder = Path::new(&row.cwd).is_dir();
+        let change = change.filter(|_| has_folder);
         let was_tried = has_folder && command.is_ok();
         let started = match has_folder {
             false => Err(anyhow::anyhow!("its folder {} is not there", row.cwd)),
@@ -1419,8 +1528,11 @@ impl Mesh {
                 }
                 self.sleep.waking.lock().unwrap().remove(&id);
                 let why = error.to_string();
-                self.db(move |m| Ok(SleepService::new(m.store.clone()).fail(&target, &id, &why)?))
-                    .await?;
+                self.db(move |m| {
+                    let sleep = SleepService::new(m.store.clone());
+                    Ok(sleep.fail(&target, &id, &why, change.as_ref())?)
+                })
+                .await?;
                 Ok(Some(SleepState::Failed))
             }
         }
@@ -1488,6 +1600,7 @@ impl Mesh {
         let mut follow = Follow {
             begun: Instant::now(),
             was_ready: false,
+            was_shown: matches!(self.sleeper(key).await, Ok(Some(row)) if row.is_shown),
         };
         let mut stop = self.stop.clone();
         let mut pause = LOOK;
@@ -1531,18 +1644,21 @@ impl Mesh {
                 follow.was_ready = true;
                 self.write_held(key, id, &row, agent).await? && self.is_up(key, id).await?
             }
-            // The user has ended it or left the conversation. What is held is not for
-            // what is there now.
-            There::OnlyShell if follow.was_ready => {
-                self.give_back(key, id).await?;
+            // The user has ended it, or it has ended after an answer of the user, who may
+            // go on in this shell. Nothing that waits is for that.
+            There::OnlyShell
+                if follow.was_ready || follow.was_shown || self.last_key(id).is_some() =>
+            {
+                self.give_all_back(key, id).await?;
                 self.is_up(key, id).await?
             }
+            // The user has left the conversation. What is held is not for the other one.
             There::Moved if follow.was_ready || row.is_shown => {
                 self.give_back(key, id).await?;
                 self.is_up(key, id).await?
             }
             // It did not start. In the shell nobody finds out why it is not there.
-            There::OnlyShell if self.last_key(id).is_none() => {
+            There::OnlyShell => {
                 self.give_up(key, id).await?;
                 return Ok(true);
             }
@@ -1614,6 +1730,13 @@ impl Mesh {
     async fn give_back(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
         let (key, id) = (key.clone(), id.clone());
         self.db(move |m| Ok(SleepService::new(m.store.clone()).give_back(&key, &id)?))
+            .await
+    }
+
+    /// The same with the messages that wait for its conversation.
+    async fn give_all_back(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
+        let (key, id) = (key.clone(), id.clone());
+        self.db(move |m| Ok(SleepService::new(m.store.clone()).give_all_back(&key, &id)?))
             .await
     }
 
@@ -1823,7 +1946,8 @@ impl Mesh {
         let has_told = (record.hook_at.is_some()).then(|| record.native_session_id == native);
         let is_it = match &own {
             Some(own) => own.session_id == native,
-            None => was_told || has_told == Some(true),
+            // What it said last counts: the user may have begun another one since.
+            None => has_told.unwrap_or(was_told),
         };
         if !is_it && own.is_none() && has_told.is_none() {
             return There::Unknown;

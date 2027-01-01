@@ -254,6 +254,9 @@ enum Command {
     Wake {
         /// Target pane (exact key, unique prefix, or [host:]session/window).
         target: String,
+        /// Although its environment has changed. The refusal names the code of the change.
+        #[arg(long, value_name = "CODE")]
+        despite: Option<String>,
     },
     /// Move a split pane to a new or existing window without stopping it.
     MovePane {
@@ -867,11 +870,20 @@ async fn run(cli: Cli) -> Result<()> {
                 api.control_request(Method::POST, &path, json!({})).await?;
             }
         }
-        Wake { target } => {
+        Wake { target, despite } => {
             let key = resolve_target(&api, &node, &target).await?;
             let path = format!("/panes/{key}/wake");
-            let data = api.control_request(Method::POST, &path, json!({})).await?;
-            ensure!(data["sleep"] != "failed", "it does not wake up");
+            let body = json!({"despite": despite});
+            let data = api.control_request(Method::POST, &path, body).await?;
+            if data["sleep"] == "failed" {
+                let why = field(&data, "error");
+                match data["change"]["code"].as_str() {
+                    Some(code) => anyhow::bail!(
+                        "it does not wake up: {why}. To wake it all the same: axon wake {key} --despite {code}"
+                    ),
+                    None => anyhow::bail!("it does not wake up: {why}"),
+                }
+            }
         }
         RenamePane(options) => options.run(&api, &node).await?,
         RenameSession {

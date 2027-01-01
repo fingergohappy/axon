@@ -536,7 +536,7 @@ fn why_it_does_not_start_is_kept() -> Result<()> {
             f.tree.record_exit(&exit(&pane, None, "spawn_failed"))?;
         }
         f.sleep
-            .fail(&f.pane.pane_key, &pane.instance_id, "no such program")?;
+            .fail(&f.pane.pane_key, &pane.instance_id, "no such program", None)?;
         let row = f.sleep.get(&f.pane.pane_key)?.unwrap();
         assert_eq!(row.state, SleepState::Failed);
         assert_eq!(row.error, "no such program");
@@ -986,5 +986,60 @@ fn a_version_that_does_not_know_of_sleep_stays_out() -> Result<()> {
     f.tree.close_window("w", 1)?;
     assert_eq!(f.state()?, None);
     assert_eq!(version(&f)?, known);
+    Ok(())
+}
+
+/// The process that has got the beginning of a text ends before the rest of it. The next
+/// one would get only that, or a single Enter.
+#[test]
+fn the_next_launch_does_not_get_the_rest() -> Result<()> {
+    for reason in ["exited", "host_rebooted"] {
+        let f = Fixture::new()?;
+        let key = &f.pane.pane_key;
+        f.asleep()?;
+        let (_, pane) = f.sleep.wake(key)?.unwrap();
+        let id = &pane.instance_id;
+        f.tree.mark_live(&hello(&pane))?;
+        f.sleep.hold_keys(key, id, b"rm it\r")?;
+        f.sleep.drain(key, id)?;
+        assert!(f.sleep.will_write(key, id, 5)?);
+        f.sleep.has_written(key, id, true)?;
+        // Only the daemon starts again: the same process gets the rest.
+        f.sleep.doubt(key)?;
+        assert_eq!(f.sleep.held_keys(key, id)?, b"\r");
+        f.tree.record_exit(&exit(&pane, Some(1), reason))?;
+        let (_, next) = f.sleep.wake(key)?.unwrap();
+        assert!(
+            f.sleep.held_keys(key, &next.instance_id)?.is_empty(),
+            "{reason}"
+        );
+        assert_eq!(f.sleep.unsent()?[&key.to_string()].keys, b"\r");
+        // What is typed for that one is its own.
+        assert!(f.sleep.hold_keys(key, &next.instance_id, b"ls")?);
+        assert_eq!(f.sleep.held_keys(key, &next.instance_id)?, b"ls");
+    }
+    Ok(())
+}
+
+/// Without its session, what waits for it would belong to nobody.
+#[test]
+fn one_whose_session_is_gone_is_not_started() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = &f.pane.pane_key;
+    f.asleep()?;
+    f.sql("UPDATE sessions SET active=0")?;
+    let before = f.sleep.get(key)?;
+    let why = f.sleep.wake(key).unwrap_err();
+    assert!(matches!(why, Error::Conflict(_)), "{why}");
+    // Nothing of it was done.
+    assert_eq!(f.sleep.get(key)?, before);
+    f.sleep.cannot(key, "gone")?;
+    let row = f.sleep.get(key)?.unwrap();
+    assert_eq!(
+        (row.state, row.error.as_str()),
+        (SleepState::Failed, "gone")
+    );
+    f.sql("UPDATE sessions SET active=1")?;
+    assert!(f.sleep.wake(key)?.is_some());
     Ok(())
 }

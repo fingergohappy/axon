@@ -199,10 +199,24 @@ pub struct PaneSleep {
     /// Why it did not wake up.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// If that is because it would come back in another environment. The user can want it
+    /// all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<EnvChange>,
     /// The size of the screen that `peek` gives.
     pub cols: u16,
     pub rows: u16,
     pub since: DateTime<Utc>,
+}
+
+/// In what the environment of an agent differs from the one that it had.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvChange {
+    /// The variables. None: nobody knows, as it could not be read.
+    pub names: Vec<String>,
+    /// Stands for just this change. Whoever has shown it to the user, and wakes the agent
+    /// because the user wants that, names it.
+    pub code: String,
 }
 
 /// What the user has typed for an agent that woke up, and that may not have arrived.

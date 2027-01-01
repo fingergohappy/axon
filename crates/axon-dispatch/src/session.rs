@@ -731,6 +731,19 @@ impl SessionService {
                 if goes_on {
                     let (pane, run) = (&record.pane_key, &record.run_id);
                     crate::dispatch::move_prompts(tx, pane, &record.instance_id, run)?;
+                    // They were written for the conversation that it was to go on with.
+                    // The user says whether they are for this one.
+                    if wakes_up
+                        && old.native_session_id != record.native_session_id
+                        && crate::sleep::has_another(
+                            tx,
+                            &record.instance_id,
+                            &record.native_session_id,
+                        )?
+                        && crate::dispatch::hold_prompts(tx, &key, &record.instance_id)?
+                    {
+                        s.queue_paused = true;
+                    }
                 } else if old.active {
                     let (pane, instance) = (&old.pane_key, &old.instance_id);
                     crate::dispatch::retire_prompts(tx, pane, instance)?;

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axon_proto::{
     address::{InstanceId, PaneKey},
-    topology::{PaneSleep, UnsentText},
+    topology::{EnvChange, PaneSleep, UnsentText},
     v1::ProviderId,
     v2::{GateObservation, GateState, PaneLifecycleState, ShimExitRecord},
 };
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS sleeping_agents (
     cols INTEGER NOT NULL,
     rows INTEGER NOT NULL,
     error TEXT NOT NULL DEFAULT '',
+    change_json TEXT,
     keys BLOB NOT NULL DEFAULT x'',
     shown INTEGER NOT NULL DEFAULT 0,
     asked INTEGER NOT NULL DEFAULT 0,
@@ -118,6 +119,10 @@ pub struct Launch {
     /// of them is missing, it might come back with another account.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
+    /// Of those that decide about its account and where it gets its answers: what their
+    /// values can be compared with. Never of a secret.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, String>,
     /// The shell that it was started in, and that comes back after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shell: Vec<String>,
@@ -148,6 +153,8 @@ pub struct Sleeper {
     pub cols: u16,
     pub rows: u16,
     pub error: String,
+    /// It has failed because of this, and the user has to say whether it may.
+    pub change: Option<EnvChange>,
     /// Clients show its terminal, though its input box is not there yet.
     pub is_shown: bool,
     /// What was held is being written. New keys come after it.
@@ -203,6 +210,7 @@ impl Sleeper {
         (!self.is_shown).then(|| PaneSleep {
             state: self.state.as_str().into(),
             error: self.error.clone(),
+            change: self.change.clone(),
             cols: self.cols,
             rows: self.rows,
             since: DateTime::from_timestamp(self.slept_at, 0).unwrap_or_default(),
@@ -472,11 +480,15 @@ impl SleepService {
             let name = key.to_string();
             // Without a process: the new one is no other agent. It has not reported
             // anything yet.
-            tx.execute(
+            let moved = tx.execute(
                 "UPDATE sessions SET instance_id=?3,process='',hook_at=NULL,state_known=0
                  WHERE pane_key=?1 AND instance_id=?2 AND active=1",
                 params![name, old, new],
             )?;
+            if moved != 1 {
+                // Its session has gone, and what waits for it would have nobody.
+                return Err(Error::Conflict("its conversation is not known any more"));
+            }
             tx.execute(
                 "UPDATE delivery_queue SET instance_id=?3 WHERE pane_key=?1 AND instance_id=?2",
                 params![name, old, new],
@@ -546,7 +558,13 @@ impl SleepService {
     }
 
     /// It could not even be started. That may have been recorded already.
-    pub fn fail(&self, key: &PaneKey, instance: &InstanceId, why: &str) -> Result<()> {
+    pub fn fail(
+        &self,
+        key: &PaneKey,
+        instance: &InstanceId,
+        why: &str,
+        change: Option<&EnvChange>,
+    ) -> Result<()> {
         let tree = crate::WorkspaceTreeService::new(self.0.clone());
         let end = ShimExitRecord {
             pane_id: key.pane_id().into(),
@@ -564,7 +582,17 @@ impl SleepService {
             if row.instance_id != instance.as_str() {
                 return Ok(());
             }
-            set_state(tx, key, SleepState::Failed, None, why)
+            fail(tx, key, why, change)
+        })
+    }
+
+    /// It cannot be started at all.
+    pub fn cannot(&self, key: &PaneKey, why: &str) -> Result<()> {
+        self.0.write(|tx| match load(tx, key)? {
+            Some(row) if row.state == SleepState::Asleep || row.state == SleepState::Failed => {
+                fail(tx, key, why, None)
+            }
+            _ => Ok(()),
         })
     }
 
@@ -666,6 +694,25 @@ impl SleepService {
                 params![key.to_string(), instance.as_str()],
             )?;
             doubt(tx, key)
+        })
+    }
+
+    /// The agent has gone while it woke up, and the user has the shell that was left. The
+    /// messages for the conversation would go with the agent, so the user gets them, too.
+    pub fn give_all_back(&self, key: &PaneKey, instance: &InstanceId) -> Result<()> {
+        self.give_back(key, instance)?;
+        self.0.write(|tx| {
+            if load(tx, key)?.is_none_or(|row| row.instance_id != instance.as_str()) {
+                return Ok(());
+            }
+            let texts = crate::dispatch::take_prompts(tx, key, instance)?;
+            if texts.is_empty() {
+                return Ok(());
+            }
+            let is_below = unsent(tx)?.contains_key(&key.to_string());
+            let above = if is_below { "\n\n" } else { "" };
+            set_aside(tx, key, format!("{above}{}", texts.join("\n\n")).as_bytes())?;
+            tell(tx, key)
         })
     }
 
@@ -877,6 +924,16 @@ fn set_aside(tx: &Transaction<'_>, key: &PaneKey, keys: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The process that has got the first of what is held has ended. The next one must not
+/// get the rest: the end of a text, or a single Enter.
+fn doubt_the_rest(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE sleeping_agents SET writing=length(keys) WHERE pane_key=? AND draining=1",
+    )?
+    .execute([key.to_string()])?;
+    doubt(tx, key)
+}
+
 fn doubt(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
     let keys: Option<Vec<u8>> = tx
         .prepare_cached("SELECT keys FROM sleeping_agents WHERE pane_key=? AND writing>0")?
@@ -990,6 +1047,10 @@ fn row(r: &Row<'_>) -> Result<Sleeper> {
         cols: r.get("cols")?,
         rows: r.get("rows")?,
         error: r.get("error")?,
+        change: r
+            .get::<_, Option<String>>("change_json")?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?,
         is_shown: r.get("shown")?,
         is_draining: r.get("draining")?,
         slept_at: r.get("slept_at")?,
@@ -998,7 +1059,7 @@ fn row(r: &Row<'_>) -> Result<Sleeper> {
 
 /// All that `row` reads. The last screen, the launch and the keys can be long.
 const ROW: &str = "SELECT pane_key,window_id,instance_id,state,provider,native_session_id,cwd,
-    cols,rows,error,shown,draining,slept_at FROM sleeping_agents";
+    cols,rows,error,change_json,shown,draining,slept_at FROM sleeping_agents";
 
 pub(crate) fn load(tx: &Transaction<'_>, key: &PaneKey) -> Result<Option<Sleeper>> {
     let mut stmt = tx.prepare_cached(&format!("{ROW} WHERE pane_key=?"))?;
@@ -1174,13 +1235,25 @@ fn set_state(
     error: &str,
 ) -> Result<()> {
     // Whatever was being written went to a launch that is no more.
-    doubt(tx, key)?;
+    doubt_the_rest(tx, key)?;
     tx.execute(
-        "UPDATE sleeping_agents SET state=?2,shown=0,asked=0,draining=0,doubted=0,instance_id=coalesce(?3,instance_id),error=?4,
+        "UPDATE sleeping_agents SET state=?2,shown=0,asked=0,draining=0,doubted=0,instance_id=coalesce(?3,instance_id),error=?4,change_json=NULL,
          updated_at=unixepoch() WHERE pane_key=?1",
         params![key.to_string(), state.as_str(), instance, error],
     )?;
     tell(tx, key)
+}
+
+fn fail(tx: &Transaction<'_>, key: &PaneKey, why: &str, change: Option<&EnvChange>) -> Result<()> {
+    set_state(tx, key, SleepState::Failed, None, why)?;
+    if let Some(change) = change {
+        tx.execute(
+            "UPDATE sleeping_agents SET change_json=?2 WHERE pane_key=?1",
+            params![key.to_string(), serde_json::to_string(change)?],
+        )?;
+        tell(tx, key)?;
+    }
+    Ok(())
 }
 
 /// The end of a launch that was put to sleep, or that did not come up again. True if
@@ -1263,6 +1336,15 @@ pub(crate) fn is_of(tx: &Transaction<'_>, pane: &str, instance: &str) -> Result<
         .query_row([pane, instance], |_| Ok(()))
         .optional()?
         .is_some())
+}
+
+/// Whether an agent that wakes up has another conversation than the one it had.
+pub(crate) fn has_another(tx: &Transaction<'_>, instance: &str, native: &str) -> Result<bool> {
+    let sql = "SELECT native_session_id<>?2 FROM sleeping_agents WHERE instance_id=?1";
+    let is_another = tx
+        .prepare_cached(sql)?
+        .query_row([instance, native], |r| r.get(0));
+    Ok(is_another.optional()?.unwrap_or(false))
 }
 
 /// What may be stored of the session of a launch.

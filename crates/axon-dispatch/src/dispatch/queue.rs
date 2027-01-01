@@ -852,6 +852,45 @@ pub(crate) fn move_prompts(
     Ok(())
 }
 
+/// Nothing goes out of the queue before the user wants it to go on. False if no prompt of
+/// the user is in it.
+pub(crate) fn hold_prompts(tx: &Transaction<'_>, pane: &PaneKey, instance: &str) -> Result<bool> {
+    let key = pane.to_string();
+    let waits: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_queue WHERE pane_key=?1 AND instance_id=?2
+             AND dispatch_id IS NULL AND status='queued')",
+        [&key, instance],
+        |r| r.get(0),
+    )?;
+    if waits && tx.execute("INSERT OR IGNORE INTO paused_queues VALUES(?)", [&key])? > 0 {
+        emit(tx, "queue.paused", json!({"paneKey":pane,"paused":true}))?;
+    }
+    Ok(waits)
+}
+
+/// The prompts of the user for this launch, as the agent would have got them. They are
+/// not in the queue any more.
+pub(crate) fn take_prompts(
+    tx: &Transaction<'_>,
+    pane: &PaneKey,
+    instance: &InstanceId,
+) -> Result<Vec<String>> {
+    let key = pane.to_string();
+    let of_it = "pane_key=?1 AND instance_id=?2 AND dispatch_id IS NULL AND status='queued'";
+    let texts = tx
+        .prepare(&format!(
+            "SELECT prompt_json ->> 'text' FROM delivery_queue WHERE {of_it} ORDER BY position,id"
+        ))?
+        .query_map([&key, instance.as_str()], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if !texts.is_empty() {
+        let sql = format!("DELETE FROM delivery_queue WHERE {of_it}");
+        tx.execute(&sql, [&key, instance.as_str()])?;
+        sync_prompts(tx, pane, None)?;
+    }
+    Ok(texts)
+}
+
 /// An agent that was restored has a session of its own. What the user has written
 /// for the one before belongs to it now.
 pub(crate) fn adopt_prompts(

@@ -848,7 +848,10 @@ impl<'a> Sleeper<'a> {
             let shown = machine.said(&["peek", &self.0.key]);
             shown.contains("good-morning").then_some(())
         });
-        assert_eq!(machine.status_of(&message), "delivered");
+        // Its text is there a moment before Return.
+        eventually("its delivery", || {
+            (machine.status_of(&message) == "delivered").then_some(())
+        });
         assert_eq!(self.runs(), 1);
     }
 }

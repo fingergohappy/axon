@@ -67,6 +67,51 @@ fn base(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// A program that has given itself a title has all of it in one word.
+fn words(argv: &[String]) -> Vec<&str> {
+    argv.iter().flat_map(|a| a.split_whitespace()).collect()
+}
+
+/// Whether this program has nothing to do but to start one other, which it was told, and
+/// to wait for its end: `npx`, `uvx` and the like, and a shell with a single command. If
+/// it is a helper, so is its only child, whatever that is called.
+pub fn only_starts(argv: &[String]) -> bool {
+    let all = words(argv);
+    let Some(mut program) = all.first().map(|word| base(word)) else {
+        return false;
+    };
+    if matches!(program, "sh" | "bash" | "dash" | "zsh") {
+        let line = match argv {
+            [_, option, line, ..] if option == "-c" => line,
+            _ => return false,
+        };
+        return !line.contains(['&', '|', ';', '\n', '`', '(', '<', '>']);
+    }
+    let mut rest = &all[1..];
+    if matches!(program, "node" | "bun")
+        && let Some(script) = rest.first().map(|word| base(word))
+    {
+        let script = script.split_once('.').map_or(script, |(name, _)| name);
+        let script = script.trim_end_matches("-cli");
+        if matches!(script, "npm" | "npx" | "pnpm" | "pnpx" | "yarn") {
+            (program, rest) = (script, &rest[1..]);
+        }
+    }
+    let verbs: &[&str] = match program {
+        "npx" | "pnpx" | "bunx" | "uvx" => return true,
+        "npm" => &["exec", "x", "run", "run-script", "start"],
+        "pnpm" | "yarn" => &["dlx", "exec", "run", "start"],
+        "bun" => &["x"],
+        "uv" => &["run", "uvx"],
+        "pipx" => &["run"],
+        _ => return false,
+    };
+    // Options may stand before it, some of them with a word of their own.
+    rest.iter()
+        .take_while(|word| **word != "--")
+        .any(|word| verbs.contains(word))
+}
+
 /// The map of servers in there, and only that: other settings name commands, too.
 fn servers_in(all: &Value, root: Option<&Path>) -> Vec<Server> {
     let expand = |text: &str| match root {
@@ -180,17 +225,22 @@ impl Helpers {
         Self { provider, servers }
     }
 
+    /// Whether this is a part of the agent, which can start its helpers, too.
+    pub fn is_part(&self, argv: &[String]) -> bool {
+        let words = words(argv);
+        let word = |at: usize| words.get(at).map(|word| base(word)).unwrap_or_default();
+        self.provider == ProviderId::Codex
+            && (word(0) == "codex-code-mode-host" || word(0) == "codex" && word(1) == "app-server")
+    }
+
     /// Whether this is certainly one of them.
     pub fn knows(&self, argv: &[String]) -> bool {
-        // A program that has given itself a title has all of it in one word.
-        let words: Vec<&str> = argv.iter().flat_map(|a| a.split_whitespace()).collect();
+        let words = words(argv);
         let Some(program) = words.first().map(|word| base(word)) else {
             return false;
         };
         let script = words.get(1).map(|word| base(word)).unwrap_or_default();
-        if self.provider == ProviderId::Codex
-            && (program == "codex-code-mode-host" || program == "codex" && script == "app-server")
-        {
+        if self.is_part(argv) {
             return true;
         }
         let is_run = INTERPRETERS.contains(&program);
@@ -225,6 +275,39 @@ mod tests {
 
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_runner_only_starts_what_it_was_told() {
+        // As they were seen with real servers.
+        for line in [
+            "npm exec @playwright/mcp@latest --headless",
+            "node /usr/bin/npx -y chrome-mcp@latest",
+            "/v/uv tool uvx mcp-server-time",
+            "/v/uv tool run mcp-server-time",
+            "/v/uv run --with mcp-server-time python -m mcp_server_time",
+            "uv --directory /srv/mcp run server.py",
+            "/v/node /v/pnpm/bin/pnpm dlx some-mcp",
+        ] {
+            assert!(only_starts(&words(line)), "{line}");
+        }
+        let shell = |line: &str| ["sh", "-c", line].map(str::to_owned);
+        assert!(only_starts(&shell("mcp-server --stdio")));
+        for line in ["make & serve", "a; b", "a && b", "x $(y)"] {
+            assert!(!only_starts(&shell(line)), "{line}");
+        }
+        for line in [
+            "node server.js",
+            "python3 -m some_mcp",
+            "npm install",
+            "npm exec-other",
+            "uv pip install run-it",
+            "bash start.sh",
+            "docker run image",
+            "",
+        ] {
+            assert!(!only_starts(&words(line)), "{line}");
+        }
     }
 
     #[test]

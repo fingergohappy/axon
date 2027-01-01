@@ -693,7 +693,7 @@ mod tests {
         let (_, pane) = sleep.wake(&key)?.context("it does not sleep")?;
         pair.compare("it wakes up").await?;
         assert_eq!(state().await?.as_deref(), Some("waking"));
-        sleep.fail(&key, &pane.instance_id, "no")?;
+        sleep.fail(&key, &pane.instance_id, "no", None)?;
         pair.compare("it cannot").await?;
         assert_eq!(state().await?.as_deref(), Some("failed"));
         let (_, pane) = sleep.wake(&key)?.context("it does not sleep")?;
