@@ -19,7 +19,7 @@ use axon_mux::{Mux, ProcessInfo, ProcessSnapshot, SpawnRequest};
 use axon_proto::{
     address::{InstanceId, PaneKey},
     topology::EnvChange,
-    v1::{ERR_AGENT_STARTING, ERR_CONFLICT},
+    v1::{ERR_AGENT_STARTING, ERR_BAD_REQUEST, ERR_CONFLICT},
     v2::{GateObservation, GateState, PaneLifecycleState},
 };
 use axon_providers::{EnvMap, OwnStatus, ProviderId, helpers::Helpers, wake};
@@ -1614,8 +1614,9 @@ impl Mesh {
     async fn has_box_for(&self, key: &PaneKey, typed: &Typed) -> Result<bool> {
         let id = &typed.instance;
         let limit = Instant::now() + BOX_WITHIN;
+        // Every command contains an empty one, so it would fit any agent.
         if typed.conversation.is_empty() {
-            return Ok(false);
+            return Err(error(ERR_BAD_REQUEST, "no conversation"));
         }
         loop {
             // For one that sleeps there is none.

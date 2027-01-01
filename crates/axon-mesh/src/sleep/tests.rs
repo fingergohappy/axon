@@ -1781,9 +1781,9 @@ async fn it_tells_whether_its_box_takes_text() -> Result<()> {
     let asked = Instant::now();
     assert!(!mesh.has_box_for(key, &first).await?);
     assert!(asked.elapsed() < BOX_WITHIN, "that launch has gone");
-    for other in ["walk", ""] {
-        assert!(!mesh.has_box_for(key, &nap.typed(other).await?).await?);
-    }
+    assert!(!mesh.has_box_for(key, &nap.typed("walk").await?).await?);
+    // Nobody can tell whether that is the one.
+    assert!(mesh.has_box_for(key, &nap.typed("").await?).await.is_err());
     for (from, to, takes) in [
         ("\"idle\"", "\"busy\"", true),
         ("\"busy\"", "\"waiting\"", false),
@@ -1799,15 +1799,6 @@ async fn it_tells_whether_its_box_takes_text() -> Result<()> {
     typist.types("x")?;
     nap.again("x").await?;
     assert!(!mesh.has_box_for(key, &typed).await?);
-    nap.end().await;
-
-    // Nothing has told of its conversation, and the client does not know it either.
-    let nap = Nap::new().await?;
-    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
-    let file = format!("config/sessions/{}.json", nap.pid().await?);
-    std::fs::remove_file(nap.f.dir().join(file))?;
-    rusqlite_at(mesh)?.execute("UPDATE sessions SET native_session_id=''", [])?;
-    assert!(!mesh.has_box_for(key, &nap.typed("").await?).await?);
     nap.end().await;
     Ok(())
 }
