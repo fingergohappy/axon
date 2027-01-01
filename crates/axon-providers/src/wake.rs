@@ -287,6 +287,15 @@ pub fn again(provider: ProviderId, argv: &[String]) -> Result<Again, String> {
     if provider == ProviderId::OpenCode {
         return Err("OpenCode cannot be put to sleep yet".into());
     }
+    // pi writes its title over its command. Only macOS still tells how many words there were,
+    // and up to two are `node` and its script.
+    let hides = provider == ProviderId::Pi
+        && argv
+            .split_first()
+            .is_some_and(|(title, rest)| title == "pi" && rest.iter().all(String::is_empty));
+    if hides && !(cfg!(target_os = "macos") && argv.len() <= 2) {
+        return Err("it does not show with which options it was started".into());
+    }
     let at = provider_command_index(argv).ok_or("its command is not known")?;
     // One that was found by its name is found again after an update. The path of an
     // interpreter or of a version is not.
@@ -494,5 +503,20 @@ mod tests {
         for id in ["", "-x", "a b", "../x"] {
             assert!(resumed(Claude, &one, id, "", "").is_err(), "{id}");
         }
+    }
+    /// pi writes its title over its command. macOS still tells how many words there were.
+    #[test]
+    fn options_that_it_hides_are_not_left_out() {
+        let hidden = |blank: usize| {
+            let words = std::iter::once("pi").chain(std::iter::repeat_n("", blank));
+            again(
+                ProviderId::Pi,
+                &words.map(str::to_owned).collect::<Vec<_>>(),
+            )
+        };
+        assert!(hidden(2).is_err());
+        // `node` and its script.
+        assert_eq!(hidden(1).is_ok(), cfg!(target_os = "macos"));
+        assert_eq!(hidden(0).is_ok(), cfg!(target_os = "macos"));
     }
 }
