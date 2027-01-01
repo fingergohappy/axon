@@ -254,8 +254,7 @@ impl Presence {
         open.values().flatten().cloned().collect()
     }
 
-    /// The sessions that any client shows, as far as this machine knows, and the panes that
-    /// are on the screen of a computer.
+    /// The sessions that any client shows, as far as this machine knows.
     pub(crate) fn sessions_shown(&self) -> HashSet<String> {
         let mut all = self.open();
         let now = Instant::now();
@@ -319,14 +318,6 @@ impl Client {
         out: &mpsc::Sender<EventEnvelope>,
     ) -> Result<()> {
         match msg["type"].as_str() {
-            // The panes on the screen of a computer. That is only for their sleep: it says
-            // nothing of whether the user is there.
-            Some("client.state") if msg["paneKeys"].is_array() => {
-                let keys = serde_json::from_value(msg["paneKeys"].clone())?;
-                let keys = focus::parse(keys)?;
-                self.show(keys.clone());
-                m.note_sessions_shown(keys);
-            }
             Some("client.state") => self.foreground(
                 !msg["state"]
                     .as_str()
@@ -744,44 +735,5 @@ mod tests {
         let mut empty = json!({"id":""});
         normalize_host_id(&mut empty);
         assert!(empty.get("hostId").is_none());
-    }
-
-    /// What is on the screen of a computer is only for the sleep of agents. The phone hears of
-    /// everything as before.
-    #[tokio::test]
-    async fn what_is_on_screen_changes_nothing_for_others() -> Result<()> {
-        let f = crate::agent_fixture::AgentFixture::new().await?;
-        let (mesh, key) = (&f.mesh, &f.pane.pane_key);
-        let (mut feed, mut mac) = subscribe(mesh, "mac".into(), None).await?;
-        let (_phone_feed, mut phone) = subscribe(mesh, "phone".into(), None).await?;
-        phone.foreground(false);
-        let (out, _events) = mpsc::channel(8);
-        let now = || {
-            let devices = ["mac", "phone"].map(|device| mesh.presence.active(Some(device)));
-            (devices, mesh.desktop_presence.is_active())
-        };
-        let before = now();
-        let shown = json!({"type":"client.state","paneKeys":[key]});
-        mac.command(mesh, &shown, &out).await?;
-        assert_eq!(now(), before);
-        assert_eq!(
-            mesh.presence.sessions_shown(),
-            HashSet::from([key.to_string()])
-        );
-        // Also if it was in the background: the message does not say that it is not.
-        mac.foreground(false);
-        let before = now();
-        mac.command(mesh, &shown, &out).await?;
-        assert_eq!(now(), before);
-        assert!(mesh.presence.sessions_shown().is_empty());
-        // The agent is done.
-        f.report(axon_proto::v1::SessionStatus::Running)?;
-        f.report(axon_proto::v1::SessionStatus::Idle)?;
-        let sessions = axon_dispatch::SessionService::new(mesh.store.clone());
-        let record = sessions.by_pane(&key.to_string())?.unwrap();
-        assert!(crate::push::tests::reaches(mesh, &record, "phone").await?);
-        // It still gets every event.
-        assert!(feed.view.is_none() && feed.focus.try_recv().is_err());
-        Ok(())
     }
 }

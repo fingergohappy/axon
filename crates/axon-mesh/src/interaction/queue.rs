@@ -277,13 +277,17 @@ async fn submit(
     let paste = checked_paste(&paste)?;
     let key = r.pane_key.parse()?;
     let mut r = r;
+    let mut has_woken = false;
     if let Some(gate) = m.gate_of_sleeper(&key).await? {
+        #[cfg(test)]
+        m.pause("it was seen asleep").await;
         let (now, text) = (r.clone(), paste.clone());
         let waits = wait_for_sleeper(m, now, item.clone(), text, gate, &message_id, mode);
         if let Some(result) = waits.await? {
             return Ok(result);
         }
         r = since(m, &r).await?;
+        has_woken = true;
     }
     let (way, no_esc) = Box::pin(make_way(m, &r, esc, &paste, mode, on_computer)).await?;
     // An ordinary message may get there without Esc.
@@ -321,6 +325,11 @@ async fn submit(
             (None, gate)
         }
     };
+    if has_woken && observed.run_id.is_none() {
+        // It was seen asleep, and may have gone back to its shell since. What is put into
+        // the queue of that would be gone without a word.
+        return Err(refusal_error(Refusal::NotFound));
+    }
     if refusal.is_none() && observed.state == GateState::Waiting {
         refusal = Some(Refusal::Menu);
     }

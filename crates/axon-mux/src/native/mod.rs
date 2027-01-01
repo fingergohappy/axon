@@ -449,7 +449,7 @@ impl NativePtyBackend {
             pane_key,
             // It neither writes nor resizes.
             is_owner: false,
-            tells_shown: false,
+            hidden: false,
             cols: 80,
             rows: 24,
         };

@@ -4,7 +4,6 @@
 //! Whatever is not certain keeps an agent awake: that only costs memory.
 use std::{
     collections::{HashMap, HashSet},
-    io::ErrorKind,
     path::Path,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -16,11 +15,11 @@ use axon_dispatch::{
     sleep::{Awake, Bedtime, Kept, Launch, SleepState, Sleeper, Stay, Wish},
     tree::PaneInstance,
 };
-use axon_mux::{Mux, MuxError, ProcessInfo, ProcessSnapshot, SpawnRequest};
+use axon_mux::{Mux, ProcessInfo, ProcessSnapshot, SpawnRequest};
 use axon_proto::{
     address::{InstanceId, PaneKey},
     topology::EnvChange,
-    v1::ERR_CONFLICT,
+    v1::{ERR_AGENT_STARTING, ERR_CONFLICT},
     v2::{GateObservation, GateState, PaneLifecycleState},
 };
 use axon_providers::{EnvMap, OwnStatus, ProviderId, helpers::Helpers, wake};
@@ -43,21 +42,26 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// Between the news that it goes to sleep and its end. Clients cover its terminal within
+/// that time, and a key that comes until then keeps it awake.
+const COVERED_WITHIN: Duration = Duration::from_secs(1);
 /// It may write out what it has in memory.
 const GRACE: Duration = Duration::from_secs(8);
 const LOOK: Duration = Duration::from_millis(100);
 /// It has drawn its input box and nothing more for this long.
 const QUIET: Duration = Duration::from_millis(250);
-/// The same after a key that may have opened something, which can take a moment to show.
-const QUIET_AFTER_ENTER: Duration = Duration::from_secs(1);
+/// The same after a key, which may have opened something that takes a moment to show.
+const QUIET_AFTER_KEY: Duration = Duration::from_secs(1);
 /// After that its terminal is shown, whatever is there.
 const SHOWN_AFTER: Duration = Duration::from_secs(20);
+/// How long a client waits for the answer whether its text can be typed. A terminal that
+/// has just got another size draws for a moment.
+const BOX_WITHIN: Duration = Duration::from_secs(3);
 const TIDY: Duration = Duration::from_secs(60);
 /// An agent that had to stay awake is not looked at again before that.
 const NOT_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// The name that a shell has if it was started here to wake an agent.
 const WAKER: &str = "axon-wake";
-const MOST_AT_ONCE: usize = 256 * 1024;
 
 /// Settings of agents that are no secrets. They are stored.
 const SETTINGS: &[&str] = &[
@@ -144,11 +148,10 @@ const SHELL_WITHIN_TO_WAKE: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct Sleep {
-    /// Launches that wake up. Their keys go into the store. Who holds the lock decides
-    /// where they go, and writes them.
-    waking: Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Launches that wake up.
+    waking: Mutex<HashSet<InstanceId>>,
     /// How many clients may show this launch now, or write to it. A paused stream shows
-    /// nothing, and those that tell what is on their screen are not among them.
+    /// nothing, nor does one whose client has told that it is hidden.
     watched: Mutex<HashMap<InstanceId, usize>>,
     /// When it was last given a message past its input box. Until it reports something
     /// after that, the message may be nowhere else.
@@ -215,22 +218,13 @@ impl Drop for Starting {
     }
 }
 
-/// What is known of a launch that is followed until its input box is there.
-struct Follow {
-    begun: Instant,
-    /// Its input box was there once.
-    was_ready: bool,
-    /// The user has its terminal since before the daemon started, and may have typed.
-    was_shown: bool,
-}
-
 /// What stands in the terminal of an agent that wakes up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum There {
-    /// Its input box. This is its process.
-    Box(u32),
+    /// Its input box.
+    Box,
     /// The same while it works on something, which it takes text for all the same.
-    Works(u32),
+    Works,
     /// The agent, with something else.
     Agent,
     /// The agent with its input box, but the user has begun or opened another conversation.
@@ -270,7 +264,7 @@ pub(crate) enum Refused {
     Shown,
     #[error("its input box may hold text that nobody has sent")]
     Draft,
-    #[error("it runs `{0}`")]
+    #[error("it runs `{0}`, and nobody can tell whether that is in use")]
     Child(String),
     #[error("it could not be started again as it was: {0}")]
     Again(String),
@@ -284,6 +278,14 @@ impl Refused {
             Self::Draft => "draft",
             Self::Child(_) => "child",
             Self::Again(_) => "again",
+        }
+    }
+
+    /// What is still running there.
+    pub(crate) fn program(&self) -> Option<&str> {
+        match self {
+            Self::Child(program) => Some(program),
+            _ => None,
         }
     }
 }
@@ -340,26 +342,28 @@ pub(crate) async fn wake_up(
     Ok(Json(answer))
 }
 
+/// A client has text that was typed for this conversation while it was not there.
 #[derive(Deserialize, Serialize)]
-pub(crate) struct Seen {
-    at: chrono::DateTime<Utc>,
+pub(crate) struct Typed {
+    /// The launch that its terminal shows.
+    instance: InstanceId,
+    conversation: String,
 }
 
-/// A client has shown the user what may not have arrived.
-pub(crate) async fn unsent_is_seen(
+/// Whether the agent would take that now as if it was typed into its empty input box.
+/// Nothing is kept of this, so it only holds for the moment.
+pub(crate) async fn takes_text(
     State(m): State<Mesh>,
     peer: Peer,
     UrlPath(key): UrlPath<PaneKey>,
-    Json(seen): Json<Seen>,
+    Json(typed): Json<Typed>,
 ) -> Api<Value> {
     if m.remote(peer, &key)? {
-        let path = format!("/peer/v1/panes/{key}/unsent/seen");
-        return Ok(Json(m.post(key.node_id(), &path, &seen).await?));
+        let path = format!("/peer/v1/panes/{key}/box");
+        return Ok(Json(m.post(key.node_id(), &path, &typed).await?));
     }
-    let target = key.clone();
-    m.db(move |m| Ok(SleepService::new(m.store.clone()).unsent_is_seen(&target, seen.at)?))
-        .await?;
-    Ok(Json(json!({"paneKey":key})))
+    let takes_text = m.has_box_for(&key, &typed).await?;
+    Ok(Json(json!({"paneKey":key,"takesText":takes_text})))
 }
 
 pub(crate) async fn setting(
@@ -535,7 +539,8 @@ fn is_same(agent: &ProcessInfo, row: &ProcessInfo) -> bool {
 }
 
 /// The first process that is neither the agent nor certainly one of its own helpers. What
-/// a helper has started, such as a browser, may be in use.
+/// a helper has started, such as a browser, may be in use. Only a part of the agent can
+/// have helpers itself.
 fn child<'a>(rows: &'a [ProcessInfo], agent: u32, helpers: &Helpers) -> Option<&'a ProcessInfo> {
     let own = rows.iter().find(|row| row.pid == agent);
     let own: Vec<u32> = (rows.iter())
@@ -558,10 +563,7 @@ fn child<'a>(rows: &'a [ProcessInfo], agent: u32, helpers: &Helpers) -> Option<&
             let Some(parent) = rows.iter().find(|p| p.pid == one.ppid) else {
                 return true;
             };
-            let is_only = rows.iter().filter(|p| p.ppid == parent.pid).count() == 1;
-            let is_started = is_only && helpers.only_starts(&parent.argv, &cwd(parent));
-            let is_named = helpers.is_part(&parent.argv) && knows(one);
-            if !is_started && !is_named {
+            if !helpers.is_part(&parent.argv) || !knows(one) {
                 return true;
             }
             one = parent;
@@ -669,79 +671,6 @@ fn has_conversation(provider: ProviderId, file: &str) -> bool {
         .any(|line| line.windows(answer.len()).any(|part| part == answer))
 }
 
-const PASTE: (&[u8], &[u8]) = (b"\x1b[200~", b"\x1b[201~");
-
-/// A single key or an escape sequence, and no text.
-fn is_key(stroke: &[u8]) -> bool {
-    (stroke[0] < 0x20 || stroke[0] == 0x7f) && !stroke.starts_with(PASTE.0)
-}
-
-/// Whether something else may be in front after this one, such as a dialog, a menu or no
-/// agent any more. Whoever only moves within the box or takes text from it stays there.
-fn may_switch(stroke: &[u8]) -> bool {
-    let stays: [&[u8]; 12] = [
-        b"\x7f", b"\x08", b"\x01", b"\x05", b"\x0b", b"\x15", b"\x17", b"\x1b[C", b"\x1b[D",
-        b"\x1b[H", b"\x1b[F", b"\x1b[3~",
-    ];
-    is_key(stroke) && !stays.contains(&stroke)
-}
-
-/// Text that arrives at once is taken for a paste, and Enter soon after it for a new
-/// line in it. Codex waits 120 ms for more.
-fn pause_after(stroke: &[u8]) -> Duration {
-    match is_key(stroke) {
-        true => Duration::from_millis(50),
-        false => Duration::from_millis(300),
-    }
-}
-
-/// The terminal does not take more at once.
-fn pieces(mut stroke: &[u8]) -> Vec<&[u8]> {
-    let mut all = Vec::new();
-    while stroke.len() > MOST_AT_ONCE {
-        // Not within a character.
-        let begins = |at: &usize| stroke[*at] & 0xc0 != 0x80;
-        let at = (MOST_AT_ONCE - 3..=MOST_AT_ONCE).rev().find(begins);
-        let (piece, rest) = stroke.split_at(at.unwrap_or(MOST_AT_ONCE));
-        all.push(piece);
-        stroke = rest;
-    }
-    all.push(stroke);
-    all
-}
-
-/// What the user has pressed, so that Enter does not become part of a paste.
-fn strokes(mut bytes: &[u8]) -> Vec<&[u8]> {
-    let mut all = Vec::new();
-    while let Some(&first) = bytes.first() {
-        let len = match first {
-            0x1b if bytes.starts_with(PASTE.0) => bytes
-                .windows(PASTE.1.len())
-                .position(|part| part == PASTE.1)
-                .map_or(bytes.len(), |at| at + PASTE.1.len()),
-            0x1b => match bytes.get(1) {
-                Some(b'[') => bytes[2..]
-                    .iter()
-                    .position(|b| (0x40..=0x7e).contains(b))
-                    .map_or(bytes.len(), |at| at + 3),
-                Some(b'O') => bytes.len().min(3),
-                // Esc itself, or Alt with a key.
-                Some(0x1b) | None => 1,
-                Some(_) => 2,
-            },
-            0..=0x1f | 0x7f => 1,
-            _ => bytes
-                .iter()
-                .position(|b| *b < 0x20 || *b == 0x7f)
-                .unwrap_or(bytes.len()),
-        };
-        let (stroke, rest) = bytes.split_at(len);
-        all.push(stroke);
-        bytes = rest;
-    }
-    all
-}
-
 #[cfg(unix)]
 fn size_of_tty(tty: &str) -> Option<(u16, u16)> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
@@ -839,6 +768,17 @@ impl Mesh {
         Ok((hand, state.await?))
     }
 
+    /// The same for keys. One that has not been asked to end yet stays awake for them.
+    pub(crate) async fn hand_for_keys(&self, key: &PaneKey, id: &InstanceId) -> Result<Hand> {
+        match self.hand(id).await? {
+            (hand, None | Some(SleepState::Waking)) => Ok(hand),
+            (hand, Some(SleepState::Ending)) if self.stay(key, id).await? == Stay::Stays => {
+                Ok(hand)
+            }
+            _ => Err(Error::Conflict("the agent is asleep").into()),
+        }
+    }
+
     /// The same for what must not reach one that sleeps or wakes up.
     pub(crate) async fn hand_awake(&self, instance: &InstanceId) -> Result<Hand> {
         match self.hand(instance).await? {
@@ -888,15 +828,9 @@ impl Mesh {
     }
 
     /// Whether anything has come since that speaks against its sleep.
-    fn is_used(
-        &self,
-        key: &PaneKey,
-        id: &InstanceId,
-        session: &str,
-        reported: Option<i64>,
-    ) -> bool {
+    fn is_used(&self, id: &InstanceId, session: &str, reported: Option<i64>) -> bool {
         self.is_watched(id)
-            || self.is_on_screen(key, session)
+            || self.is_open(session)
             || self.has_unstored_mode(id)
             || self.has_dialog(id)
             || self.has_keys_under_way(id)
@@ -904,9 +838,9 @@ impl Mesh {
             || !self.has_clean_box(id)
     }
 
-    fn is_on_screen(&self, key: &PaneKey, session: &str) -> bool {
-        let shown = self.presence.sessions_shown();
-        shown.contains(session) || shown.contains(&key.to_string())
+    /// A phone shows its conversation.
+    fn is_open(&self, session: &str) -> bool {
+        self.presence.sessions_shown().contains(session)
     }
 
     /// Something is done to the agent that may change what it does without asking. Keys do
@@ -974,7 +908,7 @@ impl Mesh {
         }))
     }
 
-    /// The same for the sessions that a phone has open, and the panes on a screen.
+    /// The same for the sessions that a phone has open.
     pub(crate) fn note_sessions_shown(&self, open: HashSet<String>) {
         if open.is_empty() || self.sleeps_after().is_none() {
             return;
@@ -983,9 +917,8 @@ impl Mesh {
             let sessions = SessionService::new(m.store.clone());
             let mut keys = Vec::new();
             for id in &open {
-                match sessions.get(id)? {
-                    Some(record) => keys.push(record.pane_key.parse()?),
-                    None => keys.extend(id.parse::<PaneKey>()),
+                if let Some(record) = sessions.get(id)? {
+                    keys.push(record.pane_key.parse()?);
                 }
             }
             let now = Utc::now().timestamp();
@@ -1088,12 +1021,13 @@ impl Mesh {
         }
         #[cfg(test)]
         self.pause("a process before it ends").await;
+        sleep(COVERED_WITHIN).await;
         // It may have started something since the first look.
         let still = processes_of(&pane)
             .await
             .is_ok_and(|rows| is_alone(&rows, agent, &helpers).is_ok());
         let mut ends =
-            still && self.last_key(&id) == looked_at && !self.is_used(key, &id, &session, reported);
+            still && self.last_key(&id) == looked_at && !self.is_used(&id, &session, reported);
         if ends {
             let pane = pane.clone();
             ends = self
@@ -1172,7 +1106,7 @@ impl Mesh {
         let Some(record) = record else {
             return Ok(Err(Awake::NoAgent.into()));
         };
-        if self.is_on_screen(key, &record.session.id) {
+        if self.is_open(&record.session.id) {
             return Ok(Err(Refused::Shown));
         }
         self.input_draft(id).await?;
@@ -1497,6 +1431,12 @@ impl Mesh {
             match self.kept(key).await? {
                 None => return Ok(None),
                 Some(kept) if kept.row.state != SleepState::Ending => break kept,
+                // There is still time to let it go on as it is.
+                Some(kept)
+                    if self.stay(key, &kept.row.instance_id.parse()?).await? == Stay::Stays =>
+                {
+                    return Ok(None);
+                }
                 _ if Instant::now() > limit => {
                     return Err(Error::Conflict("the agent has not ended yet").into());
                 }
@@ -1644,44 +1584,60 @@ impl Mesh {
         }
     }
 
-    /// Keys that a client sends without a terminal stream. True if they are kept until
-    /// the agent, which they wake, has its input box.
-    pub(crate) async fn keys_wake(&self, key: &PaneKey, bytes: &[u8]) -> Result<bool> {
-        if self.sleeper(key).await?.is_none() {
+    /// Keys are for what the user sees, and not for what comes after that. They wake an
+    /// agent that sleeps, but whoever sends them has to do that again.
+    pub(crate) async fn keys_wake(&self, key: &PaneKey) -> Result<()> {
+        match self.wake(key).await? {
+            Some(SleepState::Failed) => Err(error(ERR_CONFLICT, "the agent does not wake up")),
+            Some(_) if !self.sleeper(key).await?.is_some_and(|row| row.is_shown) => {
+                Err(error(ERR_AGENT_STARTING, "the agent is still waking up"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Wakes it if it sleeps, and waits until its terminal is for the user again: its input
+    /// box is there, or it may ask something. False if it sleeps on.
+    pub(crate) async fn is_open_again(&self, key: &PaneKey) -> Result<bool> {
+        loop {
+            match self.wake(key).await? {
+                None => return Ok(true),
+                Some(SleepState::Failed) => return Ok(false),
+                Some(_) if self.sleeper(key).await?.is_some_and(|row| row.is_shown) => {
+                    return Ok(true);
+                }
+                Some(_) => sleep(LOOK).await,
+            }
+        }
+    }
+
+    async fn has_box_for(&self, key: &PaneKey, typed: &Typed) -> Result<bool> {
+        let id = &typed.instance;
+        let limit = Instant::now() + BOX_WITHIN;
+        if typed.conversation.is_empty() {
             return Ok(false);
         }
-        if self.wake(key).await? == Some(SleepState::Failed) {
-            return Err(error(ERR_CONFLICT, "the agent does not wake up"));
+        loop {
+            // For one that sleeps there is none.
+            let pane = self.live_pane(key).await;
+            if !pane.is_ok_and(|pane| pane.instance_id == *id) {
+                return Ok(false);
+            }
+            self.input_draft(id).await?;
+            let quiet = match self.last_key(id) {
+                Some(_) => QUIET_AFTER_KEY,
+                None => QUIET,
+            };
+            match self
+                .what_is_there(key, id, &typed.conversation, quiet)
+                .await
+            {
+                There::Box | There::Works if self.has_clean_box(id) => return Ok(true),
+                There::OnlyShell | There::Moved => return Ok(false),
+                _ if Instant::now() > limit => return Ok(false),
+                _ => sleep(LOOK).await,
+            }
         }
-        let id = match self.live_pane(key).await {
-            Ok(pane) => pane.instance_id,
-            Err(_) => return Err(error(ERR_CONFLICT, "the agent does not wake up")),
-        };
-        self.hold_keys(key, &id, bytes).await
-    }
-
-    /// Whether the agent of this launch goes to sleep, or has done so. The next launch may
-    /// be there already.
-    pub(crate) async fn has_left(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
-        let row = self.sleeper(key).await?;
-        Ok(row.is_some_and(|row| {
-            row.state != SleepState::Waking || row.instance_id != instance.as_str()
-        }))
-    }
-
-    /// The same for a terminal, which cannot be told that they did not arrive: the user gets
-    /// them back then.
-    pub(crate) async fn typed_to_sleeper(&self, key: &PaneKey, bytes: &[u8]) -> Result<bool> {
-        match self.keys_wake(key, bytes).await {
-            Err(_) => self.keep_unsent(key, bytes).await.map(|()| true),
-            kept => kept,
-        }
-    }
-
-    pub(crate) async fn keep_unsent(&self, key: &PaneKey, bytes: &[u8]) -> Result<()> {
-        let (key, bytes) = (key.clone(), bytes.to_vec());
-        self.db(move |m| Ok(SleepService::new(m.store.clone()).keep_unsent(&key, &bytes)?))
-            .await
     }
 
     /// Wakes it if it sleeps, and waits for its input box.
@@ -1725,28 +1681,23 @@ impl Mesh {
         });
     }
 
-    /// Waits for the input box, and then writes what the user has typed meanwhile.
+    /// Waits for the input box.
     async fn bring_up(&self, key: &PaneKey, id: &InstanceId) {
         let mut stop = self.stop.clone();
-        // What is written cannot be taken back like the note that it was.
         tokio::select! {
             _ = stop.wait_for(|stop| *stop) => return,
             () = self.update_is_over() => {}
         }
-        let mut follow = Follow {
-            begun: Instant::now(),
-            was_ready: false,
-            was_shown: matches!(self.sleeper(key).await, Ok(Some(row)) if row.is_shown),
-        };
+        let begun = Instant::now();
         let mut pause = LOOK;
         loop {
             tokio::select! {
                 _ = stop.wait_for(|stop| *stop) => return,
                 _ = sleep(pause) => {}
             }
-            let age = follow.begun.elapsed();
-            // Nobody else would go on with it, and what is held would stay for ever.
-            pause = match self.look_whether_up(key, id, &mut follow).await {
+            let age = begun.elapsed();
+            // Nobody else would go on with it.
+            pause = match self.look_whether_up(key, id, begun).await {
                 Ok(true) => return,
                 // It may wait for the user, who sees its terminal.
                 Ok(false) if age > 10 * SHOWN_AFTER => Duration::from_secs(2),
@@ -1765,7 +1716,7 @@ impl Mesh {
         &self,
         key: &PaneKey,
         id: &InstanceId,
-        follow: &mut Follow,
+        begun: Instant,
     ) -> Result<bool> {
         let row = self.sleeper(key).await?;
         let Some(row) =
@@ -1773,45 +1724,34 @@ impl Mesh {
         else {
             return Ok(true);
         };
-        let there = self.what_is_there(key, id, &row, QUIET).await;
+        let there = (self.what_is_there(key, id, &row.native_session_id, QUIET)).await;
         let is_up = match there {
-            There::Box(agent) => {
-                follow.was_ready = true;
-                self.write_held(key, id, &row, agent).await? && self.is_up(key, id).await?
-            }
-            // The user has ended it, or it has ended after an answer of the user, who may
-            // go on in this shell. Nothing that waits is for that.
-            There::OnlyShell
-                if follow.was_ready || follow.was_shown || self.last_key(id).is_some() =>
-            {
-                self.give_all_back(key, id).await?;
+            There::Box => self.is_up(key, id).await?,
+            // The user has the terminal, and has ended it or left the conversation there.
+            There::OnlyShell if row.is_shown => {
+                self.left(key, id).await?;
                 true
             }
-            // The user has left the conversation. What is held is not for the other one.
-            There::Moved if follow.was_ready || row.is_shown => {
-                self.give_back(key, id).await?;
-                self.is_up(key, id).await?
-            }
+            There::Moved if row.is_shown => self.is_up(key, id).await?,
             // It did not start. In the shell nobody finds out why it is not there.
             There::OnlyShell => {
                 self.give_up(key, id).await?;
                 return Ok(true);
             }
-            // The user sees its terminal, and it has said that it is there. Keys that were
-            // held still wait for its box.
-            There::Agent | There::Works(_) if row.is_shown && self.has_told(id).await? => {
+            // The user sees its terminal, and it has said that it is there.
+            There::Agent | There::Works if row.is_shown && self.has_told(id).await? => {
                 self.is_up(key, id).await?
             }
             _ => false,
         };
         if is_up {
-            let took = follow.begun.elapsed().as_millis() as u64;
+            let took = begun.elapsed().as_millis() as u64;
             tracing::info!(pane = %key, took, "an agent is awake again");
             self.topology_wake.notify_one();
             return Ok(true);
         }
-        let has_box = matches!(there, There::Box(_));
-        if !has_box && !row.is_shown && follow.begun.elapsed() >= SHOWN_AFTER {
+        let has_box = there == There::Box;
+        if !has_box && !row.is_shown && begun.elapsed() >= SHOWN_AFTER {
             let (key, id) = (key.clone(), id.clone());
             self.db(move |m| Ok(SleepService::new(m.store.clone()).show(&key, &id)?))
                 .await?;
@@ -1819,7 +1759,7 @@ impl Mesh {
         Ok(false)
     }
 
-    /// False if keys are still held for it.
+    /// False if that could not be noted.
     async fn is_up(&self, key: &PaneKey, id: &InstanceId) -> Result<bool> {
         let (pane, instance) = (key.clone(), id.clone());
         let is_up = self
@@ -1861,177 +1801,20 @@ impl Mesh {
         Ok(())
     }
 
-    /// Nothing writes what is held any more. The user gets it to look at.
-    async fn give_back(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
+    /// The user has gone back to the shell, which is theirs now. Nothing that waits for the
+    /// agent is for that.
+    async fn left(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
         let (key, id) = (key.clone(), id.clone());
-        self.db(move |m| Ok(SleepService::new(m.store.clone()).give_back(&key, &id)?))
-            .await
-    }
-
-    /// The same with the messages that wait for its conversation.
-    async fn give_all_back(&self, key: &PaneKey, id: &InstanceId) -> Result<()> {
-        let (key, id) = (key.clone(), id.clone());
-        self.db(move |m| Ok(SleepService::new(m.store.clone()).give_all_back(&key, &id)?))
-            .await
-    }
-
-    /// Writes what is held into the input box of this process. True if nothing is left.
-    async fn write_held(
-        &self,
-        key: &PaneKey,
-        id: &InstanceId,
-        row: &Sleeper,
-        agent: u32,
-    ) -> Result<bool> {
-        let mut looked = Instant::now();
-        let mut may_have_switched = false;
-        loop {
-            let (pane, instance) = (key.clone(), id.clone());
-            let held = self
-                .db(move |m| Ok(SleepService::new(m.store.clone()).held_keys(&pane, &instance)?))
-                .await?;
-            if held.is_empty() {
-                return Ok(true);
-            }
-            if !self.may_drain(key, id).await? {
-                return Ok(false);
-            }
-            for stroke in strokes(&held) {
-                let goes_on = if may_have_switched {
-                    self.still_has_box(key, id, row, agent).await
-                } else {
-                    looked.elapsed() < QUIET_AFTER_ENTER || self.is_in_front(key, id, agent).await
-                };
-                if !goes_on {
-                    // It asks something, shows a menu or is gone. Later, this would come
-                    // in the middle of what the user types until then.
-                    self.give_back(key, id).await?;
-                    return Ok(true);
-                }
-                if may_have_switched || looked.elapsed() >= QUIET_AFTER_ENTER {
-                    looked = Instant::now();
-                }
-                for part in pieces(stroke) {
-                    self.write_part(key, id, part).await?;
-                }
-                may_have_switched = may_switch(stroke);
-                sleep(pause_after(stroke)).await;
-            }
-        }
-    }
-
-    /// Whether this process still has the keyboard and asks nothing.
-    async fn is_in_front(&self, key: &PaneKey, id: &InstanceId, agent: u32) -> bool {
-        if self.has_dialog(id) {
-            return false;
-        }
-        let rows = self.mux.inspect_pane_processes(key.pane_id()).await;
-        rows.is_ok_and(|rows| match gate::foreground(&rows) {
-            Foreground::Agent(found) => found.pid == agent,
-            _ => false,
-        })
-    }
-
-    /// After a key that can have begun, opened or ended something: the same process works
-    /// now in the same conversation, or nothing has come up for a while.
-    async fn still_has_box(
-        &self,
-        key: &PaneKey,
-        id: &InstanceId,
-        row: &Sleeper,
-        agent: u32,
-    ) -> bool {
-        let limit = Instant::now() + 3 * QUIET_AFTER_ENTER;
-        loop {
-            match self.what_is_there(key, id, row, QUIET_AFTER_ENTER).await {
-                There::Box(found) | There::Works(found) => return found == agent,
-                There::OnlyShell | There::Moved => return false,
-                _ if Instant::now() > limit => return false,
-                _ => sleep(LOOK).await,
-            }
-        }
-    }
-
-    /// What the user types into a terminal that is shown comes before what was held,
-    /// so that waits until this text has been sent. Once it is being written, new keys
-    /// come after it.
-    async fn may_drain(&self, key: &PaneKey, id: &InstanceId) -> Result<bool> {
-        let _turn = self.turn_to_type(id).await;
-        let Some(row) = self.sleeper(key).await? else {
-            return Ok(false);
-        };
-        if row.instance_id != id.as_str() {
-            return Ok(false);
-        }
-        if row.is_draining {
-            return Ok(true);
-        }
-        if row.is_shown && (self.has_keys_under_way(id) || self.has_unsent_text(id).await?) {
-            return Ok(false);
-        }
-        let (key, id) = (key.clone(), id.clone());
-        self.db(move |m| Ok(SleepService::new(m.store.clone()).drain(&key, &id)?))
-            .await?;
-        Ok(true)
-    }
-
-    /// It is noted before that this is being written. If nobody knows then whether it has
-    /// arrived, also because the daemon stops, it is not written again, and nothing that
-    /// follows it is written by itself: the user gets all that to look at.
-    async fn write_part(&self, key: &PaneKey, id: &InstanceId, part: &[u8]) -> Result<()> {
-        let note =
-            |f: fn(&SleepService, &PaneKey, &InstanceId, usize) -> axon_dispatch::Result<bool>| {
-                let (pane, instance, count) = (key.clone(), id.clone(), part.len());
-                self.db(move |m| {
-                    Ok(f(
-                        &SleepService::new(m.store.clone()),
-                        &pane,
-                        &instance,
-                        count,
-                    )?)
-                })
-            };
-        let doubt = || {
-            note(|sleep, key, _, _| {
-                sleep.doubt(key)?;
-                Ok(true)
-            })
-        };
-        if !note(SleepService::will_write).await? {
-            // What became of the part before could not be noted.
-            doubt().await?;
-            return Err(Error::Conflict("what was held has changed").into());
-        }
-        #[cfg(test)]
-        self.pause("a held key").await;
-        let write = self.mux.write_control_input(key.pane_id(), id, part);
-        let Err(error) = self.write_keys(id, part, write).await else {
-            note(|sleep, key, id, _| {
-                sleep.has_written(key, id, true)?;
-                Ok(true)
+        let (lost, record) = self
+            .db(move |m| {
+                let record = SessionService::new(m.store.clone()).by_instance(id.as_str())?;
+                Ok((SleepService::new(m.store.clone()).left(&key, &id)?, record))
             })
             .await?;
-            return Ok(());
-        };
-        let has_not_come = match &error {
-            MuxError::Rejected(_) | MuxError::Address(_) => true,
-            MuxError::Io(error) => matches!(
-                error.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ),
-            _ => false,
-        };
-        if has_not_come {
-            note(|sleep, key, id, _| {
-                sleep.has_written(key, id, false)?;
-                Ok(true)
-            })
-            .await?;
-        } else {
-            tracing::warn!(pane = %key, %error, "what was typed may not have arrived");
-            doubt().await?;
+        if let Some(record) = record.filter(|_| !lost.is_empty()) {
+            self.enqueue(&record, crate::push::Notice::Lost(&lost));
         }
-        Err(error.into())
+        Ok(())
     }
 
     /// Whether the agent that was started reads single keys, has set its terminal up like
@@ -2040,14 +1823,14 @@ impl Mesh {
         &self,
         key: &PaneKey,
         id: &InstanceId,
-        row: &Sleeper,
+        native: &str,
         quiet: Duration,
     ) -> There {
         let Ok(rows) = self.mux.inspect_pane_processes(key.pane_id()).await else {
             return There::Unknown;
         };
         let agent = match gate::foreground(&rows) {
-            Foreground::Agent(agent) if agent.provider_id == row.provider => agent,
+            Foreground::Agent(agent) => agent,
             // As long as the agent runs, or has not begun, the shell still has its command.
             Foreground::Shell
                 if rows.len() == 1
@@ -2066,7 +1849,11 @@ impl Mesh {
         let Ok(Some(record)) = record.await else {
             return There::Unknown;
         };
-        let Some(program) = self.providers.registry.get(row.provider) else {
+        let provider = agent.provider_id;
+        if record.session.provider != provider {
+            return There::Unknown;
+        }
+        let Some(program) = self.providers.registry.get(provider) else {
             return There::Unknown;
         };
         let env = &self.providers.env;
@@ -2075,7 +1862,6 @@ impl Mesh {
             .await;
         // Whatever is known of its conversation counts more than its command: the user may
         // have begun another one since.
-        let native = row.native_session_id.as_str();
         let known = record.native_session_id.as_str();
         let is_other = !known.is_empty() && known != native
             || own.as_ref().is_some_and(|own| own.session_id != native);
@@ -2094,7 +1880,7 @@ impl Mesh {
         };
         let (_, changed) = self.record_pane_output(id, offset);
         // Claude tells it in its own file, which it writes before anybody can type.
-        let tells = row.provider == ProviderId::Claude;
+        let tells = provider == ProviderId::Claude;
         let has_box = root.modes.is_some_and(|m| {
             m.bracketed_paste && (tells || program.is_ready_at_start(m.cursor_shown))
         });
@@ -2113,8 +1899,8 @@ impl Mesh {
             }
         };
         match is_other {
-            false if works => There::Works(agent.pid),
-            false if is_idle && changed.elapsed() >= quiet => There::Box(agent.pid),
+            false if works => There::Works,
+            false if is_idle && changed.elapsed() >= quiet => There::Box,
             true if works || is_idle && changed.elapsed() >= quiet => There::Moved,
             _ => There::Agent,
         }
@@ -2126,38 +1912,12 @@ impl Mesh {
     }
 
     fn now_wakes(&self, id: &InstanceId) {
-        let mut waking = self.sleep.waking.lock().unwrap();
-        waking.entry(id.clone()).or_default();
-    }
-
-    /// Hold this from the question where keys go until they are there. None if it does
-    /// not wake up: then the agent takes them.
-    pub(crate) async fn turn_to_type(
-        &self,
-        id: &InstanceId,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let lock = self.sleep.waking.lock().unwrap().get(id).cloned()?;
-        Some(lock.lock_owned().await)
+        self.sleep.waking.lock().unwrap().insert(id.clone());
     }
 
     /// Whether it has been started again and has no input box yet.
     pub(crate) fn wakes_up(&self, id: &InstanceId) -> bool {
-        self.sleep.waking.lock().unwrap().contains_key(id)
-    }
-
-    /// True if the keys are kept until the agent has an input box.
-    pub(crate) async fn hold_keys(
-        &self,
-        key: &PaneKey,
-        id: &InstanceId,
-        bytes: &[u8],
-    ) -> Result<bool> {
-        if !self.wakes_up(id) {
-            return Ok(false);
-        }
-        let (key, id, bytes) = (key.clone(), id.clone(), bytes.to_vec());
-        self.db(move |m| Ok(SleepService::new(m.store.clone()).hold_keys(&key, &id, &bytes)?))
-            .await
+        self.sleep.waking.lock().unwrap().contains(id)
     }
 
     /// Before the daemon serves anybody: what was under way when it stopped.
@@ -2169,8 +1929,6 @@ impl Mesh {
                 for row in &tree.sleepers {
                     // Those that were not asked to end go on.
                     sleep.stay(&row.pane_key, &row.instance_id.parse()?)?;
-                    // Something may have been on its way to it.
-                    sleep.doubt(&row.pane_key)?;
                 }
                 sleep.prune()?;
                 // Nobody knows how long they have not been used.

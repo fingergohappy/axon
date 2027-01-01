@@ -409,7 +409,7 @@ fn sub(key: &str) -> Subscribe {
         cols: 80,
         rows: 24,
         is_owner: true,
-        tells_shown: false,
+        hidden: false,
     }
 }
 

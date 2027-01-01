@@ -6,9 +6,7 @@ use crate::{
     rest::error,
 };
 use anyhow::{Context, Result};
-use axon_dispatch::{
-    Error, SessionService, WorkspaceTreeService, sleep::SleepState, tree::WorkspaceSnapshot,
-};
+use axon_dispatch::{Error, SessionService, WorkspaceTreeService, tree::WorkspaceSnapshot};
 use axon_mux::Mux;
 use axon_proto::{
     address::{InstanceId, PaneBackend, PaneKey},
@@ -254,23 +252,13 @@ pub(crate) async fn handle(
                 }
                 (Method::POST, Some("keys" | "run")) => {
                     let args = body(req).await?;
-                    if operation == Some("keys")
-                        && m.sleeper(&key).await?.is_some()
-                        && m.keys_wake(&key, &encode_keys(&args.keys, &args.text)?)
-                            .await?
-                    {
-                        return Ok(Json(json!({"ok":true})).into_response());
+                    if operation == Some("keys") {
+                        m.keys_wake(&key).await?;
                     }
                     let launch = m.live_pane(&key).await?.instance_id;
-                    if m.wakes_up(&launch) {
-                        return Err(bad("its agent wakes up"));
-                    }
                     if operation == Some("keys") {
                         let bytes = encode_keys(&args.keys, &args.text)?;
-                        let (_hand, state) = m.hand(&launch).await?;
-                        if state.is_some_and(|state| state != SleepState::Waking) {
-                            return Err(bad("its agent falls asleep"));
-                        }
+                        let _hand = m.hand_for_keys(&key, &launch).await?;
                         let write = interaction::input(m, &key, &launch, &bytes);
                         m.write_keys(&launch, &bytes, write).await?;
                         json!({"ok":true})

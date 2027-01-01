@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axon_proto::{
     address::{InstanceId, PaneKey},
-    topology::{EnvChange, PaneSleep, UnsentText},
+    topology::{EnvChange, PaneSleep},
     v1::ProviderId,
     v2::{GateObservation, GateState, PaneLifecycleState, ShimExitRecord},
 };
@@ -26,8 +26,6 @@ use crate::{
 
 /// The source of what is known of an agent that sleeps.
 pub const ASLEEP: &str = "asleep";
-/// More than anybody types while an agent starts.
-const MAX_KEYS: usize = 4 << 20;
 const MAX_MOVED: usize = 4096;
 
 /// Not a migration: an older version does not know of it, and shows the other panes.
@@ -47,21 +45,12 @@ CREATE TABLE IF NOT EXISTS sleeping_agents (
     rows INTEGER NOT NULL,
     error TEXT NOT NULL DEFAULT '',
     change_json TEXT,
-    keys BLOB NOT NULL DEFAULT x'',
     shown INTEGER NOT NULL DEFAULT 0,
     asked INTEGER NOT NULL DEFAULT 0,
-    draining INTEGER NOT NULL DEFAULT 0,
-    writing INTEGER NOT NULL DEFAULT 0,
-    doubted INTEGER NOT NULL DEFAULT 0,
     slept_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS sleeping_by_instance ON sleeping_agents(instance_id);
-CREATE TABLE IF NOT EXISTS unsent_keys (
-    pane_key TEXT PRIMARY KEY NOT NULL,
-    keys BLOB NOT NULL,
-    at INTEGER NOT NULL
-) STRICT;
 CREATE TABLE IF NOT EXISTS pane_use (
     pane_key TEXT PRIMARY KEY NOT NULL,
     used_at INTEGER NOT NULL
@@ -159,8 +148,6 @@ pub struct Sleeper {
     pub change: Option<EnvChange>,
     /// Clients show its terminal, though its input box is not there yet.
     pub is_shown: bool,
-    /// What was held is being written. New keys come after it.
-    pub is_draining: bool,
     pub slept_at: i64,
 }
 
@@ -213,6 +200,7 @@ impl Sleeper {
             state: self.state.as_str().into(),
             error: self.error.clone(),
             change: self.change.clone(),
+            conversation: self.native_session_id.clone(),
             cols: self.cols,
             rows: self.rows,
             since: DateTime::from_timestamp(self.slept_at, 0).unwrap_or_default(),
@@ -603,154 +591,24 @@ impl SleepService {
         })
     }
 
-    /// Keep what the user types until there is an input box. False if the agent takes
-    /// the keys itself.
-    pub fn hold_keys(&self, key: &PaneKey, instance: &InstanceId, bytes: &[u8]) -> Result<bool> {
-        self.0.write(|tx| {
-            let held: Option<(Vec<u8>, bool)> = tx
-                .prepare_cached(
-                    "SELECT keys,doubted FROM sleeping_agents
-                     WHERE pane_key=? AND instance_id=? AND state='waking'
-                       AND (shown=0 OR draining=1)",
-                )?
-                .query_row([&key.to_string(), instance.as_str()], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()?;
-            let Some((mut held, is_doubted)) = held else {
-                return Ok(false);
-            };
-            if is_doubted {
-                // What comes before it may not be there. The user has not seen that yet.
-                set_aside(tx, key, bytes)?;
-                tell(tx, key)?;
-                return Ok(true);
-            }
-            if held.len() + bytes.len() > MAX_KEYS {
-                // The user gets all of it back: what follows would go without this.
-                give_back(tx, key, instance)?;
-                set_aside(tx, key, bytes)?;
-                tell(tx, key)?;
-                return Ok(true);
-            }
-            held.extend_from_slice(bytes);
-            set_keys(tx, key, &held)?;
-            Ok(true)
-        })
-    }
-
-    /// They have no agent to go to, so the user gets them back.
-    pub fn keep_unsent(&self, key: &PaneKey, bytes: &[u8]) -> Result<()> {
-        self.0.write(|tx| {
-            set_aside(tx, key, bytes)?;
-            tell(tx, key)
-        })
-    }
-
-    pub fn held_keys(&self, key: &PaneKey, instance: &InstanceId) -> Result<Vec<u8>> {
-        self.0.read(|tx| {
-            let keys = tx
-                .prepare_cached(
-                    "SELECT keys FROM sleeping_agents WHERE pane_key=? AND instance_id=?",
-                )?
-                .query_row([&key.to_string(), instance.as_str()], |r| r.get(0))
-                .optional()?;
-            Ok(keys.unwrap_or_default())
-        })
-    }
-
-    /// From here on new keys are held, too, until all of them have been written.
-    pub fn drain(&self, key: &PaneKey, instance: &InstanceId) -> Result<()> {
-        self.0.write(|tx| {
-            tx.execute(
-                "UPDATE sleeping_agents SET draining=1 WHERE pane_key=?1 AND instance_id=?2",
-                params![key.to_string(), instance.as_str()],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// The first `count` of them are about to be written. Whoever finds that later does
-    /// not know whether they have arrived. False if there are not so many.
-    pub fn will_write(&self, key: &PaneKey, instance: &InstanceId, count: usize) -> Result<bool> {
-        self.0.write(|tx| {
-            let n = tx
-                .prepare_cached(
-                    "UPDATE sleeping_agents SET writing=?3
-                     WHERE pane_key=?1 AND instance_id=?2 AND writing=0 AND length(keys)>=?3",
-                )?
-                .execute(params![key.to_string(), instance.as_str(), count as i64])?;
-            Ok(n > 0)
-        })
-    }
-
-    /// They have arrived, or certainly not.
-    pub fn has_written(&self, key: &PaneKey, instance: &InstanceId, arrived: bool) -> Result<()> {
-        self.0.write(|tx| {
-            tx.prepare_cached(
-                "UPDATE sleeping_agents
-                 SET keys=CASE WHEN ?3 THEN CAST(substr(keys,writing+1) AS BLOB) ELSE keys END,
-                     writing=0
-                 WHERE pane_key=?1 AND instance_id=?2",
-            )?
-            .execute(params![key.to_string(), instance.as_str(), arrived])?;
-            Ok(())
-        })
-    }
-
-    /// Nobody knows whether what was being written has arrived. That and all after it
-    /// is kept for the user, and is not written by itself any more.
-    pub fn doubt(&self, key: &PaneKey) -> Result<()> {
-        self.0.write(|tx| doubt(tx, key))
-    }
-
-    /// The agent has ended before it could get what is held. That is kept for the user.
-    pub fn give_back(&self, key: &PaneKey, instance: &InstanceId) -> Result<()> {
-        self.0.write(|tx| give_back(tx, key, instance))
-    }
-
-    /// The agent has gone while it woke up, and the user has the shell that was left. The
-    /// messages for the conversation would go with the agent, so the user gets them, too.
-    /// It does not wake up any more then: nothing may come in between.
-    pub fn give_all_back(&self, key: &PaneKey, instance: &InstanceId) -> Result<()> {
-        self.0.write(|tx| {
+    /// The user has ended the agent before it had its input box, and has the shell that was
+    /// left. What waits for the agent is not delivered. Returns the messages of the user
+    /// among that, which nobody else tells of.
+    pub fn left(&self, key: &PaneKey, instance: &InstanceId) -> Result<Vec<String>> {
+        let lost = self.0.write(|tx| {
             if state_in(tx, instance.as_str())? != Some(SleepState::Waking) {
-                return Ok(());
+                return Ok(vec![]);
             }
-            give_back(tx, key, instance)?;
-            let texts = crate::dispatch::take_prompts(tx, key, instance)?;
-            if !texts.is_empty() {
-                let is_below = unsent(tx)?.contains_key(&key.to_string());
-                let above = if is_below { "\n\n" } else { "" };
-                set_aside(tx, key, format!("{above}{}", texts.join("\n\n")).as_bytes())?;
-            }
+            let (pane, now) = (key.to_string(), Utc::now().timestamp());
+            let lost = crate::dispatch::not_delivered(tx, &pane, instance.as_str(), now)?;
             is_up(tx, key, instance)?;
-            Ok(())
+            Ok(lost.prompts)
         })?;
-        self.look_again()
+        self.look_again()?;
+        Ok(lost)
     }
 
-    /// For the user, who has not seen it yet.
-    pub fn unsent(&self) -> Result<BTreeMap<String, Unsent>> {
-        self.0.read(unsent)
-    }
-
-    /// The user has seen what was there at that time.
-    pub fn unsent_is_seen(&self, key: &PaneKey, at: DateTime<Utc>) -> Result<()> {
-        self.0.write(|tx| {
-            let n = tx.execute(
-                "DELETE FROM unsent_keys WHERE pane_key=?1 AND at<=?2",
-                params![key.to_string(), at.timestamp_millis()],
-            )?;
-            if n > 0 {
-                tell(tx, key)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// It has no input box yet, but may show something that the user has to see. New
-    /// keys go there. Those that were held wait for the box.
+    /// It has no input box yet, but may show something that the user has to see.
     pub fn show(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
         self.0.write(|tx| {
             let n = tx.execute(
@@ -783,7 +641,7 @@ impl SleepService {
         self.look_again()
     }
 
-    /// Its input box is there, and no keys are left. False if some have come since.
+    /// It is awake. False if that is known already.
     pub fn is_up(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
         let is_up = self.0.write(|tx| is_up(tx, key, instance))?;
         if is_up {
@@ -903,39 +761,19 @@ impl SleepService {
                  (SELECT instance_id FROM pane_instances WHERE lifecycle_state IN ('creating','live'))",
                 [],
             )?;
-            let mut gone = 0;
-            for table in ["unsent_keys", "pane_use"] {
-                gone = tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE pane_key NOT IN
-                         (SELECT pane_key FROM pane_instances WHERE lifecycle_state<>'exited'
-                          UNION SELECT pane_key FROM sleeping_agents)"
-                    ),
-                    [],
-                )?;
-            }
-            Ok(gone)
+            Ok(tx.execute(
+                "DELETE FROM pane_use WHERE pane_key NOT IN
+                 (SELECT pane_key FROM pane_instances WHERE lifecycle_state<>'exited'
+                  UNION SELECT pane_key FROM sleeping_agents)",
+                [],
+            )?)
         })
     }
 }
 
-fn set_keys(tx: &Transaction<'_>, key: &PaneKey, keys: &[u8]) -> Result<()> {
-    tx.prepare_cached("UPDATE sleeping_agents SET keys=?2 WHERE pane_key=?1")?
-        .execute(params![key.to_string(), keys])?;
-    Ok(())
-}
-
-/// Keys that may not have arrived.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unsent {
-    pub keys: Vec<u8>,
-    pub at: DateTime<Utc>,
-}
-
 fn is_up(tx: &Transaction<'_>, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
     let gone = tx.execute(
-        "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='waking'
-         AND length(keys)=0",
+        "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='waking'",
         params![key.to_string(), instance.as_str()],
     )?;
     if gone > 0 {
@@ -951,66 +789,6 @@ fn is_up(tx: &Transaction<'_>, key: &PaneKey, instance: &InstanceId) -> Result<b
         tell(tx, key)?;
     }
     Ok(gone > 0)
-}
-
-fn give_back(tx: &Transaction<'_>, key: &PaneKey, instance: &InstanceId) -> Result<()> {
-    // As if all of it was on its way.
-    tx.execute(
-        "UPDATE sleeping_agents SET writing=length(keys) WHERE pane_key=?1 AND instance_id=?2",
-        params![key.to_string(), instance.as_str()],
-    )?;
-    doubt(tx, key)
-}
-
-/// Behind what is there already.
-fn set_aside(tx: &Transaction<'_>, key: &PaneKey, keys: &[u8]) -> Result<()> {
-    tx.execute(
-        "INSERT INTO unsent_keys VALUES(?1,?2,?3) ON CONFLICT(pane_key) DO UPDATE
-         SET keys=CAST(keys||excluded.keys AS BLOB),at=max(at+1,excluded.at)",
-        params![key.to_string(), keys, Utc::now().timestamp_millis()],
-    )?;
-    Ok(())
-}
-
-/// The process that has got the first of what is held has ended. The next one must not
-/// get the rest: the end of a text, or a single Enter.
-fn doubt_the_rest(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
-    tx.prepare_cached(
-        "UPDATE sleeping_agents SET writing=length(keys) WHERE pane_key=? AND draining=1",
-    )?
-    .execute([key.to_string()])?;
-    doubt(tx, key)
-}
-
-fn doubt(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
-    let keys: Option<Vec<u8>> = tx
-        .prepare_cached("SELECT keys FROM sleeping_agents WHERE pane_key=? AND writing>0")?
-        .query_row([key.to_string()], |r| r.get(0))
-        .optional()?;
-    let Some(keys) = keys else {
-        return Ok(());
-    };
-    set_aside(tx, key, &keys)?;
-    tx.execute(
-        "UPDATE sleeping_agents SET keys=x'',writing=0,draining=0,doubted=1 WHERE pane_key=?",
-        [key.to_string()],
-    )?;
-    tell(tx, key)
-}
-
-pub(crate) fn unsent(tx: &Transaction<'_>) -> Result<BTreeMap<String, Unsent>> {
-    let mut stmt = tx.prepare_cached("SELECT pane_key,keys,at FROM unsent_keys")?;
-    let rows = stmt.query_map([], |r| {
-        let at = DateTime::from_timestamp_millis(r.get(2)?).unwrap_or_default();
-        Ok((
-            r.get(0)?,
-            Unsent {
-                keys: r.get(1)?,
-                at,
-            },
-        ))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn may_be(store: &Store, name: &str) -> bool {
@@ -1100,14 +878,13 @@ fn row(r: &Row<'_>) -> Result<Sleeper> {
             .map(|raw| serde_json::from_str(&raw))
             .transpose()?,
         is_shown: r.get("shown")?,
-        is_draining: r.get("draining")?,
         slept_at: r.get("slept_at")?,
     })
 }
 
-/// All that `row` reads. The last screen, the launch and the keys can be long.
+/// All that `row` reads. The last screen and the launch can be long.
 const ROW: &str = "SELECT pane_key,window_id,instance_id,state,provider,native_session_id,cwd,
-    cols,rows,error,change_json,shown,draining,slept_at FROM sleeping_agents";
+    cols,rows,error,change_json,shown,slept_at FROM sleeping_agents";
 
 pub(crate) fn load(tx: &Transaction<'_>, key: &PaneKey) -> Result<Option<Sleeper>> {
     let mut stmt = tx.prepare_cached(&format!("{ROW} WHERE pane_key=?"))?;
@@ -1235,44 +1012,7 @@ fn keeps_awake(tx: &Transaction<'_>, pane: &PaneInstance) -> Result<Option<Awake
 /// The same as in the list of panes, so that a client need not ask for that.
 fn tell(tx: &Transaction<'_>, key: &PaneKey) -> Result<()> {
     let sleep = load(tx, key)?.and_then(|row| row.for_clients());
-    let unsent = unsent(tx)?.remove(&key.to_string());
-    let unsent = unsent.map(|unsent| unsent.for_clients());
-    emit(
-        tx,
-        "pane.sleep",
-        json!({"paneKey":key,"sleep":sleep,"unsent":unsent}),
-    )
-}
-
-impl Unsent {
-    /// As text that the user can read and copy: Enter is a new line, and what is no text
-    /// is left out.
-    pub fn for_clients(&self) -> UnsentText {
-        let raw = String::from_utf8_lossy(&self.keys);
-        let mut text = String::new();
-        let mut chars = raw.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '\r' => text.push('\n'),
-                '\n' | '\t' => text.push(c),
-                '\x7f' => drop(text.pop()),
-                '\x1b' => match chars.next() {
-                    Some('[') => {
-                        for c in chars.by_ref() {
-                            if ('@'..='~').contains(&c) {
-                                break;
-                            }
-                        }
-                    }
-                    Some('O') => drop(chars.next()),
-                    _ => {}
-                },
-                c if c.is_control() => {}
-                c => text.push(c),
-            }
-        }
-        UnsentText { text, at: self.at }
-    }
+    emit(tx, "pane.sleep", json!({"paneKey":key,"sleep":sleep}))
 }
 
 fn set_state(
@@ -1282,10 +1022,8 @@ fn set_state(
     instance: Option<&str>,
     error: &str,
 ) -> Result<()> {
-    // Whatever was being written went to a launch that is no more.
-    doubt_the_rest(tx, key)?;
     tx.execute(
-        "UPDATE sleeping_agents SET state=?2,shown=0,asked=0,draining=0,doubted=0,instance_id=coalesce(?3,instance_id),error=?4,change_json=NULL,
+        "UPDATE sleeping_agents SET state=?2,shown=0,asked=0,instance_id=coalesce(?3,instance_id),error=?4,change_json=NULL,
          updated_at=unixepoch() WHERE pane_key=?1",
         params![key.to_string(), state.as_str(), instance, error],
     )?;

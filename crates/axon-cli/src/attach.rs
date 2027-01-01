@@ -633,7 +633,7 @@ async fn subscribe_once(
             cols,
             rows,
             is_owner: !read_only,
-            tells_shown: false,
+            hidden: false,
         },
     )
     .await?;
@@ -1529,6 +1529,7 @@ mod tests {
                             lease_granted: Some(true),
                             lease_gen: Some((attempt + 1) as u64),
                             reason: None,
+                            hears_shown: false,
                         }),
                     };
                     stream.write_all(&ack.encode().unwrap()).await.unwrap();
@@ -1544,6 +1545,7 @@ mod tests {
                                 lease_granted: Some(false),
                                 lease_gen: None,
                                 reason: None,
+                                hears_shown: false,
                             }),
                         };
                         stream.write_all(&rec.encode().unwrap()).await.unwrap();
@@ -1673,6 +1675,7 @@ mod tests {
                         lease_granted: Some(true),
                         lease_gen: Some(1),
                         reason: None,
+                        hears_shown: false,
                     }),
                 };
                 stream.write_all(&ack.encode().unwrap()).await.unwrap();
@@ -1710,6 +1713,7 @@ mod tests {
                                     lease_granted: Some(false),
                                     lease_gen: None,
                                     reason: None,
+                                    hears_shown: false,
                                 }),
                             };
                             let _ = stream.write_all(&paused.encode().unwrap()).await;
@@ -1810,6 +1814,7 @@ mod tests {
                             lease_granted: Some(false),
                             lease_gen: None,
                             reason: None,
+                            hears_shown: false,
                         }),
                     };
                     stream.write_all(&rec.encode().unwrap()).await.unwrap();

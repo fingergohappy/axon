@@ -87,7 +87,6 @@ fn pane_summary(
         parent_pane_key: meta.and_then(|m| m.parent_pane_key.clone()),
         attached: false,
         sleep: None,
-        unsent: None,
     }
 }
 
@@ -216,8 +215,6 @@ impl Mesh {
             .then(|| processes_of(&workspace.pane_instances).ok())
             .flatten();
         let mut panes = vec![];
-        let unsent = snapshot.unsent;
-        let unsent_of = |key: &PaneKey| Some(unsent.get(&key.to_string())?.for_clients());
         let mut sleepers: HashMap<_, _> = (workspace.sleepers.into_iter())
             .map(|s| (s.pane_key.clone(), s))
             .collect();
@@ -245,7 +242,6 @@ impl Mesh {
                 show_session(&mut pane, s);
             }
             pane.sleep = sleeper.and_then(|s| s.for_clients());
-            pane.unsent = unsent_of(&pane.key);
             // A ps row alone cannot establish the pane identity.
             if let Some(ps) = &processes
                 && p.boot_id.as_deref() == Some(host.boot_id.as_str())
@@ -290,7 +286,6 @@ impl Mesh {
             }
             pane.dir_name = dir_name(&pane.cwd);
             pane.sleep = sleeper.for_clients();
-            pane.unsent = unsent_of(&pane.key);
             panes.push(pane);
         }
 

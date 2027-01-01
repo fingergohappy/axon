@@ -33,6 +33,8 @@ impl Drop for Undertaker {
 
 pub(crate) struct AgentFixture {
     pub mesh: Mesh,
+    /// What it tells the user. Nobody sends that.
+    pub notices: crate::push::Worker,
     pub sender: PaneKey,
     pub pane: axon_dispatch::tree::PaneInstance,
     tty: String,
@@ -54,13 +56,13 @@ impl AgentFixture {
         crate::tests::copy_cat(&agent)?;
         let root = dir.path().display();
         let mut cfg: crate::NodeConfig = format!(
-            "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{root}\"]\ndb_path = \"{root}/axon.db\"\nunix_socket = \"{root}/axon.sock\"\n"
+            "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{root}\"]\nbark_url = \"http://127.0.0.1:1\"\ndb_path = \"{root}/axon.db\"\nunix_socket = \"{root}/axon.sock\"\n"
         )
         .parse()?;
         cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
         cfg.db_path = crate::expand(&cfg.db_path)?;
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
-        let mesh = Self::daemon(cfg, dir.path(), stop_rx)?;
+        let (mesh, notices) = Self::daemon(cfg, dir.path(), stop_rx)?;
         // On a slow machine a test takes longer than the real time.
         let quiet = &mesh.unreported_quiet_ms;
         quiet.store(3_600_000, std::sync::atomic::Ordering::Relaxed);
@@ -125,6 +127,7 @@ impl AgentFixture {
         ensure!(started, "the agent stand-in did not start");
         Ok(Self {
             mesh,
+            notices,
             sender: sender.pane_key,
             pane,
             tty: tty.trim().into(),
@@ -139,7 +142,7 @@ impl AgentFixture {
         cfg: crate::NodeConfig,
         dir: &Path,
         stop: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Mesh> {
+    ) -> Result<(Mesh, crate::push::Worker)> {
         let store = axon_dispatch::Store::open(&cfg.db_path, &cfg.node_id)?;
         let channels = axon_dispatch::ChannelService::new_unrestricted(store.clone())?;
         let mux = axon_mux::NativePtyBackend::new(
@@ -150,7 +153,8 @@ impl AgentFixture {
                 .to_string_lossy()
                 .into_owned(),
         )?;
-        Ok(Mesh::new(cfg, Default::default(), store, channels, mux, stop, None)?.0)
+        let (mesh, notices) = Mesh::new(cfg, Default::default(), store, channels, mux, stop, None)?;
+        Ok((mesh, notices.context("no notices")?))
     }
 
     /// Another daemon takes the place of this one. The agent goes on.
@@ -161,7 +165,7 @@ impl AgentFixture {
     /// The same, but as if it had started then.
     pub async fn restart_at(&mut self, started: chrono::DateTime<chrono::Utc>) -> Result<()> {
         let cfg = self.mesh.config.clone();
-        self.mesh = Self::daemon(cfg, self._dir.path(), self._stop.subscribe())?;
+        (self.mesh, self.notices) = Self::daemon(cfg, self._dir.path(), self._stop.subscribe())?;
         let mesh = std::sync::Arc::get_mut(&mut self.mesh.0);
         mesh.context("the daemon is in use")?.started = started;
         let shims = self.mesh.mux.reconcile_shims().await?;

@@ -80,10 +80,7 @@ pub(super) fn routes() -> Router<Mesh> {
         .route("/panes/{key}/window", post(move_pane))
         .route("/panes/{key}/sleep", post(crate::sleep::put_to_sleep))
         .route("/panes/{key}/wake", post(crate::sleep::wake_up))
-        .route(
-            "/panes/{key}/unsent/seen",
-            post(crate::sleep::unsent_is_seen),
-        )
+        .route("/panes/{key}/box", post(crate::sleep::takes_text))
         .route(
             "/machines/{host}/sleep",
             get(crate::sleep::setting).post(crate::sleep::set),

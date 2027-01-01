@@ -40,12 +40,6 @@ const LANGUAGE_SERVERS: &[&str] = &[
     "zls",
 ];
 
-/// Without what they run, these say nothing.
-const INTERPRETERS: &[&str] = &[
-    "node", "bun", "deno", "npm", "npx", "pnpm", "pnpx", "bunx", "yarn", "uv", "uvx", "pipx",
-    "python", "python3", "ruby", "java", "docker", "podman", "sh", "bash", "zsh", "env",
-];
-
 /// The command of a server, as the settings of an agent have it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Server {
@@ -64,11 +58,6 @@ pub struct Helpers {
 
 fn base(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
-}
-
-/// A program that has given itself a title has all of it in one word.
-fn words(argv: &[String]) -> Vec<&str> {
-    argv.iter().flat_map(|a| a.split_whitespace()).collect()
 }
 
 /// What a script is run with if it is started by its name.
@@ -97,60 +86,28 @@ impl Server {
         (!is_unknown).then_some(self)
     }
 
-    /// Whether these are the words of `prefix` and then its own, for a process in `cwd`.
-    fn is(&self, argv: &[&str], cwd: &Path, prefix: &[&str], skipped: usize) -> bool {
-        let own = words(&self.args);
-        let wanted = prefix.iter().chain(&own[skipped..]);
-        let is_same =
+    /// Whether this process in `cwd` was started with just this command. No other process
+    /// counts, even with the same words, or a program of the same name somewhere else. One
+    /// that has given itself a title is not known, nor one that a launcher has started.
+    fn is_run_by(&self, argv: &[String], cwd: &Path) -> bool {
+        let is =
             |word: &str, own: &str| word == own || own.starts_with('/') && cwd.join(word) == *own;
-        argv.len() == prefix.len() + own.len() - skipped
-            && (argv.iter().zip(wanted)).all(|(word, own)| is_same(word, own))
-    }
-
-    /// Whether this process in `cwd` was started with its command, as it is or in the one
-    /// way in which a launcher changes that. No other process counts, even with the same
-    /// words, or a program of the same name somewhere else.
-    fn is_run_by(&self, argv: &[&str], cwd: &Path) -> bool {
-        let Some((program, rest)) = argv.split_first() else {
-            return false;
+        let has_args = |rest: &[String]| {
+            rest.len() == self.args.len()
+                && rest.iter().zip(&self.args).all(|(word, own)| is(word, own))
         };
-        let own = Path::new(&self.program);
-        let name = base(&self.program);
-        if INTERPRETERS.contains(&name) && self.args.iter().all(|arg| arg.starts_with('-')) {
-            return false;
-        }
-        // A launcher starts its other half from the same folder.
-        let is = |word: &str, name: &str| match self.program.contains('/') {
-            true => cwd.join(word) == own.with_file_name(name),
-            false => base(word) == name,
-        };
-        let is_script = FOR_SCRIPTS.contains(&base(program))
-            && rest.first().is_some_and(|script| is(script, name));
-        let options = (self.args.iter())
-            .take_while(|arg| matches!(arg.as_str(), "-y" | "--yes" | "--"))
-            .count();
-        is(program, name) && self.is(rest, cwd, &[], 0)
-            || is_script && self.is(&rest[1..], cwd, &[], 0)
-            || name == "npx" && is(program, "npm") && self.is(rest, cwd, &["exec"], options)
-            || name == "uvx" && is(program, "uv") && self.is(rest, cwd, &["tool", "uvx"], 0)
-    }
-
-    /// Whether its command only starts one other, and waits for its end. Each of these was
-    /// looked at with real servers.
-    fn is_launched(&self) -> bool {
-        match base(&self.program) {
-            "npx" | "uvx" | "uv" => true,
-            "pnpm" => self.args.first().is_some_and(|verb| verb == "dlx"),
+        match argv {
+            [program, rest @ ..] if is(program, &self.program) => has_args(rest),
+            // The system starts a script with its interpreter.
+            [interpreter, script, rest @ ..] => {
+                self.program.starts_with('/')
+                    && FOR_SCRIPTS.contains(&base(interpreter))
+                    && is(script, &self.program)
+                    && has_args(rest)
+            }
             _ => false,
         }
     }
-}
-
-/// A shell with a single command, which some launchers put in between.
-fn is_single_command(argv: &[String]) -> bool {
-    matches!(argv, [shell, option, line, ..]
-        if matches!(base(shell), "sh" | "bash" | "dash" | "zsh") && option == "-c"
-            && !line.contains(['&', '|', ';', '\n', '`', '(', '<', '>']))
 }
 
 /// The map of servers in there, and only that: other settings name commands, too.
@@ -273,36 +230,27 @@ impl Helpers {
 
     /// Whether this is a part of the agent, which can start its helpers, too.
     pub fn is_part(&self, argv: &[String]) -> bool {
-        let words = words(argv);
-        let word = |at: usize| words.get(at).map(|word| base(word)).unwrap_or_default();
         self.provider == ProviderId::Codex
-            && (word(0) == "codex-code-mode-host" || word(0) == "codex" && word(1) == "app-server")
+            && match argv {
+                [program, verb, ..] if base(program) == "codex" => verb == "app-server",
+                [program, ..] => base(program) == "codex-code-mode-host",
+                [] => false,
+            }
     }
 
     /// Whether this process, which runs in `cwd`, is certainly one of them.
     pub fn knows(&self, argv: &[String], cwd: &str) -> bool {
-        let words = words(argv);
-        let Some(program) = words.first().map(|word| base(word)) else {
-            return false;
+        let is_language_server = match argv {
+            [program, script, ..] if FOR_SCRIPTS.contains(&base(program)) => {
+                let script = base(script).trim_end_matches(".js");
+                LANGUAGE_SERVERS.contains(&script.trim_end_matches(".mjs"))
+            }
+            [program, ..] => LANGUAGE_SERVERS.contains(&base(program)),
+            [] => false,
         };
-        let script = words.get(1).map(|word| base(word)).unwrap_or_default();
-        if self.is_part(argv) {
-            return true;
-        }
-        let script = script.trim_end_matches(".js").trim_end_matches(".mjs");
-        LANGUAGE_SERVERS.contains(&program)
-            || FOR_SCRIPTS.contains(&program) && LANGUAGE_SERVERS.contains(&script)
-            || (self.servers.iter()).any(|server| server.is_run_by(&words, Path::new(cwd)))
-    }
-
-    /// Whether this is the launcher of one of them, or the shell of such a launcher: its
-    /// only child is a helper, too, whatever that is called. What is above it has to be
-    /// looked at as well.
-    pub fn only_starts(&self, argv: &[String], cwd: &str) -> bool {
-        let words = words(argv);
-        is_single_command(argv)
-            || (self.servers.iter())
-                .any(|server| server.is_launched() && server.is_run_by(&words, Path::new(cwd)))
+        is_language_server
+            || self.is_part(argv)
+            || (self.servers.iter()).any(|server| server.is_run_by(argv, Path::new(cwd)))
     }
 }
 
@@ -314,64 +262,43 @@ mod tests {
         line.split(' ').map(str::to_owned).collect()
     }
 
+    /// Each word as it was started, and not what it looks like in a list of processes.
     #[test]
-    fn a_launcher_counts_only_as_it_is_in_the_settings() {
-        let of = |command: &str| {
-            let all = words(command);
-            let (program, args) = all.split_first().unwrap();
-            Helpers {
-                provider: ProviderId::Claude,
-                servers: Vec::from_iter(
-                    Server {
-                        program: program.clone(),
-                        args: args.to_vec(),
-                        cwd: String::new(),
-                    }
-                    .settled(Path::new("/w")),
-                ),
-            }
-        };
-        // As they were seen with real servers.
-        for (command, seen) in [
-            ("npx -y a-mcp --flag", "npm exec a-mcp --flag"),
-            ("npx -y a-mcp --flag", "node /usr/bin/npx -y a-mcp --flag"),
-            ("uvx a-mcp", "/v/uv tool uvx a-mcp"),
-            ("uv tool run a-mcp", "/v/uv tool run a-mcp"),
-            (
-                "uv run --with a-mcp python -m a",
-                "/v/uv run --with a-mcp python -m a",
+    fn only_the_very_command_of_the_settings_counts() {
+        let of = |program: &str, args: &[&str]| Helpers {
+            provider: ProviderId::Claude,
+            servers: Vec::from_iter(
+                Server {
+                    program: program.into(),
+                    args: args.iter().map(|arg| arg.to_string()).collect(),
+                    cwd: String::new(),
+                }
+                .settled(Path::new("/w")),
             ),
-            ("pnpm dlx a-mcp", "/v/node /v/bin/pnpm dlx a-mcp"),
-        ] {
-            let helpers = of(command);
-            assert!(helpers.knows(&words(seen), "/w"), "{seen}");
-            assert!(helpers.only_starts(&words(seen), "/w"), "{seen}");
-        }
-        // The same words, but a task of the user.
+        };
+        let knows = |helpers: &Helpers, argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|word| word.to_string()).collect();
+            helpers.knows(&argv, "/w")
+        };
+        let helpers = of("a-mcp", &["--name", "two words"]);
+        assert!(knows(&helpers, &["a-mcp", "--name", "two words"]));
         for other in [
-            "npm run a-mcp --flag",
-            "npm start a-mcp --flag",
-            "npm exec a-mcp --flag more",
-            "npm exec a-mcp",
-            "node a-mcp --flag",
-            "make -y a-mcp --flag",
-            "python3 -m x -y a-mcp --flag",
-            "pnpm run a-mcp --flag",
+            &["a-mcp", "--name", "two", "words"][..],
+            &["a-mcp --name two words"],
+            &["/project/a-mcp", "--name", "two words"],
+            &["node", "/project/a-mcp", "--name", "two words"],
+            &["a-mcp", "--name"],
         ] {
-            let helpers = of("npx -y a-mcp --flag");
-            assert!(!helpers.knows(&words(other), "/w"), "{other}");
-            assert!(!helpers.only_starts(&words(other), "/w"), "{other}");
+            assert!(!knows(&helpers, other), "{other:?}");
         }
-        assert!(!of("npx -y ${WHAT}").knows(&words("npm exec vite"), "/w"));
-        // It is the server itself, but what it starts can be anything.
-        for command in ["npm run serve", "pnpm start", "bunx a-mcp", "node /s/a.js"] {
-            assert!(of(command).knows(&words(command), "/w"), "{command}");
-            assert!(!of(command).only_starts(&words(command), "/w"), "{command}");
-        }
-        let shell = |line: &str| ["sh", "-c", line].map(str::to_owned);
-        assert!(of("x").only_starts(&shell("mcp-server --stdio"), "/w"));
-        for line in ["make & serve", "a; b", "a && b", "x $(y)"] {
-            assert!(!of("x").only_starts(&shell(line), "/w"), "{line}");
+        // What a launcher becomes, and what it starts, is not certain.
+        let helpers = of("npx", &["-y", "b-mcp"]);
+        for other in [
+            &["npm exec b-mcp"][..],
+            &["node", "/usr/bin/npx", "-y", "b-mcp"],
+            &["b-mcp"],
+        ] {
+            assert!(!knows(&helpers, other), "{other:?}");
         }
     }
 
@@ -469,10 +396,8 @@ mod tests {
         write("work/deep/tools/serve.py", String::new())?;
         let of = |provider| Helpers::of(provider, &[], &cwd, &env);
         let claude = of(ProviderId::Claude);
-        let title = ["npm exec chrome-mcp@latest --quiet".to_owned()];
-        assert!(claude.knows(&title, &cwd));
         for line in [
-            "node /usr/bin/npx -y chrome-mcp@latest --quiet",
+            "npx -y chrome-mcp@latest --quiet",
             "python3 tools/serve.py abc",
             "/opt/bin/notes-mcp",
             "node /opt/bin/notes-mcp",
@@ -504,10 +429,10 @@ mod tests {
             "/w"
         ));
         assert!(codex.knows(&words("codex app-server --listen"), &cwd));
-        assert!(codex.knows(&words("uv tool uvx some-mcp"), &cwd));
+        assert!(codex.knows(&words("uvx some-mcp"), &cwd));
         assert!(!codex.knows(&words("codex exec work"), &cwd));
         let agy = of(ProviderId::Agy);
-        assert!(agy.knows(&words("npm exec devtools-mcp"), &cwd));
+        assert!(agy.knows(&words("npx -y devtools-mcp"), &cwd));
         assert!(!agy.knows(&words("python3 -m http.server"), &cwd));
         let given = words("claude --mcp-config {\"mcpServers\":{\"i\":{\"command\":\"in-line\"}}}");
         let given = Helpers::of(ProviderId::Claude, &given, &cwd, &env);

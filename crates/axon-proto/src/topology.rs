@@ -185,10 +185,6 @@ pub struct PaneSummary {
     /// The process of its agent was ended to free memory, or is just being started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep: Option<PaneSleep>,
-    /// Typed while its agent woke up, and nobody knows whether that has arrived. The
-    /// user has not seen it yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsent: Option<UnsentText>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +199,9 @@ pub struct PaneSleep {
     /// all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<EnvChange>,
+    /// What it goes on with when it wakes up. Whoever has text for that asks with this
+    /// whether it can be typed.
+    pub conversation: String,
     /// The size of the screen that `peek` gives.
     pub cols: u16,
     pub rows: u16,
@@ -217,14 +216,6 @@ pub struct EnvChange {
     /// Stands for just this change. Whoever has shown it to the user, and wakes the agent
     /// because the user wants that, names it.
     pub code: String,
-}
-
-/// What the user has typed for an agent that woke up, and that may not have arrived.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnsentText {
-    pub text: String,
-    /// Whoever has shown it names this, so that nothing newer is taken for seen.
-    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

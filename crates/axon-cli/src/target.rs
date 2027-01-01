@@ -701,7 +701,6 @@ mod tests {
             parent_pane_key: None,
             attached: false,
             sleep: None,
-            unsent: None,
         }
     }
 

@@ -11,7 +11,7 @@ use crate::{
     workers::gate::Sender,
 };
 use anyhow::{Result, ensure};
-use axon_dispatch::{SessionRecord, SessionService, SleepService, sleep::SleepState};
+use axon_dispatch::{SessionRecord, SessionService, SleepService};
 use axon_mux::Mux;
 use axon_proto::{
     address::{InstanceId, PaneKey},
@@ -115,20 +115,10 @@ pub(crate) async fn input(
 }
 
 async fn keys(m: &Mesh, r: &SessionRecord, bytes: &[u8]) -> Result<()> {
-    if m.keys_wake(&r.pane_key.parse()?, bytes).await? {
-        return Ok(());
-    }
-    let r = &since(m, r).await?;
-    let (_hand, state) = m.hand(&r.instance_id.parse()?).await?;
     let key = r.pane_key.parse()?;
-    let _turn = m.turn_to_type(&r.instance_id.parse()?).await;
-    match state {
-        None => {}
-        // It may have begun to write what was held since the first look.
-        Some(SleepState::Waking) if m.keys_wake(&key, bytes).await? => return Ok(()),
-        Some(SleepState::Waking) => {}
-        Some(_) => return Err(error(ERR_CONFLICT, "the agent falls asleep")),
-    }
+    m.keys_wake(&key).await?;
+    let r = &since(m, r).await?;
+    let _hand = m.hand_for_keys(&key, &r.instance_id.parse()?).await?;
     // Keys are for the user to judge: the agent need not have reported a state.
     gate(m, r).await?;
     let instance = r.instance_id.parse()?;

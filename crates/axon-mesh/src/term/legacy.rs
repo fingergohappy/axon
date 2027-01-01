@@ -316,7 +316,7 @@ impl Link {
             cols,
             rows,
             is_owner: true,
-            tells_shown: false,
+            hidden: false,
         };
         let mut seq = 0_u64;
         let mut connected = false;

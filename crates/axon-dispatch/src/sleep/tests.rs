@@ -392,44 +392,6 @@ fn one_that_does_not_wake_up_can_be_tried_again() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn keys_wait_for_the_input_box_whatever_happens() -> Result<()> {
-    let f = Fixture::new()?;
-    let key = &f.pane.pane_key;
-    f.asleep()?;
-    let (_, first) = f.sleep.wake(key)?.unwrap();
-    assert!(f.sleep.hold_keys(key, &first.instance_id, b"one")?);
-    // It does not come up. The next launch gets them.
-    f.tree.mark_live(&hello(&first))?;
-    f.tree.record_exit(&exit(&first, Some(1), "exited"))?;
-    assert!(!f.sleep.hold_keys(key, &first.instance_id, b"lost?")?);
-    let (_, second) = f.sleep.wake(key)?.unwrap();
-    let id = &second.instance_id;
-    f.tree.mark_live(&hello(&second))?;
-    assert!(f.sleep.hold_keys(key, id, b" two\r")?);
-    assert!(!f.sleep.is_up(key, id)?);
-    assert_eq!(f.sleep.held_keys(key, id)?, b"one two\r");
-    assert!(!f.sleep.will_write(key, id, 9)?);
-    assert!(f.sleep.will_write(key, id, 7)?);
-    assert!(!f.sleep.will_write(key, id, 1)?, "one after the other");
-    f.sleep.hold_keys(key, id, b"three")?;
-    f.sleep.has_written(key, id, false)?;
-    assert_eq!(f.sleep.held_keys(key, id)?, b"one two\rthree");
-    assert!(f.sleep.will_write(key, id, 7)?);
-    f.sleep.has_written(key, id, true)?;
-    assert_eq!(f.sleep.held_keys(key, id)?, b"\rthree");
-    // Now the user sees the terminal and types there.
-    assert!(f.sleep.show(key, id)?);
-    assert!(!f.sleep.show(key, id)?);
-    assert!(!f.sleep.hold_keys(key, id, b"four")?);
-    assert!(f.sleep.will_write(key, id, 6)?);
-    f.sleep.has_written(key, id, true)?;
-    assert!(f.sleep.unsent()?.is_empty());
-    assert!(f.sleep.is_up(key, id)?);
-    assert!(!f.sleep.hold_keys(key, id, b"five")?);
-    Ok(())
-}
-
 /// The machine starts again at each point.
 #[test]
 fn it_still_sleeps_after_a_restart_of_the_machine() -> Result<()> {
@@ -716,30 +678,46 @@ fn a_shell_in_front_while_it_wakes_up_loses_nothing() -> Result<()> {
     Ok(())
 }
 
-/// Only its shell is left. What waits goes to the user, and with the same step nothing can
-/// wait for the agent any more: the end of its conversation would throw that away.
+/// The user has ended it before its input box was there, and only its shell is left. With
+/// one step nothing waits for it any more, and everybody can find out.
 #[test]
-fn what_waits_is_given_back_in_one_step() -> Result<()> {
+fn nothing_waits_for_one_that_the_user_has_left() -> Result<()> {
     let f = Fixture::new()?;
+    let key = &f.pane.pane_key;
     let dispatches = DispatchService::new(f.store.clone());
     f.asleep()?;
-    f.sql(&format!(
-        "INSERT INTO delivery_queue(pane_key,instance_id,prompt_json,created_at)
-         VALUES('owner:p','{}','{{\"text\":\"hello\",\"deliveryMode\":\"queue\"}}',1)",
-        f.pane.instance_id
-    ))?;
-    let (key, (_, pane)) = (&f.pane.pane_key, f.sleep.wake(&f.pane.pane_key)?.unwrap());
+    for text in ["hello", "and this"] {
+        f.sql(&format!(
+            "INSERT INTO delivery_queue(pane_key,instance_id,prompt_json,created_at)
+             VALUES('owner:p','{}','{{\"text\":\"{text}\",\"deliveryMode\":\"queue\"}}',1)",
+            f.pane.instance_id
+        ))?;
+    }
+    let request = serde_json::from_value(json!({"dispatchId":"d","target":"owner:p",
+        "channelId":"o/task","headline":"check","senderNodeId":"o"}))?;
+    dispatches.submit(&request, Some(&f.gate(&f.pane.instance_id)))?;
+    let (_, pane) = f.sleep.wake(key)?.unwrap();
     f.tree.mark_live(&hello(&pane))?;
-    assert!(f.sleep.hold_keys(key, &pane.instance_id, b"typed")?);
     // Not for somebody who still follows an earlier launch.
-    f.sleep.give_all_back(key, &f.pane.instance_id)?;
+    assert!(f.sleep.left(key, &f.pane.instance_id)?.is_empty());
     assert_eq!(f.state()?, Some(SleepState::Waking));
-    f.sleep.give_all_back(key, &pane.instance_id)?;
+    assert_eq!(dispatches.pending(key)?.len(), 3);
+
+    assert_eq!(f.sleep.left(key, &pane.instance_id)?, ["hello", "and this"]);
     assert_eq!(f.state()?, None);
     assert!(!f.sleep.may_be(&key.to_string()));
-    let text = f.sleep.unsent()?[&key.to_string()].for_clients().text;
-    assert_eq!(text, "typed\n\nhello");
     assert!(dispatches.pending(key)?.is_empty());
+    assert_eq!(
+        dispatches.receipt("d")?.status,
+        DispatchStatus::PaneNotFound
+    );
+    let told = |tx: &Transaction<'_>| {
+        let sql = "SELECT count(*) FROM events WHERE type='queue.status'";
+        Ok(tx.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+    };
+    assert_eq!(f.store.read(told)?, 3);
+    // Once, whoever else looks at it.
+    assert!(f.sleep.left(key, &pane.instance_id)?.is_empty());
     Ok(())
 }
 
@@ -825,64 +803,6 @@ fn what_was_seen_before_it_woke_up_is_for_the_launch_that_it_has_now() -> Result
         "channelId":"o/task","headline":"check","senderNodeId":"o"}))?;
     let receipt = dispatches.submit(&request, Some(&old))?;
     assert_eq!(receipt.target_instance_id, Some(old.instance_id));
-    Ok(())
-}
-
-/// The daemon stops while it writes, and nobody knows whether that has arrived.
-#[test]
-fn what_may_have_arrived_is_shown_and_not_written_again() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("db");
-    let f = Fixture::open(Store::open(&path, "owner")?)?;
-    let key = &f.pane.pane_key;
-    f.asleep()?;
-    let (_, pane) = f.sleep.wake(key)?.unwrap();
-    let id = &pane.instance_id;
-    f.tree.mark_live(&hello(&pane))?;
-    f.sleep
-        .hold_keys(key, id, b"sent\x1b[200~rm\x1b[201~ all\r")?;
-    f.sleep.drain(key, id)?;
-    assert!(f.sleep.will_write(key, id, 4)?);
-    f.sleep.has_written(key, id, true)?;
-    assert!(f.sleep.will_write(key, id, 14)?);
-
-    // Another process, with nothing but the file.
-    let store = Store::open(&path, "owner")?;
-    let sleep = SleepService::new(store.clone());
-    sleep.doubt(key)?;
-    assert!(sleep.held_keys(key, id)?.is_empty());
-    let unsent = |sleep: &SleepService| -> Result<Option<String>> {
-        let found = sleep.unsent()?.remove(&key.to_string());
-        Ok(found.map(|unsent| unsent.for_clients().text))
-    };
-    assert_eq!(unsent(&sleep)?.as_deref(), Some("rm all\n"));
-    // What comes before the user has seen that goes the same way.
-    assert!(sleep.hold_keys(key, id, b"y\x1b[A\x7fn\r")?);
-    assert_eq!(unsent(&sleep)?.as_deref(), Some("rm all\nn\n"));
-    assert!(sleep.held_keys(key, id)?.is_empty());
-    assert!(sleep.is_up(key, id)?);
-    // The user hears of it whenever that is.
-    sleep.prune()?;
-    let at = sleep.unsent()?[&key.to_string()].at;
-    sleep.unsent_is_seen(key, at - chrono::Duration::milliseconds(1))?;
-    assert!(unsent(&sleep)?.is_some());
-    sleep.unsent_is_seen(key, at)?;
-    assert_eq!(unsent(&sleep)?, None);
-
-    // The launch ends instead.
-    let f = Fixture::new()?;
-    let key = &f.pane.pane_key;
-    f.asleep()?;
-    let (_, pane) = f.sleep.wake(key)?.unwrap();
-    f.sleep.hold_keys(key, &pane.instance_id, b"one\r")?;
-    f.tree.mark_live(&hello(&pane))?;
-    assert!(f.sleep.will_write(key, &pane.instance_id, 3)?);
-    f.tree.record_exit(&exit(&pane, Some(1), "exited"))?;
-    let (_, again) = f.sleep.wake(key)?.unwrap();
-    assert!(f.sleep.held_keys(key, &again.instance_id)?.is_empty());
-    assert_eq!(f.sleep.unsent()?[&key.to_string()].keys, b"one\r");
-    assert!(f.sleep.hold_keys(key, &again.instance_id, b"two")?);
-    assert_eq!(f.sleep.held_keys(key, &again.instance_id)?, b"two");
     Ok(())
 }
 
@@ -1016,38 +936,6 @@ fn a_version_that_does_not_know_of_sleep_stays_out() -> Result<()> {
     Ok(())
 }
 
-/// The process that has got the beginning of a text ends before the rest of it. The next
-/// one would get only that, or a single Enter.
-#[test]
-fn the_next_launch_does_not_get_the_rest() -> Result<()> {
-    for reason in ["exited", "host_rebooted"] {
-        let f = Fixture::new()?;
-        let key = &f.pane.pane_key;
-        f.asleep()?;
-        let (_, pane) = f.sleep.wake(key)?.unwrap();
-        let id = &pane.instance_id;
-        f.tree.mark_live(&hello(&pane))?;
-        f.sleep.hold_keys(key, id, b"rm it\r")?;
-        f.sleep.drain(key, id)?;
-        assert!(f.sleep.will_write(key, id, 5)?);
-        f.sleep.has_written(key, id, true)?;
-        // Only the daemon starts again: the same process gets the rest.
-        f.sleep.doubt(key)?;
-        assert_eq!(f.sleep.held_keys(key, id)?, b"\r");
-        f.tree.record_exit(&exit(&pane, Some(1), reason))?;
-        let (_, next) = f.sleep.wake(key)?.unwrap();
-        assert!(
-            f.sleep.held_keys(key, &next.instance_id)?.is_empty(),
-            "{reason}"
-        );
-        assert_eq!(f.sleep.unsent()?[&key.to_string()].keys, b"\r");
-        // What is typed for that one is its own.
-        assert!(f.sleep.hold_keys(key, &next.instance_id, b"ls")?);
-        assert_eq!(f.sleep.held_keys(key, &next.instance_id)?, b"ls");
-    }
-    Ok(())
-}
-
 /// Without its session, what waits for it would belong to nobody.
 #[test]
 fn one_whose_session_is_gone_is_not_started() -> Result<()> {
@@ -1094,9 +982,8 @@ fn a_message_for_one_that_has_woken_up_is_judged_anew() -> Result<()> {
     let now = f.sleep.wake(key)?.unwrap().1;
     f.tree.mark_live(&hello(&now))?;
     // The user has only a shell now.
-    f.sleep.give_all_back(key, &now.instance_id)?;
+    assert_eq!(f.sleep.left(key, &now.instance_id)?, ["go on"]);
     assert_eq!(f.state()?, None);
-    assert!(f.sleep.unsent()?.contains_key(&key.to_string()));
     let late = dispatches.submit_session_prompt(key, &prompt, &seen(&now.instance_id), None)?;
     assert_eq!(late, (crate::dispatch::Decision::BlockedWaiting, None));
     let waiting = |tx: &Transaction<'_>| {
@@ -1104,26 +991,6 @@ fn a_message_for_one_that_has_woken_up_is_judged_anew() -> Result<()> {
         Ok(tx.query_row(sql, [], |r| r.get::<_, i64>(0))?)
     };
     assert_eq!(f.store.read(waiting)?, 0);
-    Ok(())
-}
-
-/// More than can be kept. Nothing of it is written, and the user has all of it.
-#[test]
-fn too_much_text_is_given_back() -> Result<()> {
-    let f = Fixture::new()?;
-    let key = &f.pane.pane_key;
-    f.asleep()?;
-    let now = f.sleep.wake(key)?.unwrap().1;
-    let paste = vec![b'x'; MAX_KEYS];
-    assert!(f.sleep.hold_keys(key, &now.instance_id, &paste)?);
-    assert!(f.sleep.unsent()?.is_empty());
-    for more in ["y", "z"] {
-        assert!(f.sleep.hold_keys(key, &now.instance_id, more.as_bytes())?);
-    }
-    assert!(f.sleep.held_keys(key, &now.instance_id)?.is_empty());
-    let unsent = f.sleep.unsent()?[&key.to_string()].keys.clone();
-    assert_eq!(unsent.len(), paste.len() + 2);
-    assert!(unsent.ends_with(b"xyz"));
     Ok(())
 }
 

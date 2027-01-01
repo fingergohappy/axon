@@ -1150,25 +1150,46 @@ async fn an_agent_of_another_agent_pushes_only_what_it_needs_from_the_user() -> 
     Ok(())
 }
 
-/// Whether the news that this agent is done goes to the device.
-pub(crate) async fn reaches(mesh: &Mesh, record: &SessionRecord, device: &str) -> Result<bool> {
-    let job = Job {
-        queued_at: tokio::time::Instant::now(),
-        key: uuid::Uuid::new_v4().to_string(),
-        run: record.run_id.clone(),
-        kind: PushKind::Done,
-        notification: Notification {
-            session_id: record.session.id.clone(),
-            ..Default::default()
-        },
-        live: Default::default(),
-        words: None,
-        wait: None,
-        status: record.session.status,
-        turn: (0, 0),
-        has_waited: false,
-        again: None,
+/// Nobody else tells that a message was not delivered: not the app that is open, and its
+/// agent is not there any more. One that is muted stays so.
+#[tokio::test]
+async fn a_message_that_was_not_delivered_is_told() -> Result<()> {
+    let f = crate::agent_fixture::AgentFixture::new().await?;
+    f.report(SessionStatus::Idle)?;
+    let mesh = &f.mesh;
+    let sessions = SessionService::new(mesh.store.clone());
+    let mut record = sessions.by_pane(&f.pane.pane_key.to_string())?.unwrap();
+    let reaches = async |record: &SessionRecord, kind: PushKind, key: &str| {
+        let job = Job {
+            queued_at: tokio::time::Instant::now(),
+            key: key.into(),
+            run: record.run_id.clone(),
+            kind,
+            notification: Notification {
+                session_id: record.session.id.clone(),
+                ..Default::default()
+            },
+            live: Default::default(),
+            words: None,
+            wait: None,
+            status: record.session.status,
+            turn: (0, 0),
+            has_waited: false,
+            again: None,
+        };
+        let sent = mesh.reserve(&job, Some("phone"), false, |_, _| Ok(Some(())));
+        anyhow::Ok(sent.await?.is_some())
     };
-    let sent = mesh.reserve(&job, Some(device), false, |_, _| Ok(Some(())));
-    Ok(sent.await?.is_some())
+    let (_feed, _phone) = crate::events::subscribe(mesh, "phone".into(), None).await?;
+    assert!(mesh.presence.active(Some("phone")));
+    record.active = false;
+    sessions.upsert(&record)?;
+    assert!(!reaches(&record, PushKind::Message, "a").await?);
+    assert!(reaches(&record, PushKind::Lost, "b").await?);
+    // Once.
+    assert!(!reaches(&record, PushKind::Lost, "b").await?);
+    record.session.muted = true;
+    sessions.upsert(&record)?;
+    assert!(!reaches(&record, PushKind::Lost, "c").await?);
+    Ok(())
 }

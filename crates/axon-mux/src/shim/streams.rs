@@ -179,6 +179,7 @@ impl Pane {
                 lease_granted: Some(lease_gen.is_some()),
                 lease_gen,
                 reason: None,
+                hears_shown: false,
             },
             revision,
         ))
@@ -377,6 +378,7 @@ impl Pane {
                 lease_granted: Some(false),
                 lease_gen: None,
                 reason: Some(reason),
+                hears_shown: false,
             }),
         };
         write_frame(out, epoch, rev, end, frame).await

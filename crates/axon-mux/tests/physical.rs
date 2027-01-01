@@ -123,7 +123,7 @@ async fn attach(b: &NativePtyBackend, owner: bool, cols: u16) -> Subscription {
             cols,
             rows: 24,
             is_owner: owner,
-            tells_shown: false,
+            hidden: false,
         },
     )
     .await

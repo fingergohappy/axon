@@ -52,6 +52,8 @@ pub(crate) enum Notice<'a> {
     Found(u64, i64),
     Error(i64),
     Message(&'a str, i64),
+    /// What the user has written did not get to the agent, which has gone.
+    Lost(&'a [String]),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +61,7 @@ enum PushKind {
     Done,
     Error,
     Message,
+    Lost,
     Approval(String),
     Question(String),
 }
@@ -98,6 +101,14 @@ impl Worker {
     pub(crate) fn drain_live(&mut self) -> Vec<(String, String)> {
         std::iter::from_fn(|| self.jobs.try_recv().ok())
             .map(|job| (job.live.status, job.live.event))
+            .collect()
+    }
+
+    /// What the notices say of messages that were not delivered.
+    pub(crate) fn drain_lost(&mut self) -> Vec<String> {
+        std::iter::from_fn(|| self.jobs.try_recv().ok())
+            .filter(|job| job.kind == PushKind::Lost)
+            .filter_map(|job| job.words)
             .collect()
     }
 
@@ -171,6 +182,7 @@ impl Mesh {
             n.title = words::from_lead(axon_providers::clip_line(name, 64), &s.machine_id);
             n.body = words::lead_says(note);
         }
+        let mut lost = None;
         let mut wait = None;
         let (category, event, key, action, seq, kind) = match notice {
             Notice::Approval(id, seq) => {
@@ -238,9 +250,26 @@ impl Mesh {
                 seq,
                 PushKind::Message,
             ),
+            Notice::Lost(texts) => {
+                let first = texts.first().map(String::as_str).unwrap_or_default();
+                lost = Some(match texts.len() {
+                    1 => words::not_delivered(first),
+                    count => words::these_not_delivered(count, first),
+                });
+                let seq = self.store.cursor().map_or(0, |cursor| cursor.seq);
+                (
+                    "SILIGO_TURN_DONE",
+                    "session.upsert",
+                    format!("lost:{seq}"),
+                    None,
+                    seq,
+                    PushKind::Lost,
+                )
+            }
         };
         // What the user has to approve stays as it is.
         let words = match kind {
+            PushKind::Lost => lost,
             PushKind::Done => {
                 if wait.is_none() {
                     wait = Some(Wait::Reply(self.providers.turns.last(r)));
@@ -433,7 +462,7 @@ impl Mesh {
                     self.schedule_delayed_bark(client.clone(), job.clone());
                     return Ok(());
                 }
-                PushKind::Message => {}
+                PushKind::Message | PushKind::Lost => {}
             }
         }
         self.deliver_bark_now(client, job, false).await
@@ -550,7 +579,9 @@ impl Mesh {
         require_still_waiting: bool,
         load: impl FnOnce(&Mesh, &SessionRecord) -> Result<Option<T>> + Send + 'static,
     ) -> Result<Option<T>> {
-        if self.presence.active(target) {
+        // An open app shows all the rest itself.
+        let is_shown = |m: &Mesh| job.kind != PushKind::Lost && m.presence.active(target);
+        if is_shown(self) {
             return Ok(None);
         }
         let id = job.notification.session_id.clone();
@@ -570,7 +601,11 @@ impl Mesh {
             .db(move |m| {
                 let current = SessionService::new(m.store.clone()).get(&id)?;
                 let Some(record) = current.filter(|r| {
-                    r.active && r.run_id == run && r.session.attached && !r.session.muted
+                    // That one may have left its session by now.
+                    (r.active || kind == PushKind::Lost)
+                        && r.run_id == run
+                        && r.session.attached
+                        && !r.session.muted
                 }) else {
                     return Ok(None);
                 };
@@ -588,8 +623,10 @@ impl Mesh {
                 if is_again && !is_prompt {
                     let (begun, ended) = m.providers.turns.number(&id, &run);
                     if begun != turn.0
-                        || kind != PushKind::Message && ended != turn.1
-                        || status == SessionStatus::Idle && record.session.status != status
+                        || !matches!(kind, PushKind::Message | PushKind::Lost) && ended != turn.1
+                        || kind != PushKind::Lost
+                            && status == SessionStatus::Idle
+                            && record.session.status != status
                     {
                         return Ok(None);
                     }
@@ -606,7 +643,7 @@ impl Mesh {
                 Ok(won.then_some(fresh))
             })
             .await?;
-        Ok(claimed.filter(|_| !self.presence.active(target)))
+        Ok(claimed.filter(|_| !is_shown(self)))
     }
 
     /// The device, and what to send to it.
@@ -648,7 +685,10 @@ impl Mesh {
         id: &str,
         desktop_active: bool,
     ) -> Result<()> {
-        if desktop_active && !job.has_waited && !matches!(job.kind, PushKind::Message) {
+        if desktop_active
+            && !job.has_waited
+            && !matches!(job.kind, PushKind::Message | PushKind::Lost)
+        {
             let lookup_id = id.to_owned();
             let device = self
                 .db(move |m| Ok(DeviceService::new(m.store.clone()).get(&lookup_id)?))
@@ -798,4 +838,4 @@ mod order_tests;
 #[cfg(test)]
 mod reply_tests;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

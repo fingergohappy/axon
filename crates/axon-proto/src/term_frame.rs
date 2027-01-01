@@ -32,6 +32,7 @@ const PAUSE: u8 = 0x03;
 const RESUME: u8 = 0x04;
 const RESIZE: u8 = 0x05;
 const INPUT: u8 = 0x06;
+const SHOWN: u8 = 0x07;
 const HYDRATE_SNAPSHOT: u8 = 0x10;
 const OUTPUT: u8 = 0x11;
 const STREAM_STATE: u8 = 0x12;
@@ -81,6 +82,9 @@ pub enum Payload {
         rows: u16,
     },
     Input(Vec<u8>),
+    /// Whether the client has this terminal on a screen now. Only for a server that has said
+    /// that it `hears_shown`.
+    Shown(bool),
     HydrateSnapshot {
         /// Zero-based, with `cols` representing a pending wrap at the right margin.
         cursor_x: u16,
@@ -104,10 +108,10 @@ pub struct Subscribe {
     pub rows: u16,
     /// Requests the interactive lease. Only the server can grant it.
     pub is_owner: bool,
-    /// The client tells by `client.state` what is on its screen. Of others nobody knows
-    /// whether the pane is only connected.
+    /// It is connected, but not on a screen. `Shown` tells when that changes. Whoever does
+    /// not say this counts as one that shows it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tells_shown: bool,
+    pub hidden: bool,
 }
 
 /// Subscription acknowledgement or subsequent stream status change.
@@ -126,6 +130,9 @@ pub struct StreamState {
     pub lease_gen: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The client can send `Shown`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hears_shown: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +312,10 @@ impl TermFrame {
                 buf.append(bytes)?;
                 INPUT
             }
+            Payload::Shown(shown) => {
+                buf.append(&[u8::from(*shown)])?;
+                SHOWN
+            }
             Payload::HydrateSnapshot {
                 cursor_x,
                 cursor_y,
@@ -358,6 +369,7 @@ impl TermFrame {
         }
         let valid_length = match frame_type {
             UNSUBSCRIBE | PAUSE | RESUME => payload_len == 0,
+            SHOWN => payload_len == 1,
             RESIZE => payload_len == 4,
             HYDRATE_SNAPSHOT => payload_len >= 8,
             SUBSCRIBE | STREAM_STATE | ERROR | INPUT | OUTPUT => true,
@@ -413,6 +425,7 @@ impl TermFrame {
                 Payload::Resize { cols, rows }
             }
             INPUT => Payload::Input(data.to_vec()),
+            SHOWN => Payload::Shown(data != [0]),
             HYDRATE_SNAPSHOT => {
                 let ([x, y, cols, rows, ..], _) = data.as_chunks::<2>() else {
                     return Err(FrameError::InvalidLength(kind));
@@ -517,7 +530,7 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 is_owner: false,
-                tells_shown: false,
+                hidden: false,
             }),
             br#"{"paneKey":"node:p1","cols":80,"rows":24,"isOwner":false}"#,
         );
@@ -568,6 +581,7 @@ mod tests {
                 lease_granted: Some(false),
                 lease_gen: Some(42),
                 reason: None,
+                hears_shown: false,
             }),
             br#"{"state":"connected","paneKey":"node:local:p1","instanceId":"550e8400-e29b-41d4-a716-446655440000","leaseGranted":false,"leaseGen":42}"#,
         );
@@ -581,6 +595,7 @@ mod tests {
                 lease_granted: None,
                 lease_gen: None,
                 reason: Some("retry".into()),
+                hears_shown: false,
             }),
             br#"{"state":"reconnecting","reason":"retry"}"#,
         );
@@ -594,6 +609,7 @@ mod tests {
                 lease_granted: None,
                 lease_gen: None,
                 reason: None,
+                hears_shown: false,
             }),
             br#"{"state":"exited"}"#,
         );
@@ -832,7 +848,7 @@ mod tests {
                 cols,
                 rows,
                 is_owner: false,
-                tells_shown: false,
+                hidden: false,
             };
             let sub_data = serde_json::to_vec(&sub).unwrap();
             let resize_data = [cols.to_be_bytes(), rows.to_be_bytes()].concat();

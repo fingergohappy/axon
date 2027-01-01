@@ -145,8 +145,6 @@ pub struct Snapshot {
     pub workspace: tree::WorkspaceSnapshot,
     pub pane_meta: Vec<read_state::PaneMeta>,
     pub pending_restore_pane_keys: Vec<String>,
-    /// Text for these panes that may not have arrived.
-    pub unsent: std::collections::BTreeMap<String, crate::sleep::Unsent>,
     pub pending_reply_dispatch_ids: Vec<String>,
     /// Pane key and instance of every headless worker that still takes work.
     pub workers: Vec<(String, String)>,
@@ -480,7 +478,6 @@ impl Store {
                 workspace: tree::snapshot(tx)?,
                 pane_meta: read_state::snapshot(tx)?,
                 pending_restore_pane_keys,
-                unsent: crate::sleep::unsent(tx)?,
                 pending_reply_dispatch_ids,
                 workers,
             })

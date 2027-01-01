@@ -173,8 +173,6 @@ struct Command {
 }
 
 const MAX_QUEUED_COMMANDS: usize = 256;
-/// Keys may still be on their way when a client hears that its agent sleeps.
-const LATE_KEYS: Duration = Duration::from_millis(500);
 
 struct QueueInner {
     items: VecDeque<Command>,
@@ -392,6 +390,7 @@ async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> 
                 }
                 payload @ (Payload::Input(_)
                 | Payload::Resize { .. }
+                | Payload::Shown(_)
                 | Payload::Pause
                 | Payload::Resume) => {
                     let Some(route) = streams.get(&id) else {
@@ -401,7 +400,7 @@ async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> 
                     let generation = route.grant.load(Ordering::Acquire);
                     if matches!(payload, Payload::Pause | Payload::Resume) {
                         route.grant.store(0, Ordering::Release);
-                    } else if generation == 0 {
+                    } else if generation == 0 && !matches!(payload, Payload::Shown(_)) {
                         error(&out, id, "lease_required").await?;
                         continue;
                     }
@@ -474,6 +473,7 @@ pub(crate) fn reconnecting(key: PaneKey, reason: &str) -> StreamState {
         lease_granted: Some(false),
         lease_gen: None,
         reason: Some(reason.into()),
+        hears_shown: false,
     }
 }
 
@@ -555,15 +555,10 @@ struct Stream {
     rx: CommandReceiver,
 }
 
-/// What is typed now would be lost. The client comes back, and that wakes it.
-async fn falls_asleep(mesh: &Mesh, key: &PaneKey) -> Result<()> {
-    use axon_dispatch::sleep::SleepState;
-    let sleeper = mesh.sleeper(key).await?;
-    ensure!(
-        sleeper.is_none_or(|s| s.state == SleepState::Waking),
-        "it falls asleep"
-    );
-    Ok(())
+/// Somebody looks at it from now on, so it does not fall asleep if there is still time. If
+/// there is none, what is typed now would be lost. The client comes back, and that wakes it.
+async fn is_looked_at(mesh: &Mesh, key: &PaneKey, instance: &InstanceId) -> Result<()> {
+    mesh.hand_for_keys(key, instance).await.map(drop)
 }
 
 impl Stream {
@@ -603,17 +598,16 @@ impl Stream {
         // controller must yield `reconnecting` so reconnecting clients retry.
         if let Some(row) = mesh.sleeper(&sub.pane_key).await? {
             use axon_dispatch::sleep::SleepState;
-            // Keys that are held now would go with the database of an update that fails. As
-            // long as this is not open, the client keeps them, and shows that they wait.
-            if row.state == SleepState::Waking && (!row.is_shown || row.is_draining) {
-                mesh.update_is_over().await;
-            }
             // Whoever only looks does not wake it. One that did not wake up is tried
             // again by a request of its own, not by every client that comes back.
-            let is_asked = sub.is_owner && row.state != SleepState::Failed;
-            if row.state != SleepState::Waking
-                && (!is_asked || mesh.wake(&sub.pane_key).await? == Some(SleepState::Failed))
-            {
+            let is_open = match sub.is_owner {
+                // As long as the client covers it, nobody can type here.
+                true if row.state != SleepState::Failed => {
+                    mesh.is_open_again(&sub.pane_key).await?
+                }
+                _ => row.state == SleepState::Waking,
+            };
+            if !is_open {
                 return error(&self.out, self.id, "pane_asleep").await;
             }
         }
@@ -626,7 +620,7 @@ impl Stream {
                 return error(&self.out, self.id, "pane_not_found").await;
             }
         };
-        let tells_shown = sub.tells_shown;
+        let mut is_hidden = sub.hidden;
         let mut stream = mesh.mux.subscribe_stream(self.id, sub).await?;
         ensure!(
             stream.ack.instance_id.as_ref() == Some(&pane.instance_id),
@@ -642,27 +636,23 @@ impl Stream {
         let instance = pane.instance_id.clone();
         let _attachment = Attachment(mesh.clone(), pane.instance_id);
         let key = pane.pane_key;
-        let looks = || (!tells_shown).then(|| mesh.watch(&key, &instance));
-        let mut watch = looks();
+        let looks = || Some(mesh.watch(&key, &instance));
+        let mut watch = if is_hidden { None } else { looks() };
         // It may have been put to sleep since the first look.
-        falls_asleep(&mesh, &key).await?;
-        self.state(stream.ack.clone()).await?;
+        is_looked_at(&mesh, &key, &instance).await?;
+        let hears_shown = true;
+        self.state(StreamState {
+            hears_shown,
+            ..stream.ack.clone()
+        })
+        .await?;
         loop {
             tokio::select! {
                 result = stream.recv() => {
                     let exited = result.as_ref().map_or(true, |r| matches!(&r.frame.payload, Payload::StreamState(s) if s.state == StreamStatus::Exited));
                     if exited && mesh.sleeper(&key).await?.is_some() {
                         // Its pane is still there.
-                        error(&self.out, self.id, "pane_asleep").await?;
-                        // What the user typed before they could know is for the next launch.
-                        while let Ok(Some(cmd)) = timeout(LATE_KEYS, self.rx.recv()).await {
-                            if let Payload::Input(bytes) = cmd.payload
-                                && !mesh.typed_to_sleeper(&key, &bytes).await?
-                            {
-                                mesh.keep_unsent(&key, &bytes).await?;
-                            }
-                        }
-                        return Ok(());
+                        return error(&self.out, self.id, "pane_asleep").await;
                     }
                     self.send(result?.frame).await?;
                     if exited { return Ok(()); }
@@ -674,28 +664,31 @@ impl Stream {
                             self.state(stream.pause().await?).await?
                         }
                         Payload::Resume => {
-                            watch = watch.or_else(looks);
-                            falls_asleep(&mesh, &key).await?;
+                            if !is_hidden {
+                                watch = watch.or_else(looks);
+                            }
+                            is_looked_at(&mesh, &key, &instance).await?;
                             self.state(stream.resume().await?).await?
                         }
+                        Payload::Shown(false) => {
+                            is_hidden = true;
+                            watch = None;
+                        }
+                        Payload::Shown(true) => {
+                            is_hidden = false;
+                            watch = watch.or_else(looks);
+                            is_looked_at(&mesh, &key, &instance).await?;
+                        }
                         payload => {
-                            let (_hand, _) = mesh.hand(&instance).await?;
-                            if let Payload::Input(bytes) = &payload
-                                && mesh.has_left(&key, &instance).await?
-                                && mesh.typed_to_sleeper(&key, bytes).await?
-                            {
-                                continue;
-                            }
                             let Some(lease) = stream.lease().filter(|l| l.lease_gen == cmd.generation) else {
                                 error(&self.out, self.id, "lease_required").await?;
                                 continue;
                             };
                             match payload {
                                 Payload::Input(bytes) => {
-                                    let _turn = mesh.turn_to_type(&instance).await;
-                                    if mesh.hold_keys(&key, &instance, &bytes).await? {
-                                        continue;
-                                    }
+                                    let Ok(_hand) = mesh.hand_for_keys(&key, &instance).await else {
+                                        return error(&self.out, self.id, "pane_asleep").await;
+                                    };
                                     let write = stream.input(&lease, &bytes);
                                     mesh.write_keys(&instance, &bytes, write).await?
                                 }
@@ -749,7 +742,7 @@ impl Stream {
                 Some(cmd) = self.rx.recv() => {
                     if matches!(cmd.payload, Payload::Pause | Payload::Resume) {
                         active = 0;
-                    } else if active != cmd.generation {
+                    } else if active != cmd.generation && !matches!(cmd.payload, Payload::Shown(_)) {
                         error(&self.out, self.id, "lease_required").await?;
                         continue;
                     }
@@ -863,7 +856,7 @@ pub(crate) mod tests {
             cols: 80,
             rows: 24,
             is_owner: false,
-            tells_shown: false,
+            hidden: false,
         };
         let mut state = StreamState {
             state: StreamStatus::Connected,
@@ -872,6 +865,7 @@ pub(crate) mod tests {
             lease_granted: Some(true),
             lease_gen: Some(4),
             reason: None,
+            hears_shown: false,
         };
         let mut launch = None;
         assert!(peer_generation(&sub, &mut launch, &state).is_err());
@@ -886,49 +880,12 @@ pub(crate) mod tests {
         assert_eq!(peer_generation(&sub, &mut launch, &state).unwrap(), 0);
     }
 
-    /// The database is busy with the write of another process, which can take seconds.
-    #[tokio::test]
-    async fn keys_do_not_wait_for_the_database() -> Result<()> {
-        let f = crate::agent_fixture::AgentFixture::new().await?;
-        f.report(axon_proto::v1::SessionStatus::Idle)?;
-        let (mesh, id) = (&f.mesh, &f.pane.instance_id);
-        let mut typist = Typist::new(mesh, &f.pane.pane_key).await?;
-        typist.types("a")?;
-        assert_eq!(f.received().await?, "a");
-        mesh.db(|m| Ok(m.store.cursor()?)).await?;
-
-        let other = rusqlite::Connection::open(&mesh.config.db_path)?;
-        other.execute_batch("BEGIN IMMEDIATE")?;
-        // This one waits for the other process, and all that come after it for this one.
-        mesh.store_draft(id);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // As after a start of the daemon.
-        mesh.statuses.lock().unwrap().clear();
-        mesh.drafts.lock().unwrap().clear();
-        for (n, keys) in ["b", "c", "\r"].into_iter().enumerate() {
-            let begun = std::time::Instant::now();
-            typist.types(keys)?;
-            while f.received_now()?.len() < n + 2 {
-                ensure!(begun.elapsed() < Duration::from_secs(20), "it is lost");
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            let took = begun.elapsed();
-            println!("key {n}: {} ms", took.as_millis());
-            assert!(took < Duration::from_millis(50), "{took:?}");
-        }
-        // Nobody knows what else was there, so it does not count as empty.
-        assert!(!mesh.drafts.lock().unwrap()[id].tracker.is_clean());
-        other.execute_batch("ROLLBACK")?;
-        assert_eq!(f.received().await?, "abc\r");
-        Ok(())
-    }
-
     /// Somebody who types into the terminal as a client does.
     pub(crate) struct Typist {
         commands: CommandSender,
         generation: u64,
         budget: Arc<Semaphore>,
-        _frames: mpsc::Receiver<(TermFrame, Option<Grant>)>,
+        frames: mpsc::Receiver<(TermFrame, Option<Grant>)>,
     }
 
     impl Typist {
@@ -936,7 +893,7 @@ pub(crate) mod tests {
             Self::of(mesh, key, false).await
         }
 
-        pub(crate) async fn of(mesh: &Mesh, key: &PaneKey, tells_shown: bool) -> Result<Self> {
+        pub(crate) async fn of(mesh: &Mesh, key: &PaneKey, hidden: bool) -> Result<Self> {
             let (out, mut frames) = mpsc::channel(256);
             let (commands, rx) = command_queue();
             let grant = Grant::default();
@@ -951,7 +908,7 @@ pub(crate) mod tests {
                 cols: 80,
                 rows: 24,
                 is_owner: true,
-                tells_shown,
+                hidden,
             };
             tokio::spawn(stream.run(mesh.clone(), sub));
             loop {
@@ -968,18 +925,32 @@ pub(crate) mod tests {
                         commands,
                         generation,
                         budget: Arc::new(Semaphore::new(1024)),
-                        _frames: frames,
+                        frames,
                     });
                 }
             }
         }
 
         pub(crate) fn types(&mut self, keys: &str) -> Result<()> {
+            self.send(Payload::Input(keys.into()), keys.len())
+        }
+
+        /// Why the stream is over.
+        pub(crate) async fn end(mut self) -> String {
+            while let Some((frame, _)) = self.frames.recv().await {
+                if let Payload::Error(error) = frame.payload {
+                    return error.code;
+                }
+            }
+            String::new()
+        }
+
+        pub(crate) fn send(&mut self, payload: Payload, size: usize) -> Result<()> {
             let budget = self.budget.clone();
             let command = Command {
-                payload: Payload::Input(keys.into()),
+                payload,
                 generation: self.generation,
-                _budget: budget.try_acquire_many_owned(keys.len() as u32)?,
+                _budget: budget.try_acquire_many_owned(size as u32)?,
             };
             ensure!(
                 self.commands.try_send(command).is_ok(),
@@ -1026,7 +997,7 @@ pub(crate) mod tests {
                             cols: 80,
                             rows: 24,
                             is_owner: true,
-                            tells_shown: false,
+                            hidden: false,
                         },
                     )
                     .await;

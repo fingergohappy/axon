@@ -922,7 +922,6 @@ impl Mesh {
         };
         held.instance = Some(physical.instance_id.clone());
         if self.wakes_up(&physical.instance_id) {
-            // What the user has typed goes first.
             held.reason = Some(WaitsFor::Starting);
             return Ok(false);
         }

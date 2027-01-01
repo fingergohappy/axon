@@ -868,29 +868,6 @@ pub(crate) fn hold_prompts(tx: &Transaction<'_>, pane: &PaneKey, instance: &str)
     Ok(waits)
 }
 
-/// The prompts of the user for this launch, as the agent would have got them. They are
-/// not in the queue any more.
-pub(crate) fn take_prompts(
-    tx: &Transaction<'_>,
-    pane: &PaneKey,
-    instance: &InstanceId,
-) -> Result<Vec<String>> {
-    let key = pane.to_string();
-    let of_it = "pane_key=?1 AND instance_id=?2 AND dispatch_id IS NULL AND status='queued'";
-    let texts = tx
-        .prepare(&format!(
-            "SELECT prompt_json ->> 'text' FROM delivery_queue WHERE {of_it} ORDER BY position,id"
-        ))?
-        .query_map([&key, instance.as_str()], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    if !texts.is_empty() {
-        let sql = format!("DELETE FROM delivery_queue WHERE {of_it}");
-        tx.execute(&sql, [&key, instance.as_str()])?;
-        sync_prompts(tx, pane, None)?;
-    }
-    Ok(texts)
-}
-
 /// An agent that was restored has a session of its own. What the user has written
 /// for the one before belongs to it now.
 pub(crate) fn adopt_prompts(
@@ -947,24 +924,56 @@ pub(crate) fn retire_exited_instance(
     if awaiting_restore || crate::sleep::is_of(tx, pane, instance)? {
         return Ok(0);
     }
-    let rows: Vec<(i64, Option<String>, String)> = {
+    let mut retired = not_delivered(tx, pane, instance, now)?.count;
+    let still_live_or_pending: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pane_instances WHERE pane_key=?1 AND lifecycle_state<>'exited')
+             OR EXISTS(SELECT 1 FROM persisted_agents WHERE pane_key=?1 AND pending_restore=1)",
+        [pane],
+        |r| r.get(0),
+    )?;
+    if !still_live_or_pending {
+        tx.execute("DELETE FROM paused_queues WHERE pane_key=?", [pane])?;
+    }
+    retired += crate::watchdog::retire_exited_sender_alerts(tx, pane, instance)?;
+    Ok(retired)
+}
+
+#[derive(Default)]
+pub(crate) struct NotDelivered {
+    pub count: usize,
+    /// What the user has written, and has certainly not arrived.
+    pub prompts: Vec<String>,
+}
+
+/// Nothing that waits for this launch can be delivered any more, and its senders can see
+/// that.
+pub(crate) fn not_delivered(
+    tx: &Transaction<'_>,
+    pane: &str,
+    instance: &str,
+    now: i64,
+) -> Result<NotDelivered> {
+    let mut lost = NotDelivered::default();
+    let rows: Vec<(i64, Option<String>, String, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT id, dispatch_id, status FROM delivery_queue
+            "SELECT id, dispatch_id, status, prompt_json ->> 'text' FROM delivery_queue
              WHERE pane_key=?1 AND instance_id=?2 AND status IN ('queued','unknown')
              ORDER BY id",
         )?;
-        stmt.query_map([pane, instance], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        stmt.query_map([pane, instance], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut had_prompt = false;
-    let mut retired = 0;
-    for (id, dispatch_id, row_status) in rows {
+    for (id, dispatch_id, row_status, text) in rows {
         tx.execute("DELETE FROM delivery_queue WHERE id=?", [id])?;
-        retired += 1;
-        if dispatch_id.is_none() {
-            had_prompt = true;
-        }
+        lost.count += 1;
+        had_prompt |= dispatch_id.is_none();
         let event_status = if row_status == "queued" {
+            if dispatch_id.is_none() {
+                lost.prompts.extend(text);
+            }
             if let Some(did) = dispatch_id {
                 let mut receipt = cached(tx, &did, None)?.ok_or(Error::NotFound)?;
                 if receipt.status == Status::Queued {
@@ -996,23 +1005,13 @@ pub(crate) fn retire_exited_instance(
         if receipt.status == Status::Queued {
             receipt.status = Status::PaneNotFound;
             save_receipt(tx, &receipt, now)?;
-            retired += 1;
+            lost.count += 1;
         }
-    }
-    let still_live_or_pending: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pane_instances WHERE pane_key=?1 AND lifecycle_state<>'exited')
-             OR EXISTS(SELECT 1 FROM persisted_agents WHERE pane_key=?1 AND pending_restore=1)",
-        [pane],
-        |r| r.get(0),
-    )?;
-    if !still_live_or_pending {
-        tx.execute("DELETE FROM paused_queues WHERE pane_key=?", [pane])?;
     }
     if had_prompt && let Ok(key) = pane.parse::<PaneKey>() {
         sync_prompts(tx, &key, None)?;
     }
-    retired += crate::watchdog::retire_exited_sender_alerts(tx, pane, instance)?;
-    Ok(retired)
+    Ok(lost)
 }
 
 pub(crate) fn retire_exited_instances(

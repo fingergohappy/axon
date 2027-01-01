@@ -216,6 +216,8 @@ phrases! {
     /// The title of a notification.
     from_lead(name, machine) = "Forwarded by {name} · {machine}", "{name} 转来 · {machine}";
     /// Its text.
+    not_delivered(message) = "Not delivered: {message}", "没有送达：{message}";
+    these_not_delivered(count, first) = "{count} messages not delivered: {first}", "{count} 条消息没有送达：{first}";
     lead_says(note) = "It says: {note}", "它的判断：{note}";
     more_characters(start, count) =
         "{start}\n… ({count} more characters are not shown)",
