@@ -603,6 +603,11 @@ impl Stream {
         // controller must yield `reconnecting` so reconnecting clients retry.
         if let Some(row) = mesh.sleeper(&sub.pane_key).await? {
             use axon_dispatch::sleep::SleepState;
+            // Keys that are held now would go with the database of an update that fails. As
+            // long as this is not open, the client keeps them, and shows that they wait.
+            if row.state == SleepState::Waking && (!row.is_shown || row.is_draining) {
+                mesh.update_is_over().await;
+            }
             // Whoever only looks does not wake it. One that did not wake up is tried
             // again by a request of its own, not by every client that comes back.
             let is_asked = sub.is_owner && row.state != SleepState::Failed;

@@ -1039,7 +1039,7 @@ impl Mesh {
     /// update. It would know nothing of an agent that has ended since then, and would
     /// start one again that runs already. This takes as long as the new version needs
     /// for its first answer.
-    async fn update_is_over(&self) {
+    pub(crate) async fn update_is_over(&self) {
         let notes = crate::update::Notes::beside(&self.config.db_path);
         while notes.may_go_back() {
             sleep(LOOK).await;

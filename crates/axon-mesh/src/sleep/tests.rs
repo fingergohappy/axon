@@ -1450,6 +1450,63 @@ async fn an_update_that_may_go_back_comes_first() -> Result<()> {
     Ok(())
 }
 
+/// What is typed while an update can still put the database back would go with the new one.
+/// So the terminal is not open yet, and its client keeps the keys until it is.
+#[tokio::test]
+async fn no_key_goes_with_the_database_of_an_update() -> Result<()> {
+    use crate::term::tests::Typist;
+    let mut nap = Nap::new().await?;
+    let key = nap.f.pane.pane_key.clone();
+    let a_while = Duration::from_millis(600);
+    nap.sleep_now().await?;
+    nap.install("0.3")?;
+    nap.wake().await?;
+    let id = nap.launch().await?;
+    assert!(nap.f.mesh.hold_keys(&key, &id, b"before ").await?);
+    // The new version starts.
+    nap.work.abort();
+    let _ = (&mut nap.work).await;
+    let notes = crate::update::Notes::beside(&nap.f.mesh.config.db_path);
+    let backup = notes.dir.join(crate::update::BACKUP);
+    std::fs::create_dir(&backup)?;
+    let lock = notes.lock()?.context("no lock")?;
+    nap.f.restart().await?;
+    nap.f.mesh.resume_sleepers().await?;
+    nap.work = at_work(&nap.f);
+    let mesh = nap.f.mesh.clone();
+    let sleeps = SleepService::new(mesh.store.clone());
+
+    let opens = tokio::time::timeout(a_while, Typist::of(&mesh, &key, true)).await;
+    assert!(opens.is_err(), "it takes keys");
+    // The old version would go on with just this, and write it once.
+    assert_eq!(sleeps.held_keys(&key, &id)?, b"before ");
+    assert_eq!(nap.written(), "");
+
+    // One whose terminal is shown gets its keys itself, and nobody waits for that.
+    sleeps.show(&key, &id)?;
+    let mut shown = tokio::time::timeout(a_while, Typist::of(&mesh, &key, true)).await??;
+    shown.types("now ")?;
+    nap.again("now ").await?;
+    assert_eq!(sleeps.held_keys(&key, &id)?, b"before ");
+    // Unless they have to come after those that are held.
+    sleeps.drain(&key, &id)?;
+    let opens = tokio::time::timeout(a_while, Typist::of(&mesh, &key, true)).await;
+    assert!(opens.is_err(), "it takes keys");
+    drop(shown);
+
+    drop(lock);
+    let mut typist = tokio::time::timeout(LONG, Typist::of(&mesh, &key, true)).await??;
+    typist.types("after")?;
+    assert_eq!(nap.again("after").await?, "now before after");
+    nap.until(None).await?;
+
+    // Nobody waits for an agent that is awake.
+    let _lock = notes.lock()?.context("no lock")?;
+    tokio::time::timeout(a_while, Typist::of(&mesh, &key, true)).await??;
+    nap.end().await;
+    Ok(())
+}
+
 /// A variable that names the account or the server has another value, or the next launch
 /// would get one that this one did not have. Values of secrets are not stored in any way.
 #[tokio::test]
