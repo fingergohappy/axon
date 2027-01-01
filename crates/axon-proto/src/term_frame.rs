@@ -104,6 +104,10 @@ pub struct Subscribe {
     pub rows: u16,
     /// Requests the interactive lease. Only the server can grant it.
     pub is_owner: bool,
+    /// The client tells by `client.state` what is on its screen. Of others nobody knows
+    /// whether the pane is only connected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tells_shown: bool,
 }
 
 /// Subscription acknowledgement or subsequent stream status change.
@@ -513,6 +517,7 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 is_owner: false,
+                tells_shown: false,
             }),
             br#"{"paneKey":"node:p1","cols":80,"rows":24,"isOwner":false}"#,
         );
@@ -827,6 +832,7 @@ mod tests {
                 cols,
                 rows,
                 is_owner: false,
+                tells_shown: false,
             };
             let sub_data = serde_json::to_vec(&sub).unwrap();
             let resize_data = [cols.to_be_bytes(), rows.to_be_bytes()].concat();

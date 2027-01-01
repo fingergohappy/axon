@@ -192,6 +192,7 @@ impl Pane {
             is_owner,
             cols,
             rows,
+            ..
         }) = frame.payload
         else {
             return reject("expected subscribe");

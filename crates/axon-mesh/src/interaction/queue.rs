@@ -276,8 +276,14 @@ async fn submit(
     };
     let paste = checked_paste(&paste)?;
     let key = r.pane_key.parse()?;
+    let mut r = r;
     if let Some(gate) = m.gate_of_sleeper(&key).await? {
-        return wait_for_sleeper(m, r, item, paste, gate, message_id, mode).await;
+        let (now, text) = (r.clone(), paste.clone());
+        let waits = wait_for_sleeper(m, now, item.clone(), text, gate, &message_id, mode);
+        if let Some(result) = waits.await? {
+            return Ok(result);
+        }
+        r = since(m, &r).await?;
     }
     let (way, no_esc) = Box::pin(make_way(m, &r, esc, &paste, mode, on_computer)).await?;
     // An ordinary message may get there without Esc.
@@ -425,16 +431,17 @@ async fn submit(
     waits(m, &record, session, &id, refusal).await
 }
 
-/// It wakes the agent, which gets it once its input box is there.
+/// It wakes the agent, which gets it once its input box is there. None: that is over, and
+/// it goes the way of all others.
 async fn wait_for_sleeper(
     m: &Mesh,
     r: SessionRecord,
     item: TimelineItem,
     paste: String,
     gate: GateObservation,
-    message_id: String,
+    message_id: &str,
     mode: PromptDeliveryMode,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
     let prompt = Prompt {
         text: paste,
         delivery_mode: PromptDeliveryMode::Queue,
@@ -459,28 +466,28 @@ async fn wait_for_sleeper(
             };
             let d = DispatchService::new(m.store.clone());
             let (decision, id) = d.submit_session_prompt(&key, &prompt, &gate, Some(&context))?;
-            if decision == Decision::Known {
-                return Ok(None);
-            }
-            let id = id.ok_or_else(|| error(ERR_CONFLICT, "agent waiting or unavailable"))?;
+            let Some(id) = id else {
+                return Ok((decision, None));
+            };
             let session = SessionService::new(m.store.clone()).get(&now.session.id)?;
             let session = session.unwrap_or(now).session;
-            Ok(Some(queued(
-                session,
-                &id.to_string(),
-                Some(Refusal::Starting),
-            )))
+            let result = queued(session, &id.to_string(), Some(Refusal::Starting));
+            Ok((decision, Some(result)))
         })
         .await?;
+    if accepted.0 == Decision::BlockedWaiting {
+        return Ok(None);
+    }
     m.notify.notify_one();
     m.try_again(&again.pane_key.parse()?);
-    match accepted {
-        Some(result) => Ok(result),
+    match accepted.1 {
+        Some(result) => Ok(Some(result)),
         None => {
             let delivery = json!(mode);
             let delivery = delivery.as_str().unwrap_or_default();
-            let earlier = earlier_result(m, &again, &message_id, delivery).await?;
-            earlier.ok_or_else(|| error(ERR_CONFLICT, "message is gone"))
+            let earlier = earlier_result(m, &again, message_id, delivery).await?;
+            let earlier = earlier.ok_or_else(|| error(ERR_CONFLICT, "message is gone"))?;
+            Ok(Some(earlier))
         }
     }
 }

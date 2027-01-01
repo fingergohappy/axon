@@ -443,6 +443,7 @@ impl Terminal {
             cols,
             rows: 24,
             is_owner,
+            tells_shown: false,
         }));
         let Payload::StreamState(ack) = term.read() else {
             panic!("missing lease ACK")

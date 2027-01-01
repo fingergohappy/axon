@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::ErrorKind,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -147,8 +147,8 @@ pub(crate) struct Sleep {
     /// Launches that wake up. Their keys go into the store. Who holds the lock decides
     /// where they go, and writes them.
     waking: Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
-    /// How many clients show this launch now, or write to it. A paused stream shows
-    /// nothing.
+    /// How many clients may show this launch now, or write to it. A paused stream shows
+    /// nothing, and those that tell what is on their screen are not among them.
     watched: Mutex<HashMap<InstanceId, usize>>,
     /// When it was last given a message past its input box. Until it reports something
     /// after that, the message may be nowhere else.
@@ -159,6 +159,9 @@ pub(crate) struct Sleep {
     refused: Mutex<HashMap<PaneKey, Instant>>,
     /// When panes were last used. It may still be on its way to the database.
     used: Mutex<HashMap<PaneKey, i64>>,
+    /// When something was last done to these that may have changed their mode, as long as
+    /// the database does not have it.
+    unstored: Arc<Mutex<HashMap<InstanceId, chrono::DateTime<Utc>>>>,
     /// Panes whose agent is just being started again, until somebody follows it.
     starting: Mutex<HashMap<PaneKey, usize>>,
     /// Launches that somebody follows until their input box is there.
@@ -167,7 +170,10 @@ pub(crate) struct Sleep {
     looks: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// A client that shows a launch.
+/// Only in memory, and another one each time.
+static THIS_RUN: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+/// A client that may show a launch.
 pub(crate) struct Watch(Mesh, PaneKey, InstanceId);
 
 impl Drop for Watch {
@@ -235,6 +241,10 @@ enum There {
 }
 
 impl Sleep {
+    pub(crate) fn unstored(&self) -> Arc<Mutex<HashMap<InstanceId, chrono::DateTime<Utc>>>> {
+        self.unstored.clone()
+    }
+
     fn hold(&self, instance: &InstanceId) {
         let mut watched = self.watched.lock().unwrap();
         *watched.entry(instance.clone()).or_default() += 1;
@@ -532,6 +542,8 @@ fn child<'a>(rows: &'a [ProcessInfo], agent: u32, helpers: &Helpers) -> Option<&
         .filter(|row| row.pid == agent || own.is_some_and(|own| is_same(own, row)))
         .map(|row| row.pid)
         .collect();
+    let cwd = |row: &ProcessInfo| crate::runtime::process_cwd(row.pid).unwrap_or_default();
+    let knows = |row: &ProcessInfo| helpers.knows(&row.argv, &cwd(row));
     rows.iter().find(|row| {
         let is_known = own.contains(&row.pid) || row.pid == rows[0].pid;
         if is_known || row.stat.starts_with('Z') || waits_for_messages(row) {
@@ -541,14 +553,14 @@ fn child<'a>(rows: &'a [ProcessInfo], agent: u32, helpers: &Helpers) -> Option<&
         let mut one = *row;
         for _ in 0..rows.len() {
             if own.contains(&one.ppid) {
-                return !helpers.knows(&one.argv);
+                return !knows(one);
             }
             let Some(parent) = rows.iter().find(|p| p.pid == one.ppid) else {
                 return true;
             };
             let is_only = rows.iter().filter(|p| p.ppid == parent.pid).count() == 1;
-            let is_started = is_only && helpers.only_starts(&parent.argv);
-            let is_named = helpers.is_part(&parent.argv) && helpers.knows(&one.argv);
+            let is_started = is_only && helpers.only_starts(&parent.argv, &cwd(parent));
+            let is_named = helpers.is_part(&parent.argv) && knows(one);
             if !is_started && !is_named {
                 return true;
             }
@@ -876,13 +888,47 @@ impl Mesh {
     }
 
     /// Whether anything has come since that speaks against its sleep.
-    fn is_used(&self, id: &InstanceId, session: &str, reported: Option<i64>) -> bool {
+    fn is_used(
+        &self,
+        key: &PaneKey,
+        id: &InstanceId,
+        session: &str,
+        reported: Option<i64>,
+    ) -> bool {
         self.is_watched(id)
-            || self.presence.sessions_shown().contains(session)
+            || self.is_on_screen(key, session)
+            || self.has_unstored_mode(id)
             || self.has_dialog(id)
             || self.has_keys_under_way(id)
             || self.has_unread(id, reported)
             || !self.has_clean_box(id)
+    }
+
+    fn is_on_screen(&self, key: &PaneKey, session: &str) -> bool {
+        let shown = self.presence.sessions_shown();
+        shown.contains(session) || shown.contains(&key.to_string())
+    }
+
+    /// Something is done to the agent that may change what it does without asking. Keys do
+    /// not wait until that is stored, but the agent stays awake until then.
+    pub(crate) fn note_mode_key(&self, instance: &InstanceId, at: chrono::DateTime<Utc>) {
+        if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
+            draft.mode_key = draft.mode_key.max(Some(at));
+        }
+        (self.sleep.unstored.lock().unwrap()).insert(instance.clone(), at);
+        let id = instance.clone();
+        self.in_background(move |m| {
+            SleepService::new(m.store.clone()).note_mode_key(id.as_str(), at)?;
+            let mut unstored = m.sleep.unstored.lock().unwrap();
+            if unstored.get(&id).is_some_and(|last| *last <= at) {
+                unstored.remove(&id);
+            }
+            Ok(())
+        });
+    }
+
+    fn has_unstored_mode(&self, id: &InstanceId) -> bool {
+        self.sleep.unstored.lock().unwrap().contains_key(id)
     }
 
     fn is_watched(&self, instance: &InstanceId) -> bool {
@@ -905,12 +951,22 @@ impl Mesh {
         self.in_background(move |m| Ok(SleepService::new(m.store.clone()).note_use(&[key], now)?));
     }
 
+    /// Until an update cannot go back any more: then the message for one that sleeps would
+    /// be lost with the new database.
+    pub(crate) async fn sleeper_is_kept(&self, key: &PaneKey) -> Result<()> {
+        if self.sleeper(key).await?.is_some() {
+            self.update_is_over().await;
+        }
+        Ok(())
+    }
+
     /// One that sleeps takes messages like one that works: they wait, and wake it.
     pub(crate) async fn gate_of_sleeper(&self, key: &PaneKey) -> Result<Option<GateObservation>> {
+        self.sleeper_is_kept(key).await?;
         Ok(self.sleeper(key).await?.and_then(|row| {
             Some(GateObservation {
                 instance_id: row.instance_id.parse().ok()?,
-                source: "asleep".into(),
+                source: axon_dispatch::sleep::ASLEEP.into(),
                 state: GateState::Running,
                 run_id: None,
                 observed_at: Utc::now(),
@@ -918,7 +974,7 @@ impl Mesh {
         }))
     }
 
-    /// The same for the sessions that a phone has open.
+    /// The same for the sessions that a phone has open, and the panes on a screen.
     pub(crate) fn note_sessions_shown(&self, open: HashSet<String>) {
         if open.is_empty() || self.sleeps_after().is_none() {
             return;
@@ -927,8 +983,9 @@ impl Mesh {
             let sessions = SessionService::new(m.store.clone());
             let mut keys = Vec::new();
             for id in &open {
-                if let Some(record) = sessions.get(id)? {
-                    keys.push(record.pane_key.parse()?);
+                match sessions.get(id)? {
+                    Some(record) => keys.push(record.pane_key.parse()?),
+                    None => keys.extend(id.parse::<PaneKey>()),
                 }
             }
             let now = Utc::now().timestamp();
@@ -1036,7 +1093,7 @@ impl Mesh {
             .await
             .is_ok_and(|rows| is_alone(&rows, agent, &helpers).is_ok());
         let mut ends =
-            still && self.last_key(&id) == looked_at && !self.is_used(&id, &session, reported);
+            still && self.last_key(&id) == looked_at && !self.is_used(key, &id, &session, reported);
         if ends {
             let pane = pane.clone();
             ends = self
@@ -1115,7 +1172,7 @@ impl Mesh {
         let Some(record) = record else {
             return Ok(Err(Awake::NoAgent.into()));
         };
-        if self.presence.sessions_shown().contains(&record.session.id) {
+        if self.is_on_screen(key, &record.session.id) {
             return Ok(Err(Refused::Shown));
         }
         self.input_draft(id).await?;
@@ -1124,6 +1181,9 @@ impl Mesh {
         }
         if self.has_unread(id, record.hook_at) {
             return Ok(Err(Awake::Busy.into()));
+        }
+        if self.has_unstored_mode(id) {
+            return Ok(Err(Awake::Changed.into()));
         }
         let gate = self.gate_with_meta(key, id, gate::Sender::Agent).await;
         if gate.gate.state != GateState::Idle || gate.refusal.is_some() || self.has_dialog(id) {
@@ -1391,7 +1451,11 @@ impl Mesh {
                 (true, true) if was.is_some() && was != check.as_ref() => "has another value",
                 _ => continue,
             };
-            all += &format!("{name} {what} {}\n", check.unwrap_or_default());
+            // Nothing is stored that could tell the value. What is made with this number
+            // holds until the daemon ends, and then the user is asked again.
+            let passing = value.filter(|_| check.is_none());
+            let passing = passing.map(|value| axon_proto::auth::compute_hmac(&THIS_RUN, value));
+            all += &format!("{name} {what} {}\n", check.or(passing).unwrap_or_default());
             said.push(format!("{name} {what}"));
             names.push(name.to_owned());
         }
@@ -1594,6 +1658,30 @@ impl Mesh {
             Err(_) => return Err(error(ERR_CONFLICT, "the agent does not wake up")),
         };
         self.hold_keys(key, &id, bytes).await
+    }
+
+    /// Whether the agent of this launch goes to sleep, or has done so. The next launch may
+    /// be there already.
+    pub(crate) async fn has_left(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
+        let row = self.sleeper(key).await?;
+        Ok(row.is_some_and(|row| {
+            row.state != SleepState::Waking || row.instance_id != instance.as_str()
+        }))
+    }
+
+    /// The same for a terminal, which cannot be told that they did not arrive: the user gets
+    /// them back then.
+    pub(crate) async fn typed_to_sleeper(&self, key: &PaneKey, bytes: &[u8]) -> Result<bool> {
+        match self.keys_wake(key, bytes).await {
+            Err(_) => self.keep_unsent(key, bytes).await.map(|()| true),
+            kept => kept,
+        }
+    }
+
+    pub(crate) async fn keep_unsent(&self, key: &PaneKey, bytes: &[u8]) -> Result<()> {
+        let (key, bytes) = (key.clone(), bytes.to_vec());
+        self.db(move |m| Ok(SleepService::new(m.store.clone()).keep_unsent(&key, &bytes)?))
+            .await
     }
 
     /// Wakes it if it sleeps, and waits for its input box.
@@ -2212,6 +2300,14 @@ impl Mesh {
             watched.keys().cloned().collect()
         };
         self.note_sessions_shown(self.presence.sessions_shown());
+        let typed: HashMap<_, _> = {
+            let drafts = self.drafts.lock().unwrap();
+            let last = |d: &crate::DraftState| d.last_key.map(|at| at.timestamp());
+            let typed = drafts
+                .iter()
+                .filter_map(|(id, d)| Some((id.clone(), last(d)?)));
+            typed.collect()
+        };
         let unused = self
             .db(move |m| {
                 let sleep = SleepService::new(m.store.clone());
@@ -2228,6 +2324,11 @@ impl Mesh {
                 };
                 sleep.note_use(&keys(&watched), now)?;
                 sleep.note_first(&keys(&others), now)?;
+                for pane in &others {
+                    if let Some(at) = typed.get(&pane.instance_id) {
+                        sleep.note_use(std::slice::from_ref(&pane.pane_key), *at)?;
+                    }
+                }
                 sleep.prune()?;
                 let Some(after) = sleep.sleeps_after() else {
                     return Ok(vec![]);

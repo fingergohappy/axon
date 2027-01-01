@@ -24,6 +24,8 @@ use crate::{
     tree::{self, PaneInstance},
 };
 
+/// The source of what is known of an agent that sleeps.
+pub const ASLEEP: &str = "asleep";
 /// More than anybody types while an agent starts.
 const MAX_KEYS: usize = 4 << 20;
 const MAX_MOVED: usize = 4096;
@@ -621,14 +623,27 @@ impl SleepService {
             if is_doubted {
                 // What comes before it may not be there. The user has not seen that yet.
                 set_aside(tx, key, bytes)?;
+                tell(tx, key)?;
                 return Ok(true);
             }
             if held.len() + bytes.len() > MAX_KEYS {
-                return Err(Error::Invalid("too much text for an agent that wakes up"));
+                // The user gets all of it back: what follows would go without this.
+                give_back(tx, key, instance)?;
+                set_aside(tx, key, bytes)?;
+                tell(tx, key)?;
+                return Ok(true);
             }
             held.extend_from_slice(bytes);
             set_keys(tx, key, &held)?;
             Ok(true)
+        })
+    }
+
+    /// They have no agent to go to, so the user gets them back.
+    pub fn keep_unsent(&self, key: &PaneKey, bytes: &[u8]) -> Result<()> {
+        self.0.write(|tx| {
+            set_aside(tx, key, bytes)?;
+            tell(tx, key)
         })
     }
 
@@ -821,6 +836,29 @@ impl SleepService {
                 .prepare_cached("SELECT pane_key,used_at FROM pane_use")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// A daemon begins. If the last one has not said that it knew of all keys, nobody knows
+    /// what was pressed until now.
+    pub fn began(&self) -> Result<()> {
+        self.0.write(|tx| {
+            if tx.execute("DELETE FROM sleep_settings WHERE name='knew_all_keys'", [])? == 0 {
+                tx.execute(
+                    "UPDATE sleep_settings SET value=? WHERE name='mode_keys_since'",
+                    [Utc::now().timestamp_millis()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// All keys so far are in the database, and no more can come.
+    pub fn ended(&self) -> Result<()> {
+        self.0.write(|tx| {
+            let sql = "INSERT OR REPLACE INTO sleep_settings VALUES('knew_all_keys',1)";
+            tx.execute(sql, [])?;
+            Ok(())
         })
     }
 
@@ -1303,15 +1341,16 @@ pub(crate) fn accept_end(
 /// What was seen of an agent before this transaction, for the launch that it has now.
 /// It may have been put to sleep since, or woken, or both, and a message for a launch
 /// that has ended would be lost.
+/// None: it was seen asleep, and that is over.
 pub(crate) fn seen_now(
     store: &Store,
     tx: &Transaction<'_>,
     key: &PaneKey,
     gate: &GateObservation,
-) -> Result<GateObservation> {
+) -> Result<Option<GateObservation>> {
     let of = |instance: InstanceId| GateObservation {
         instance_id: instance,
-        source: "asleep".into(),
+        source: ASLEEP.into(),
         state: GateState::Running,
         run_id: None,
         observed_at: Utc::now(),
@@ -1319,7 +1358,7 @@ pub(crate) fn seen_now(
     if may_be(store, &key.to_string())
         && let Some(row) = load(tx, key)?
     {
-        return Ok(of(row.instance_id.parse()?));
+        return Ok(Some(of(row.instance_id.parse()?)));
     }
     // It has been awake again for a while. The same conversation went from launch to
     // launch, so what is meant for one of them is for the last.
@@ -1333,10 +1372,10 @@ pub(crate) fn seen_now(
     if let Some(last) = last {
         let last: InstanceId = last.parse()?;
         if tree::is_there(tx, &last)? {
-            return Ok(of(last));
+            return Ok(Some(of(last)));
         }
     }
-    Ok(gate.clone())
+    Ok(Some(gate.clone()).filter(|gate| gate.source != ASLEEP))
 }
 
 /// Whether this launch is ending to sleep, sleeps or wakes up.

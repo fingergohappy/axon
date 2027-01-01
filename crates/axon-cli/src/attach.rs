@@ -633,6 +633,7 @@ async fn subscribe_once(
             cols,
             rows,
             is_owner: !read_only,
+            tells_shown: false,
         },
     )
     .await?;

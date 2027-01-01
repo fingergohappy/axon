@@ -1070,3 +1070,74 @@ fn one_whose_session_is_gone_is_not_started() -> Result<()> {
     assert!(f.sleep.wake(key)?.is_some());
     Ok(())
 }
+
+/// It was seen asleep, and has woken up before the message is stored. What it does now
+/// decides, and not that it slept.
+#[test]
+fn a_message_for_one_that_has_woken_up_is_judged_anew() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = &f.pane.pane_key;
+    let dispatches = DispatchService::new(f.store.clone());
+    let prompt = crate::dispatch::Prompt {
+        text: "go on".into(),
+        delivery_mode: axon_proto::v1::PromptDeliveryMode::Queue,
+    };
+    let seen = |instance: &InstanceId| GateObservation {
+        source: ASLEEP.into(),
+        state: GateState::Running,
+        ..f.gate(instance)
+    };
+    f.asleep()?;
+    let old = seen(&f.pane.instance_id);
+    let (decision, id) = dispatches.submit_session_prompt(key, &prompt, &old, None)?;
+    assert!(id.is_some(), "{decision:?}");
+    let now = f.sleep.wake(key)?.unwrap().1;
+    f.tree.mark_live(&hello(&now))?;
+    // The user has only a shell now.
+    f.sleep.give_all_back(key, &now.instance_id)?;
+    assert_eq!(f.state()?, None);
+    assert!(f.sleep.unsent()?.contains_key(&key.to_string()));
+    let late = dispatches.submit_session_prompt(key, &prompt, &seen(&now.instance_id), None)?;
+    assert_eq!(late, (crate::dispatch::Decision::BlockedWaiting, None));
+    let waiting = |tx: &Transaction<'_>| {
+        let sql = "SELECT count(*) FROM delivery_queue";
+        Ok(tx.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+    };
+    assert_eq!(f.store.read(waiting)?, 0);
+    Ok(())
+}
+
+/// More than can be kept. Nothing of it is written, and the user has all of it.
+#[test]
+fn too_much_text_is_given_back() -> Result<()> {
+    let f = Fixture::new()?;
+    let key = &f.pane.pane_key;
+    f.asleep()?;
+    let now = f.sleep.wake(key)?.unwrap().1;
+    let paste = vec![b'x'; MAX_KEYS];
+    assert!(f.sleep.hold_keys(key, &now.instance_id, &paste)?);
+    assert!(f.sleep.unsent()?.is_empty());
+    for more in ["y", "z"] {
+        assert!(f.sleep.hold_keys(key, &now.instance_id, more.as_bytes())?);
+    }
+    assert!(f.sleep.held_keys(key, &now.instance_id)?.is_empty());
+    let unsent = f.sleep.unsent()?[&key.to_string()].keys.clone();
+    assert_eq!(unsent.len(), paste.len() + 2);
+    assert!(unsent.ends_with(b"xyz"));
+    Ok(())
+}
+
+/// A daemon that was killed may not have stored the last key.
+#[test]
+fn after_a_crash_nobody_knows_the_mode() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = f.pane.instance_id.as_str();
+    let begun = Some(Utc::now() + chrono::Duration::milliseconds(1));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    f.sleep.ended()?;
+    f.sleep.began()?;
+    assert_eq!(f.sleep.mode_key(id, begun)?, None);
+    f.sleep.began()?;
+    assert!(f.sleep.mode_key(id, begun)?.is_some());
+    Ok(())
+}

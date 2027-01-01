@@ -1149,3 +1149,26 @@ async fn an_agent_of_another_agent_pushes_only_what_it_needs_from_the_user() -> 
     );
     Ok(())
 }
+
+/// Whether the news that this agent is done goes to the device.
+pub(crate) async fn reaches(mesh: &Mesh, record: &SessionRecord, device: &str) -> Result<bool> {
+    let job = Job {
+        queued_at: tokio::time::Instant::now(),
+        key: uuid::Uuid::new_v4().to_string(),
+        run: record.run_id.clone(),
+        kind: PushKind::Done,
+        notification: Notification {
+            session_id: record.session.id.clone(),
+            ..Default::default()
+        },
+        live: Default::default(),
+        words: None,
+        wait: None,
+        status: record.session.status,
+        turn: (0, 0),
+        has_waited: false,
+        again: None,
+    };
+    let sent = mesh.reserve(&job, Some(device), false, |_, _| Ok(Some(())));
+    Ok(sent.await?.is_some())
+}

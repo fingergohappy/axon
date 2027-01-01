@@ -1199,7 +1199,7 @@ impl Mesh {
         };
         if axon_dispatch::dispatch::is_command(pointer) {
             // It may change what the agent does without asking.
-            self.note_mode_key(instance, Utc::now()).await;
+            self.note_mode_key(instance, Utc::now());
         }
         let begins = Utc::now();
         let outcome = match self

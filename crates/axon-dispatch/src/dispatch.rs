@@ -196,7 +196,11 @@ impl DispatchService {
             }
             let now = Utc::now().timestamp();
             let gate = gate
-                .map(|g| crate::sleep::seen_now(&self.0, tx, &req.target, g))
+                .map(|g| {
+                    // Whoever delivers it looks at the agent again.
+                    let now = crate::sleep::seen_now(&self.0, tx, &req.target, g)?;
+                    Ok::<_, Error>(now.unwrap_or_else(|| g.clone()))
+                })
                 .transpose()?;
             let gate = gate.as_ref();
             let state = gate.map(|g| effective_gate(g, now));
@@ -372,7 +376,10 @@ impl DispatchService {
             {
                 return Ok((Decision::Known, None));
             }
-            let gate = &crate::sleep::seen_now(&self.0, tx, target, gate)?;
+            let Some(gate) = &crate::sleep::seen_now(&self.0, tx, target, gate)? else {
+                // What is there now has to be looked at first.
+                return Ok((Decision::BlockedWaiting, None));
+            };
             let decision = prompt_decision(
                 prompt.delivery_mode,
                 effective_gate(gate, Utc::now().timestamp()),

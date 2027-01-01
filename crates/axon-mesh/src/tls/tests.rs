@@ -323,6 +323,7 @@ async fn peers() -> Result<()> {
                 cols: 80,
                 rows: 24,
                 is_owner: false,
+                tells_shown: false,
             }),
         };
         term.send(Message::Binary(sub.encode()?.into())).await?;

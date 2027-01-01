@@ -173,6 +173,8 @@ struct Command {
 }
 
 const MAX_QUEUED_COMMANDS: usize = 256;
+/// Keys may still be on their way when a client hears that its agent sleeps.
+const LATE_KEYS: Duration = Duration::from_millis(500);
 
 struct QueueInner {
     items: VecDeque<Command>,
@@ -619,6 +621,7 @@ impl Stream {
                 return error(&self.out, self.id, "pane_not_found").await;
             }
         };
+        let tells_shown = sub.tells_shown;
         let mut stream = mesh.mux.subscribe_stream(self.id, sub).await?;
         ensure!(
             stream.ack.instance_id.as_ref() == Some(&pane.instance_id),
@@ -634,20 +637,29 @@ impl Stream {
         let instance = pane.instance_id.clone();
         let _attachment = Attachment(mesh.clone(), pane.instance_id);
         let key = pane.pane_key;
-        let mut watch = Some(mesh.watch(&key, &instance));
+        let looks = || (!tells_shown).then(|| mesh.watch(&key, &instance));
+        let mut watch = looks();
         // It may have been put to sleep since the first look.
         falls_asleep(&mesh, &key).await?;
         self.state(stream.ack.clone()).await?;
         loop {
             tokio::select! {
                 result = stream.recv() => {
-                    let frame = result?.frame;
-                    let exited = matches!(&frame.payload, Payload::StreamState(s) if s.state == StreamStatus::Exited);
+                    let exited = result.as_ref().map_or(true, |r| matches!(&r.frame.payload, Payload::StreamState(s) if s.state == StreamStatus::Exited));
                     if exited && mesh.sleeper(&key).await?.is_some() {
                         // Its pane is still there.
-                        return error(&self.out, self.id, "pane_asleep").await;
+                        error(&self.out, self.id, "pane_asleep").await?;
+                        // What the user typed before they could know is for the next launch.
+                        while let Ok(Some(cmd)) = timeout(LATE_KEYS, self.rx.recv()).await {
+                            if let Payload::Input(bytes) = cmd.payload
+                                && !mesh.typed_to_sleeper(&key, &bytes).await?
+                            {
+                                mesh.keep_unsent(&key, &bytes).await?;
+                            }
+                        }
+                        return Ok(());
                     }
-                    self.send(frame).await?;
+                    self.send(result?.frame).await?;
                     if exited { return Ok(()); }
                 }
                 Some(cmd) = self.rx.recv() => {
@@ -657,11 +669,18 @@ impl Stream {
                             self.state(stream.pause().await?).await?
                         }
                         Payload::Resume => {
-                            watch.get_or_insert_with(|| mesh.watch(&key, &instance));
+                            watch = watch.or_else(looks);
                             falls_asleep(&mesh, &key).await?;
                             self.state(stream.resume().await?).await?
                         }
                         payload => {
+                            let (_hand, _) = mesh.hand(&instance).await?;
+                            if let Payload::Input(bytes) = &payload
+                                && mesh.has_left(&key, &instance).await?
+                                && mesh.typed_to_sleeper(&key, bytes).await?
+                            {
+                                continue;
+                            }
                             let Some(lease) = stream.lease().filter(|l| l.lease_gen == cmd.generation) else {
                                 error(&self.out, self.id, "lease_required").await?;
                                 continue;
@@ -737,7 +756,7 @@ impl Stream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -839,6 +858,7 @@ mod tests {
             cols: 80,
             rows: 24,
             is_owner: false,
+            tells_shown: false,
         };
         let mut state = StreamState {
             state: StreamStatus::Connected,
@@ -902,11 +922,16 @@ mod tests {
     pub(crate) struct Typist {
         commands: CommandSender,
         generation: u64,
+        budget: Arc<Semaphore>,
         _frames: mpsc::Receiver<(TermFrame, Option<Grant>)>,
     }
 
     impl Typist {
         pub(crate) async fn new(mesh: &Mesh, key: &PaneKey) -> Result<Self> {
+            Self::of(mesh, key, false).await
+        }
+
+        pub(crate) async fn of(mesh: &Mesh, key: &PaneKey, tells_shown: bool) -> Result<Self> {
             let (out, mut frames) = mpsc::channel(256);
             let (commands, rx) = command_queue();
             let grant = Grant::default();
@@ -921,6 +946,7 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 is_owner: true,
+                tells_shown,
             };
             tokio::spawn(stream.run(mesh.clone(), sub));
             loop {
@@ -936,6 +962,7 @@ mod tests {
                     return Ok(Self {
                         commands,
                         generation,
+                        budget: Arc::new(Semaphore::new(1024)),
                         _frames: frames,
                     });
                 }
@@ -943,7 +970,7 @@ mod tests {
         }
 
         pub(crate) fn types(&mut self, keys: &str) -> Result<()> {
-            let budget = Arc::new(Semaphore::new(keys.len()));
+            let budget = self.budget.clone();
             let command = Command {
                 payload: Payload::Input(keys.into()),
                 generation: self.generation,
@@ -994,6 +1021,7 @@ mod tests {
                             cols: 80,
                             rows: 24,
                             is_owner: true,
+                            tells_shown: false,
                         },
                     )
                     .await;

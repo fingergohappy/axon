@@ -1401,25 +1401,6 @@ impl Mesh {
         Ok(*statuses.entry(instance.clone()).or_insert(stored))
     }
 
-    /// Something is done to the agent that may change what it does without asking.
-    async fn note_mode_key(
-        &self,
-        instance: &axon_proto::address::InstanceId,
-        at: chrono::DateTime<chrono::Utc>,
-    ) {
-        if let Some(draft) = self.drafts.lock().unwrap().get_mut(instance) {
-            draft.mode_key = draft.mode_key.max(Some(at));
-        }
-        let id = instance.clone();
-        let stored = self.db(move |m| {
-            let sleep = axon_dispatch::sleep::SleepService::new(m.store.clone());
-            Ok(sleep.note_mode_key(id.as_str(), at)?)
-        });
-        if let Err(error) = stored.await {
-            tracing::warn!(%error, "cannot note what may change the mode of an agent");
-        }
-    }
-
     /// What keys have to know about the agent: its status, and what was in its input box
     /// before the daemon started. None if the database does not answer at once.
     async fn known_to_keys(
@@ -1560,16 +1541,7 @@ impl Mesh {
             state.stored() != before
         };
         if is_mode_key {
-            let at = chrono::Utc::now();
-            match status {
-                // Before it is written, or the next daemon would not know of it.
-                Some(_) => self.note_mode_key(instance, at).await,
-                // Most likely a command of a shell, which should not have to wait.
-                None => {
-                    let (mesh, id) = (self.clone(), instance.clone());
-                    tokio::spawn(async move { mesh.note_mode_key(&id, at).await });
-                }
-            }
+            self.note_mode_key(instance, chrono::Utc::now());
         }
         if sends {
             let mut last = self.last_sent.lock().unwrap();
@@ -2159,6 +2131,9 @@ pub async fn serve(
     let mut transcripts = None;
     let mut stopped = None;
     let result = async {
+        // Before anybody can press a key here.
+        mesh.db(|m| Ok(axon_dispatch::SleepService::new(m.store.clone()).began()?))
+            .await?;
         mesh.startup().await?;
         mesh.resume_referrals().await;
         let transcripts = transcripts.insert(mesh.follow_transcripts(cancel));
@@ -2256,8 +2231,17 @@ pub async fn serve(
     }
     // Hyper may finish the HTTP handshake before the upgraded task exits.
     // Keep the runtime alive long enough for the final stream-state frames.
+    let (store, unstored) = (mesh.store.clone(), mesh.sleep.unstored());
     drop(mesh);
-    let _ = tokio::time::timeout(END.sockets, stop.closed()).await;
+    let sockets = tokio::time::timeout(END.sockets, stop.closed()).await;
+    if sockets.is_ok() {
+        // Nobody can press a key any more, and this is the last call of all.
+        let ended = database.call(move || match unstored.lock().unwrap().is_empty() {
+            true => Ok(axon_dispatch::SleepService::new(store).ended()?),
+            false => Ok(()),
+        });
+        let _ = tokio::time::timeout(END.database, ended).await;
+    }
     if tokio::time::timeout(END.database, database.close())
         .await
         .is_err()

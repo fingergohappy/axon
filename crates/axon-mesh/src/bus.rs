@@ -1178,6 +1178,7 @@ impl Mesh {
         if req.target.is_worker() {
             return self.submit_worker(req).await;
         }
+        self.sleeper_is_kept(&req.target).await?;
         let gate = match self.live_pane(&req.target).await {
             Ok(p) => {
                 let sender = crate::workers::gate::Sender::Agent;

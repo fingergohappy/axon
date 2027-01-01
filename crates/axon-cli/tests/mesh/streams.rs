@@ -345,6 +345,7 @@ fn subscribe(key: &PaneKey) -> Payload {
         cols: 82,
         rows: 27,
         is_owner: true,
+        tells_shown: false,
     })
 }
 fn frame(id: u32, payload: Payload) -> Vec<u8> {

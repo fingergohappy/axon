@@ -798,4 +798,4 @@ mod order_tests;
 #[cfg(test)]
 mod reply_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
