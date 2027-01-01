@@ -1775,6 +1775,47 @@ async fn keys_from_two_terminals_both_arrive() -> Result<()> {
     Ok(())
 }
 
+/// The terminal page of the iPhone asks for a conversation, here or over another computer. It
+/// knows nothing of sleep.
+#[tokio::test]
+async fn the_terminal_of_the_phone_wakes_it() -> Result<()> {
+    use crate::term::legacy::{Subscriptions, resolve};
+    let nap = Nap::new().await?;
+    let mesh = &nap.f.mesh;
+    let sessions = SessionService::new(mesh.store.clone());
+    let id = record_id(&sessions, &nap)?;
+    nap.sleep_now().await?;
+    nap.install("0.3")?;
+    let of = axum::extract::Path(id.clone());
+    let found = resolve(axum::extract::State(mesh.clone()), of).await;
+    let axum::Json((_, launch)) = found.map_err(|_| anyhow::anyhow!("no terminal"))?;
+    assert_eq!(launch, nap.launch().await?);
+    assert_ne!(launch, nap.f.pane.instance_id);
+    nap.end().await;
+    let nap = Nap::new().await?;
+    let mesh = &nap.f.mesh;
+    let id = record_id(&SessionService::new(mesh.store.clone()), &nap)?;
+    nap.sleep_now().await?;
+    nap.install("0.3")?;
+    let (mut terminals, mut frames) = Subscriptions::new();
+    let ask = |kind: &str| json!({"type":kind,"sessionId":id,"cols":80,"rows":24,"text":"good"});
+    terminals.handle(mesh, &ask("terminal.subscribe")).await?;
+    loop {
+        let frame = tokio::time::timeout(LONG, frames.recv()).await?;
+        let Some(event) = frame.context("no connection")?.current() else {
+            continue;
+        };
+        assert_ne!(event.event_type, "terminal.closed", "{}", event.payload);
+        if event.payload["leaseGranted"] == true {
+            break;
+        }
+    }
+    terminals.handle(mesh, &ask("terminal.input")).await?;
+    nap.again("good").await?;
+    nap.end().await;
+    Ok(())
+}
+
 /// Later than that there is no way back. The key is lost, and its stream says so. It never
 /// gets to the next launch.
 #[tokio::test]

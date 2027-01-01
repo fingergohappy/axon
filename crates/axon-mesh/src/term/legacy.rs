@@ -17,7 +17,15 @@ use std::sync::{RwLock, atomic::AtomicBool};
 type Target = (PaneKey, InstanceId);
 
 async fn local(mesh: &Mesh, id: &str) -> Result<Target> {
-    let record = rest::session(mesh, id).await?;
+    use axon_dispatch::sleep::SleepState;
+    let mut record = rest::session(mesh, id).await?;
+    // The phone does not know of sleep. One that did not wake up is not tried again with each
+    // connection.
+    let sleeper = mesh.sleeper(&record.pane_key.parse()?).await?;
+    if sleeper.is_some_and(|row| row.state != SleepState::Failed) {
+        mesh.wake(&record.pane_key.parse()?).await?;
+        record = rest::session(mesh, id).await?;
+    }
     let key: PaneKey = record.pane_key.parse()?;
     ensure!(
         key.backend() == PaneBackend::Native && key.node_id() == mesh.store.owner(),
