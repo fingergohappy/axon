@@ -227,6 +227,11 @@ impl DraftState {
     }
 }
 
+/// How long keys wait for what the database knows about the input box. It can be busy for
+/// seconds.
+const KEYS_WAIT: Duration = Duration::from_millis(20);
+/// After that no key waits at all for a while: a paste comes in many pieces.
+const KEYS_WAIT_AGAIN: Duration = Duration::from_secs(1);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 use axon_mux::{Mux, NativePtyBackend};
 use axon_proto::v1::{ProviderId, SessionStatus};
@@ -497,6 +502,8 @@ struct Inner {
     /// What the agent of each launch does, to handle keys without the database.
     /// None if there is no agent.
     statuses: Mutex<HashMap<axon_proto::address::InstanceId, Option<SessionStatus>>>,
+    /// When keys last went on without an answer of the database.
+    keys_went_on: Mutex<Option<std::time::Instant>>,
     /// Session files that were read for the state, and how long they were.
     histories_read: Mutex<HashMap<axon_proto::address::InstanceId, (String, u64)>>,
     /// What the last screen of an agent told of its quotas.
@@ -817,6 +824,7 @@ impl Mesh {
             starting: Mutex::default(),
             prompt_reported: tokio::sync::Notify::new(),
             dialogs: Mutex::default(),
+            keys_went_on: Mutex::default(),
             statuses: Mutex::default(),
             histories_read: Mutex::default(),
             usages_read: Mutex::default(),
@@ -1412,6 +1420,31 @@ impl Mesh {
         }
     }
 
+    /// What keys have to know about the agent: its status, and what was in its input box
+    /// before the daemon started. None if the database does not answer at once.
+    async fn known_to_keys(
+        &self,
+        instance: &axon_proto::address::InstanceId,
+    ) -> Result<Option<Option<SessionStatus>>> {
+        let last = *self.keys_went_on.lock().unwrap();
+        let limit = match last.is_some_and(|at| at.elapsed() < KEYS_WAIT_AGAIN) {
+            true => Duration::ZERO,
+            false => KEYS_WAIT,
+        };
+        let known = async {
+            let status = self.agent_status(instance).await?;
+            self.input_draft(instance).await?;
+            Ok(status)
+        };
+        match tokio::time::timeout(limit, known).await {
+            Ok(known) => known.map(Some),
+            Err(_) => {
+                *self.keys_went_on.lock().unwrap() = Some(std::time::Instant::now());
+                Ok(None)
+            }
+        }
+    }
+
     /// Call before the keys are written, so that no message can slip in
     /// behind text that is on its way.
     pub(crate) async fn note_input(
@@ -1420,9 +1453,11 @@ impl Mesh {
         bytes: &[u8],
     ) -> Result<()> {
         use axon_mux::draft::{DraftTracker, MenuKey, menu_keys};
-        let status = self.agent_status(instance).await?;
-        // Loads what was stored before the daemon started.
-        self.input_draft(instance).await?;
+        let known = self.known_to_keys(instance).await?;
+        let status = known.unwrap_or_else(|| {
+            let statuses = self.statuses.lock().unwrap();
+            statuses.get(instance).copied().flatten()
+        });
         let mut choices = 0;
         // Whether these keys refuse the dialog, and whether by Esc.
         let mut refuses = None;
@@ -1502,7 +1537,7 @@ impl Mesh {
                 // A shell command, which may start an agent with an empty box.
                 let enter = bytes.ends_with(b"\r")
                     || menu_keys(bytes).is_some_and(|k| k.last() == Some(&MenuKey::Enter));
-                if status.is_none() && enter {
+                if known == Some(None) && enter {
                     state.tracker = DraftTracker::default();
                     state.boxed = None;
                 }
@@ -1517,6 +1552,10 @@ impl Mesh {
             }
             if is_mode_key {
                 state.mode_key = state.last_key;
+            }
+            if known.is_none() {
+                // There may be more in the box, or these keys were for a dialog.
+                state.tracker.unsure();
             }
             state.stored() != before
         };

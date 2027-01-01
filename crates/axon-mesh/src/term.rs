@@ -861,6 +861,102 @@ mod tests {
         assert_eq!(peer_generation(&sub, &mut launch, &state).unwrap(), 0);
     }
 
+    /// The database is busy with the write of another process, which can take seconds.
+    #[tokio::test]
+    async fn keys_do_not_wait_for_the_database() -> Result<()> {
+        let f = crate::agent_fixture::AgentFixture::new().await?;
+        f.report(axon_proto::v1::SessionStatus::Idle)?;
+        let (mesh, id) = (&f.mesh, &f.pane.instance_id);
+        let mut typist = Typist::new(mesh, &f.pane.pane_key).await?;
+        typist.types("a")?;
+        assert_eq!(f.received().await?, "a");
+        mesh.db(|m| Ok(m.store.cursor()?)).await?;
+
+        let other = rusqlite::Connection::open(&mesh.config.db_path)?;
+        other.execute_batch("BEGIN IMMEDIATE")?;
+        // This one waits for the other process, and all that come after it for this one.
+        mesh.store_draft(id);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // As after a start of the daemon.
+        mesh.statuses.lock().unwrap().clear();
+        mesh.drafts.lock().unwrap().clear();
+        for (n, keys) in ["b", "c", "\r"].into_iter().enumerate() {
+            let begun = std::time::Instant::now();
+            typist.types(keys)?;
+            while f.received_now()?.len() < n + 2 {
+                ensure!(begun.elapsed() < Duration::from_secs(20), "it is lost");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let took = begun.elapsed();
+            println!("key {n}: {} ms", took.as_millis());
+            assert!(took < Duration::from_millis(50), "{took:?}");
+        }
+        // Nobody knows what else was there, so it does not count as empty.
+        assert!(!mesh.drafts.lock().unwrap()[id].tracker.is_clean());
+        other.execute_batch("ROLLBACK")?;
+        assert_eq!(f.received().await?, "abc\r");
+        Ok(())
+    }
+
+    /// Somebody who types into the terminal as a client does.
+    pub(crate) struct Typist {
+        commands: CommandSender,
+        generation: u64,
+        _frames: mpsc::Receiver<(TermFrame, Option<Grant>)>,
+    }
+
+    impl Typist {
+        pub(crate) async fn new(mesh: &Mesh, key: &PaneKey) -> Result<Self> {
+            let (out, mut frames) = mpsc::channel(256);
+            let (commands, rx) = command_queue();
+            let grant = Grant::default();
+            let stream = Stream {
+                id: 1,
+                grant,
+                out,
+                rx,
+            };
+            let sub = Subscribe {
+                pane_key: key.clone(),
+                cols: 80,
+                rows: 24,
+                is_owner: true,
+            };
+            tokio::spawn(stream.run(mesh.clone(), sub));
+            loop {
+                let (frame, _) = frames
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("no stream"))?;
+                if let Payload::StreamState(StreamState {
+                    lease_gen: Some(generation),
+                    ..
+                }) = frame.payload
+                {
+                    return Ok(Self {
+                        commands,
+                        generation,
+                        _frames: frames,
+                    });
+                }
+            }
+        }
+
+        pub(crate) fn types(&mut self, keys: &str) -> Result<()> {
+            let budget = Arc::new(Semaphore::new(keys.len()));
+            let command = Command {
+                payload: Payload::Input(keys.into()),
+                generation: self.generation,
+                _budget: budget.try_acquire_many_owned(keys.len() as u32)?,
+            };
+            ensure!(
+                self.commands.try_send(command).is_ok(),
+                "the stream is over"
+            );
+            Ok(())
+        }
+    }
+
     #[tokio::test]
     async fn local_stream_returns_reconnecting_for_live_pane_without_controller_and_not_found_for_missing_or_exited()
     -> Result<()> {
