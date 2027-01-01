@@ -305,7 +305,11 @@ fn terminal_name(device: u64) -> String {
 fn shown_args(comm: &str, argv: &[String]) -> String {
     match argv.is_empty() {
         true => format!("[{comm}]"),
-        false => argv.join(" ").replace(char::is_control, "?"),
+        false => {
+            let end = argv.iter().rposition(|word| !word.is_empty());
+            let shown = argv[..end.map_or(0, |last| last + 1)].join(" ");
+            shown.replace(char::is_control, "?")
+        }
     }
 }
 
@@ -869,10 +873,9 @@ fn linux_proc_argv(pid: u32) -> Option<Vec<String>> {
         .split(|&b| b == 0)
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
-    while parts.last().is_some_and(String::is_empty) {
-        parts.pop();
-    }
-    (!parts.is_empty()).then_some(parts)
+    // What comes after the last separator is no word, but the last word can be empty.
+    parts.pop_if(|last| last.is_empty());
+    parts.iter().any(|part| !part.is_empty()).then_some(parts)
 }
 
 #[cfg(target_os = "macos")]
@@ -2031,6 +2034,28 @@ mod tests {
         assert!(ours.iter().any(|r| r.stat.contains('N')), "{ours:?}");
         // It is over, so there is nothing to read.
         assert!(ProcessSnapshot::capture_session(pid, short).is_none());
+    }
+
+    #[test]
+    fn an_empty_last_word_is_one() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read line", "x", "a", ""])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It is there as soon as the program has begun.
+        let words = loop {
+            match argv(child.id()) {
+                Some(words) if words[0] == "sh" => break words,
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(words, ["sh", "-c", "read line", "x", "a", ""]);
+        // What is shown of it is as before.
+        let words = ["pi", "", ""].map(str::to_owned);
+        assert_eq!(shown_args("pi", &words), "pi");
     }
 
     #[test]

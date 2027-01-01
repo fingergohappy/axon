@@ -297,6 +297,11 @@ pub fn again(provider: ProviderId, argv: &[String]) -> Result<Again, String> {
         return Err("it does not show with which options it was started".into());
     }
     let at = provider_command_index(argv).ok_or("its command is not known")?;
+    // At most one interpreter, which the next launch finds by itself, but not its options.
+    if at > 1 {
+        let option = argv[1].split('=').next().unwrap_or_default();
+        return Err(format!("it was started with {option}"));
+    }
     // One that was found by its name is found again after an update. The path of an
     // interpreter or of a version is not.
     let called = &argv[at];
@@ -355,6 +360,9 @@ pub fn again(provider: ProviderId, argv: &[String]) -> Result<Again, String> {
             Some(_) => vec![],
             None => values(takes, &mut words),
         };
+        if value.is_none() && matches!(takes, One | Many) && values.is_empty() {
+            return Err(format!("its option {flag} has no value"));
+        }
         match then {
             Refuse => return Err(format!("it was started with {flag}")),
             Drop => {}
@@ -504,6 +512,40 @@ mod tests {
             assert!(resumed(Claude, &one, id, "", "").is_err(), "{id}");
         }
     }
+    #[test]
+    fn an_empty_value_belongs_to_its_option() {
+        let given = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|word| word.to_string()).collect();
+            let again = again(ProviderId::Claude, &argv)?;
+            resumed(ProviderId::Claude, &again, "id-1", "", "/w")
+        };
+        for option in ["--system-prompt", "--tools"] {
+            let woken = given(&["claude", option, ""]).unwrap();
+            assert_eq!(woken, ["claude", option, "", "--resume", "id-1"]);
+        }
+        // It would take `--resume` for its value.
+        for line in [
+            &["claude", "--system-prompt"][..],
+            &["claude", "--verbose", "--tools"],
+            &["claude", "--tools", "--verbose"],
+            &["claude", "--name"],
+        ] {
+            assert!(given(line).is_err(), "{line:?}");
+        }
+    }
+
+    /// The next launch would be without them.
+    #[test]
+    fn options_of_the_interpreter_keep_it_awake() {
+        for (provider, line) in [
+            (ProviderId::Codex, "node --max-old-space-size=9 /x/codex.js"),
+            (ProviderId::Pi, "node --require ./own.js /x/pi -nt"),
+            (ProviderId::Claude, "bun --smol /x/claude --verbose"),
+        ] {
+            assert!(woken(provider, line).is_err(), "{line}");
+        }
+    }
+
     /// pi writes its title over its command. macOS still tells how many words there were.
     #[test]
     fn options_that_it_hides_are_not_left_out() {
