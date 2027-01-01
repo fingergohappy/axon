@@ -980,11 +980,13 @@ where
     let tmp = TempDir::new()?;
     // The system gives these ports to nobody by itself. One that is bound without a listener
     // refuses nothing on macOS: the first try would wait until there is one.
+    // macOS also lets it be bound here if somebody listens on all addresses, and that one answers.
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let address = loop {
         let n = std::process::id() * 100 + NEXT.fetch_add(1, Ordering::Relaxed);
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], 20_000 + (n % 12_000) as u16));
-        if std::net::TcpListener::bind(address).is_ok() {
+        let is_answered = std::net::TcpStream::connect(address).is_ok();
+        if !is_answered && std::net::TcpListener::bind(address).is_ok() {
             break address;
         }
     };
