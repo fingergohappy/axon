@@ -128,11 +128,13 @@ fn single(root: &Path) -> Node {
     Node::configure(root, "b", free_tcp(), &peers)
 }
 
-fn root() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("i")
-        .tempdir_in(short_temp_dir().canonicalize().unwrap())
-        .unwrap()
+fn root() -> crate::guard::TestDir {
+    crate::guard::TestDir::new(
+        tempfile::Builder::new()
+            .prefix("i")
+            .tempdir_in(short_temp_dir().canonicalize().unwrap())
+            .unwrap(),
+    )
 }
 
 /// Its log goes to a file.

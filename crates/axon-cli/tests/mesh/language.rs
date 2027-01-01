@@ -45,11 +45,13 @@ fn bark() -> (String, Pushes) {
     (url, pushes)
 }
 
-fn root() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("w")
-        .tempdir_in(short_temp_dir())
-        .unwrap()
+fn root() -> crate::guard::TestDir {
+    crate::guard::TestDir::new(
+        tempfile::Builder::new()
+            .prefix("w")
+            .tempdir_in(short_temp_dir())
+            .unwrap(),
+    )
 }
 
 /// With this line for the language in its configuration, or none.

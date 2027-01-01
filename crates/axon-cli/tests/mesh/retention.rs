@@ -3,8 +3,9 @@ use std::os::unix::{fs::PermissionsExt as _, process::CommandExt as _};
 
 /// macOS puts the temp directory behind the `/var` symlink. The daemon compares
 /// documents with canonical workspace roots, so use the real path throughout.
-fn real_tempdir() -> tempfile::TempDir {
-    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+fn real_tempdir() -> crate::guard::TestDir {
+    let dir = std::env::temp_dir().canonicalize().unwrap();
+    crate::guard::TestDir::new(tempfile::tempdir_in(dir).unwrap())
 }
 
 fn db_rw(node: &Node) -> Connection {

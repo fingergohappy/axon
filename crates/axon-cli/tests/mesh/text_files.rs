@@ -244,7 +244,7 @@ fn node_with(root: &Path, id: &'static str, peers: &[(&str, SocketAddr)]) -> Nod
 /// The client has to know whether it may just try again.
 #[test]
 fn a_write_without_an_answer_is_not_called_offline() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     // Nobody is there.
     let gone = free_tcp();
     let mut node = node_with(
@@ -276,7 +276,7 @@ fn a_write_without_an_answer_is_not_called_offline() {
 /// Whoever is no node does not get as far as to fill the memory.
 #[test]
 fn a_peer_shows_who_it_is_before_its_body_is_read() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let mut node = node_with(root.path(), "alpha", &[("beta", free_tcp())]);
     node.start();
     let time = std::time::SystemTime::now()
@@ -328,7 +328,7 @@ const KILLED: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 5 } 
 /// the next start nothing else is left.
 #[test]
 fn an_end_during_a_write_leaves_a_whole_file() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let mut node = node_with(root.path(), "alpha", &[]);
     let folder = node.dir.join("texts");
     fs::create_dir(&folder).unwrap();

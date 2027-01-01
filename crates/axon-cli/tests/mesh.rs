@@ -7,6 +7,8 @@ mod config;
 mod control;
 #[path = "mesh/files.rs"]
 mod files;
+#[path = "common/guard.rs"]
+mod guard;
 #[path = "mesh/headless.rs"]
 mod headless;
 #[path = "mesh/interaction.rs"]
@@ -1085,11 +1087,13 @@ fn three_node_mesh() {
         );
         Reaper
     };
-    let tmp = tempfile::Builder::new()
-        .prefix("a")
-        .rand_bytes(5)
-        .tempdir_in(short_temp_dir())
-        .unwrap();
+    let tmp = guard::TestDir::new(
+        tempfile::Builder::new()
+            .prefix("a")
+            .rand_bytes(5)
+            .tempdir_in(short_temp_dir())
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     files::exercise(&root);
     streams::exercise(&root);

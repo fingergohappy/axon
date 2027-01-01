@@ -201,15 +201,17 @@ pub(super) fn with_a_task<'a>(
 struct Rig {
     // Before the directory that it runs in.
     node: Node,
-    _tmp: tempfile::TempDir,
+    _tmp: crate::guard::TestDir,
 }
 
 impl Rig {
     fn new() -> Self {
-        let tmp = tempfile::Builder::new()
-            .prefix("l")
-            .tempdir_in(short_temp_dir())
-            .unwrap();
+        let tmp = crate::guard::TestDir::new(
+            tempfile::Builder::new()
+                .prefix("l")
+                .tempdir_in(short_temp_dir())
+                .unwrap(),
+        );
         let root = tmp.path().canonicalize().unwrap();
         let mut node = Node::configure(&root, "b", free_tcp(), "");
         node.start();
@@ -258,10 +260,12 @@ fn question(event: &str, id: &str) -> Value {
 
 #[test]
 fn the_lead_is_asked_before_the_user() {
-    let tmp = tempfile::Builder::new()
-        .prefix("l")
-        .tempdir_in(short_temp_dir())
-        .unwrap();
+    let tmp = crate::guard::TestDir::new(
+        tempfile::Builder::new()
+            .prefix("l")
+            .tempdir_in(short_temp_dir())
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let ports = [free_tcp(), free_tcp()];
     let peers: String = ["a", "b"]

@@ -3,6 +3,8 @@
 mod common;
 #[path = "common/config.rs"]
 mod config;
+#[path = "common/guard.rs"]
+mod guard;
 
 use axon_proto::{
     address::PaneKey,
@@ -334,7 +336,7 @@ fn single_daemon(root: &Path) -> Daemon {
 
 #[test]
 fn wrap_and_shared_attach() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let a = single_daemon(root);
     let nested = a
@@ -582,7 +584,7 @@ fn topology(a: &Daemon) -> TopologyResponse {
 
 #[test]
 fn wrap_aligns_nested_splits_and_only_closes_its_own_pane() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let a = single_daemon(tmp.path());
     fake_tmux(tmp.path());
     let start = |id, count| {
@@ -665,7 +667,7 @@ fn wrap_aligns_nested_splits_and_only_closes_its_own_pane() {
 
 #[test]
 fn wrap_handles_hangup_before_attach_and_keeps_non_close_interrupts_alive() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let a = single_daemon(tmp.path());
     fake_tmux(tmp.path());
     let mut early = Attached::start(tmux_cmd(&a, "%0", "1").env("EARLY_HUP", "1").args([
@@ -743,7 +745,7 @@ fn daemon_pair(root: &Path) -> (Daemon, Daemon) {
 
 #[test]
 fn cli_six_ergonomics_end_to_end() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let (mut a, mut b) = daemon_pair(root);
     let cert_path = a.ca_file.clone();
@@ -1180,7 +1182,7 @@ impl<'a> SearchPane<'a> {
 
 #[test]
 fn move_pane_between_windows_across_nodes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = guard::tempdir();
     let (a, b) = daemon_pair(root.path());
     let cwd = b.dir.to_str().unwrap();
     let new = |window: &str| {
@@ -1274,7 +1276,7 @@ fn move_pane_between_windows_across_nodes() {
 #[test]
 fn global_search_across_two_nodes() {
     use SearchHitKind::{Meta, Screen, Timeline};
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let (a, mut b) = daemon_pair(tmp.path());
     let local = SearchPane::start(&a);
     let remote = SearchPane::start(&b);
@@ -1429,7 +1431,7 @@ fn global_search_across_two_nodes() {
 
 #[test]
 fn session_history_across_two_nodes() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let (a, mut b) = daemon_pair(tmp.path());
     let claude = a.dir.join(".claude/projects/-work-local");
     fs::create_dir_all(&claude).unwrap();
@@ -1524,7 +1526,7 @@ fn session_history_across_two_nodes() {
 
 #[test]
 fn server_auto_identifies_caller_pane_without_env() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path().canonicalize().unwrap();
     let root = root.as_path();
 
@@ -1646,7 +1648,7 @@ fn server_auto_identifies_caller_pane_without_env() {
 
 #[test]
 fn wrap_reconnects_across_daemon_restart() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let mut a = single_daemon(root);
     let keys_path = a.dir.join("keys");
@@ -1717,7 +1719,7 @@ done"#;
 
 #[test]
 fn wrap_detaches_while_waiting_for_reconnect() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let mut a = single_daemon(root);
     let mut wrapped = Attached::start(a.cmd().current_dir(&a.dir).args([
@@ -1750,7 +1752,7 @@ fn wrap_detaches_while_waiting_for_reconnect() {
 
 #[test]
 fn wrap_survives_failed_initial_probe_after_daemon_restart_and_recovers() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let mut a = single_daemon(root);
     let record = r#"stty raw -echo
@@ -1832,7 +1834,7 @@ fn wrap_fallback_handles_definite_create_error_and_uncertain_disconnect() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixListener;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
 
     let user_marker = root.join("user-cmd-ran");

@@ -85,8 +85,9 @@ case $(word RUN) in
 esac
 "#;
 
-fn root() -> tempfile::TempDir {
-    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+fn root() -> crate::guard::TestDir {
+    let dir = std::env::temp_dir().canonicalize().unwrap();
+    crate::guard::TestDir::new(tempfile::tempdir_in(dir).unwrap())
 }
 
 pub(super) fn node(

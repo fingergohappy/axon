@@ -1,6 +1,8 @@
 //! What somebody meets who has just installed Axon.
 #[path = "common/config.rs"]
 mod config;
+#[path = "common/guard.rs"]
+mod guard;
 
 use std::{
     fs,
@@ -12,9 +14,9 @@ use std::{
 };
 
 /// The usual place of macOS has a name that is too long for the sockets below it.
-fn home() -> tempfile::TempDir {
+fn home() -> guard::TestDir {
     let home = tempfile::Builder::new().prefix("axf").tempdir_in("/tmp");
-    home.unwrap()
+    guard::TestDir::new(home.unwrap())
 }
 
 fn axon(home: &Path, args: &[&str]) -> Command {
