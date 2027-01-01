@@ -515,19 +515,59 @@ fn only_its_own_helpers_do_not_count_as_work() -> Result<()> {
     // Nobody knows who has started this one.
     let orphan = with(vec![row(20, 1, "x-mcp --stdio")]);
     assert_eq!(found(&orphan), Some(20));
-    // A script of its package has started the agent itself.
-    let script = |more: Vec<ProcessInfo>| {
-        let first = vec![
-            row(10, 1, "node /b/codex resume x"),
-            row(11, 10, "/v/codex resume x"),
-        ];
-        [first, more].concat()
+    Ok(())
+}
+
+/// The script of its package has started the program of the agent. Anything else that has
+/// its name, or the words of its command, is work.
+#[test]
+fn only_the_program_of_its_own_package_is_the_agent_itself() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let scope = home.path().canonicalize()?.join("node_modules/@openai");
+    let script = scope.join("codex/bin/codex.js");
+    let program = scope.join("codex/node_modules/@openai/codex-x/vendor/x/bin/codex");
+    let another = home.path().join("vendor/codex");
+    let link = home.path().join("codex");
+    for file in [&script, &program, &another] {
+        std::fs::create_dir_all(file.parent().context("no folder")?)?;
+        std::fs::write(file, "")?;
+    }
+    std::os::unix::fs::symlink(&script, &link)?;
+    let env: EnvMap = [("HOME".to_owned(), home.path().display().to_string())].into();
+    let of = |provider| Helpers::of(provider, &[], "/w", &env);
+    let (codex, claude) = (of(ProviderId::Codex), of(ProviderId::Claude));
+    let found = |known: &Helpers, agent: String, own: String, more: &[&str]| {
+        let mut rows = vec![row(10, 1, &agent), row(11, 10, &own)];
+        rows.extend(more.iter().map(|line| row(12, 11, line)));
+        child(&rows, 10, known).map(|p| p.pid)
     };
-    assert_eq!(found(&script(vec![])), None);
-    let rows = script(vec![row(12, 11, "make")]);
-    assert_eq!(found(&rows), Some(12));
-    let another = with(vec![row(11, 10, "/v/codex resume y")]);
-    assert_eq!(found(&another), Some(11));
+    let (program, another) = (program.display(), another.display());
+    for script in [script.display(), link.display()] {
+        let agent = || format!("node {script} resume x");
+        let own = || format!("{program} resume x");
+        assert_eq!(found(&codex, agent(), own(), &[]), None);
+        assert_eq!(found(&codex, agent(), own(), &["make"]), Some(12));
+        for other in [
+            format!("{program} resume y"),
+            format!("{another} resume x"),
+            "codex resume x".into(),
+        ] {
+            assert_eq!(
+                found(&codex, agent(), other.clone(), &[]),
+                Some(11),
+                "{other}"
+            );
+        }
+        assert_eq!(found(&claude, agent(), own(), &[]), Some(11));
+    }
+    // Its first prompt is the name of a program.
+    for (known, agent) in [(&claude, "claude make"), (&codex, "codex make")] {
+        assert_eq!(
+            found(known, agent.into(), "make".into(), &[]),
+            Some(11),
+            "{agent}"
+        );
+    }
     Ok(())
 }
 

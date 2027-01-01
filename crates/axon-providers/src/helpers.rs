@@ -6,40 +6,6 @@ use serde_json::Value;
 
 use crate::{EnvMap, ProviderId};
 
-/// Language servers have no settings that name them in one place, but everybody knows them.
-const LANGUAGE_SERVERS: &[&str] = &[
-    "bash-language-server",
-    "basedpyright-langserver",
-    "clangd",
-    "csharp-ls",
-    "elixir-ls",
-    "gopls",
-    "intelephense",
-    "jdtls",
-    "kotlin-language-server",
-    "kotlin-lsp",
-    "lua-language-server",
-    "marksman",
-    "pylsp",
-    "pyright-langserver",
-    "ruby-lsp",
-    "ruff-lsp",
-    "rust-analyzer",
-    "solargraph",
-    "sourcekit-lsp",
-    "svelteserver",
-    "taplo",
-    "terraform-ls",
-    "tsserver",
-    "typescript-language-server",
-    "vscode-css-language-server",
-    "vscode-eslint-language-server",
-    "vscode-html-language-server",
-    "vscode-json-language-server",
-    "yaml-language-server",
-    "zls",
-];
-
 /// The command of a server, as the settings of an agent have it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Server {
@@ -238,18 +204,33 @@ impl Helpers {
             }
     }
 
+    /// Whether a process that `agent` has started is the agent itself. Only the package of
+    /// Codex has a script that does so: it hands over all that it was given, and the program
+    /// lies in a package of the same publisher.
+    pub fn is_agent_of(&self, agent: &[String], argv: &[String]) -> bool {
+        let (ProviderId::Codex, [node, script, given @ ..], [program, rest @ ..]) =
+            (self.provider, agent, argv)
+        else {
+            return false;
+        };
+        let real = |path: &str| Path::new(path).canonicalize().ok();
+        let (Some(script), Some(program)) = (real(script), real(program)) else {
+            return false;
+        };
+        let publisher = script.ancestors().nth(3);
+        base(node) == "node"
+            && given == rest
+            && script.ends_with("@openai/codex/bin/codex.js")
+            && publisher.is_some_and(|dir| program.starts_with(dir))
+            && program
+                .components()
+                .any(|part| part.as_os_str() == "vendor")
+            && program.ends_with("codex")
+    }
+
     /// Whether this process, which runs in `cwd`, is certainly one of them.
     pub fn knows(&self, argv: &[String], cwd: &str) -> bool {
-        let is_language_server = match argv {
-            [program, script, ..] if FOR_SCRIPTS.contains(&base(program)) => {
-                let script = base(script).trim_end_matches(".js");
-                LANGUAGE_SERVERS.contains(&script.trim_end_matches(".mjs"))
-            }
-            [program, ..] => LANGUAGE_SERVERS.contains(&base(program)),
-            [] => false,
-        };
-        is_language_server
-            || self.is_part(argv)
+        self.is_part(argv)
             || (self.servers.iter()).any(|server| server.is_run_by(argv, Path::new(cwd)))
     }
 }
@@ -381,7 +362,9 @@ mod tests {
         )?;
         write(
             "store/lsp/.lsp.json",
-            r#"{"z":{"command":"${CLAUDE_PLUGIN_ROOT}/run","args":["--stdio"]}}"#.into(),
+            r#"{"z":{"command":"${CLAUDE_PLUGIN_ROOT}/run","args":["--stdio"]},
+                "go":{"command":"gopls","args":["serve"]}}"#
+                .into(),
         )?;
         write(
             ".codex/config.toml",
@@ -401,8 +384,7 @@ mod tests {
             "python3 tools/serve.py abc",
             "/opt/bin/notes-mcp",
             "node /opt/bin/notes-mcp",
-            "/usr/bin/gopls serve",
-            "node /x/typescript-language-server.js --stdio",
+            "gopls serve",
             &format!("{}/run --stdio", plugin.display()),
         ] {
             assert!(claude.knows(&words(line), &cwd), "{line}");
@@ -416,6 +398,11 @@ mod tests {
             "npx -y chrome-mcp@latest",
             "my-build",
             "other-mcp",
+            // The name alone does not tell who has started it, nor for what.
+            "/usr/bin/gopls serve",
+            "gopls check main.go",
+            "node /work/tsserver.js build",
+            "pyright-langserver --stdio",
             "codex app-server",
             "claude -p work",
             "vim notes-mcp",

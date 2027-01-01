@@ -535,23 +535,17 @@ fn waits_for_messages(row: &ProcessInfo) -> bool {
     }
 }
 
-/// Whether this is the agent itself, which a script of its package has started.
-fn is_same(agent: &ProcessInfo, row: &ProcessInfo) -> bool {
-    let name = |word: Option<&String>| word.map(|w| base(w).trim_end_matches(".js").to_owned());
-    row.ppid == agent.pid
-        && agent.argv.len() > 1
-        && !row.argv.is_empty()
-        && name(agent.argv.get(1)) == name(row.argv.first())
-        && agent.argv[2..] == row.argv[1..]
-}
-
 /// The first process that is neither the agent nor certainly one of its own helpers. What
 /// a helper has started, such as a browser, may be in use. Only a part of the agent can
 /// have helpers itself.
 fn child<'a>(rows: &'a [ProcessInfo], agent: u32, helpers: &Helpers) -> Option<&'a ProcessInfo> {
     let own = rows.iter().find(|row| row.pid == agent);
     let own: Vec<u32> = (rows.iter())
-        .filter(|row| row.pid == agent || own.is_some_and(|own| is_same(own, row)))
+        .filter(|row| {
+            let is_same =
+                |own: &ProcessInfo| row.ppid == agent && helpers.is_agent_of(&own.argv, &row.argv);
+            row.pid == agent || own.is_some_and(is_same)
+        })
         .map(|row| row.pid)
         .collect();
     let cwd = |row: &ProcessInfo| crate::runtime::process_cwd(row.pid).unwrap_or_default();
