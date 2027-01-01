@@ -152,7 +152,7 @@ fn what_cannot_be_done_for_the_commands_is_undone_for_the_terminals() {
     if !has_systemd() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let bin = root.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let script = "#!/bin/sh\ncase \"$*\" in *StartTransientUnit*) exit 1;; esac\nPATH=/usr/bin:/bin exec busctl \"$@\"\n";
@@ -182,7 +182,7 @@ fn commands_give_way_to_the_terminals_and_outlive_every_change() {
     if !has_systemd() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let node = Node::configure(root.path(), "alpha", free_tcp(), "");
     let unit = Unit::start(&node, "scope", None);
     let (service, scope) = (unit.service(), unit.scope());

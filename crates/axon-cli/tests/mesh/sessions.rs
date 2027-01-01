@@ -14,7 +14,8 @@ fn sessions(node: &Node) -> Vec<(String, String)> {
 
 #[test]
 fn a_session_goes_with_its_last_window_on_every_machine() {
-    let root = tempfile::Builder::new().prefix("ax").tempdir().unwrap();
+    let root = tempfile::Builder::new().prefix("ax").tempdir();
+    let root = crate::guard::TestDir::new(root.unwrap());
     let root_path = root.path().canonicalize().unwrap();
     let ports = [free_tcp(), free_tcp()];
     let peers = format!(

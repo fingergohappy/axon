@@ -42,7 +42,7 @@ fn memory(node: &Node) -> String {
 #[test]
 #[ignore = "a measurement"]
 fn typing_goes_on_while_files_are_moved() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let ports = [free_tcp(), free_tcp()];
     let peers: String = ["alpha", "beta"]
         .iter()
@@ -119,7 +119,7 @@ fn typing_goes_on_while_files_are_moved() {
 #[test]
 #[ignore = "a measurement"]
 fn large_files_take_little_memory() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let ports = [free_tcp(), free_tcp()];
     let peers: String = ["alpha", "beta"]
         .iter()

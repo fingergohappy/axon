@@ -1,3 +1,6 @@
+#[path = "common/guard.rs"]
+mod guard;
+
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     fs,
@@ -8,7 +11,7 @@ use std::{
 };
 
 fn pair(config: &str, args: &[&str], ok: bool) -> String {
-    let home = tempfile::tempdir().unwrap();
+    let home = guard::tempdir();
     let path = home.path().join("config.toml");
     fs::write(&path, config).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_axon"))
@@ -44,7 +47,7 @@ fn pairing_requires_explicit_public_url_and_auth_token() {
 
 #[test]
 fn empty_config_env_uses_default_file() {
-    let home = tempfile::tempdir().unwrap();
+    let home = guard::tempdir();
     let dir = home.path().join(".config/axon");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -141,7 +144,7 @@ fn in_terminal(home: &Path, columns: u16, answers: &str) -> (bool, String) {
 
 #[test]
 fn a_terminal_gets_a_token_and_the_qr_code_after_one_yes() {
-    let home = tempfile::tempdir().unwrap();
+    let home = guard::tempdir();
     let dir = home.path().join(".config/axon");
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
@@ -175,7 +178,7 @@ fn a_terminal_gets_a_token_and_the_qr_code_after_one_yes() {
 
 #[test]
 fn a_new_user_chooses_an_address_once() {
-    let home = tempfile::tempdir().unwrap();
+    let home = guard::tempdir();
     let path = home.path().join(".config/axon/config.toml");
     let (ok, out) = in_terminal(home.path(), 200, "\n");
     if out.contains("no LAN or Tailscale address") {
@@ -199,8 +202,8 @@ fn a_new_user_chooses_an_address_once() {
     assert!(out.contains("1  ") && out.contains("axon daemon"), "{out}");
 }
 
-fn configured(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-    let home = tempfile::tempdir().unwrap();
+fn configured(text: &str) -> (guard::TestDir, std::path::PathBuf) {
+    let home = guard::tempdir();
     let dir = home.path().join(".config/axon");
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");

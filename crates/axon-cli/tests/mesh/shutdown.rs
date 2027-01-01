@@ -54,7 +54,7 @@ fn stop_during(node: &mut Node, table: &str, pause: Duration, write: impl FnOnce
 #[test]
 #[cfg(target_os = "linux")] // launchd does not wait for so long.
 fn what_agents_have_written_is_stored_before_the_end() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let mut node = Node::configure(root.path(), "alpha", free_tcp(), "");
     node.start();
     let first = node.agent_named("claude");
@@ -96,7 +96,7 @@ fn what_agents_have_written_is_stored_before_the_end() {
 
 #[test]
 fn what_the_user_has_changed_is_stored_before_the_end() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let mut node = Node::configure(root.path(), "alpha", free_tcp(), "");
     node.start();
     let url = format!("http://{}/v1/panes/{}", node.addr, node.agent());
@@ -119,7 +119,7 @@ const KILLED: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 5 } 
 
 #[test]
 fn a_write_that_hangs_does_not_keep_the_daemon() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let mut node = Node::configure(root.path(), "alpha", free_tcp(), "");
     node.start();
     let key = node.agent();
@@ -147,7 +147,7 @@ fn a_write_that_hangs_does_not_keep_the_daemon() {
 /// Its own runtime does not come as far as to hear of the wish.
 #[test]
 fn a_start_that_hangs_can_be_stopped() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let mut node = Node::configure(root.path(), "alpha", free_tcp(), "");
     node.start();
     node.agent();
@@ -163,4 +163,34 @@ fn a_start_that_hangs_can_be_stopped() {
     let (status, took) = end(&mut node);
     assert!(took < KILLED, "{took:?}");
     assert_eq!(status.code(), Some(1));
+}
+
+/// The guard of the tests finds what has lost its shim and does not want to end,
+/// by its folder or by its command.
+#[test]
+fn nothing_outlives_a_test_that_was_killed() {
+    const STAYS: &str = "trap '' HUP TERM; echo; while :; do sleep 1; done";
+    let dir = tempfile::tempdir().unwrap();
+    let guard = crate::guard::Guard::of(dir.path());
+    let mut by_folder = Command::new("/bin/sh");
+    by_folder.current_dir(dir.path());
+    let name = dir.path().join("name");
+    let mut by_command = Command::new("/bin/sh");
+    by_command.args(["-c", STAYS, name.to_str().unwrap()]);
+    let mut all = [by_folder.args(["-c", STAYS]), &mut by_command].map(|command| {
+        let command = command.stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        // It has set its trap.
+        let mut line = [0];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut line).unwrap();
+        child
+    });
+    guard.left_alone();
+    let ended = all.each_mut().map(|child| {
+        let ended = child.try_wait().unwrap().is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        ended
+    });
+    assert_eq!(ended, [true, true], "by its folder, by its command");
 }

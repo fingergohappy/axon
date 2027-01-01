@@ -12,15 +12,18 @@ const SHORT: Duration = Duration::from_millis(50);
 const TEE: &str = "stty raw -echo; printf READY; exec tee input";
 const BIN: &str = env!("CARGO_BIN_EXE_axon-shim-harness");
 
-struct Sandbox(tempfile::TempDir);
+#[path = "../../axon-cli/tests/common/guard.rs"]
+mod guard;
+
+struct Sandbox(guard::TestDir);
 impl Sandbox {
     fn new() -> Self {
-        Self(
+        Self(guard::TestDir::new(
             tempfile::Builder::new()
                 .prefix("mux")
                 .tempdir_in(std::env::temp_dir())
                 .unwrap(),
-        )
+        ))
     }
     fn path(&self) -> &Path {
         self.0.path()

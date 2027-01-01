@@ -1,5 +1,7 @@
 #[path = "common/config.rs"]
 mod config;
+#[path = "common/guard.rs"]
+mod guard;
 
 use serde_json::{Value, json};
 use std::{
@@ -34,7 +36,7 @@ fn run(cmd: &mut Command) -> Vec<Value> {
 
 #[test]
 fn install_idempotent_and_uninstall_all() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let wrapper = root.join("state/axon-hook.sh");
     let reports = run(&mut setup(root));
@@ -89,7 +91,7 @@ fn install_idempotent_and_uninstall_all() {
 
 #[test]
 fn skills_come_and_go_with_the_hooks() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let count = |reports: &[Value], action: &str| {
         let all = reports.iter().filter(|r| r["action"] == action).count();
@@ -125,7 +127,7 @@ fn skills_come_and_go_with_the_hooks() {
 
 #[test]
 fn custom_script_executes_quoted_path_and_survives_partial_uninstall() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let script = "~/hooks/a 'test' $PATH;echo unsafe";
     let hook = root.join(&script[2..]);
@@ -169,7 +171,7 @@ fn custom_script_executes_quoted_path_and_survives_partial_uninstall() {
 
 #[test]
 fn state_fallback_and_unmanaged_files() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let mut passive = setup(root);
     passive.env_remove("HOME").args(["--provider", "opencode"]);
@@ -207,7 +209,7 @@ fn state_fallback_and_unmanaged_files() {
 
 #[test]
 fn damaged_profile_does_not_block_healthy_profiles_or_remove_wrapper() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     run(&mut setup(root));
     let path = root.join(".claude/settings.json");
@@ -222,7 +224,7 @@ fn damaged_profile_does_not_block_healthy_profiles_or_remove_wrapper() {
 
 #[test]
 fn claude_installs_once_per_real_profile() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let team = root.join(".claude-team");
     let custom = root.join("profile");
@@ -258,7 +260,7 @@ fn claude_installs_once_per_real_profile() {
 #[test]
 fn isolated_profiles_keep_shared_wrapper_until_last_reference() {
     for (first, last) in [("pi", "codex"), ("codex", "pi")] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = guard::tempdir();
         let root = temp.path();
         let run_setup = |provider: &str, remove: bool| {
             let mut cmd = setup(root);
@@ -299,7 +301,7 @@ fn isolated_profiles_keep_shared_wrapper_until_last_reference() {
 
 #[test]
 fn uninstall_from_another_environment_keeps_custom_profile_references() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = guard::tempdir();
     let root = temp.path();
     let wrapper = root.join("state/axon-hook.sh");
     let custom = || {
@@ -318,7 +320,7 @@ fn uninstall_from_another_environment_keeps_custom_profile_references() {
 
 #[test]
 fn unsafe_custom_profile_index_preserves_wrapper_and_user_file() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let mut cmd = setup(root);
     cmd.env("PI_CODING_AGENT_DIR", root.join("team"))
@@ -342,7 +344,7 @@ fn unsafe_custom_profile_index_preserves_wrapper_and_user_file() {
 
 #[test]
 fn custom_claude_survives_partial_and_full_uninstall_from_another_environment() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let wrapper = root.join("state/axon-hook.sh");
     let index = root.join("state/axon-hook.sh.axon-profiles.json");
@@ -371,7 +373,7 @@ fn custom_claude_survives_partial_and_full_uninstall_from_another_environment() 
 
 #[test]
 fn claude_profile_alias_releases_reference_after_uninstall() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     fs::create_dir(root.join("team")).unwrap();
     symlink(root.join("team"), root.join("alias")).unwrap();
@@ -387,7 +389,7 @@ fn claude_profile_alias_releases_reference_after_uninstall() {
 
 #[test]
 fn closed_stdout_pipe_does_not_cut_the_changes_short() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = guard::tempdir();
     let root = tmp.path();
     let wrapper = root.join("state/axon-hook.sh");
     let unread = |cmd: &mut Command| {
@@ -416,10 +418,12 @@ fn daemon_adds_hooks_to_a_new_account_until_they_are_uninstalled() {
             let _ = self.0.wait();
         }
     }
-    let tmp = tempfile::Builder::new()
-        .prefix("axh")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let tmp = guard::TestDir::new(
+        tempfile::Builder::new()
+            .prefix("axh")
+            .tempdir_in("/tmp")
+            .unwrap(),
+    );
     let root = tmp.path();
     let state = root.join(".local/state/axon");
     let config = root.join("config.toml");

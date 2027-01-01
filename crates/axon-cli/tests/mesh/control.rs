@@ -477,7 +477,7 @@ fn rebuild_offline_peer(a: &Node, b: &mut Node) {
 
 #[test]
 fn a_machine_takes_another_name_until_it_has_a_window() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::guard::tempdir();
     let peers = format!("[[peers]]\nid = \"b\"\nurl = \"http://{}\"\n", free_tcp());
     let mut node = Node::configure(root.path(), "a", free_tcp(), &peers);
     let config = node.dir.join("config.toml");

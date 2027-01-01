@@ -3,6 +3,8 @@
 mod common;
 #[path = "common/config.rs"]
 mod config;
+#[path = "common/guard.rs"]
+mod guard;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::free_tcp;
@@ -16,12 +18,9 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener},
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     sync::{Arc, Mutex, OnceLock},
     thread::sleep,
     time::{Duration, Instant},
@@ -244,34 +243,6 @@ esac
 exit 0
 "#;
 
-/// Ends whatever runs from the folder of a machine once nobody holds this any
-/// more, also if the test was killed and nothing of it could be dropped.
-struct Guard(Child);
-
-impl Guard {
-    fn of(home: &Path) -> Self {
-        // It names the folder nowhere else, or it would find itself.
-        let script = "read -r home; read -r end
-            for n in 1 2 3 4 5 6 7 8 9; do pkill -KILL -f \"^([^ ]*sh .*)?$home/\" || exit 0; sleep 0.1; done";
-        let mut guard = Command::new("sh")
-            .args(["-c", script])
-            .stdin(Stdio::piped())
-            // Whoever kills the group of the test does not mean this one.
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        writeln!(guard.stdin.as_mut().unwrap(), "{}", home.display()).unwrap();
-        Self(guard)
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.wait();
-    }
-}
-
 /// What still runs with this as its home.
 fn processes_of(home: &Path) -> Vec<String> {
     if cfg!(not(target_os = "linux")) {
@@ -297,8 +268,7 @@ fn processes_of(home: &Path) -> Vec<String> {
 
 struct Machine {
     id: &'static str,
-    guard: Option<Guard>,
-    home: tempfile::TempDir,
+    home: guard::TestDir,
     addr: SocketAddr,
     http: Client,
     releases: String,
@@ -314,7 +284,7 @@ impl Machine {
     fn with_peers(id: &'static str, addr: SocketAddr, peers: &str, releases: &Releases) -> Self {
         // The usual place of macOS is too long for the sockets below it.
         let home = tempfile::Builder::new().prefix("axu").tempdir_in("/tmp");
-        let home = home.unwrap();
+        let home = guard::TestDir::new(home.unwrap());
         for dir in [".local/bin", ".config/axon", "service", "fake"] {
             fs::create_dir_all(home.path().join(dir)).unwrap();
         }
@@ -331,7 +301,6 @@ impl Machine {
         fs::write(home.path().join(".config/axon/peers.toml"), peers).unwrap();
         let machine = Self {
             id,
-            guard: Some(Guard::of(home.path())),
             home,
             addr,
             http: Client::builder().no_proxy().timeout(WAIT).build().unwrap(),
@@ -570,16 +539,6 @@ impl Drop for Machine {
             }
         }
         let _ = self.axon(&["service", "uninstall", "--end-windows"]);
-        let start = Instant::now();
-        let mut left = processes_of(self.home.path());
-        while !left.is_empty() && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(50));
-            left = processes_of(self.home.path());
-        }
-        drop(self.guard.take());
-        if !std::thread::panicking() {
-            assert!(left.is_empty(), "{} has left {left:#?}", self.id);
-        }
     }
 }
 
