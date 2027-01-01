@@ -773,9 +773,18 @@ impl Mesh {
     pub(crate) async fn hand_for_keys(&self, key: &PaneKey, id: &InstanceId) -> Result<Hand> {
         match self.hand(id).await? {
             (hand, None | Some(SleepState::Waking)) => Ok(hand),
-            (hand, Some(SleepState::Ending)) if self.stay(key, id).await? == Stay::Stays => {
-                Ok(hand)
-            }
+            (hand, Some(SleepState::Ending)) => match self.stay(key, id).await? {
+                Stay::Stays => Ok(hand),
+                // Another key can have kept it awake since. As long as there is this hand,
+                // nobody puts it to sleep again.
+                Stay::Gone
+                    if self.hand(id).await?.1.is_none()
+                        && (self.live_pane(key).await).is_ok_and(|p| p.instance_id == *id) =>
+                {
+                    Ok(hand)
+                }
+                _ => Err(Error::Conflict("the agent is asleep").into()),
+            },
             _ => Err(Error::Conflict("the agent is asleep").into()),
         }
     }

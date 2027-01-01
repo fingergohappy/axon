@@ -1751,6 +1751,30 @@ async fn it_goes_on_if_it_is_wanted_within_the_last_second() -> Result<()> {
     Ok(())
 }
 
+/// Two terminals have it open, and a key comes from each. The first one cancels the sleep, so
+/// the other finds nothing to cancel any more.
+#[tokio::test]
+async fn keys_from_two_terminals_both_arrive() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (nap.f.mesh.clone(), nap.f.pane.pane_key.clone());
+    let id = nap.f.pane.instance_id.clone();
+    let (at, done) = tokio::sync::oneshot::channel();
+    nap.at("a process before it ends", async move {
+        let hand = || async { mesh.hand_for_keys(&key, &id).await.is_ok() };
+        let hands = futures_util::future::join_all((0..8).map(|_| hand())).await;
+        let _ = at.send(hands);
+    });
+    nap.sleep_now().await.expect_err("it sleeps");
+    assert_eq!(done.await?, [true; 8]);
+    assert_eq!(nap.state().await?, None);
+    // There is none without its agent.
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    assert!((mesh.hand_for_keys(key, &nap.f.pane.instance_id).await).is_err());
+    nap.end().await;
+    Ok(())
+}
+
 /// Later than that there is no way back. The key is lost, and its stream says so. It never
 /// gets to the next launch.
 #[tokio::test]
