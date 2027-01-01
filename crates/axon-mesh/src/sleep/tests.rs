@@ -1762,6 +1762,8 @@ async fn only_what_is_shown_stays_awake() -> Result<()> {
     mesh.sleep.used.lock().unwrap().clear();
     for payload in [Payload::Pause, Payload::Resume] {
         typist.send(payload, 0)?;
+        // Otherwise the client would not tell any more what it shows.
+        assert!(typist.state().await?.hears_shown);
     }
     drop(Typist::of(mesh, key, true).await?);
     sleep(Duration::from_millis(200)).await;

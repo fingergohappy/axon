@@ -567,7 +567,9 @@ impl Stream {
         Ok(())
     }
 
-    async fn state(&self, state: StreamState) -> Result<()> {
+    /// The client goes by the last one it gets, also in whether it can tell what it shows.
+    async fn state(&self, mut state: StreamState) -> Result<()> {
+        state.hears_shown = true;
         self.send(TermFrame {
             stream_id: self.id,
             flags: 0,
@@ -640,12 +642,7 @@ impl Stream {
         let mut watch = if is_hidden { None } else { looks() };
         // It may have been put to sleep since the first look.
         is_looked_at(&mesh, &key, &instance).await?;
-        let hears_shown = true;
-        self.state(StreamState {
-            hears_shown,
-            ..stream.ack.clone()
-        })
-        .await?;
+        self.state(stream.ack.clone()).await?;
         loop {
             tokio::select! {
                 result = stream.recv() => {
@@ -933,6 +930,17 @@ pub(crate) mod tests {
 
         pub(crate) fn types(&mut self, keys: &str) -> Result<()> {
             self.send(Payload::Input(keys.into()), keys.len())
+        }
+
+        /// What the server tells next about the stream.
+        pub(crate) async fn state(&mut self) -> Result<StreamState> {
+            loop {
+                let next = self.frames.recv().await;
+                let (frame, _) = next.ok_or_else(|| anyhow::anyhow!("no stream"))?;
+                if let Payload::StreamState(state) = frame.payload {
+                    return Ok(state);
+                }
+            }
         }
 
         /// Why the stream is over.
