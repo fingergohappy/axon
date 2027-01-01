@@ -458,6 +458,9 @@ fn only_its_own_helpers_do_not_count_as_work() -> Result<()> {
         let rows = [mcp.clone(), vec![row(12, 11, work)]].concat();
         assert_eq!(found(&rows), Some(12), "{work}");
     }
+    // Also the very command of a server, if the agent has not started it.
+    let twice = [mcp.clone(), vec![row(12, 11, "x-mcp --stdio")]].concat();
+    assert_eq!(found(&twice), Some(12));
     // A launcher gives itself a title, and what it starts can be anything.
     let npx = with(vec![
         row(11, 10, "npm exec y-mcp"),
@@ -1775,7 +1778,9 @@ async fn it_tells_whether_its_box_takes_text() -> Result<()> {
     // That takes until it is there.
     assert!(mesh.has_box_for(key, &typed).await?);
     nap.until(None).await?;
+    let asked = Instant::now();
     assert!(!mesh.has_box_for(key, &first).await?);
+    assert!(asked.elapsed() < BOX_WITHIN, "that launch has gone");
     for other in ["walk", ""] {
         assert!(!mesh.has_box_for(key, &nap.typed(other).await?).await?);
     }
@@ -1794,6 +1799,15 @@ async fn it_tells_whether_its_box_takes_text() -> Result<()> {
     typist.types("x")?;
     nap.again("x").await?;
     assert!(!mesh.has_box_for(key, &typed).await?);
+    nap.end().await;
+
+    // Nothing has told of its conversation, and the client does not know it either.
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    let file = format!("config/sessions/{}.json", nap.pid().await?);
+    std::fs::remove_file(nap.f.dir().join(file))?;
+    rusqlite_at(mesh)?.execute("UPDATE sessions SET native_session_id=''", [])?;
+    assert!(!mesh.has_box_for(key, &nap.typed("").await?).await?);
     nap.end().await;
     Ok(())
 }
