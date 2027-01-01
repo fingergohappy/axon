@@ -989,8 +989,14 @@ impl Mesh {
         };
         let id = pane.instance_id.clone();
         let looked_at = self.last_key(&id);
-        if self.is_watched(&id) {
-            return Err(Refused::Shown.into());
+        // Who asks for it by hand tells over another connection that its terminal is covered,
+        // and that can come after the wish.
+        let limit = Instant::now() + COVERED_WITHIN;
+        while self.is_watched(&id) {
+            if wish != Wish::Asked || Instant::now() >= limit {
+                return Err(Refused::Shown.into());
+            }
+            sleep(LOOK).await;
         }
         let bed = match self.bedtime(&pane).await? {
             Ok(bed) => bed,

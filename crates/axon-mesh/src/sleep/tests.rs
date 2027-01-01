@@ -1759,7 +1759,16 @@ async fn only_what_is_shown_stays_awake() -> Result<()> {
     assert!(mesh.sleep.used.lock().unwrap().contains_key(key));
     typist.send(Payload::Shown(false), 0)?;
     settles(false).await?;
-    nap.sleep_now().await?;
+    // The user wants it from the window that shows it. That it is covered comes over another
+    // connection than the wish, and a moment after it.
+    typist.send(Payload::Shown(true), 0)?;
+    settles(true).await?;
+    let (slept, sent) = tokio::join!(nap.sleep_now(), async {
+        sleep(Duration::from_millis(200)).await;
+        typist.send(Payload::Shown(false), 0)
+    });
+    sent?;
+    slept?;
     nap.end().await;
     Ok(())
 }
