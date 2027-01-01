@@ -180,6 +180,7 @@ impl Pane {
                 lease_gen,
                 reason: None,
                 hears_shown: false,
+                confirms_input: false,
             },
             revision,
         ))
@@ -379,6 +380,7 @@ impl Pane {
                 lease_gen: None,
                 reason: Some(reason),
                 hears_shown: false,
+                confirms_input: false,
             }),
         };
         write_frame(out, epoch, rev, end, frame).await

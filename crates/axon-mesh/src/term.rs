@@ -389,6 +389,7 @@ async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> 
                     }
                 }
                 payload @ (Payload::Input(_)
+                | Payload::ConfirmedInput { .. }
                 | Payload::Resize { .. }
                 | Payload::Shown(_)
                 | Payload::Pause
@@ -405,7 +406,9 @@ async fn serve(mesh: Mesh, local_only: bool, mut rx: Reader, mut tx: Writer) -> 
                         continue;
                     }
                     let len = match &payload {
-                        Payload::Input(bytes) => bytes.len(),
+                        Payload::Input(bytes) | Payload::ConfirmedInput { bytes, .. } => {
+                            bytes.len()
+                        }
                         _ => 0,
                     };
                     let permit = budget.clone().try_acquire_many_owned(len as u32);
@@ -474,6 +477,7 @@ pub(crate) fn reconnecting(key: PaneKey, reason: &str) -> StreamState {
         lease_gen: None,
         reason: Some(reason.into()),
         hears_shown: false,
+        confirms_input: false,
     }
 }
 
@@ -570,6 +574,7 @@ impl Stream {
     /// The client goes by the last one it gets, also in whether it can tell what it shows.
     async fn state(&self, mut state: StreamState) -> Result<()> {
         state.hears_shown = true;
+        state.confirms_input = true;
         self.send(TermFrame {
             stream_id: self.id,
             flags: 0,
@@ -681,13 +686,23 @@ impl Stream {
                                 error(&self.out, self.id, "lease_required").await?;
                                 continue;
                             };
+                            let (number, payload) = match payload {
+                                Payload::ConfirmedInput { number, bytes } => {
+                                    (Some(number), Payload::Input(bytes))
+                                }
+                                other => (None, other),
+                            };
                             match payload {
                                 Payload::Input(bytes) => {
                                     let Ok(_hand) = mesh.hand_for_keys(&key, &instance).await else {
                                         return error(&self.out, self.id, "pane_asleep").await;
                                     };
                                     let write = stream.input(&lease, &bytes);
-                                    mesh.write_keys(&instance, &bytes, write).await?
+                                    mesh.write_keys(&instance, &bytes, write).await?;
+                                    if let Some(number) = number {
+                                        let payload = Payload::InputWritten(number);
+                                        self.send(TermFrame { stream_id: self.id, flags: 0, payload }).await?;
+                                    }
                                 }
                                 Payload::Resize {cols, rows} => stream.resize_with_lease(&lease, cols, rows).await?,
                                 _ => unreachable!(),
@@ -730,7 +745,8 @@ impl Stream {
                             state.state != StreamStatus::Connected
                         }
                         Payload::Error(err) => err.code != "lease_required",
-                        Payload::Output(_) | Payload::HydrateSnapshot { .. } if instance.is_some() => false,
+                        Payload::Output(_) | Payload::HydrateSnapshot { .. } | Payload::InputWritten(_)
+                            if instance.is_some() => false,
                         _ => bail!("unexpected peer frame"),
                     };
                     self.send(frame).await?;
@@ -863,6 +879,7 @@ pub(crate) mod tests {
             lease_gen: Some(4),
             reason: None,
             hears_shown: false,
+            confirms_input: false,
         };
         let mut launch = None;
         assert!(peer_generation(&sub, &mut launch, &state).is_err());
@@ -941,6 +958,19 @@ pub(crate) mod tests {
                     return Ok(state);
                 }
             }
+        }
+
+        /// Whether the server tells that this is written. False if the stream ends first.
+        pub(crate) async fn is_written(&mut self, number: u32, keys: &str) -> Result<bool> {
+            let bytes = keys.into();
+            self.send(Payload::ConfirmedInput { number, bytes }, keys.len())?;
+            while let Some((frame, _)) = self.frames.recv().await {
+                if let Payload::InputWritten(told) = frame.payload {
+                    ensure!(told == number, "another number");
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
 
         /// Why the stream is over.

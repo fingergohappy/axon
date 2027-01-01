@@ -245,6 +245,7 @@
 - **环境**：唤醒前在 agent 的目录里重新读一次 shell 的环境，和休眠时比较。变了或读不到都不自动唤醒，界面写明变化；用户针对这次变化确认（`despite` 带上它的编号）才放行一次，又变了就要重新确认。不存校验值的变量，确认只在这次守护进程运行期间有效。
 - **打的字**：Axon 不存。睡着时和刚醒、还没有输入框时，没有可以写的终端连接：连接等到输入框出现才接通；agent 醒来先问问题，或 20 秒还认不出输入框，也接通，让用户自己看。HTTP 按键接口唤醒它，并返回可以重试的 `agent_starting`，不假装成功。
   - 客户端把这段时间打的字留在自己这里，接通后先问 `POST /v1/panes/{key}/box`（带这条连接的 `instance` 和休眠时的 `conversation`），得到 `takesText: true` 才从同一条连接发。只有同一次启动、同一个对话、输入框是空的、上面没有问题时才是 `true`；有一处不能确定就是 `false`，没有对话编号的请求直接拒绝，字都留给用户自己处理。回答只代表那一刻，服务端不记任何东西。
+  - 这些字用 `ConfirmedInput` 帧发，收到 `InputWritten` 回执客户端才删。断线或 10 秒没有回执，就标成「可能没有送到」留给用户，不自动重发。
 - **消息**：照常在数据库里排队，醒来后送达，不丢也不重复。醒来时还没有输入框、用户就把 agent 退出了，露出来的 shell 归用户，不结束它；等着的消息不写进去：派单的回执变成 `pane_not_found`，聊天消息发 `queue.status` 事件，并推送一条「没有送达」（几条一起只推一条，照样遵守静音）。
 - **认对话**：凡是知道的当前会话编号都优先于启动参数，有一处不同就算换了对话。
 - **更新与回退**：更新还可能退回旧版时，不休眠也不唤醒，发给睡着的 agent 的消息等更新结束才收下，这段时间也不接通睡着和正在唤醒的终端。有 agent 在休眠时，数据库的 `user_version` 加 1000，不认识休眠的旧版本会拒绝打开它，数据不会丢；全部唤醒后恢复原值。
@@ -515,14 +516,16 @@ url = "http://100.z.z.z:7420"
 | `0x05` | `Resize` | `cols(u16) \| rows(u16)` | `1..=512`；仅持有有效交互租约时生效，否则拒绝/忽略 |
 | `0x06` | `Input` | 原始按键 UTF-8 / VT 字节 | 必须已获 `StreamState(connected, leaseGranted=true)` 且未过期；入队前与执行前均校验 `(streamId, instanceId, leaseGen)`，`leaseGranted=false` 或 `exited` 后零字节写入；原样直写 `master_fd`（含独立 `Esc`） |
 | `0x07` | `Shown` | 1 字节：`1` 正显示，`0` 没有显示 | 不需要租约；只给休眠用。服务端的 `StreamState.hearsShown` 为 `true` 才能发 |
+| `0x08` | `ConfirmedInput` | `number(u32) \| 按键字节` | 和 `Input` 一样写入，写进终端后回一次 `InputWritten`；没写成就没有回执。服务端的 `StreamState.confirmsInput` 为 `true` 才能发 |
 
 #### Server → Client 帧
 | `frameType` | 名称 | Payload | 说明 |
 | :---: | :--- | :--- | :--- |
 | `0x10` | `HydrateSnapshot` | `cursorX(u16) \| cursorY(u16) \| cols(u16) \| rows(u16) \| rawBytes` | `flags` 必含 `0x01 SYNC_FRAME`，可选 `0x02 ALT_SCREEN`、`0x04 CURSOR_VISIBLE`（`0x08 ZSTD_COMPRESSED` 预留）；校验 `cols/rows ∈ 1..=512`、光标不越界且 `rawBytes` 仅含单一 `\x1b[?2026h`…`\x1b[?2026l` 原子同步区 |
 | `0x11` | `Output` | 原始终端字节（原生透传 Kitty 图片等全部序列） | `flags` 必须为 0（启用压缩前）；直接喂给 `libghostty` `InMemoryTerminalSession.receive` |
-| `0x12` | `StreamState` | JSON `{ state: "connected"\|"reconnecting"\|"exited", paneKey?, instanceId?, leaseGranted?, leaseGen?, hearsShown?, reason? }` | 作为 `Subscribe` ACK 及状态切换通知，明确区分瞬断重连与实例确认退出 |
+| `0x12` | `StreamState` | JSON `{ state: "connected"\|"reconnecting"\|"exited", paneKey?, instanceId?, leaseGranted?, leaseGen?, hearsShown?, confirmsInput?, reason? }` | 作为 `Subscribe` ACK 及状态切换通知，明确区分瞬断重连与实例确认退出 |
 | `0x13` | `Error` | JSON `{ code, message }` | 单流错误（如 `pane_not_found`），不打断同连接其他流 |
+| `0x14` | `InputWritten` | `number(u32)` | 这个编号的 `ConfirmedInput` 已经写进终端 |
 
 #### 零闪屏原子水合与流控不变量（必守）
 1. **Owner 独占尺寸权**：`isOwner` 仅作申请；仅获授有效 `leaseGen` 的交互客户端可触发 `TIOCSWINSZ`，**任何非 owner 客户端（含单屏旁观者）一律禁止预 resize 或改尺寸**。

@@ -33,10 +33,12 @@ const RESUME: u8 = 0x04;
 const RESIZE: u8 = 0x05;
 const INPUT: u8 = 0x06;
 const SHOWN: u8 = 0x07;
+const CONFIRMED_INPUT: u8 = 0x08;
 const HYDRATE_SNAPSHOT: u8 = 0x10;
 const OUTPUT: u8 = 0x11;
 const STREAM_STATE: u8 = 0x12;
 const ERROR: u8 = 0x13;
+const INPUT_WRITTEN: u8 = 0x14;
 
 /// Splits the bytes of a snapshot around its scrollback, without the markers.
 /// Snapshots of older versions have none.
@@ -85,6 +87,12 @@ pub enum Payload {
     /// Whether the client has this terminal on a screen now. Only for a server that has said
     /// that it `hears_shown`.
     Shown(bool),
+    /// Input that `InputWritten` answers with the same number once the program has it. Only for
+    /// a server that has said that it `confirms_input`.
+    ConfirmedInput {
+        number: u32,
+        bytes: Vec<u8>,
+    },
     HydrateSnapshot {
         /// Zero-based, with `cols` representing a pending wrap at the right margin.
         cursor_x: u16,
@@ -98,6 +106,7 @@ pub enum Payload {
     Output(Vec<u8>),
     StreamState(StreamState),
     Error(StreamError),
+    InputWritten(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +142,9 @@ pub struct StreamState {
     /// The client can send `Shown`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hears_shown: bool,
+    /// The client can send `ConfirmedInput`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirms_input: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +328,11 @@ impl TermFrame {
                 buf.append(&[u8::from(*shown)])?;
                 SHOWN
             }
+            Payload::ConfirmedInput { number, bytes } => {
+                buf.append(&number.to_be_bytes())?;
+                buf.append(bytes)?;
+                CONFIRMED_INPUT
+            }
             Payload::HydrateSnapshot {
                 cursor_x,
                 cursor_y,
@@ -341,6 +358,10 @@ impl TermFrame {
             Payload::Error(err) => {
                 buf.json(err)?;
                 ERROR
+            }
+            Payload::InputWritten(number) => {
+                buf.append(&number.to_be_bytes())?;
+                INPUT_WRITTEN
             }
         };
         let mut bytes = buf.0;
@@ -370,7 +391,8 @@ impl TermFrame {
         let valid_length = match frame_type {
             UNSUBSCRIBE | PAUSE | RESUME => payload_len == 0,
             SHOWN => payload_len == 1,
-            RESIZE => payload_len == 4,
+            RESIZE | INPUT_WRITTEN => payload_len == 4,
+            CONFIRMED_INPUT => payload_len >= 4,
             HYDRATE_SNAPSHOT => payload_len >= 8,
             SUBSCRIBE | STREAM_STATE | ERROR | INPUT | OUTPUT => true,
             _ => return Err(FrameError::UnknownType(frame_type)),
@@ -426,6 +448,19 @@ impl TermFrame {
             }
             INPUT => Payload::Input(data.to_vec()),
             SHOWN => Payload::Shown(data != [0]),
+            CONFIRMED_INPUT | INPUT_WRITTEN => {
+                let (number, bytes) = data
+                    .split_first_chunk()
+                    .ok_or(FrameError::InvalidLength(kind))?;
+                let number = u32::from_be_bytes(*number);
+                match kind {
+                    INPUT_WRITTEN => Payload::InputWritten(number),
+                    _ => Payload::ConfirmedInput {
+                        number,
+                        bytes: bytes.to_vec(),
+                    },
+                }
+            }
             HYDRATE_SNAPSHOT => {
                 let ([x, y, cols, rows, ..], _) = data.as_chunks::<2>() else {
                     return Err(FrameError::InvalidLength(kind));
@@ -571,6 +606,13 @@ mod tests {
 
         let raw = b"\x1b_G\xff\x00\x1b\\";
         check(0x11, 0, Payload::Output(raw.to_vec()), raw);
+        let confirmed = |bytes: &[u8]| Payload::ConfirmedInput {
+            number: 258,
+            bytes: bytes.to_vec(),
+        };
+        check(0x08, 0, confirmed(b"hi"), b"\0\0\x01\x02hi");
+        check(0x08, 0, confirmed(b""), b"\0\0\x01\x02");
+        check(0x14, 0, Payload::InputWritten(258), b"\0\0\x01\x02");
         check(
             0x12,
             0,
@@ -582,6 +624,7 @@ mod tests {
                 lease_gen: Some(42),
                 reason: None,
                 hears_shown: false,
+                confirms_input: false,
             }),
             br#"{"state":"connected","paneKey":"node:local:p1","instanceId":"550e8400-e29b-41d4-a716-446655440000","leaseGranted":false,"leaseGen":42}"#,
         );
@@ -596,6 +639,7 @@ mod tests {
                 lease_gen: None,
                 reason: Some("retry".into()),
                 hears_shown: false,
+                confirms_input: false,
             }),
             br#"{"state":"reconnecting","reason":"retry"}"#,
         );
@@ -610,6 +654,7 @@ mod tests {
                 lease_gen: None,
                 reason: None,
                 hears_shown: false,
+                confirms_input: false,
             }),
             br#"{"state":"exited"}"#,
         );
@@ -648,6 +693,15 @@ mod tests {
             TermFrame::decode_header(&header),
             Err(FrameError::UnknownType(0xff))
         ));
+        for kind in [CONFIRMED_INPUT, INPUT_WRITTEN] {
+            header[1] = kind;
+            header[11] = 3;
+            assert!(matches!(
+                TermFrame::decode_header(&header),
+                Err(FrameError::InvalidLength(k)) if k == kind
+            ));
+        }
+        header[11] = 7;
         for kind in [UNSUBSCRIBE, PAUSE, RESUME, RESIZE, HYDRATE_SNAPSHOT] {
             header[1] = kind;
             header[3] = u8::from(kind == HYDRATE_SNAPSHOT);

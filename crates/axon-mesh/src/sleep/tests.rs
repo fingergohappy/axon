@@ -1844,6 +1844,34 @@ async fn a_key_that_comes_too_late_goes_nowhere() -> Result<()> {
     Ok(())
 }
 
+/// A client keeps what was typed for a sleeper until it hears that the program has it.
+#[tokio::test]
+async fn a_client_hears_when_its_text_is_written_and_only_then() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    let mut typist = Typist::of(mesh, key, true).await?;
+    // A key of its own before it, and another one behind it, which nobody confirms.
+    typist.types("a")?;
+    assert!(typist.is_written(7, "bc").await?);
+    typist.types("d")?;
+    assert!(typist.is_written(8, "").await?);
+    assert_eq!(nap.f.received().await?, "abcd");
+    nap.end().await;
+    let nap = Nap::new().await?;
+    let mut typist = Typist::of(&nap.f.mesh, &nap.f.pane.pane_key, true).await?;
+    let pid = nap.f.pane.child_pid.context("no process")?;
+    let types = tokio::spawn(async move {
+        while axon_mux::read_start_time(pid).is_some() {
+            tokio::task::yield_now().await;
+        }
+        typist.is_written(9, "lost").await.unwrap_or(false)
+    });
+    nap.sleep_now().await?;
+    assert!(!tokio::time::timeout(LONG, types).await??);
+    nap.end().await;
+    Ok(())
+}
+
 /// A computer stays connected to all its panes, and tells which of them it shows. Of one
 /// that does not tell nobody knows.
 #[tokio::test]

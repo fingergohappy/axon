@@ -1530,6 +1530,7 @@ mod tests {
                             lease_gen: Some((attempt + 1) as u64),
                             reason: None,
                             hears_shown: false,
+                            confirms_input: false,
                         }),
                     };
                     stream.write_all(&ack.encode().unwrap()).await.unwrap();
@@ -1546,6 +1547,7 @@ mod tests {
                                 lease_gen: None,
                                 reason: None,
                                 hears_shown: false,
+                                confirms_input: false,
                             }),
                         };
                         stream.write_all(&rec.encode().unwrap()).await.unwrap();
@@ -1676,6 +1678,7 @@ mod tests {
                         lease_gen: Some(1),
                         reason: None,
                         hears_shown: false,
+                        confirms_input: false,
                     }),
                 };
                 stream.write_all(&ack.encode().unwrap()).await.unwrap();
@@ -1714,6 +1717,7 @@ mod tests {
                                     lease_gen: None,
                                     reason: None,
                                     hears_shown: false,
+                                    confirms_input: false,
                                 }),
                             };
                             let _ = stream.write_all(&paused.encode().unwrap()).await;
@@ -1815,6 +1819,7 @@ mod tests {
                             lease_gen: None,
                             reason: None,
                             hears_shown: false,
+                            confirms_input: false,
                         }),
                     };
                     stream.write_all(&rec.encode().unwrap()).await.unwrap();
