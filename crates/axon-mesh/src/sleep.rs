@@ -268,6 +268,8 @@ pub(crate) enum Refused {
     Child(String),
     #[error("it could not be started again as it was: {0}")]
     Again(String),
+    #[error("nobody can tell how it was started: {0}")]
+    Options(String),
 }
 
 impl Refused {
@@ -278,6 +280,7 @@ impl Refused {
             Self::Draft => "draft",
             Self::Child(_) => "child",
             Self::Again(_) => "again",
+            Self::Options(_) => "options",
         }
     }
 
@@ -514,6 +517,10 @@ fn find(rows: &[ProcessInfo]) -> Result<Found<'_>, Refused> {
         provider,
         root,
     })
+}
+
+fn again(found: &Found<'_>) -> Result<wake::Again, Refused> {
+    wake::again(found.provider, &found.agent.argv).map_err(Refused::Options)
 }
 
 /// Axon's own hook that Claude starts after each turn, and that only waits for a message
@@ -1161,7 +1168,11 @@ impl Mesh {
                 return Ok(Err(Awake::Busy.into()));
             }
         }
-        let launch = match self.launch_of(id, &found, &record).await? {
+        let again = match again(&found) {
+            Ok(again) => again,
+            Err(why) => return Ok(Err(why)),
+        };
+        let launch = match self.launch_of(id, &found, again, &record).await? {
             Ok(launch) => launch,
             Err(why) => return Ok(Err(Refused::Again(why))),
         };
@@ -1197,13 +1208,10 @@ impl Mesh {
         &self,
         instance_id: &InstanceId,
         found: &Found<'_>,
+        again: wake::Again,
         record: &SessionRecord,
     ) -> Result<Result<(Launch, String), String>> {
         let (provider, pid) = (found.provider, found.agent.pid);
-        let again = match wake::again(provider, &found.agent.argv) {
-            Ok(again) => again,
-            Err(why) => return Ok(Err(why)),
-        };
         let file = record.transcript_path.clone();
         let here = record.session.cwd.clone();
         let names: Vec<_> = stored_names(provider).chain(compared_names()).collect();

@@ -950,6 +950,19 @@ async fn one_that_hides_its_command_tells_its_conversation() -> Result<()> {
     Ok(())
 }
 
+/// The user is told that, and not that something is wrong with its conversation.
+#[tokio::test]
+async fn one_that_hides_its_options_stays_awake() -> Result<()> {
+    let nap = Nap::of("pi", ProviderId::Pi).await?;
+    let mut rows = processes_of(&nap.f.pane).await?;
+    rows[0].argv = ["pi", "", "", ""].map(str::to_owned).to_vec();
+    let found = find(&rows).map_err(|why| anyhow::anyhow!(why))?;
+    let why = again(&found).err().context("it could be started again")?;
+    assert_eq!(why.code(), "options");
+    nap.end().await;
+    Ok(())
+}
+
 /// The shell greets the user before the agent and after it. Neither is why it ended.
 #[test]
 fn a_greeting_is_not_why_it_ended() {
