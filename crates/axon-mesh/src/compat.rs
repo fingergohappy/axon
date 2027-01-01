@@ -124,8 +124,7 @@ async fn run(m: &Mesh, key: &PaneKey, launch: &InstanceId, action: &Action) -> R
         }
         let now = chrono::Utc::now();
         m.last_sent.lock().unwrap().insert(launch.clone(), now);
-        let write = interaction::input(m, key, launch, command.as_bytes());
-        m.write_keys(launch, command.as_bytes(), write).await?;
+        interaction::input(m, key, launch, command.as_bytes()).await?;
         let wait = if action.wait_ms == 0 {
             800
         } else {
@@ -256,6 +255,7 @@ pub(crate) async fn handle(
                 (Method::POST, Some("keys" | "run")) => {
                     let args = body(req).await?;
                     if operation == Some("keys")
+                        && m.sleeper(&key).await?.is_some()
                         && m.keys_wake(&key, &encode_keys(&args.keys, &args.text)?)
                             .await?
                     {

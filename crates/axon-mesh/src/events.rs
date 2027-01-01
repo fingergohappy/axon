@@ -167,10 +167,7 @@ pub(super) async fn presence(
     }
     // Those of all clients there, so there can be more than one of them may have.
     let open = source.open.split(',').filter(|id| !id.is_empty());
-    let open: HashSet<_> = open.map(String::from).collect();
-    if open.len() > 4096 || open.iter().any(|id| id.len() > 256) {
-        return Err(axon_dispatch::Error::Invalid("too many sessions").into());
-    }
+    let open: HashSet<_> = open.take(4096).map(String::from).collect();
     m.note_sessions_shown(open.clone());
     m.presence.replace(node, source.boot_id, devices, open);
     Ok(Json(json!({"ok":true})))

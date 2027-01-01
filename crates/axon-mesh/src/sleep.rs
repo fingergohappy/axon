@@ -547,7 +547,7 @@ fn child<'a>(rows: &'a [ProcessInfo], agent: u32, helpers: &Helpers) -> Option<&
                 return true;
             };
             let is_only = rows.iter().filter(|p| p.ppid == parent.pid).count() == 1;
-            let is_started = is_only && axon_providers::helpers::only_starts(&parent.argv);
+            let is_started = is_only && helpers.only_starts(&parent.argv);
             let is_named = helpers.is_part(&parent.argv) && helpers.knows(&one.argv);
             if !is_started && !is_named {
                 return true;
@@ -827,6 +827,14 @@ impl Mesh {
         Ok((hand, state.await?))
     }
 
+    /// The same for what must not reach one that sleeps or wakes up.
+    pub(crate) async fn hand_awake(&self, instance: &InstanceId) -> Result<Hand> {
+        match self.hand(instance).await? {
+            (hand, None) => Ok(hand),
+            _ => Err(Error::Conflict("the agent is asleep").into()),
+        }
+    }
+
     /// The input box is empty as far as anybody can tell, and nothing covers it.
     fn has_clean_box(&self, id: &InstanceId) -> bool {
         let drafts = self.drafts.lock().unwrap();
@@ -835,7 +843,7 @@ impl Mesh {
                 && !d.tracker.is_covered()
                 && !d.interrupted
                 && !d.dialog.holds_text()
-                && d.boxed.is_none()
+                && d.boxed.as_ref().is_none_or(|message| message.is_over())
                 && !d.may_be_in_a_menu()
         })
     }
@@ -1374,7 +1382,7 @@ impl Mesh {
         for (name, before) in compared.chain(stored) {
             let value = now.get(name);
             let check = value
-                .filter(|_| ACCOUNTS.contains(&name))
+                .filter(|_| !COMPARED.contains(&name))
                 .and_then(|value| self.check_of(name, value));
             let was = launch.checks.get(name);
             let what = match (before, value.is_some()) {
@@ -1447,8 +1455,8 @@ impl Mesh {
                 command_now(provider, &launch, known)
             })
         };
-        let launch = kept.launch.clone();
-        let (command, other) = tokio::join!(command_of(&kept), self.env_change(&kept.row, &launch));
+        let (command, other) =
+            tokio::join!(command_of(&kept), self.env_change(&kept.row, &kept.launch));
         let (mut command, mut change) = (command?, None);
         // What is wrong with the command comes first: nobody can want that.
         if command.is_ok()
@@ -1458,12 +1466,15 @@ impl Mesh {
             (command, change) = (Err(why), Some(other));
         }
         // Until somebody follows it, or has noted that it does not start.
-        let _starting = Starting::new(self, key);
-        let _guard = self.lifecycle.lock().await;
-        let target = key.clone();
+        let starting = Starting::new(self, key);
+        let guard = self.lifecycle.lock().await;
+        let (target, seen) = (key.clone(), kept.row.instance_id);
         let reserved = self
             .db(move |m| {
                 let sleep = SleepService::new(m.store.clone());
+                if (sleep.get(&target)?).is_none_or(|row| row.instance_id != seen) {
+                    return Ok(None);
+                }
                 match sleep.wake(&target) {
                     Err(axon_dispatch::Error::Conflict(why)) => {
                         sleep.cannot(&target, why)?;
@@ -1475,12 +1486,15 @@ impl Mesh {
             .await?;
         let Some((kept, pane)) = reserved else {
             // Somebody else was faster.
-            return Ok(self.sleeper(key).await?.map(|row| row.state));
+            let state = self.sleeper(key).await?.map(|row| row.state);
+            if state != Some(SleepState::Asleep) {
+                return Ok(state);
+            }
+            // It has been awake meanwhile, so nothing that was found out is about this
+            // sleep, nor what the user has accepted.
+            drop((starting, guard));
+            return Box::pin(self.wake_it(key, None)).await;
         };
-        if kept.launch != launch {
-            // It has been awake meanwhile.
-            (command, change) = (command_of(&kept).await?, None);
-        }
         self.forget_status(&pane.instance_id);
         self.now_wakes(&pane.instance_id);
         self.topology_wake.notify_one();
@@ -1625,12 +1639,17 @@ impl Mesh {
 
     /// Waits for the input box, and then writes what the user has typed meanwhile.
     async fn bring_up(&self, key: &PaneKey, id: &InstanceId) {
+        let mut stop = self.stop.clone();
+        // What is written cannot be taken back like the note that it was.
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => return,
+            () = self.update_is_over() => {}
+        }
         let mut follow = Follow {
             begun: Instant::now(),
             was_ready: false,
             was_shown: matches!(self.sleeper(key).await, Ok(Some(row)) if row.is_shown),
         };
-        let mut stop = self.stop.clone();
         let mut pause = LOOK;
         loop {
             tokio::select! {
@@ -1678,7 +1697,7 @@ impl Mesh {
                 if follow.was_ready || follow.was_shown || self.last_key(id).is_some() =>
             {
                 self.give_all_back(key, id).await?;
-                self.is_up(key, id).await?
+                true
             }
             // The user has left the conversation. What is held is not for the other one.
             There::Moved if follow.was_ready || row.is_shown => {
@@ -1966,18 +1985,17 @@ impl Mesh {
         let own = program
             .own_state(agent.pid, &record.transcript_path, env)
             .await;
-        // It was told which conversation, or tells it itself.
+        // Whatever is known of its conversation counts more than its command: the user may
+        // have begun another one since.
         let native = row.native_session_id.as_str();
-        let argv = rows.iter().find(|r| r.pid == agent.pid).map(|r| &r.argv);
-        let was_told = argv.is_some_and(|argv| argv.iter().any(|arg| arg.contains(native)));
+        let known = record.native_session_id.as_str();
+        let is_other = !known.is_empty() && known != native
+            || own.as_ref().is_some_and(|own| own.session_id != native);
         // pi gives itself a title, and nothing is left of its command.
-        let has_told = (record.hook_at.is_some()).then(|| record.native_session_id == native);
-        let is_it = match &own {
-            Some(own) => own.session_id == native,
-            // What it said last counts: the user may have begun another one since.
-            None => has_told.unwrap_or(was_told),
-        };
-        if !is_it && own.is_none() && has_told.is_none() {
+        let has_told = own.is_some() || record.hook_at.is_some() && known == native;
+        let argv = rows.iter().find(|r| r.pid == agent.pid).map(|r| &r.argv);
+        let was_told = || argv.is_some_and(|argv| argv.iter().any(|arg| arg.contains(native)));
+        if !is_other && !has_told && !was_told() {
             return There::Unknown;
         }
         let Some(root) = rows.first().filter(|r| r.tty_raw != Some(false)) else {
@@ -2006,10 +2024,10 @@ impl Mesh {
                     && record.session.status == axon_proto::v1::SessionStatus::Running
             }
         };
-        match is_it {
-            true if works => There::Works(agent.pid),
-            true if is_idle && changed.elapsed() >= quiet => There::Box(agent.pid),
-            false if works || is_idle && changed.elapsed() >= quiet => There::Moved,
+        match is_other {
+            false if works => There::Works(agent.pid),
+            false if is_idle && changed.elapsed() >= quiet => There::Box(agent.pid),
+            true if works || is_idle && changed.elapsed() >= quiet => There::Moved,
             _ => There::Agent,
         }
     }

@@ -716,6 +716,33 @@ fn a_shell_in_front_while_it_wakes_up_loses_nothing() -> Result<()> {
     Ok(())
 }
 
+/// Only its shell is left. What waits goes to the user, and with the same step nothing can
+/// wait for the agent any more: the end of its conversation would throw that away.
+#[test]
+fn what_waits_is_given_back_in_one_step() -> Result<()> {
+    let f = Fixture::new()?;
+    let dispatches = DispatchService::new(f.store.clone());
+    f.asleep()?;
+    f.sql(&format!(
+        "INSERT INTO delivery_queue(pane_key,instance_id,prompt_json,created_at)
+         VALUES('owner:p','{}','{{\"text\":\"hello\",\"deliveryMode\":\"queue\"}}',1)",
+        f.pane.instance_id
+    ))?;
+    let (key, (_, pane)) = (&f.pane.pane_key, f.sleep.wake(&f.pane.pane_key)?.unwrap());
+    f.tree.mark_live(&hello(&pane))?;
+    assert!(f.sleep.hold_keys(key, &pane.instance_id, b"typed")?);
+    // Not for somebody who still follows an earlier launch.
+    f.sleep.give_all_back(key, &f.pane.instance_id)?;
+    assert_eq!(f.state()?, Some(SleepState::Waking));
+    f.sleep.give_all_back(key, &pane.instance_id)?;
+    assert_eq!(f.state()?, None);
+    assert!(!f.sleep.may_be(&key.to_string()));
+    let text = f.sleep.unsent()?[&key.to_string()].for_clients().text;
+    assert_eq!(text, "typed\n\nhello");
+    assert!(dispatches.pending(key)?.is_empty());
+    Ok(())
+}
+
 /// Nobody watches over a notice. It moves with what waits all the same, or a restart
 /// takes it for one to a launch that is gone.
 #[test]

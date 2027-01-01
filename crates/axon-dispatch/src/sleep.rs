@@ -303,6 +303,11 @@ impl SleepService {
         may_be(&self.0, name)
     }
 
+    /// Whether this launch was put to sleep and another one has followed it.
+    pub fn has_moved(&self, instance: &str) -> bool {
+        self.0.asleep.lock().unwrap().moved.contains_key(instance)
+    }
+
     /// What is under way with this launch. None if it is simply awake.
     pub fn state_of(&self, instance: &InstanceId) -> Result<Option<SleepState>> {
         if !self.may_be(instance.as_str()) {
@@ -686,34 +691,28 @@ impl SleepService {
 
     /// The agent has ended before it could get what is held. That is kept for the user.
     pub fn give_back(&self, key: &PaneKey, instance: &InstanceId) -> Result<()> {
-        self.0.write(|tx| {
-            // As if all of it was on its way.
-            tx.execute(
-                "UPDATE sleeping_agents SET writing=length(keys)
-                 WHERE pane_key=?1 AND instance_id=?2",
-                params![key.to_string(), instance.as_str()],
-            )?;
-            doubt(tx, key)
-        })
+        self.0.write(|tx| give_back(tx, key, instance))
     }
 
     /// The agent has gone while it woke up, and the user has the shell that was left. The
     /// messages for the conversation would go with the agent, so the user gets them, too.
+    /// It does not wake up any more then: nothing may come in between.
     pub fn give_all_back(&self, key: &PaneKey, instance: &InstanceId) -> Result<()> {
-        self.give_back(key, instance)?;
         self.0.write(|tx| {
-            if load(tx, key)?.is_none_or(|row| row.instance_id != instance.as_str()) {
+            if state_in(tx, instance.as_str())? != Some(SleepState::Waking) {
                 return Ok(());
             }
+            give_back(tx, key, instance)?;
             let texts = crate::dispatch::take_prompts(tx, key, instance)?;
-            if texts.is_empty() {
-                return Ok(());
+            if !texts.is_empty() {
+                let is_below = unsent(tx)?.contains_key(&key.to_string());
+                let above = if is_below { "\n\n" } else { "" };
+                set_aside(tx, key, format!("{above}{}", texts.join("\n\n")).as_bytes())?;
             }
-            let is_below = unsent(tx)?.contains_key(&key.to_string());
-            let above = if is_below { "\n\n" } else { "" };
-            set_aside(tx, key, format!("{above}{}", texts.join("\n\n")).as_bytes())?;
-            tell(tx, key)
-        })
+            is_up(tx, key, instance)?;
+            Ok(())
+        })?;
+        self.look_again()
     }
 
     /// For the user, who has not seen it yet.
@@ -771,26 +770,7 @@ impl SleepService {
 
     /// Its input box is there, and no keys are left. False if some have come since.
     pub fn is_up(&self, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
-        let is_up = self.0.write(|tx| {
-            let gone = tx.execute(
-                "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='waking'
-                 AND length(keys)=0",
-                params![key.to_string(), instance.as_str()],
-            )?;
-            if gone > 0 {
-                mark(tx)?;
-                // From here on its end is an ordinary one.
-                tx.execute(
-                    "UPDATE persisted_agents SET updated_at=unixepoch(),boot_id=coalesce(
-                         (SELECT boot_id FROM pane_instances WHERE instance_id=?2),boot_id)
-                     WHERE pane_key=?1 AND instance_id=?2",
-                    params![key.to_string(), instance.as_str()],
-                )?;
-                used(tx, key, Utc::now().timestamp())?;
-                tell(tx, key)?;
-            }
-            Ok(gone > 0)
-        })?;
+        let is_up = self.0.write(|tx| is_up(tx, key, instance))?;
         if is_up {
             self.look_again()?;
         }
@@ -912,6 +892,36 @@ fn set_keys(tx: &Transaction<'_>, key: &PaneKey, keys: &[u8]) -> Result<()> {
 pub struct Unsent {
     pub keys: Vec<u8>,
     pub at: DateTime<Utc>,
+}
+
+fn is_up(tx: &Transaction<'_>, key: &PaneKey, instance: &InstanceId) -> Result<bool> {
+    let gone = tx.execute(
+        "DELETE FROM sleeping_agents WHERE pane_key=?1 AND instance_id=?2 AND state='waking'
+         AND length(keys)=0",
+        params![key.to_string(), instance.as_str()],
+    )?;
+    if gone > 0 {
+        mark(tx)?;
+        // From here on its end is an ordinary one.
+        tx.execute(
+            "UPDATE persisted_agents SET updated_at=unixepoch(),boot_id=coalesce(
+                 (SELECT boot_id FROM pane_instances WHERE instance_id=?2),boot_id)
+             WHERE pane_key=?1 AND instance_id=?2",
+            params![key.to_string(), instance.as_str()],
+        )?;
+        used(tx, key, Utc::now().timestamp())?;
+        tell(tx, key)?;
+    }
+    Ok(gone > 0)
+}
+
+fn give_back(tx: &Transaction<'_>, key: &PaneKey, instance: &InstanceId) -> Result<()> {
+    // As if all of it was on its way.
+    tx.execute(
+        "UPDATE sleeping_agents SET writing=length(keys) WHERE pane_key=?1 AND instance_id=?2",
+        params![key.to_string(), instance.as_str()],
+    )?;
+    doubt(tx, key)
 }
 
 /// Behind what is there already.

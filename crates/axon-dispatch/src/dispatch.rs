@@ -256,10 +256,7 @@ impl DispatchService {
         receipt: &DispatchReceipt,
         now: i64,
     ) -> Result<DispatchReceipt> {
-        if req.target.node_id() != node {
-            return Err(Error::Forbidden);
-        }
-        self.keep_remote(req, receipt, now, true)
+        self.keep_remote(req, receipt, now, req.target.node_id() == node)
     }
 
     fn keep_remote(

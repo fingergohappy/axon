@@ -11,7 +11,7 @@ use crate::{
     workers::gate::Sender,
 };
 use anyhow::{Result, ensure};
-use axon_dispatch::{SessionRecord, SessionService, sleep::SleepState};
+use axon_dispatch::{SessionRecord, SessionService, SleepService, sleep::SleepState};
 use axon_mux::Mux;
 use axon_proto::{
     address::{InstanceId, PaneKey},
@@ -47,9 +47,12 @@ fn current(m: &Mesh, r: &SessionRecord) -> Result<SessionRecord> {
         .ok_or_else(|| error(ERR_CONFLICT, "session run changed"))
 }
 
-/// The same conversation, whose agent may have been woken since the request came in.
+/// The same conversation, if its agent has been woken since the request came in.
 async fn since(m: &Mesh, r: &SessionRecord) -> Result<SessionRecord> {
     let r = r.clone();
+    if !SleepService::new(m.store.clone()).has_moved(&r.instance_id) {
+        return Ok(r);
+    }
     m.db(move |m| {
         SessionService::new(m.store.clone())
             .get(&r.session.id)?

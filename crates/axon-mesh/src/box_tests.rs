@@ -499,7 +499,8 @@ async fn a_command_behind_other_words_is_none() -> Result<()> {
 async fn a_turn_settles_a_message_that_was_alone_in_the_box() -> Result<()> {
     let f = resting("agy").await?;
     let id = &f.pane.instance_id;
-    let is_open = || f.mesh.drafts.lock().unwrap()[id].boxed.is_some();
+    let is_open =
+        || (f.mesh.drafts.lock().unwrap()[id].boxed.as_ref()).is_some_and(|m| !m.is_over());
     // Seconds since the last one, whether keys came in between, whether it is settled.
     for (seconds, is_disturbed, settles) in
         [(31, false, true), (5, false, false), (31, true, false)]
@@ -526,7 +527,8 @@ async fn a_turn_settles_a_message_that_was_alone_in_the_box() -> Result<()> {
 async fn the_conversation_settles_the_message_that_it_has() -> Result<()> {
     let f = resting("agy").await?;
     let id = &f.pane.instance_id;
-    let is_open = || f.mesh.drafts.lock().unwrap()[id].boxed.is_some();
+    let is_open =
+        || (f.mesh.drafts.lock().unwrap()[id].boxed.as_ref()).is_some_and(|m| !m.is_over());
     let noted = |text: &str, seconds: i64| {
         let at = chrono::Utc::now() - chrono::TimeDelta::seconds(seconds);
         f.mesh.settle_input(id, |d| d.prompt_noted(text, Some(at)))
@@ -544,6 +546,8 @@ async fn the_conversation_settles_the_message_that_it_has() -> Result<()> {
     }
     noted("do  it\n", 0)?;
     assert!(!is_open());
+    // Only for whoever wants to put it to sleep: the report of it still counts.
+    assert!(f.mesh.drafts.lock().unwrap()[id].boxed.is_some());
     let (number, _) = f.mesh.message_begins(id, "faster").expect("a draft");
     noted("faster", 0)?;
     assert!(is_open());
@@ -590,7 +594,8 @@ async fn the_conversation_settles_the_message_that_it_has() -> Result<()> {
 async fn the_end_of_a_command_settles_the_one_that_was_sent() -> Result<()> {
     let f = resting("claude").await?;
     let id = &f.pane.instance_id;
-    let is_open = || f.mesh.drafts.lock().unwrap()[id].boxed.is_some();
+    let is_open =
+        || (f.mesh.drafts.lock().unwrap()[id].boxed.as_ref()).is_some_and(|m| !m.is_over());
     let model = "/model sonnet";
     let send = |text: &str| {
         let (number, _) = f.mesh.message_begins(id, text).expect("a draft");

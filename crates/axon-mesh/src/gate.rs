@@ -1197,11 +1197,11 @@ impl Mesh {
                 .await
             }
         };
-        let begins = Utc::now();
         if axon_dispatch::dispatch::is_command(pointer) {
             // It may change what the agent does without asking.
-            self.note_mode_key(instance, begins).await;
+            self.note_mode_key(instance, Utc::now()).await;
         }
+        let begins = Utc::now();
         let outcome = match self
             .mux
             .inject_dispatch(

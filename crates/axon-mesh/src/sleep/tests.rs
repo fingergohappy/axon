@@ -502,6 +502,12 @@ fn only_its_own_helpers_do_not_count_as_work() -> Result<()> {
         let rows = with(vec![row(11, 10, other)]);
         assert_eq!(found(&rows), Some(11), "{other}");
     }
+    // A script of the user with the name of the server.
+    let script = with(vec![
+        row(11, 10, "npm run x-mcp"),
+        row(12, 11, "node build.js"),
+    ]);
+    assert_eq!(found(&script), Some(11));
     let below = with(vec![row(11, 10, "make"), row(12, 11, "npm exec x-mcp")]);
     assert_eq!(found(&below), Some(11));
     // Axon's own hook waits for messages after each turn, in both ways to start it.
@@ -1087,6 +1093,41 @@ async fn waking_goes_on_if_nobody_waits_for_it() -> Result<()> {
     Ok(())
 }
 
+/// While one looks at it, another one wakes it, and it is put to sleep again. What was
+/// found out is not about this sleep, nor what the user has accepted.
+#[tokio::test]
+async fn one_that_was_awake_meanwhile_is_looked_at_again() -> Result<()> {
+    let nap = Nap::new().await?;
+    let (mesh, key) = (&nap.f.mesh, &nap.f.pane.pane_key);
+    nap.sleep_now().await?;
+    nap.install("0")?;
+    let kept = mesh.kept(key).await?.context("no row")?;
+    let mut launch = kept.launch.clone();
+    let missing = (COMPARED.iter()).find(|name| !mesh.providers.env.contains_key(**name));
+    launch.needs.push((*missing.context("all are set")?).into());
+    let change = mesh.env_change(&kept.row, &launch).await;
+    let (change, _) = change.context("no change")?;
+    let guard = mesh.lifecycle.lock().await;
+    let (waker, accepted) = ((mesh.clone(), key.clone()), change.code.clone());
+    let woken = tokio::spawn(async move { waker.0.wake_for(&waker.1, Some(accepted)).await });
+    let limit = Instant::now() + LONG;
+    while !mesh.sleep.starting.lock().unwrap().contains_key(key) {
+        anyhow::ensure!(Instant::now() < limit, "nobody wakes it");
+        sleep(Duration::from_millis(5)).await;
+    }
+    nap.set_launch(&launch)?;
+    rusqlite_at(mesh)?.execute_batch(
+        "UPDATE sessions SET instance_id='i-other' WHERE active=1;
+         UPDATE sleeping_agents SET instance_id='i-other';",
+    )?;
+    drop(guard);
+    assert_eq!(woken.await??, Some(SleepState::Failed));
+    let row = mesh.sleeper(key).await?.context("no row")?;
+    assert_eq!(row.change, Some(change));
+    nap.end().await;
+    Ok(())
+}
+
 /// Whoever has started it is gone, and what waits for it must not wait for ever.
 #[tokio::test]
 async fn one_that_nobody_follows_is_followed_again() -> Result<()> {
@@ -1109,7 +1150,19 @@ async fn one_that_nobody_follows_is_followed_again() -> Result<()> {
     (request.cols, request.rows) = (80, 24);
     let hello = mesh.start(request).await?;
     WorkspaceTreeService::new(mesh.store.clone()).mark_live(&hello)?;
+    let id = &pane.instance_id;
+    assert!(SleepService::new(mesh.store.clone()).hold_keys(key, id, b"typed\r")?);
+    // As long as an update can put the database back, it would say that they still wait.
+    let notes = crate::update::Notes::beside(&mesh.config.db_path);
+    std::fs::create_dir(notes.dir.join(crate::update::BACKUP))?;
+    let lock = notes.lock()?.context("no lock")?;
     mesh.notify.notify_one();
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(nap.written(), "");
+    assert_eq!(nap.state().await?, Some(SleepState::Waking));
+    assert!(mesh.wakes_up(id));
+    drop(lock);
+    nap.again("typed\r").await?;
     nap.until(None).await?;
     nap.end().await;
     Ok(())
@@ -1415,6 +1468,14 @@ async fn another_account_or_server_is_noticed() -> Result<()> {
     assert_eq!(other.names, [name]);
     assert!(why.ends_with("is set now"), "{why}");
     assert_ne!(first.code, other.code);
+    // The same one has yet another value. Of a secret, nobody can tell.
+    let sets_it = async |name: &str, value: &str| {
+        std::fs::write(&files, format!("export {name}={value}\n"))?;
+        anyhow::Ok(change(&sets).await?.0.code)
+    };
+    assert_ne!(sets_it(name, "/third").await?, other.code);
+    let secret = "ANTHROPIC_API_KEY";
+    assert_eq!(sets_it(secret, "a").await?, sets_it(secret, "b").await?);
     nap.end().await;
     Ok(())
 }
@@ -1485,12 +1546,25 @@ async fn its_own_word_counts_more_than_its_command() -> Result<()> {
         native_session_id: "pi".into(),
         ..kept.row.clone()
     };
+    let sessions = SessionService::new(mesh.store.clone());
+    let record = (sessions.by_instance(id.as_str())?).context("no session")?;
+    // As its open files show it, without a word of its hooks.
+    let has = |talk: &str| {
+        let mut record = record.clone();
+        (record.native_session_id, record.hook_at) = (talk.into(), None);
+        sessions.upsert(&record)
+    };
+    has("pi")?;
     let what = async |row: &Sleeper| mesh.what_is_there(key, &id, row, Duration::ZERO).await;
     let limit = Instant::now() + LONG;
     while !matches!(what(&row).await, There::Box(_)) {
         anyhow::ensure!(Instant::now() < limit, "{:?}", what(&row).await);
         sleep(Duration::from_millis(50)).await;
     }
+    has("walk")?;
+    assert_eq!(what(&row).await, There::Moved);
+    has("pi")?;
+    assert!(matches!(what(&row).await, There::Box(_)));
     let pane = mesh.live_pane(key).await?;
     assert!(crate::runtime::hook_from(mesh, &pane, "pi", tells("walk"))?);
     assert_eq!(what(&row).await, There::Moved);
