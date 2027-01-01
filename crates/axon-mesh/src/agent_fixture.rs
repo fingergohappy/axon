@@ -1,9 +1,7 @@
 //! A Claude stand-in on a real PTY, for tests of delivery. It records every
 //! byte that it receives, and reports only what a test makes it report.
 use std::{
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     time::Duration,
 };
 
@@ -18,45 +16,18 @@ use axon_proto::{
 
 use crate::Mesh;
 
-/// Ends the stand-in when the test is over, however it ends. A shim outlives
-/// the process that started it, so a test that panics or is killed would leave
-/// both behind. The shim ends by itself after its agent.
-///
-/// It is a process of its own, which waits until nobody holds its input open.
-/// That also happens when the test process is killed, and dropping it needs no
-/// runtime.
-struct Undertaker(Child);
+#[path = "../../axon-cli/tests/common/guard.rs"]
+mod guard;
 
-impl Undertaker {
-    /// The pane may still be starting when the test ends, so its PID can come
-    /// late. And the PID may belong to another process by then: only the agent
-    /// of this test has the directory of this test in its command.
-    const SCRIPT: &str = r#"
-        cat > /dev/null
-        n=0
-        until [ -s "$1/pid" ] || [ $n -ge 20 ]; do sleep 0.1; n=$((n + 1)); done
-        pid=$(cat "$1/pid") || exit 0
-        case $(/bin/ps -ww -o args= -p "$pid") in *"$1/"*) kill -KILL "$pid" ;; esac
-    "#;
-
-    fn new(dir: &Path) -> Result<Self> {
-        let child = Command::new("/bin/sh")
-            .args(["-c", Self::SCRIPT, "undertaker"])
-            .arg(dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // Ctrl-C in the terminal of cargo must not reach it.
-            .process_group(0)
-            .spawn()?;
-        Ok(Self(child))
-    }
-}
+/// Ends the stand-in and all that came after it when the test is over, however it ends.
+/// Most tests leave that to this, so nobody complains of what is left.
+struct Undertaker(Option<guard::Guard>);
 
 impl Drop for Undertaker {
     fn drop(&mut self) {
-        // This closes its input first.
-        let _ = self.0.wait();
+        if let Some(guard) = self.0.take() {
+            guard.left_alone();
+        }
     }
 }
 
@@ -67,7 +38,7 @@ pub(crate) struct AgentFixture {
     tty: String,
     received: PathBuf,
     _stop: tokio::sync::watch::Sender<bool>,
-    // Before the directory, which it reads.
+    // Before the directory, which is gone after that.
     _undertaker: Undertaker,
     _dir: tempfile::TempDir,
 }
@@ -110,7 +81,7 @@ impl AgentFixture {
         })?;
         let target = tree.create_window("s", "wt", "target", "p-target")?;
         let (tty_file, received) = (dir.path().join("tty"), dir.path().join("in"));
-        let undertaker = Undertaker::new(dir.path())?;
+        let undertaker = Undertaker(Some(guard::Guard::of(dir.path())));
         let hello = mesh
             .mux
             .spawn_pane(SpawnRequest {
@@ -120,8 +91,7 @@ impl AgentFixture {
                     "/bin/sh".into(),
                     "-c".into(),
                     format!(
-                        "echo $$ > '{}'; tty > '{}'; stty raw -echo; exec '{}' > '{}'",
-                        dir.path().join("pid").display(),
+                        "tty > '{}'; stty raw -echo; exec '{}' > '{}'",
                         tty_file.display(),
                         agent.display(),
                         received.display()
@@ -321,7 +291,12 @@ impl AgentFixture {
     }
 }
 
-mod tests {
+pub(crate) mod tests {
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+    };
+
     use super::*;
 
     const CHILD: &str = "AXON_FIXTURE_CHILD";
@@ -341,7 +316,7 @@ mod tests {
         !stat.is_empty() && !stat.starts_with('Z')
     }
 
-    async fn all_end(pids: [u32; 2]) -> bool {
+    pub(crate) async fn all_end(pids: [u32; 2]) -> bool {
         for _ in 0..100 {
             if !pids.into_iter().any(running) {
                 return true;

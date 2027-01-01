@@ -753,6 +753,16 @@ async fn env_of_shell(
     folder: &str,
     within: Duration,
 ) -> Option<HashMap<String, String>> {
+    /// All that the files of the shell have begun goes with it if nobody waits any more.
+    struct Group(Option<u32>);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            if let Some(group) = self.0 {
+                // SAFETY: the shell is not reaped yet, so the group is its own.
+                unsafe { libc::kill(-(group as i32), libc::SIGKILL) };
+            }
+        }
+    }
     let mut command = tokio::process::Command::new(&shell[0]);
     command
         .args(&shell[1..])
@@ -762,12 +772,30 @@ async fn env_of_shell(
         // Its files can do something else there.
         .current_dir(folder)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
         .kill_on_drop(true);
-    let out = tokio::time::timeout(within, command.output());
-    let out = out.await.ok()?.ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
+    // SAFETY: setsid is async-signal-safe. Without a terminal the shell gives nothing that
+    // it starts a group of its own.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().ok()?;
+    let mut output = child.stdout.take()?;
+    let mut group = Group(child.id());
+    let mut text = Vec::new();
+    let read = async {
+        tokio::io::AsyncReadExt::read_to_end(&mut output, &mut text).await?;
+        // From here on the number can belong to another one.
+        let ended = child.wait().await;
+        group.0 = None;
+        ended
+    };
+    tokio::time::timeout(within, read).await.ok()?.ok()?;
+    let text = String::from_utf8(text).ok()?;
     let pairs = text.split('\0').filter_map(|line| {
         let (name, value) = line.split_once('=')?;
         // Something may have been printed before.

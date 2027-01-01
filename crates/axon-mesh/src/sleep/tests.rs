@@ -1613,3 +1613,78 @@ async fn an_answer_ends_it(restarts: bool) -> Result<()> {
     nap.end().await;
     Ok(())
 }
+
+/// Whoever asks a shell waits only for a while, or goes away. Neither the shell stays, nor
+/// what its files have begun.
+#[tokio::test]
+async fn a_shell_that_does_not_answer_is_ended() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    std::fs::write(
+        home.join(".bashrc"),
+        "echo $$ > ~/shell\nsleep 300 &\necho $! > ~/other\nwait\n",
+    )?;
+    let env: EnvMap = [
+        ("HOME".to_owned(), home.display().to_string()),
+        ("PATH".to_owned(), std::env::var("PATH")?),
+    ]
+    .into();
+    let shell = ["/bin/bash".to_owned()];
+    for is_left in [false, true] {
+        let _ = std::fs::remove_file(home.join("other"));
+        let pid = async |name: &str| -> Result<i32> {
+            let limit = Instant::now() + LONG;
+            loop {
+                let text = std::fs::read_to_string(home.join(name)).unwrap_or_default();
+                if text.ends_with('\n') {
+                    return Ok(text.trim().parse()?);
+                }
+                anyhow::ensure!(Instant::now() < limit, "no {name}");
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (shell, env) = (shell.clone(), env.clone());
+        let within = if is_left {
+            LONG
+        } else {
+            Duration::from_secs(2)
+        };
+        let asks = tokio::spawn(async move { env_of_shell(&shell, &env, "/", within).await });
+        let pids = [pid("other").await?, pid("shell").await?];
+        if is_left {
+            asks.abort();
+            assert!(asks.await.is_err());
+        } else {
+            assert!(asks.await?.is_none());
+        }
+        let limit = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only asks whether it is there.
+        while pids.iter().any(|pid| unsafe { libc::kill(*pid, 0) } == 0) {
+            anyhow::ensure!(Instant::now() < limit, "{pids:?} are still there");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Nor does a test that fails leave a launch that came after the first.
+#[tokio::test]
+async fn a_test_that_fails_leaves_no_later_launch() -> Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let test = tokio::spawn(async move {
+        let nap = Nap::new().await.unwrap();
+        nap.sleep_now().await.unwrap();
+        nap.install("0").unwrap();
+        nap.began_in_a_shell().await.unwrap();
+        nap.wake().await.unwrap();
+        let mux = &nap.f.mesh.mux;
+        let rows = mux.inspect_pane_processes("p-target").await.unwrap();
+        tx.send([rows[0].pid, rows[0].ppid]).unwrap();
+        panic!("on purpose");
+    });
+    let pids = rx.await?;
+    assert!(test.await.unwrap_err().is_panic());
+    let ended = crate::agent_fixture::tests::all_end(pids).await;
+    assert!(ended, "still running: {pids:?}");
+    Ok(())
+}
