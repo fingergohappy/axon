@@ -55,7 +55,10 @@ impl Nap {
     }
 
     async fn of(program: &'static str, provider: ProviderId) -> Result<Self> {
-        let f = AgentFixture::of(program).await?;
+        Self::with(AgentFixture::of(program).await?, program, provider).await
+    }
+
+    async fn with(f: AgentFixture, program: &'static str, provider: ProviderId) -> Result<Self> {
         f.report(SessionStatus::Idle)?;
         let dir = f.dir().canonicalize()?;
         let name: String = (dir.to_string_lossy().chars())
@@ -526,6 +529,84 @@ fn only_its_own_helpers_do_not_count_as_work() -> Result<()> {
     // Nobody knows who has started this one.
     let orphan = with(vec![row(20, 1, "x-mcp --stdio")]);
     assert_eq!(found(&orphan), Some(20));
+    Ok(())
+}
+
+/// Whatever the agent has started keeps it awake, also if it is not in the group, the
+/// session or the terminal of the agent any more. Both looks see it: the one before the
+/// terminal is covered, and the one right before the agent ends.
+#[tokio::test]
+async fn both_looks_see_all_that_it_has_started() -> Result<()> {
+    let f = AgentFixture::that_obeys("claude").await?;
+    let nap = Nap::with(f, "claude", ProviderId::Claude).await?;
+    let (orders, pid) = (nap.f.dir().join("orders"), nap.f.dir().join("child"));
+    let work = format!("sh -c 'echo $$ > \"{}\"; exec sleep 300'", pid.display());
+    let apart = match cfg!(target_os = "macos") {
+        true => "perl -e 'use POSIX; POSIX::setsid(); exec @ARGV'",
+        false => "setsid",
+    };
+    let quiet = "< /dev/null > /dev/null 2>&1";
+    for (kind, order, reason) in [
+        ("with the terminal", format!("{work} &"), "works or waits"),
+        ("a child", format!("{work} {quiet} &"), "`sleep`"),
+        (
+            "in a group of its own",
+            format!("set -m; {work} {quiet} & set +m"),
+            "`sleep`",
+        ),
+        (
+            "in a session of its own",
+            format!("{apart} {work} {quiet} &"),
+            "`sleep`",
+        ),
+        (
+            "without its parent",
+            format!("( {work} {quiet} & )"),
+            "`sleep`",
+        ),
+    ] {
+        let begins = {
+            let (orders, pid) = (orders.clone(), pid.clone());
+            move || async move {
+                let _ = std::fs::remove_file(&pid);
+                std::fs::write(&orders, order + "\n").unwrap();
+                let limit = Instant::now() + LONG;
+                loop {
+                    let child = std::fs::read_to_string(&pid).unwrap_or_default();
+                    let child = child.trim().parse::<u32>().unwrap_or_default();
+                    let program = axon_mux::proc::argv(child).unwrap_or_default();
+                    if program.first().is_some_and(|name| name == "sleep") {
+                        return child;
+                    }
+                    assert!(Instant::now() < limit, "{kind}: it has not begun");
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let ends = async |child: u32| {
+            unsafe { libc::kill(child as i32, libc::SIGKILL) };
+            let limit = Instant::now() + LONG;
+            while axon_mux::read_start_time(child).is_some() {
+                anyhow::ensure!(Instant::now() < limit, "{kind}: it does not end");
+                sleep(Duration::from_millis(5)).await;
+            }
+            Ok(())
+        };
+        let child = begins.clone()().await;
+        let why = nap.sleep_now().await.expect_err(kind).to_string();
+        assert!(why.contains(reason), "{kind}: {why}");
+        ends(child).await?;
+        let (at, begun) = tokio::sync::oneshot::channel();
+        nap.at("a process before it ends", async move {
+            let _ = at.send(begins().await);
+        });
+        let why = nap.sleep_now().await.expect_err(kind).to_string();
+        assert!(why.contains("changed"), "{kind}: {why}");
+        assert_eq!(nap.state().await?, None, "{kind}");
+        ends(begun.await?).await?;
+    }
+    nap.sleep_now().await?;
+    nap.end().await;
     Ok(())
 }
 

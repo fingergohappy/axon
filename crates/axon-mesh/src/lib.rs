@@ -2231,7 +2231,11 @@ mod tests {
     /// Installs `cat` under an agent's name. macOS kills an unmodified copy of
     /// a system binary, so the copy is signed again.
     pub(crate) fn copy_cat(dst: &std::path::Path) -> Result<()> {
-        std::fs::copy("/bin/cat", dst)?;
+        copy_program("/bin/cat", dst)
+    }
+
+    pub(crate) fn copy_program(program: &str, dst: &std::path::Path) -> Result<()> {
+        std::fs::copy(program, dst)?;
         #[cfg(target_os = "macos")]
         {
             let signed = std::process::Command::new("/usr/bin/codesign")

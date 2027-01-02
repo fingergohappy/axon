@@ -51,9 +51,28 @@ impl AgentFixture {
     }
 
     pub async fn of(program: &str) -> Result<Self> {
+        Self::stand_in(program, false).await
+    }
+
+    /// One that starts processes: each line in its file `orders` is a command for it.
+    pub async fn that_obeys(program: &str) -> Result<Self> {
+        Self::stand_in(program, true).await
+    }
+
+    async fn stand_in(program: &str, obeys: bool) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let agent = dir.path().join(program);
-        crate::tests::copy_cat(&agent)?;
+        let mut input = String::new();
+        if obeys {
+            crate::tests::copy_program("/bin/bash", &agent)?;
+            let orders = dir.path().join("orders");
+            let made = std::process::Command::new("mkfifo").arg(&orders).status()?;
+            ensure!(made.success(), "no way to give orders");
+            // It stays open, whoever else writes to it.
+            input = format!("<> '{}'", orders.display());
+        } else {
+            crate::tests::copy_cat(&agent)?;
+        }
         let root = dir.path().display();
         let mut cfg: crate::NodeConfig = format!(
             "node_id = \"origin\"\nlisten = \"127.0.0.1:0\"\nauth_token = \"tok\"\ncluster_secret = \"sec\"\nallowed_workspaces = [\"{root}\"]\nbark_url = \"http://127.0.0.1:1\"\ndb_path = \"{root}/axon.db\"\nunix_socket = \"{root}/axon.sock\"\n"
@@ -93,7 +112,7 @@ impl AgentFixture {
                     "/bin/sh".into(),
                     "-c".into(),
                     format!(
-                        "tty > '{}'; stty raw -echo; exec '{}' > '{}'",
+                        "tty > '{}'; stty raw -echo; exec '{}' {input} > '{}'",
                         tty_file.display(),
                         agent.display(),
                         received.display()
