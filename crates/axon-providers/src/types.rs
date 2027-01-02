@@ -47,6 +47,9 @@ pub struct ChosenModel {
     pub has_planner: bool,
 }
 
+/// All that an agent does at its start is done by then.
+pub const SETS_UP_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[async_trait]
 pub trait AgentProvider: Send + Sync {
     fn id(&self) -> ProviderId;
@@ -153,6 +156,7 @@ pub trait AgentProvider: Send + Sync {
         None
     }
     /// Whether it does already what it was started with. It may show its input box before that.
+    /// Only asked until it is as old as `SETS_UP_WITHIN`.
     async fn has_settled(&self, _agent_pid: u32, _env: &EnvMap) -> bool {
         true
     }

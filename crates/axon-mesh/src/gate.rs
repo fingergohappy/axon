@@ -201,6 +201,7 @@ pub(crate) struct GateSample {
     pub(crate) only_for_user: bool,
     /// Why nothing may be written now. None if that is up to the message.
     pub(crate) refusal: Option<Refusal>,
+    pub(crate) sets_up: Option<Start>,
 }
 
 /// What `agent_state` has decided by, in the same order.
@@ -266,6 +267,7 @@ impl Mesh {
             takes_input: meta.takes_input,
             last_output_changed,
             only_for_user: meta.only_for_user,
+            sets_up: meta.sets_up,
         }
     }
 
@@ -702,10 +704,20 @@ impl Mesh {
                     false => None,
                 };
                 let run = gate.run_id.as_ref().or(busy.as_ref().map(|b| &b.run_id));
-                let own = match (
-                    &provider,
-                    run.and_then(|r| r.rsplit_once('-')?.1.parse().ok()),
-                ) {
+                let pid = run.and_then(|r| r.rsplit_once('-')?.1.parse().ok());
+                let start = pid.and_then(|pid| self.new_start(record, pid));
+                // Once the text is in the box, it is better sent than left there.
+                if let Some(start) = start.filter(|_| draft_policy != DraftPolicy::Ignore) {
+                    meta.sets_up = self.sets_up(start).await.then_some(start);
+                    meta.starting |= meta.sets_up.is_some();
+                }
+                // It has just drawn, as it has set itself up. Work would show within a second.
+                let draws = provider.as_ref().is_some_and(|p| p.always_draws_at_work());
+                let silence = match start {
+                    Some(_) if draws => Duration::from_secs(1),
+                    _ => crate::runtime::screen::STOPPED_QUIET,
+                };
+                let own = match (&provider, pid) {
                     (Some(p), Some(pid)) => {
                         let env = &self.providers.env;
                         p.own_state(pid, &record.transcript_path, env).await
@@ -736,7 +748,7 @@ impl Mesh {
                 meta.idle = record.session.status == SessionStatus::Idle || meta.rests;
                 meta.unused = !record.state_known
                     && record.session.status == SessionStatus::Idle
-                    && quiet_for(crate::runtime::screen::STOPPED_QUIET)
+                    && quiet_for(silence)
                     && modes.is_some_and(|m| {
                         m.bracketed_paste
                             && provider
@@ -840,7 +852,7 @@ impl Mesh {
                     run.push_str(&record.run_id);
                 }
             }
-            let state = match agent_state(record.as_ref(), starting, meta, draft_policy) {
+            let state = match agent_state(record.as_ref(), meta.starting, meta, draft_policy) {
                 // Whatever else was reported, a message would go into the dialog.
                 _ if meta.dialog_open => GateState::Waiting,
                 GateState::Idle | GateState::Done if meta.dialog_closing => GateState::Running,
@@ -854,6 +866,49 @@ impl Mesh {
         }
         gate.state = effective_gate(&gate, Utc::now().timestamp());
         (gate, busy, meta, last_output_changed)
+    }
+
+    /// Some if this agent was started just now. Nothing is read for that if its process is noted.
+    pub(crate) fn new_start(&self, record: &SessionRecord, pid: u32) -> Option<Start> {
+        let noted = (record.process.split_once(':'))
+            .filter(|(noted, _)| noted.parse() == Ok(pid))
+            .and_then(|(_, stamp)| stamp.parse().ok());
+        let start = Start {
+            provider: record.session.provider,
+            pid,
+            stamp: noted.or_else(|| axon_mux::proc::read_start_time(pid))?,
+        };
+        self.is_new(start).then_some(start)
+    }
+
+    fn is_new(&self, start: Start) -> bool {
+        let limit = self.sets_up_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let age = axon_mux::proc::age(start.stamp);
+        age.is_some_and(|age| age < Duration::from_millis(limit))
+    }
+
+    /// Whether what this agent is sent now would be answered by something else than what it was
+    /// started with.
+    pub(crate) async fn sets_up(&self, start: Start) -> bool {
+        let program = self.providers.registry.get(start.provider);
+        match program.filter(|_| self.is_new(start)) {
+            Some(program) => !program.has_settled(start.pid, &self.providers.env).await,
+            None => false,
+        }
+    }
+
+    /// Returns as soon as it does what it was started with, or is no new one any more. False if
+    /// it has ended, or the daemon is about to.
+    pub(crate) async fn until_set_up(&self, start: Start) -> bool {
+        loop {
+            if *self.stop.borrow() || !axon_mux::proc::is_running(start.pid, start.stamp) {
+                return false;
+            }
+            if !self.sets_up(start).await {
+                return true;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Whether a dialog is there, or may still be there.
@@ -1405,6 +1460,14 @@ pub(crate) fn foreground(rows: &[ProcessInfo]) -> Foreground {
     }
 }
 
+/// An agent that was just started.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Start {
+    provider: axon_proto::v1::ProviderId,
+    pid: u32,
+    stamp: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct GateMeta {
     has_draft: bool,
@@ -1419,6 +1482,8 @@ struct GateMeta {
     /// The stored status says that it waits for the user.
     waits: bool,
     starting: bool,
+    /// It shows its input box, but does not do yet what it was started with.
+    sets_up: Option<Start>,
     /// The user wants the message sent now.
     forced: bool,
     /// But somebody has typed text that must not go along.

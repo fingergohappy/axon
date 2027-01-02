@@ -49,6 +49,7 @@ struct Held {
     /// Why nothing went past the input box, for the log.
     direct: &'static str,
     instance: Option<InstanceId>,
+    sets_up: Option<gate::Start>,
 }
 
 /// A message of the user that is still in the queue.
@@ -856,10 +857,15 @@ impl Mesh {
     ) -> Result<bool> {
         let mut held = Held::default();
         let sent = self.try_deliver(key, alerts, &mut held).await?;
+        let sets_up = held.sets_up;
         if !sent && let Some(reason) = held.reason {
             self.note_wait(key, reason, held).await?;
         }
-        Ok(sent)
+        let Some(start) = sets_up else {
+            return Ok(sent);
+        };
+        // Nothing else goes to this pane until then, and the next pass follows at once.
+        Ok(self.until_set_up(start).await)
     }
 
     /// Tells clients why the first message of the user waits, if that is new.
@@ -979,9 +985,11 @@ impl Mesh {
             last_output_changed,
             only_for_user,
             refusal,
+            sets_up,
         } = self
             .gate_with_meta(key, &physical.instance_id, sender)
             .await;
+        held.sets_up = sets_up;
         held.reason = refusal.map(|refusal| match refusal {
             // That way does not need the box, whatever is in it or over it.
             gate::Refusal::Draft | gate::Refusal::MaybeMenu
@@ -2153,6 +2161,108 @@ async fn a_menu_choice_is_not_unsent_text() -> Result<()> {
     f.report(SessionStatus::Idle)?;
     f.keys("2").await?;
     assert!(has_text().await?);
+    f.close().await;
+    Ok(())
+}
+
+/// What agy gets before it has set up its model is answered by another one.
+#[tokio::test]
+async fn a_new_agy_gets_its_first_message_once_it_has_set_itself_up() -> Result<()> {
+    use axon_proto::{v1::SessionStatus, v2::DispatchStatus};
+    let f = crate::agent_fixture::AgentFixture::that_obeys("agy").await?;
+    f.report(SessionStatus::Idle)?;
+    f.draw("\x1b[?2004h\nthe box").await?;
+    let (mesh, key) = (&f.mesh, &f.pane.pane_key);
+    let for_ms = |ms| {
+        let limit = &mesh.sets_up_ms;
+        limit.store(ms, std::sync::atomic::Ordering::Relaxed);
+    };
+    let dispatches = DispatchService::new(mesh.store.clone());
+    let sessions = SessionService::new(mesh.store.clone());
+    let record = sessions.by_instance(f.pane.instance_id.as_str())?;
+    let mut record = record.context("no session")?;
+    record.session.provider = axon_proto::v1::ProviderId::Agy;
+    record.native_session_id = "talk".into();
+    sessions.upsert(&record)?;
+    let pid = f.pane.child_pid.context("no process")?;
+    let start = axon_mux::proc::started_at(pid).context("no start")?;
+    let start = chrono::DateTime::<chrono::Local>::from(start);
+    let logs = f.dir().join("antigravity-cli/log");
+    std::fs::create_dir_all(&logs)?;
+    let log = logs.join(start.format("cli-%Y%m%d_%H%M%S.log").to_string());
+    let time = start.format("%m%d %H:%M:%S%.6f");
+    let header = format!(
+        "I{time}      82 server.go:4870] Starting language server process with pid {pid}\n"
+    );
+    let chosen = format!(
+        "I{time}     323 model_config_manager.go:568] Propagating selected model override to backend: label=\"Orchestrator (Neon)\"\n"
+    );
+    std::fs::write(&log, &header)?;
+    std::fs::write(
+        f.dir().join("orders"),
+        format!("exec 7>> '{}'\n", log.display()),
+    )?;
+    // However slow this machine is, it counts as new.
+    for_ms(3_600_000);
+    for (id, mode) in [
+        ("first", DispatchDeliveryMode::Safe),
+        ("second", DispatchDeliveryMode::CutIn),
+    ] {
+        mesh.submit(&f.dispatch(id, mode)?).await?;
+        assert_eq!(dispatches.receipt(id)?.status, DispatchStatus::Queued);
+    }
+    let id = &f.pane.instance_id;
+    let gates = async || {
+        use gate::Sender::{Agent, User, UserNow};
+        let mut all = vec![];
+        for sender in [Agent, User, UserNow] {
+            all.push(mesh.gate(key, id, sender).await.state);
+        }
+        all
+    };
+    assert_eq!(gates().await, [GateState::Unknown; 3]);
+    let text = std::fs::read_to_string(&log)? + &chosen.repeat(3);
+    let work = mesh.deliver_pane(key, &[]);
+    let (_, done) = tokio::join!(
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                dispatches.receipt("first").unwrap().status,
+                DispatchStatus::Queued
+            );
+            std::fs::write(&log, text).unwrap();
+        },
+        tokio::time::timeout(Duration::from_secs(30), work)
+    );
+    // The next pass follows at once.
+    assert!(done??);
+    assert_eq!(gates().await, [GateState::Idle; 3]);
+    // Without a word of its hooks, it is ready after a second without drawing.
+    record.state_known = false;
+    sessions.upsert(&record)?;
+    f.draw("\x1b[?2004h\nthe same box").await?;
+    assert_eq!(gates().await[..2], [GateState::Unknown; 2]);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(gates().await, [GateState::Idle; 3]);
+    record.state_known = true;
+    sessions.upsert(&record)?;
+    assert!(f.deliver().await?);
+    // The one that may cut in goes first.
+    let second = dispatches.receipt("second")?.status;
+    assert_eq!(second, DispatchStatus::Delivered);
+
+    // The way past its input box is no better.
+    std::fs::write(&log, &header)?;
+    mesh.courier.connect(id, pid, "localhost:1", "token");
+    *mesh.courier.programs.lock().unwrap() = Some((f.dir().into(), "talk".into()));
+    let way = async || {
+        let way = mesh.route_or_why(&record, key.pane_id(), id, true, false);
+        way.await.err()
+    };
+    assert_eq!(way().await, Some("it is still setting itself up"));
+    // Nobody looks at that later on.
+    for_ms(0);
+    assert_eq!(way().await, None);
     f.close().await;
     Ok(())
 }

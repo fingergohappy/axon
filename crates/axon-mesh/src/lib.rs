@@ -453,6 +453,8 @@ struct Inner {
     /// How long an agent that has not reported a state must draw nothing to
     /// count as idle.
     unreported_quiet_ms: std::sync::atomic::AtomicU64,
+    /// How long an agent counts as one that may still set itself up.
+    sets_up_ms: std::sync::atomic::AtomicU64,
     /// How long an agent gets to act on Esc.
     esc_rest_ms: std::sync::atomic::AtomicU64,
     /// Who may press Esc, see `EscKey`.
@@ -792,6 +794,9 @@ impl Mesh {
             last_sent: Mutex::default(),
             modes_read: Mutex::default(),
             unreported_quiet_ms: std::sync::atomic::AtomicU64::new(10_000),
+            sets_up_ms: std::sync::atomic::AtomicU64::new(
+                axon_providers::SETS_UP_WITHIN.as_millis() as u64,
+            ),
             esc_rest_ms: std::sync::atomic::AtomicU64::new(1000),
             esc_keys: Mutex::default(),
             #[cfg(test)]

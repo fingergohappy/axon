@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDateTime, TimeDelta, Utc};
@@ -24,7 +24,7 @@ use super::{
     models::{Shown, id_of, is_orchestrator},
 };
 use crate::{
-    ChosenModel, EnvMap, ModelFamilyOption, StreamCursor, env::open_files_now,
+    ChosenModel, EnvMap, ModelFamilyOption, SETS_UP_WITHIN, StreamCursor, env::open_files_now,
     transcript_io::read_batch_until_indexed,
 };
 
@@ -150,7 +150,7 @@ impl Choice {
         let age = start.and_then(|start| start.elapsed().ok());
         // Without a log it takes as long as it may.
         let _ = self.read_log(pid, env);
-        age.is_none_or(|age| self.log.state.is_settled(pid, age, Instant::now()))
+        age.is_none_or(|age| self.log.state.is_settled(pid, age, Utc::now()))
     }
 
     /// The chosen model, unless the last choice could not be read or may be of another agy.
@@ -264,9 +264,9 @@ struct Log {
     is_torn: bool,
     /// At some time it was no Orchestrator.
     had_one_model: bool,
-    /// How often it has said which one is chosen, and when that was last found here.
+    /// How often it has said which one is chosen, and when it did last.
     said: usize,
-    said_at: Option<Instant>,
+    said_at: Option<DateTime<Utc>>,
     /// The process that began this log, and when. Two that start in the same second write
     /// into one log, and the later one empties it.
     owner: Option<(u32, DateTime<Utc>)>,
@@ -275,18 +275,16 @@ struct Log {
 
 /// So often agy says at its start which model is chosen.
 const AT_START: usize = 3;
-/// All that it does at its start is done by then.
-const STARTED: Duration = Duration::from_secs(20);
 
 impl Log {
     /// Measured with 1.6.7: at its start agy says it three times, mostly within 5 seconds and
     /// at most within 18. A prompt 0.15 seconds after the last time was too early, and after
     /// 0.45 seconds none was. In 3 of 100 logs one of the lines is lost. The next one never
     /// came more than 6 seconds later if there was another one.
-    fn is_settled(&self, pid: u32, age: Duration, now: Instant) -> bool {
-        let rest = Duration::from_secs(if self.said >= AT_START { 1 } else { 6 });
-        let is_old = |at: Instant| now.duration_since(at) >= rest;
-        age >= STARTED || self.is_of(pid) && self.said_at.is_some_and(is_old)
+    fn is_settled(&self, pid: u32, age: Duration, now: DateTime<Utc>) -> bool {
+        let rest = TimeDelta::seconds(if self.said >= AT_START { 1 } else { 6 });
+        let is_old = |at| now - at >= rest;
+        age >= SETS_UP_WITHIN || self.is_of(pid) && self.said_at.is_some_and(is_old)
     }
 
     fn is_of(&self, pid: u32) -> bool {
@@ -309,16 +307,19 @@ impl Lines for Log {
             return;
         }
         self.said += 1;
-        self.said_at = Some(Instant::now());
         let choice = CHOICE
             .captures(line)
             .and_then(|found| Some((found[2].trim().to_owned(), log_time(&found[1])?)));
+        // It can be read long after it was written. Its time is without the fraction.
+        let now = Utc::now();
+        let time = choice.as_ref().map(|(_, at)| *at + TimeDelta::seconds(1));
+        self.said_at = Some(time.map_or(now, |time| time.min(now)));
         // A torn line has no time of its own.
         let at = choice.as_ref().or(self.chosen.as_ref()).map(|(_, at)| *at);
         let is_later = self
             .owner
             .zip(at)
-            .is_some_and(|((_, begun), at)| at >= begun + STARTED);
+            .is_some_and(|((_, begun), at)| at >= begun + SETS_UP_WITHIN);
         self.said_at_start += usize::from(!is_later);
         match choice {
             Some(choice) => {
@@ -454,22 +455,32 @@ mod tests {
         let mut log = Log::default();
         let second = Duration::from_secs(1);
         let (young, old) = (12 * second, 20 * second);
-        assert!(!log.is_settled(42, young, Instant::now()));
+        assert!(!log.is_settled(42, young, Utc::now()));
         log.line(
             "I0101 22:15:04.1      82 server.go:4870] Starting language server process with pid 42",
         );
         for _ in 0..2 {
             // Some lines get mixed up. They count as well.
             log.line("Propagating selected model override");
-            assert!(!log.is_settled(42, young, Instant::now() + 5 * second));
-            assert!(log.is_settled(42, young, Instant::now() + 6 * second));
+            assert!(!log.is_settled(42, young, Utc::now() + 5 * second));
+            assert!(log.is_settled(42, young, Utc::now() + 6 * second));
         }
         log.line("Propagating selected model override");
-        assert!(!log.is_settled(42, young, Instant::now()));
-        assert!(log.is_settled(42, young, Instant::now() + second));
+        assert!(!log.is_settled(42, young, Utc::now()));
+        assert!(log.is_settled(42, young, Utc::now() + second));
         // That is what another one has said.
-        assert!(!log.is_settled(43, young, Instant::now() + second));
-        assert!(Log::default().is_settled(42, old, Instant::now()));
+        assert!(!log.is_settled(43, young, Utc::now() + second));
+        // Nobody has looked until now.
+        let mut log = Log::default();
+        log.line(
+            "I0101 22:15:04.1      82 server.go:4870] Starting language server process with pid 42",
+        );
+        let time = (Local::now() - TimeDelta::seconds(3)).format("%m%d %H:%M:%S");
+        for _ in 0..3 {
+            log.line(&format!("I{time}.9     323 model_config_manager.go:568] Propagating selected model override to backend: label=\"Orchestrator (Neon)\""));
+        }
+        assert!(log.is_settled(42, young, Utc::now()));
+        assert!(Log::default().is_settled(42, old, Utc::now()));
     }
 
     #[test]

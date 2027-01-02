@@ -181,6 +181,9 @@ impl AgentFixture {
                 .into_owned(),
         )?;
         let (mesh, notices) = Mesh::new(cfg, Default::default(), store, channels, mux, stop, None)?;
+        // No stand-in tells when it has set itself up.
+        mesh.sets_up_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         Ok((mesh, notices.context("no notices")?))
     }
 

@@ -503,6 +503,11 @@ impl Mesh {
         let processes = self.mux.inspect_pane_processes(pane_id).await;
         let processes = processes.map_err(|_| NOT_IN_FRONT)?;
         let pid = foreground_agent(&processes, provider).ok_or(NOT_IN_FRONT)?;
+        if let Some(start) = self.new_start(record, pid)
+            && self.sets_up(start).await
+        {
+            return Err("it is still setting itself up");
+        }
         if self.courier.has_failed(instance, pid) {
             return Err("its command has failed before");
         }

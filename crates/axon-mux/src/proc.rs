@@ -116,6 +116,30 @@ fn boot_time() -> Option<u64> {
     }
 }
 
+/// How long ago a process with this start stamp was started. Reads no file.
+pub fn age(start: u64) -> Option<std::time::Duration> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: now is writable for the whole struct.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
+        let now =
+            std::time::Duration::new(now.tv_sec.try_into().ok()?, now.tv_nsec.try_into().ok()?);
+        // SAFETY: sysconf only reads a constant.
+        let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        let start = std::time::Duration::from_millis(start * 1000 / ticks.max(1));
+        (rc == 0).then(|| now.saturating_sub(start))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let start = std::time::UNIX_EPOCH + std::time::Duration::from_micros(start);
+        start.elapsed().ok()
+    }
+}
+
 /// When the process was started, by the wall clock.
 pub fn started_at(pid: u32) -> Option<std::time::SystemTime> {
     let start = read_start_time(pid)?;
