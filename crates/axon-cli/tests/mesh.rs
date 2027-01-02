@@ -1278,6 +1278,15 @@ fn three_node_mesh() {
     second.send(Payload::Resize { cols: 72, rows: 24 });
     second.send(Payload::Input(b"second-input\r".to_vec()));
     remote.expect("second-input");
+    // The receipt for what is typed comes from the other computer.
+    let bytes = b"confirmed-input\r".to_vec();
+    remote.send(Payload::ConfirmedInput { number: 5, bytes });
+    loop {
+        match remote.read() {
+            Payload::Output(_) => continue,
+            answer => break assert_eq!(answer, Payload::InputWritten(5)),
+        }
+    }
     remote.send(Payload::Input(b"owner-input\r".to_vec()));
     assert!(!remote.expect("owner-input").contains("forbidden-input"));
     second.expect("owner-input");

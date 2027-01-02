@@ -964,7 +964,8 @@ pub(crate) mod tests {
         pub(crate) async fn is_written(&mut self, number: u32, keys: &str) -> Result<bool> {
             let bytes = keys.into();
             self.send(Payload::ConfirmedInput { number, bytes }, keys.len())?;
-            while let Some((frame, _)) = self.frames.recv().await {
+            let limit = Duration::from_secs(10);
+            while let Some((frame, _)) = timeout(limit, self.frames.recv()).await? {
                 if let Payload::InputWritten(told) = frame.payload {
                     ensure!(told == number, "another number");
                     return Ok(true);
