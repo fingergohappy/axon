@@ -7,7 +7,10 @@ use axon_proto::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use std::collections::{BinaryHeap, HashMap};
+use std::{
+    cell::RefCell,
+    collections::{BinaryHeap, HashMap},
+};
 
 use crate::{
     Error, Referral, Result, Store,
@@ -111,12 +114,13 @@ pub struct Request<'a> {
 }
 
 const MAX_ROWS: usize = 5000;
+/// Not `*`: the other columns are parts of `session_json`, and SQLite would take
+/// each of them out of it for every row.
+const RECORD: &str = "SELECT pane_key,instance_id,active,session_json,run_id,native_session_id,
+     transcript_path,deferred_done_at,state_known,process,hook_at FROM sessions";
 const ACTIVE_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_at
-     FROM sessions INDEXED BY active_session_per_pane WHERE active=1 ORDER BY pane_key LIMIT ?";
-const CLOSED_SESSIONS: &str =
-    "SELECT pane_key, instance_id, active, session_json, run_id, native_session_id, transcript_path, deferred_done_at, state_known, process, hook_at
-     FROM sessions WHERE active=0 ORDER BY rowid DESC LIMIT ?";
+    "INDEXED BY active_session_per_pane WHERE active=1 ORDER BY pane_key LIMIT ?";
+const CLOSED_SESSIONS: &str = "WHERE active=0 ORDER BY rowid DESC LIMIT ?";
 const ACTIVE_ORDINAL: &str = "SELECT ordinal FROM timeline_items INDEXED BY timeline_page
      WHERE session_id=?1 AND ordinal<=?2 ORDER BY ordinal DESC LIMIT 1";
 
@@ -129,8 +133,8 @@ pub struct SearchRows {
 }
 
 impl SearchRows {
-    fn load_sessions(&mut self, tx: &Transaction<'_>, sql: &str) -> Result<()> {
-        let mut stmt = tx.prepare_cached(sql)?;
+    fn load_sessions(&mut self, tx: &Transaction<'_>, which: &str) -> Result<()> {
+        let mut stmt = tx.prepare_cached(&format!("{RECORD} {which}"))?;
         let mut rows = stmt.query([MAX_ROWS - self.sessions.len() + 1])?;
         while let Some(row) = rows.next()? {
             if self.sessions.len() == MAX_ROWS {
@@ -182,7 +186,9 @@ fn records(
     args: impl rusqlite::Params,
     limit: i64,
 ) -> Result<Vec<SessionRecord>> {
-    let mut stmt = tx.prepare_cached(&format!("SELECT * FROM sessions WHERE {filter} ORDER BY active DESC,updated_at DESC,rowid DESC LIMIT {limit}"))?;
+    let mut stmt = tx.prepare_cached(&format!(
+        "{RECORD} WHERE {filter} ORDER BY active DESC,updated_at DESC,rowid DESC LIMIT {limit}"
+    ))?;
     let mut found: Vec<_> = stmt
         .query(args)?
         .and_then(session_record)
@@ -193,15 +199,47 @@ fn records(
     Ok(found)
 }
 
+thread_local! {
+    /// The active sessions of each instance as they were read last, with their
+    /// text. They are read several times a second, and seldom are others.
+    static PARSED: RefCell<HashMap<String, (String, AgentSession)>> = RefCell::default();
+}
+/// Those of closed panes stay until there are this many.
+const MAX_PARSED: usize = 256;
+
+/// Only the same text gives the same session, so this cannot be an old one.
+fn parsed(instance: &str, text: &str) -> Result<AgentSession> {
+    PARSED.with_borrow_mut(|all| {
+        if let Some((known, session)) = all.get(instance)
+            && known == text
+        {
+            return Ok(session.clone());
+        }
+        let session: AgentSession = serde_json::from_str(text)?;
+        if all.len() >= MAX_PARSED {
+            all.clear();
+        }
+        all.insert(instance.to_owned(), (text.to_owned(), session.clone()));
+        Ok(session)
+    })
+}
+
 fn session_record(r: &rusqlite::Row<'_>) -> Result<SessionRecord> {
+    let text = r.get_ref("session_json")?;
+    let text = text.as_str().map_err(rusqlite::Error::from)?;
+    let instance_id: String = r.get("instance_id")?;
+    let active = r.get("active")?;
     Ok(SessionRecord {
-        session: serde_json::from_str(&r.get::<_, String>("session_json")?)?,
+        session: match active {
+            true => parsed(&instance_id, text)?,
+            false => serde_json::from_str(text)?,
+        },
         pane_key: r.get("pane_key")?,
-        instance_id: r.get("instance_id")?,
+        instance_id,
         run_id: r.get("run_id")?,
         native_session_id: r.get("native_session_id")?,
         transcript_path: r.get("transcript_path")?,
-        active: r.get("active")?,
+        active,
         deferred_done_at: r.get("deferred_done_at")?,
         state_known: r.get("state_known")?,
         process: r.get("process")?,
@@ -1056,6 +1094,62 @@ mod search_tests {
     }
 
     #[test]
+    fn a_session_is_what_its_row_says_however_it_was_written() -> Result<()> {
+        let title = |service: &SessionService| -> Result<_> {
+            let all = service.list()?;
+            let one = all.into_iter().find(|s| s.instance_id == "i").unwrap();
+            assert_eq!(service.by_instance("i")?.unwrap().session, one.session);
+            Ok(one.session.title)
+        };
+        let set = |store: &Store, name: &str| {
+            store.write(|tx| {
+                tx.execute(
+                    "UPDATE sessions SET session_json=json_set(session_json,'$.title',?)
+                     WHERE id='a:one'",
+                    [name],
+                )?;
+                Ok(())
+            })
+        };
+        let store = store_with_active_sessions()?;
+        let service = SessionService::new(store.clone());
+        for name in ["old but live", "new", "old but live"] {
+            set(&store, name)?;
+            assert_eq!(title(&service)?, name);
+            assert_eq!(title(&service)?, name);
+        }
+        // The other columns are not part of the text.
+        let known = service.by_instance("i")?.unwrap().state_known;
+        store.write(|tx| {
+            tx.execute("UPDATE sessions SET state_known=?,run_id='r2'", [!known])?;
+            Ok(())
+        })?;
+        let now = service.by_instance("i")?.unwrap();
+        assert_eq!((now.state_known, now.run_id.as_str()), (!known, "r2"));
+        // What is taken back was never there.
+        let undone: Result<()> = store.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET session_json=json_set(session_json,'$.title','undone')",
+                [],
+            )?;
+            assert_eq!(records(tx, "id='a:one'", [], 1)?[0].session.title, "undone");
+            Err(Error::Conflict("undo"))
+        });
+        assert!(undone.is_err());
+        assert_eq!(title(&service)?, "old but live");
+        // The same instance in another database, and one that nobody can read.
+        let other = store_with_active_sessions()?;
+        set(&other, "other")?;
+        assert_eq!(title(&SessionService::new(other))?, "other");
+        assert_eq!(title(&service)?, "old but live");
+        store.write(|tx| Ok(tx.execute("UPDATE sessions SET session_json='{}'", [])?))?;
+        assert!(service.list().is_err());
+        set(&store, "still not whole")?;
+        assert!(service.list().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn active_search_uses_indexes_and_skips_closed_history() -> Result<()> {
         let store = store_with_active_sessions()?;
         store.write(|tx| {
@@ -1074,8 +1168,11 @@ mod search_tests {
         })?;
         store.read(|tx| {
             for (sql, index) in [
-                (ACTIVE_SESSIONS, "active_session_per_pane"),
-                (ACTIVE_ORDINAL, "timeline_page"),
+                (
+                    format!("{RECORD} {ACTIVE_SESSIONS}"),
+                    "active_session_per_pane",
+                ),
+                (ACTIVE_ORDINAL.into(), "timeline_page"),
             ] {
                 let mut stmt = tx.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
                 let plan: String = stmt.raw_query().next()?.unwrap().get(3)?;

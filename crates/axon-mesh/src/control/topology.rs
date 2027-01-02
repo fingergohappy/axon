@@ -133,7 +133,11 @@ fn launch_command(pid: u32) -> String {
 /// A snapshot serves for a while, but a pane may have been opened since. Peers
 /// keep what they are told, so it must not be without its program.
 fn processes_of(panes: &[PaneInstance]) -> std::io::Result<Arc<ProcessSnapshot>> {
-    let snapshot = ProcessSnapshot::capture_cached(Duration::from_millis(350))?;
+    let roots: Vec<_> = (panes.iter())
+        .filter(|p| p.lifecycle_state != PaneLifecycleState::Exited)
+        .filter_map(|p| p.child_pid)
+        .collect();
+    let snapshot = ProcessSnapshot::of_panes(&roots, Duration::from_millis(350))?;
     let is_missing = |p: &PaneInstance| {
         let pid = p.child_pid.unwrap_or_default();
         p.lifecycle_state == PaneLifecycleState::Live
@@ -142,7 +146,7 @@ fn processes_of(panes: &[PaneInstance]) -> std::io::Result<Arc<ProcessSnapshot>>
             && read_start_time(pid) == p.child_start_time
     };
     match panes.iter().any(is_missing) {
-        true => ProcessSnapshot::capture_cached(Duration::ZERO),
+        true => ProcessSnapshot::of_panes(&roots, Duration::ZERO),
         false => Ok(snapshot),
     }
 }

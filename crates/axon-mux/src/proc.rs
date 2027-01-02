@@ -88,18 +88,40 @@ pub fn read_start_time(pid: u32) -> Option<u64> {
     identity(pid).map(|info| info.start)
 }
 
+/// The second of the start of the system by the wall clock, as `btime` in
+/// `/proc/stat`. To read that file the kernel sums up all interrupts.
+#[cfg(target_os = "linux")]
+fn boot_time() -> Option<u64> {
+    let nanos = |clock| {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: now is writable for the whole struct.
+        let rc = unsafe { libc::clock_gettime(clock, &mut now) };
+        (rc == 0).then(|| i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec))
+    };
+    let second = |apart: i128| u64::try_from(apart.div_euclid(1_000_000_000)).ok();
+    // They cannot be read at the same time, which matters near a full second.
+    let before = nanos(libc::CLOCK_REALTIME)?;
+    let boot = nanos(libc::CLOCK_BOOTTIME)?;
+    let after = nanos(libc::CLOCK_REALTIME)?;
+    match second(before - boot) {
+        sure if sure == second(after - boot) => sure,
+        _ => {
+            let stat = std::fs::read_to_string("/proc/stat").ok()?;
+            let line = stat.lines().find_map(|l| l.strip_prefix("btime "))?;
+            line.trim().parse().ok()
+        }
+    }
+}
+
 /// When the process was started, by the wall clock.
 pub fn started_at(pid: u32) -> Option<std::time::SystemTime> {
     let start = read_start_time(pid)?;
     #[cfg(target_os = "linux")]
     let since_epoch = {
-        let stat = std::fs::read_to_string("/proc/stat").ok()?;
-        let boot: u64 = stat
-            .lines()
-            .find_map(|l| l.strip_prefix("btime "))?
-            .trim()
-            .parse()
-            .ok()?;
+        let boot = boot_time()?;
         // SAFETY: sysconf only reads a constant.
         let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
         std::time::Duration::from_secs(boot)
@@ -210,8 +232,19 @@ pub(crate) fn identity(pid: u32) -> Option<Identity> {
 
 #[cfg(target_os = "linux")]
 fn platform_identity(pid: u32) -> Option<Identity> {
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_stat(&stat)
+    parse_stat(&read_stat(pid)?)
+}
+
+/// In one call: `fs::read` makes eight for a file that does not tell its size.
+#[cfg(target_os = "linux")]
+fn read_stat(pid: u32) -> Option<Vec<u8>> {
+    use std::io::Read;
+    // About fifty numbers and a short name.
+    let mut stat = vec![0; 2048];
+    let mut file = std::fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+    let len = file.read(&mut stat).ok()?;
+    stat.truncate(len);
+    Some(stat)
 }
 
 #[cfg(target_os = "linux")]
@@ -322,7 +355,7 @@ pub(crate) fn inspect_program(
     with_terminal: bool,
 ) -> io::Result<Vec<ProcessInfo>> {
     let is_it = || read_start_time(pid) == Some(start_time);
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let stat = read_stat(pid).unwrap_or_default();
     let Some((device, _)) = parse_row(pid, &stat).filter(|_| is_it()) else {
         return Ok(Vec::new());
     };
@@ -998,33 +1031,66 @@ fn capture_macos() -> io::Result<ProcessSnapshot> {
     Ok(snapshot)
 }
 
-type CachedSnapshot = (Instant, Arc<ProcessSnapshot>);
-
-static SNAPSHOT_CACHE: OnceLock<Mutex<Option<CachedSnapshot>>> = OnceLock::new();
-
-fn snapshot_cache() -> &'static Mutex<Option<CachedSnapshot>> {
-    SNAPSHOT_CACHE.get_or_init(|| Mutex::new(None))
+/// The processes of the panes, as they were at one time.
+#[derive(Default)]
+struct OfPanes {
+    last: Option<(Instant, Arc<ProcessSnapshot>)>,
+    /// The programs that `last` and `others` are for: those that were asked for as long
+    /// as they run, as not every caller has the same panes in mind.
+    roots: HashSet<u32>,
+    others: Others,
+    others_since: Option<Instant>,
 }
 
+/// Processes that are of no pane, each with the inode of its directory, which another
+/// process with the same number does not have. They never become part of one: a process
+/// that changes its parent gets one of the ancestors that it has already, and it can
+/// leave a session but not join one. Numbers can be used again during a look though,
+/// and namespaces have rules of their own, so all are read again after a while.
+type Others = HashMap<u32, u64>;
+const RECHECK_OTHERS: Duration = Duration::from_secs(10);
+
+static OF_PANES: Mutex<Option<OfPanes>> = Mutex::new(None);
+
 impl ProcessSnapshot {
-    /// Singleflight + short-TTL cached snapshot for periodic/topology reads.
-    /// Prevents concurrent callers from piling up OS process scans.
-    pub fn capture_cached(max_age: Duration) -> io::Result<Arc<Self>> {
-        let mut guard = snapshot_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((captured_at, cached)) = guard.as_ref()
-            && captured_at.elapsed() < max_age
+    /// Only what belongs to panes, by the programs that these run, and not older than
+    /// `max_age`. Those who ask at the same time share one look at the system.
+    pub fn of_panes(roots: &[u32], max_age: Duration) -> io::Result<Arc<Self>> {
+        let mut guard = OF_PANES.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = guard.get_or_insert_default();
+        if !roots.iter().all(|pid| kept.roots.contains(pid)) {
+            // Processes of a new pane may have been seen before it was known.
+            *kept = OfPanes::default();
+        } else if let Some((at, last)) = &kept.last
+            && at.elapsed() < max_age
         {
-            return Ok(Arc::clone(cached));
+            return Ok(Arc::clone(last));
         }
-        let fresh = Arc::new(Self::capture()?);
-        *guard = Some((Instant::now(), Arc::clone(&fresh)));
+        kept.roots.extend(roots);
+        if kept
+            .others_since
+            .is_none_or(|at| at.elapsed() >= RECHECK_OTHERS)
+        {
+            kept.others.clear();
+            kept.others_since = Some(Instant::now());
+        }
+        #[cfg(target_os = "linux")]
+        let fresh = Self::capture_panes(&kept.roots, &mut kept.others)?;
+        #[cfg(target_os = "macos")]
+        let fresh = Self::capture()?;
+        let is_asked = |pid: &u32| roots.contains(pid) || fresh.get(*pid).is_some();
+        kept.roots.retain(is_asked);
+        let fresh = Arc::new(fresh);
+        kept.last = Some((Instant::now(), Arc::clone(&fresh)));
         Ok(fresh)
     }
 
-    /// Clear the cached snapshot so the next caller observes newly spawned panes.
+    /// The next caller sees panes that have just been opened.
     pub fn invalidate_cache() {
-        let mut guard = snapshot_cache().lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        let mut guard = OF_PANES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(kept) = guard.as_mut() {
+            kept.last = None;
+        }
     }
 
     pub fn capture() -> io::Result<Self> {
@@ -1048,8 +1114,8 @@ impl ProcessSnapshot {
             let pid = (entry.file_name().to_str()).and_then(|name| name.parse().ok());
             let Some(pid) = pid else { continue };
             // It may have ended since.
-            let stat = std::fs::read(format!("/proc/{pid}/stat"));
-            let Some((device, mut info)) = stat.ok().and_then(|stat| parse_row(pid, &stat)) else {
+            let row = read_stat(pid).and_then(|stat| parse_row(pid, &stat));
+            let Some((device, mut info)) = row else {
                 continue;
             };
             let name = names.entry(device).or_insert_with(|| terminal_name(device));
@@ -1060,6 +1126,70 @@ impl ProcessSnapshot {
         match snapshot.by_pid.is_empty() {
             true => Err(io::Error::other("/proc lists no processes")),
             false => Ok(snapshot),
+        }
+    }
+
+    /// Reads only those that are not known as `others`, and finds out which are.
+    #[cfg(target_os = "linux")]
+    fn capture_panes(roots: &HashSet<u32>, others: &mut Others) -> io::Result<Self> {
+        use std::os::unix::fs::DirEntryExt;
+        let mut snapshot = Self::default();
+        let mut names = HashMap::new();
+        let mut still = Others::new();
+        let mut inodes = Vec::new();
+        for entry in std::fs::read_dir("/proc")?.flatten() {
+            let pid = (entry.file_name().to_str()).and_then(|name| name.parse().ok());
+            let Some(pid) = pid else { continue };
+            let inode = entry.ino();
+            if others.get(&pid) == Some(&inode) {
+                still.insert(pid, inode);
+                continue;
+            }
+            // It may have ended since.
+            let row = read_stat(pid).and_then(|stat| parse_row(pid, &stat));
+            let Some((device, mut info)) = row else {
+                continue;
+            };
+            let name = names.entry(device).or_insert_with(|| terminal_name(device));
+            info.tty.clone_from(name);
+            snapshot.by_pid.insert(pid, info);
+            inodes.push((pid, inode));
+        }
+        if snapshot.by_pid.is_empty() && still.is_empty() {
+            return Err(io::Error::other("/proc lists no processes"));
+        }
+        let is_other = |(pid, _): &(u32, u64)| !snapshot.may_be_of(*pid, roots, &still);
+        let new: Vec<_> = inodes.into_iter().filter(is_other).collect();
+        for (pid, _) in &new {
+            snapshot.by_pid.remove(pid);
+        }
+        for (pid, info) in &snapshot.by_pid {
+            snapshot.children.entry(info.ppid).or_default().push(*pid);
+        }
+        still.extend(new);
+        *others = still;
+        Ok(snapshot)
+    }
+
+    /// False only if it is sure: a parent that has begun or ended meanwhile is missing.
+    #[cfg(target_os = "linux")]
+    fn may_be_of(&self, pid: u32, roots: &HashSet<u32>, others: &Others) -> bool {
+        if session_of(pid).is_some_and(|sid| roots.contains(&sid)) {
+            return true;
+        }
+        let mut seen = HashSet::new();
+        let mut next = pid;
+        loop {
+            if next == 0 || others.contains_key(&next) {
+                return false;
+            }
+            if roots.contains(&next) || !seen.insert(next) {
+                return true;
+            }
+            match self.get(next) {
+                Some(row) => next = row.ppid,
+                None => return true,
+            }
         }
     }
 
@@ -1082,8 +1212,7 @@ impl ProcessSnapshot {
             let Some(pid) = pid.filter(|&pid| session_of(pid) == Some(root)) else {
                 continue;
             };
-            let stat = std::fs::read(format!("/proc/{pid}/stat"));
-            let row = stat.ok().and_then(|stat| parse_row(pid, &stat));
+            let row = read_stat(pid).and_then(|stat| parse_row(pid, &stat));
             let Some((_, mut info)) = row.filter(|(device, _)| *device == tty) else {
                 continue;
             };
@@ -1995,7 +2124,7 @@ mod tests {
         cmd.args([
             "--norc",
             "-c",
-            "set -m; sleep 41 & nice sleep 42 & (sleep 43 &); setsid sleep 44 &
+            "set -m; sleep 41 & nice sleep 42 & (sleep 43 &); setsid sleep 6 &
              sh -c 'kill -STOP $$; sleep 1' & exec -a 'odd  (name) x' sleep 45",
         ]);
         let mut child = pty.slave.spawn_command(cmd).unwrap();
@@ -2169,14 +2298,162 @@ mod tests {
     }
 
     #[test]
-    fn capture_cached_reuses_snapshot_until_invalidated() {
+    fn processes_of_panes_are_looked_at_again_when_they_have_to() {
+        let _alone = ASKS_FOR_PANES.lock().unwrap_or_else(|e| e.into_inner());
+        let me = std::process::id();
+        let parent = identity(me).unwrap().ppid;
+        let ask =
+            |roots: &[u32]| ProcessSnapshot::of_panes(roots, Duration::from_secs(10)).unwrap();
         ProcessSnapshot::invalidate_cache();
-        let a = ProcessSnapshot::capture_cached(Duration::from_secs(10)).unwrap();
-        let b = ProcessSnapshot::capture_cached(Duration::from_secs(10)).unwrap();
-        assert!(Arc::ptr_eq(&a, &b));
+        let a = ask(&[me]);
+        assert!(Arc::ptr_eq(&a, &ask(&[me])));
+        assert!(Arc::ptr_eq(&a, &ask(&[])), "it has all that is asked for");
         ProcessSnapshot::invalidate_cache();
-        let c = ProcessSnapshot::capture_cached(Duration::from_secs(10)).unwrap();
-        assert!(!Arc::ptr_eq(&a, &c));
+        let b = ask(&[me]);
+        assert!(!Arc::ptr_eq(&a, &b));
+        // It was passed over as part of no pane, and now it is the program of one.
+        let c = ask(&[me, parent]);
+        assert!(c.get(parent).is_some() && c.get(me).is_some());
+        assert!(Arc::ptr_eq(&c, &ask(&[me])));
+    }
+
+    /// There is one look for all, and so for all tests.
+    static ASKS_FOR_PANES: Mutex<()> = Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn panes_look_the_same_without_reading_the_processes_of_others() {
+        use std::io::Write as _;
+        let _alone = ASKS_FOR_PANES.lock().unwrap_or_else(|e| e.into_inner());
+        let pty = portable_pty::native_pty_system()
+            .openpty(crate::layout::size(80, 24).unwrap())
+            .unwrap();
+        let mut stranger = Command::new("/bin/sleep").arg("43").spawn().unwrap();
+        // One in another session, one that has lost its parent, and then more on request.
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/bash");
+        cmd.args([
+            "-c",
+            "setsid sleep 41 & (sleep 42 &); while read x; do $x & done",
+        ]);
+        let mut child = pty.slave.spawn_command(cmd).unwrap();
+        let pid = child.process_id().unwrap();
+        let mut writer = pty.master.take_writer().unwrap();
+        let look = |all: &ProcessSnapshot| {
+            let tty = all.get(pid).map(|p| p.tty.clone()).unwrap_or_default();
+            let mut args: Vec<_> = (all.pane_processes(pid, &tty).into_iter())
+                .map(|p| (p.pid, p.ppid, p.args))
+                .collect();
+            args.sort();
+            args
+        };
+        let ask = || ProcessSnapshot::of_panes(&[pid], Duration::ZERO).unwrap();
+        let wait = |sleeps: &[&str]| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (ours, all) = (look(&ask()), look(&ProcessSnapshot::capture().unwrap()));
+                let has = |name: &&str| ours.iter().any(|(.., args)| args == name);
+                if ours == all && ours.len() == sleeps.len() + 1 && sleeps.iter().all(has) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{ours:?} {all:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let first = ["sleep 41", "sleep 42"];
+        wait(&first);
+        let others = || OF_PANES.lock().unwrap().as_ref().unwrap().others.clone();
+        let (known, me) = (others(), std::process::id());
+        for other in [1, me, stranger.id()] {
+            assert!(known.contains_key(&other) && ask().get(other).is_none());
+        }
+        assert!(!known.contains_key(&pid));
+        // What begins later shows in the next look.
+        writer.write_all(b"sleep 44\n").unwrap();
+        wait(&[first[0], first[1], "sleep 44"]);
+        // The same number for another process: it is looked at, and then known by its own.
+        let is = known[&stranger.id()];
+        let set = |inode| {
+            let mut kept = OF_PANES.lock().unwrap();
+            let others = &mut kept.as_mut().unwrap().others;
+            others.insert(stranger.id(), inode);
+        };
+        set(is + 1);
+        ask();
+        assert_eq!(others()[&stranger.id()], is);
+        // One that has ended is forgotten.
+        stranger.kill().unwrap();
+        stranger.wait().unwrap();
+        ask();
+        assert!(!others().contains_key(&stranger.id()));
+        // One that was taken for another by mistake is not missing for long.
+        let (lost, ..) = (look(&ask()).into_iter())
+            .find(|p| p.2 == first[1])
+            .unwrap();
+        let inode = std::fs::metadata(format!("/proc/{lost}")).unwrap();
+        let inode = std::os::unix::fs::MetadataExt::ino(&inode);
+        let mistake = |age| {
+            let mut kept = OF_PANES.lock().unwrap();
+            let kept = kept.as_mut().unwrap();
+            kept.others.insert(lost, inode);
+            kept.others_since = Instant::now().checked_sub(age);
+        };
+        mistake(Duration::ZERO);
+        assert!(ask().get(lost).is_none());
+        mistake(RECHECK_OTHERS);
+        assert!(ask().get(lost).is_some());
+        // While the shell runs it can be told which are its own.
+        for (pid, _, args) in look(&ProcessSnapshot::capture().unwrap()) {
+            if args.starts_with("sleep 4") {
+                // SAFETY: these are children of the shell of this test.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+        child.kill().unwrap();
+        drop(pty);
+        child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_is_of_a_pane_as_long_as_it_is_not_clear() {
+        let row = |ppid| ProcessInfo {
+            ppid,
+            ..parse_row(9, b"9 (x) S 1 9 9 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5")
+                .unwrap()
+                .1
+        };
+        // Numbers that no process has.
+        let n = |i: u32| 0x4000_0000 + i;
+        let rows = [
+            (1, 0),
+            (n(2), 1),
+            (n(3), n(2)),
+            (n(4), n(9)),
+            (n(5), n(6)),
+            (n(6), n(5)),
+        ];
+        let snapshot = ProcessSnapshot {
+            by_pid: rows.map(|(pid, ppid)| (pid, row(ppid))).into(),
+            ..Default::default()
+        };
+        let known = Others::from([(n(9), 1)]);
+        let is = |pid, roots: &[u32], known| {
+            snapshot.may_be_of(pid, &roots.iter().copied().collect(), known)
+        };
+        let none = Others::new();
+        assert!(is(n(3), &[n(2)], &none));
+        assert!(!is(n(3), &[n(4)], &none));
+        assert!(is(n(4), &[n(2)], &none), "its parent is missing");
+        assert!(!is(n(4), &[n(2)], &known));
+        assert!(is(n(5), &[n(2)], &none), "they are parents of each other");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_time_of_the_boot_is_that_of_the_kernel() {
+        let stat = std::fs::read_to_string("/proc/stat").unwrap();
+        let line = format!("btime {}", boot_time().unwrap());
+        assert!(stat.lines().any(|l| l == line));
     }
 
     #[test]

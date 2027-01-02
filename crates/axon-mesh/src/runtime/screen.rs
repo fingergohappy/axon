@@ -177,7 +177,8 @@ impl Mesh {
 
         let (samples, shown) = tokio::task::spawn_blocking(move || {
             let boot = boot_id();
-            let snapshot = ProcessSnapshot::capture_cached(Duration::from_millis(350)).ok();
+            let roots: Vec<_> = panes.iter().filter_map(|p| p.child_pid).collect();
+            let snapshot = ProcessSnapshot::of_panes(&roots, Duration::from_millis(350)).ok();
             let sample = |pane: PaneInstance| {
                 let processes = snapshot
                     .as_ref()

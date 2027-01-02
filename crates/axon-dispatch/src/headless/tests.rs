@@ -61,7 +61,7 @@ fn process(pid: u32) -> TurnProcess {
 fn a_turn_is_delivered_when_it_starts_and_remembers_what_was_fed() -> Result<()> {
     let (_dir, store) = store();
     let service = HeadlessService::new(store.clone());
-    let dispatches = DispatchService::new(store);
+    let dispatches = DispatchService::new(store.clone());
     let worker = new_worker(&service, "a/c1");
     assert_eq!(worker.summary.state, WorkerState::Starting);
     assert_eq!(service.get(&worker.summary.worker_key)?, worker);
@@ -80,6 +80,18 @@ fn a_turn_is_delivered_when_it_starts_and_remembers_what_was_fed() -> Result<()>
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].0.summary.state, WorkerState::Running);
     assert_eq!(claimed[0].1.document, DOC);
+    let one = service.get(&claimed[0].0.summary.worker_key)?.summary;
+    assert_eq!(service.list()?, [one], "the list tells the same");
+    let env = |json: &str| {
+        store.write(|tx| {
+            tx.execute("UPDATE headless_workers SET launch_env_json=?", [json])?;
+            Ok(())
+        })
+    };
+    env("no list")?;
+    assert!(service.get(&claimed[0].0.summary.worker_key).is_err());
+    assert_eq!(service.list()?.len(), 1, "it reads only what it tells");
+    env("{}")?;
     assert!(claimed[0].1.process.is_none());
     service.started("d1", &process(7))?;
     assert_eq!(dispatches.receipt("d1")?.status, Status::Delivered);

@@ -19,6 +19,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener},
     os::unix::fs::{MetadataExt, PermissionsExt},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{Arc, Mutex, OnceLock},
@@ -45,9 +46,18 @@ fn eventually<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// Another process writes it. Were it open for writing here, a program that
+/// another test starts at that moment would have it open too for a while, and
+/// until then the system refuses to run it (ETXTBSY).
 fn write_program(path: &Path, bytes: &[u8]) {
-    fs::write(path, bytes).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer.stdin.take().unwrap().write_all(bytes).unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 /// This program, without what a debugger wants, which says that it is `version`.
@@ -543,7 +553,12 @@ impl Drop for Machine {
                 );
             }
         }
-        let _ = self.axon(&["service", "uninstall", "--end-windows"]);
+        // A second panic would end the other tests too. What is left after an
+        // error here is for the guard of the folder.
+        let mut command = self.command(self.program().to_str().unwrap());
+        let _ = command
+            .args(["service", "uninstall", "--end-windows"])
+            .output();
     }
 }
 
@@ -580,6 +595,21 @@ fn a_test_that_is_killed_leaves_nothing_behind() {
         processes_of(&home).is_empty().then_some(())
     });
     fs::remove_dir_all(&home).unwrap();
+}
+
+/// Also if the program that should end it all does not run.
+#[test]
+fn a_test_that_fails_leaves_nothing_behind_and_the_others_go_on() {
+    let machine = Machine::new("studio", &Releases::new());
+    let home = machine.home.path().to_owned();
+    assert!(!processes_of(&home).is_empty());
+    let failed = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        fs::remove_file(machine.program()).unwrap();
+        panic!("this one is part of the test");
+    }));
+    assert!(failed.is_err());
+    assert_eq!(processes_of(&home), [""; 0]);
+    assert!(!home.exists());
 }
 
 #[test]
@@ -1191,7 +1221,7 @@ fn a_program_in_another_place_is_left_alone() {
     releases.publish(NEW, new_version());
     let machine = Machine::new("studio", &releases);
     let other = machine.path("axon");
-    fs::copy(machine.program(), &other).unwrap();
+    write_program(&other, &fs::read(machine.program()).unwrap());
     let out = machine
         .command(other.to_str().unwrap())
         .arg("update")
