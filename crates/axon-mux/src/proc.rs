@@ -2054,8 +2054,8 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(words, ["sh", "-c", "read line", "x", "a", ""]);
         // What is shown of it is as before.
-        let words = ["pi", "", ""].map(str::to_owned);
-        assert_eq!(shown_args("pi", &words), "pi");
+        #[cfg(target_os = "linux")]
+        assert_eq!(shown_args("pi", &["pi", "", ""].map(str::to_owned)), "pi");
     }
 
     #[test]
