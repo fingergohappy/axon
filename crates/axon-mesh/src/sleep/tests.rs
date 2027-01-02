@@ -610,6 +610,85 @@ async fn both_looks_see_all_that_it_has_started() -> Result<()> {
     Ok(())
 }
 
+/// The planner and the executor of an Orchestrator have answered by turns.
+#[tokio::test]
+async fn an_orchestrator_is_one_again() -> Result<()> {
+    let f = AgentFixture::that_obeys("agy").await?;
+    std::fs::create_dir(f.dir().join("bin"))?;
+    let list = f.dir().join("bin/agy");
+    let models = "printf 'id-of-neon  Orchestrator (Neon)\\n'";
+    std::fs::write(&list, format!("#!/bin/sh\n{models}\n"))?;
+    std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o755))?;
+    let nap = Nap::with(f, "agy", ProviderId::Agy).await?;
+    let sessions = SessionService::new(nap.f.mesh.store.clone());
+    let record = sessions.by_instance(nap.f.pane.instance_id.as_str())?;
+    let mut record = record.context("no session")?;
+    // Its hooks have told of this conversation.
+    record.hook_at = Some(1);
+    sessions.upsert(&record)?;
+    let answers = ["exit_plan_mode", "enter_plan_mode", "exit_plan_mode", "x"].map(|tool| {
+        let step = json!({"type":"PLANNER_RESPONSE","model":"gemini-4-neon-medium","tool_calls":[{"name":tool}]});
+        format!("{step}\n")
+    });
+    let stays = async |reason: &str| {
+        let why = nap.sleep_now().await.expect_err("it sleeps").to_string();
+        assert!(why.contains(reason), "{why}");
+    };
+    // The system tells the start of a process only to about a second.
+    let sql = "UPDATE sleep_settings SET value=0 WHERE name='mode_keys_since'";
+    rusqlite_at(&nap.f.mesh)?.execute(sql, [])?;
+    stays("which model was chosen").await;
+    std::fs::write(&record.transcript_path, answers.concat())?;
+    stays("its mode may have been changed").await;
+
+    let pid = nap.f.pane.child_pid.context("no process")?;
+    let start = axon_mux::proc::started_at(pid).context("no start")?;
+    let start = chrono::DateTime::<chrono::Local>::from(start);
+    let logs = nap.f.dir().join("antigravity-cli/log");
+    std::fs::create_dir_all(&logs)?;
+    let log = logs.join(start.format("cli-%Y%m%d_%H%M%S.log").to_string());
+    let time = start.format("%m%d %H:%M:%S%.6f");
+    let chosen = format!(
+        "I{time}     323 model_config_manager.go:568] Propagating selected model override to backend: label=\"Orchestrator (Neon)\"\n"
+    );
+    let header = format!(
+        "I{time}      82 server.go:4870] Starting language server process with pid {pid}\n"
+    );
+    std::fs::write(&log, format!("{header}{chosen}"))?;
+    let order = format!("exec 7>> '{}'\n", log.display());
+    std::fs::write(nap.f.dir().join("orders"), order)?;
+    // Its input box is there, but it does not know its planner yet.
+    nap.f.draw("\x1b[?2004h\nthe box").await?;
+    let (key, id) = (&nap.f.pane.pane_key, &nap.f.pane.instance_id);
+    let what = async || (nap.f.mesh.what_is_there(key, id, "talk", Duration::ZERO)).await;
+    let early = what().await;
+    if (chrono::Local::now() - start).num_seconds() < 9 {
+        assert_eq!(early, There::Agent);
+    }
+    std::fs::write(&log, header + &chosen.repeat(3))?;
+    let limit = Instant::now() + LONG;
+    while what().await != There::Box {
+        anyhow::ensure!(Instant::now() < limit, "{:?}", what().await);
+        sleep(Duration::from_millis(50)).await;
+    }
+    let limit = Instant::now() + LONG;
+    while let Err(why) = nap.sleep_now().await {
+        anyhow::ensure!(Instant::now() < limit, "it stays awake: {why}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    nap.install("0")?;
+    nap.wake().await?;
+    let args = nap.f.dir().join("args");
+    while !args.exists() {
+        anyhow::ensure!(Instant::now() < limit + LONG, "it does not start");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let args = std::fs::read_to_string(args)?;
+    assert_eq!(args.trim(), "--model id-of-neon --resume talk");
+    nap.end().await;
+    Ok(())
+}
+
 /// The script of its package has started the program of the agent. Anything else that has
 /// its name, or the words of its command, is work.
 #[test]

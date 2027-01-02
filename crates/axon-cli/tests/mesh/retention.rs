@@ -994,7 +994,7 @@ fn reboot_restore_preserves_claude_config_dir_agy_skip_flags_clean_exit_and_fail
         &stub_agy,
         format!(
             "#!{}\n\
-             [ \"$1\" = models ] && exit 0\n\
+             case \"$*\" in *models) exit 0;; esac\n\
              mode=initial\n\
              sid=''\n\
              prev=''\n\

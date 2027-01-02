@@ -54,7 +54,8 @@ impl AgentFixture {
         Self::stand_in(program, false).await
     }
 
-    /// One that starts processes: each line in its file `orders` is a command for it.
+    /// One that starts processes: each line in its file `orders` is a command for it. Programs
+    /// in its folder `bin` come before all others, for it and for the daemon.
     pub async fn that_obeys(program: &str) -> Result<Self> {
         Self::stand_in(program, true).await
     }
@@ -81,7 +82,18 @@ impl AgentFixture {
         cfg.unix_socket = crate::expand(&cfg.unix_socket)?;
         cfg.db_path = crate::expand(&cfg.db_path)?;
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
-        let (mesh, notices) = Self::daemon(cfg, dir.path(), stop_rx)?;
+        let (mut mesh, notices) = Self::daemon(cfg, dir.path(), stop_rx)?;
+        let mut env = axon_providers::EnvMap::from([(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            dir.path().join("config").display().to_string(),
+        )]);
+        if obeys {
+            let path = std::env::var("PATH")?;
+            let path = ("PATH".to_owned(), format!("{root}/bin:{path}"));
+            let mesh = std::sync::Arc::get_mut(&mut mesh.0).context("somebody else has it")?;
+            mesh.providers.env.extend([path.clone()]);
+            env.extend([path]);
+        }
         // On a slow machine a test takes longer than the real time.
         let quiet = &mesh.unreported_quiet_ms;
         quiet.store(3_600_000, std::sync::atomic::Ordering::Relaxed);
@@ -118,11 +130,7 @@ impl AgentFixture {
                         received.display()
                     ),
                 ],
-                env: [(
-                    "CLAUDE_CONFIG_DIR".to_owned(),
-                    dir.path().join("config").display().to_string(),
-                )]
-                .into(),
+                env: env.into_iter().collect(),
                 cwd: Some(dir.path().to_path_buf()),
                 cols: 80,
                 rows: 24,

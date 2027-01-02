@@ -14,13 +14,17 @@ const UNKNOWN: &str = "what it may do without asking is not known";
 
 /// What is known besides the transcript.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Known {
+pub struct Known<'a> {
     pub begun: Option<DateTime<Utc>>,
     /// When something was last done that may have changed its mode. Some agents do not
     /// note that, or only with the next turn.
     pub mode_key: Option<DateTime<Utc>>,
     /// It has ended. So long was its transcript before that.
     pub ended_at: Option<u64>,
+    /// What the user has chosen, as the process itself has noted it.
+    pub model: Option<&'a str>,
+    /// It is an Orchestrator, and has been since it was started.
+    pub has_planner: bool,
 }
 
 /// `argv` as it has to be now. `lines` is the transcript. Claude notes the last changes
@@ -29,7 +33,7 @@ pub struct Known {
 pub fn as_it_was(
     provider: ProviderId,
     argv: &[String],
-    known: Known,
+    known: Known<'_>,
     lines: impl BufRead,
 ) -> Result<Vec<String>, String> {
     let mut command = Command {
@@ -149,12 +153,12 @@ struct Claude {
 
 impl Claude {
     /// Whether its mode may be another one than what is noted.
-    fn may_have_changed(&self, known: Known) -> bool {
+    fn may_have_changed(&self, known: Known<'_>) -> bool {
         let is_later = |key| self.noted_at.is_none_or(|noted| key >= noted);
         self.has_planned || known.mode_key.is_some_and(is_later)
     }
 
-    fn line(&mut self, at: u64, line: &[u8], known: Known) {
+    fn line(&mut self, at: u64, line: &[u8], known: Known<'_>) {
         let Ok(head) = serde_json::from_slice::<Head>(line) else {
             return;
         };
@@ -211,7 +215,7 @@ impl Claude {
     }
 }
 
-fn claude(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(), String> {
+fn claude(command: &mut Command, known: Known<'_>, lines: impl BufRead) -> Result<(), String> {
     let mut now = Claude::default();
     let wanted = [
         "\"permission-mode\"",
@@ -358,7 +362,7 @@ impl<'a> Place<'a> {
 
 /// Codex notes with each turn what it had. By itself it does not bring all of that back:
 /// a sandbox can be gone then.
-fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(), String> {
+fn codex(command: &mut Command, known: Known<'_>, lines: impl BufRead) -> Result<(), String> {
     let mut last = None;
     // While it plans, that is another one, and would stay when it does not any more.
     let (mut effort, mut planning) = (None, None);
@@ -483,12 +487,11 @@ fn codex(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(),
     Ok(())
 }
 
-/// It notes the model of each turn, and does not bring it back by itself. Its mode is
-/// noted nowhere.
-fn agy(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(), String> {
+/// Its transcript names the model of each answer. That is not what the user has chosen: in
+/// an Orchestrator the planner and the executor answer by turns. Its mode is noted nowhere.
+fn agy(command: &mut Command, known: Known<'_>, lines: impl BufRead) -> Result<(), String> {
     #[derive(Deserialize)]
     struct Step {
-        model: Option<Value>,
         #[serde(default)]
         tool_calls: Vec<Call>,
     }
@@ -497,9 +500,8 @@ fn agy(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(), S
         #[serde(default)]
         name: String,
     }
-    let mut named = None;
     let mut has_planned = false;
-    each_line(lines, &["\"model\"", "_plan_mode"], |_, line| {
+    each_line(lines, &["_plan_mode"], |_, line| {
         let Ok(step) = serde_json::from_slice::<Step>(line) else {
             return;
         };
@@ -507,17 +509,25 @@ fn agy(command: &mut Command, known: Known, lines: impl BufRead) -> Result<(), S
             .tool_calls
             .iter()
             .any(|c| c.name.ends_with("_plan_mode"));
-        if let Some(Value::String(model)) = step.model.filter(|m| m.as_str().is_some_and(is_name)) {
-            named = Some(model);
-        }
     })?;
-    if known.mode_key.is_some() || has_planned {
+    // The planner of an Orchestrator hands over that way. Each turn begins with it again,
+    // and the mode of the user stays the same meanwhile. Nobody has seen what becomes of
+    // that if the user wants only a plan.
+    let is_usual = known.has_planner && command.last(&["-mode", "--mode"]) != Some("plan");
+    if known.mode_key.is_some() || (has_planned && !is_usual) {
         return Err("its mode may have been changed, and agy does not note that".into());
     }
-    if let Some(model) = named {
-        // The name says how hard it thinks. With both, agy takes neither.
-        command.take(&["-model", "--model", "-effort", "--effort"]);
-        command.add(0, &["--model", &model]);
+    match known.model {
+        Some(model) => {
+            // The name says how hard it thinks. With both, agy takes neither.
+            command.take(&["-model", "--model", "-effort", "--effort"]);
+            command.add(0, &["--model", model]);
+        }
+        None if known.ended_at.is_none() => {
+            return Err("nobody can tell which model was chosen".into());
+        }
+        // It went to sleep before that was kept.
+        None => {}
     }
     Ok(())
 }
@@ -729,25 +739,83 @@ mod tests {
     }
 
     #[test]
-    fn agy_keeps_the_model_of_its_last_turn() {
-        let used = |model: &str| json!({"type":"x","model":model});
+    fn agy_keeps_the_model_that_the_user_has_chosen() {
+        let answered = json!({"type":"x","model":"gemini-4-neon-medium"}).to_string();
         let line = "agy -model=old --sandbox --effort high --resume id";
-        let check = |records: &[Value]| now(ProviderId::Agy, line, records).unwrap();
-        let is = "agy --model new-low --sandbox --resume id";
-        assert_eq!(
-            check(&[used("old"), used("new-low"), json!({"model":1})]),
-            is
-        );
-        assert_eq!(check(&[]), line);
-        let record = used("new");
-        assert!(sleeps(ProviderId::Agy, &record, None));
-        assert!(!sleeps(
-            ProviderId::Agy,
-            &record,
-            Some("2026-12-31T11:00:00Z")
-        ));
-        let plans = json!({"tool_calls":[{"name":"enter_plan_mode"}]});
-        assert!(!sleeps(ProviderId::Agy, &plans, None));
+        let argv: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        let check = |known| as_it_was(ProviderId::Agy, &argv, known, answered.as_bytes());
+        for name in ["gemini-pro-orchestrator-neon", "gemini-4-neon-low"] {
+            let known = Known {
+                model: Some(name),
+                ..Default::default()
+            };
+            assert_eq!(
+                check(known).unwrap(),
+                ["agy", "--model", name, "--sandbox", "--resume", "id"]
+            );
+        }
+        // Who has answered last is no help: that can be the executor.
+        assert!(check(Known::default()).is_err());
+        // An older version has put it to sleep. It has to get up all the same.
+        let known = Known {
+            ended_at: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(check(known).unwrap(), argv);
+    }
+
+    #[test]
+    fn only_an_orchestrator_plans_without_another_mode() {
+        let sleeps = |line: &str, has_planner, key: Option<&str>, tools: &[&str]| {
+            let argv: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            let known = Known {
+                model: Some("x"),
+                has_planner,
+                mode_key: key.map(|at| at.parse().unwrap()),
+                ..Default::default()
+            };
+            let steps = tools.iter().map(|tool| {
+                let step = json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":tool}]});
+                format!("{step}\n")
+            });
+            as_it_was(
+                ProviderId::Agy,
+                &argv,
+                known,
+                steps.collect::<String>().as_bytes(),
+            )
+            .is_ok()
+        };
+        let key = Some("2026-12-31T11:00:00Z");
+        let (into, out) = ("enter_plan_mode", "exit_plan_mode");
+        for tools in [&[out][..], &[out, into], &[out, into, out]] {
+            assert!(sleeps("agy --resume id", true, None, tools));
+            assert!(sleeps(
+                "agy --mode accept-edits --resume id",
+                true,
+                None,
+                tools
+            ));
+            assert!(!sleeps("agy --resume id", false, None, tools));
+            assert!(!sleeps("agy --resume id", true, key, tools));
+            for plan in ["--mode plan", "-mode=plan"] {
+                assert!(!sleeps(
+                    &format!("agy {plan} --resume id"),
+                    true,
+                    None,
+                    tools
+                ));
+            }
+        }
+        for has_planner in [true, false] {
+            assert!(sleeps(
+                "agy --mode plan --resume id",
+                has_planner,
+                None,
+                &["run_command"]
+            ));
+            assert!(!sleeps("agy --resume id", has_planner, key, &[]));
+        }
     }
 
     #[test]

@@ -12,14 +12,21 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDateTime, TimeDelta, Utc};
 use regex::Regex;
 use serde::Deserialize;
 
-use super::{history, models::Shown};
-use crate::{EnvMap, StreamCursor, env::open_files_now, transcript_io::read_batch_until_indexed};
+use super::{
+    history,
+    models::{Shown, id_of, is_orchestrator},
+};
+use crate::{
+    ChosenModel, EnvMap, ModelFamilyOption, StreamCursor, env::open_files_now,
+    transcript_io::read_batch_until_indexed,
+};
 
 /// By the PID of the agy, with the time when it was started if that is known.
 #[derive(Default)]
@@ -136,6 +143,27 @@ impl Choice {
         Some(self.log.state.chosen.as_ref()?.0.clone())
     }
 
+    /// What comes too early is answered by another Orchestrator, which has not the planner
+    /// of the user, and looks the same.
+    pub(super) fn has_settled(&mut self, pid: u32, env: &EnvMap) -> bool {
+        let start = axon_mux::proc::started_at(pid);
+        let age = start.and_then(|start| start.elapsed().ok());
+        // Without a log it takes as long as it may.
+        let _ = self.read_log(pid, env);
+        age.is_none_or(|age| self.log.state.is_settled(pid, age, Instant::now()))
+    }
+
+    /// The chosen model, unless the last choice could not be read or may be of another agy.
+    pub(super) fn certain(&self, pid: u32, models: &[ModelFamilyOption]) -> Option<ChosenModel> {
+        let log = &self.log.state;
+        let is_shared = !log.is_of(pid) || log.said_at_start > AT_START;
+        let name = self.model().filter(|_| !log.is_torn && !is_shared)?;
+        Some(ChosenModel {
+            id: id_of(&name, models)?,
+            has_planner: !log.had_one_model,
+        })
+    }
+
     /// The id of the model that plans in the Orchestrator that is chosen now.
     /// None before its first answer: the last one may be of another choice.
     pub(super) fn planner(&mut self, session: &str) -> io::Result<Option<String>> {
@@ -231,9 +259,39 @@ struct Log {
     /// The model, and when agy last said so. It says so with every choice,
     /// also if only the planner of an Orchestrator is another one now.
     chosen: Option<(String, DateTime<Utc>)>,
-    /// Several threads write at once, and some lines get mixed up. Whether one
-    /// about a choice did.
+    /// Several threads write at once, and some lines get mixed up. Whether the last
+    /// one about a choice did.
     is_torn: bool,
+    /// At some time it was no Orchestrator.
+    had_one_model: bool,
+    /// How often it has said which one is chosen, and when that was last found here.
+    said: usize,
+    said_at: Option<Instant>,
+    /// The process that began this log, and when. Two that start in the same second write
+    /// into one log, and the later one empties it.
+    owner: Option<(u32, DateTime<Utc>)>,
+    said_at_start: usize,
+}
+
+/// So often agy says at its start which model is chosen.
+const AT_START: usize = 3;
+/// All that it does at its start is done by then.
+const STARTED: Duration = Duration::from_secs(20);
+
+impl Log {
+    /// Measured with 1.6.7: at its start agy says it three times, mostly within 5 seconds and
+    /// at most within 18. A prompt 0.15 seconds after the last time was too early, and after
+    /// 0.45 seconds none was. In 3 of 100 logs one of the lines is lost. The next one never
+    /// came more than 6 seconds later if there was another one.
+    fn is_settled(&self, pid: u32, age: Duration, now: Instant) -> bool {
+        let rest = Duration::from_secs(if self.said >= AT_START { 1 } else { 6 });
+        let is_old = |at: Instant| now.duration_since(at) >= rest;
+        age >= STARTED || self.is_of(pid) && self.said_at.is_some_and(is_old)
+    }
+
+    fn is_of(&self, pid: u32) -> bool {
+        self.owner.is_some_and(|(owner, _)| owner == pid)
+    }
 }
 
 impl Lines for Log {
@@ -241,16 +299,44 @@ impl Lines for Log {
         static CHOICE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"^I(\d{4} \d\d:\d\d:\d\d)\S* +\d+ model_config_manager\.go:\d+\] Propagating selected model override to backend: label="([^"\\]+)"\s*$"#).unwrap()
         });
+        static OWNER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^I(\d{4} \d\d:\d\d:\d\d)\S* +\d+ server\.go:\d+\] Starting language server process with pid (\d+)\s*$").unwrap()
+        });
+        if let Some(found) = OWNER.captures(line) {
+            self.owner = found[2].parse().ok().zip(log_time(&found[1]));
+        }
         if !line.contains("Propagating selected model override") {
             return;
         }
+        self.said += 1;
+        self.said_at = Some(Instant::now());
         let choice = CHOICE
             .captures(line)
             .and_then(|found| Some((found[2].trim().to_owned(), log_time(&found[1])?)));
+        // A torn line has no time of its own.
+        let at = choice.as_ref().or(self.chosen.as_ref()).map(|(_, at)| *at);
+        let is_later = self
+            .owner
+            .zip(at)
+            .is_some_and(|((_, begun), at)| at >= begun + STARTED);
+        self.said_at_start += usize::from(!is_later);
         match choice {
-            Some(choice) => self.chosen = Some(choice),
+            Some(choice) => {
+                self.had_one_model |= !is_orchestrator(&choice.0);
+                self.is_torn = false;
+                self.chosen = Some(choice);
+            }
             None => self.is_torn = true,
         }
+    }
+
+    fn restart(&mut self) {
+        *self = Self {
+            chosen: self.chosen.take(),
+            is_torn: self.is_torn,
+            had_one_model: self.had_one_model,
+            ..Default::default()
+        };
     }
 }
 
@@ -361,6 +447,29 @@ mod tests {
         for others in [&[later][..], &["cli-20261229_212210.log", "cli-x.log"], &[]] {
             assert_eq!(own(others), None, "{others:?}");
         }
+    }
+
+    #[test]
+    fn it_has_settled_a_moment_after_its_third_word() {
+        let mut log = Log::default();
+        let second = Duration::from_secs(1);
+        let (young, old) = (12 * second, 20 * second);
+        assert!(!log.is_settled(42, young, Instant::now()));
+        log.line(
+            "I0101 22:15:04.1      82 server.go:4870] Starting language server process with pid 42",
+        );
+        for _ in 0..2 {
+            // Some lines get mixed up. They count as well.
+            log.line("Propagating selected model override");
+            assert!(!log.is_settled(42, young, Instant::now() + 5 * second));
+            assert!(log.is_settled(42, young, Instant::now() + 6 * second));
+        }
+        log.line("Propagating selected model override");
+        assert!(!log.is_settled(42, young, Instant::now()));
+        assert!(log.is_settled(42, young, Instant::now() + second));
+        // That is what another one has said.
+        assert!(!log.is_settled(43, young, Instant::now() + second));
+        assert!(Log::default().is_settled(42, old, Instant::now()));
     }
 
     #[test]

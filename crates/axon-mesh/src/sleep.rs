@@ -592,13 +592,18 @@ fn quoted(word: &str) -> String {
 fn command_now(
     provider: ProviderId,
     launch: &Launch,
-    known: wake::Known,
+    known: wake::Known<'_>,
 ) -> Result<Vec<String>, String> {
     let file = std::fs::File::open(&launch.transcript)
         .map_err(|_| "its conversation is not there".to_owned())?;
     let lines = std::io::BufReader::new(file);
     let begun = launch.begun_at;
-    let known = wake::Known { begun, ..known };
+    let known = wake::Known {
+        begun,
+        model: launch.model.as_deref(),
+        has_planner: launch.has_planner,
+        ..known
+    };
     let argv = wake::as_it_was(provider, &launch.argv, known, lines)?;
     match launch.shell.is_empty() {
         true => Ok(argv),
@@ -1294,7 +1299,14 @@ impl Mesh {
             begun_at: axon_mux::proc::started_at(pid).map(Into::into),
             transcript_size: 0,
             mode_key: None,
+            model: None,
+            has_planner: false,
         };
+        let program = self.providers.registry.get(provider);
+        let program = program.context("no provider")?;
+        if let Some(chosen) = program.chosen_model(pid, &self.providers.env).await {
+            (launch.model, launch.has_planner) = (Some(chosen.id), chosen.has_planner);
+        }
         if provider == ProviderId::Codex
             && !launch.argv.iter().any(|arg| arg == "--no-daemon")
             && crate::own_codex::is_possible(crate::own_codex::LIMIT).await
@@ -1920,7 +1932,7 @@ impl Mesh {
         let has_box = root.modes.is_some_and(|m| {
             m.bracketed_paste && (tells || program.is_ready_at_start(m.cursor_shown))
         });
-        if !has_box || self.has_dialog(id) {
+        if !has_box || self.has_dialog(id) || !program.has_settled(agent.pid, env).await {
             return There::Agent;
         }
         let status = own.map(|own| own.status);

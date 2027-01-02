@@ -38,6 +38,15 @@ pub enum OwnStatus {
     Waiting,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenModel {
+    /// What its option takes.
+    pub id: String,
+    /// One model plans and hands over to another one that does it, in each turn. That has
+    /// been so since the process was started.
+    pub has_planner: bool,
+}
+
 #[async_trait]
 pub trait AgentProvider: Send + Sync {
     fn id(&self) -> ProviderId;
@@ -141,6 +150,15 @@ pub trait AgentProvider: Send + Sync {
     /// The conversation that this process has in front of its user, only if
     /// that is certain right now. What the hooks have told may be older.
     async fn shown_session(&self, _agent_pid: u32, _env: &EnvMap) -> Option<String> {
+        None
+    }
+    /// Whether it does already what it was started with. It may show its input box before that.
+    async fn has_settled(&self, _agent_pid: u32, _env: &EnvMap) -> bool {
+        true
+    }
+    /// The model that the user has chosen, only if that is certain right now. For agents
+    /// whose conversation does not tell it.
+    async fn chosen_model(&self, _agent_pid: u32, _env: &EnvMap) -> Option<ChosenModel> {
         None
     }
     /// This session, if the process still has it open. For agents that keep

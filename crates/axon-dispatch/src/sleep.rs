@@ -128,6 +128,12 @@ pub struct Launch {
     /// When something was last done that may have changed its mode.
     #[serde(default)]
     pub mode_key: Option<DateTime<Utc>>,
+    /// The model that the user has chosen, if the transcript does not tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// That is one that plans and hands over to another one by itself.
+    #[serde(default)]
+    pub has_planner: bool,
 }
 
 /// What is known of one without reading how to start it and what it showed.

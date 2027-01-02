@@ -75,7 +75,9 @@ pub(super) async fn probe(env: &EnvMap, deadline: Duration) -> Vec<ModelFamilyOp
 
     const CAP: u64 = 1 << 20;
     let Ok(mut child) = Command::new("agy")
-        .arg("models")
+        // All that start in the same second have one log, and each one empties it. This is
+        // asked just when an agy starts.
+        .args(["--log-file", "/dev/null", "models"])
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
@@ -233,6 +235,10 @@ fn status_line(screen: &str, models: &[ModelFamilyOption]) -> Option<Shown> {
     })
 }
 
+pub(super) fn is_orchestrator(model: &str) -> bool {
+    ORCHESTRATOR.is_match(model)
+}
+
 /// As agy calls an Orchestrator with this planner.
 fn orchestrator(planner: &str) -> String {
     let planner = planner.trim();
@@ -311,31 +317,49 @@ fn with_effort(label: &str, effort: &str) -> String {
     format!("{label} ({title})")
 }
 
-fn identify(query: &str, state: &mut ModelStateSnapshot) {
+/// The one with this name or id: its family, its effort and its id.
+fn find<'a>(
+    query: &str,
+    models: &'a [ModelFamilyOption],
+) -> Option<(&'a ModelFamilyOption, &'a String, &'a String)> {
     let suffix = EFFORT.captures(query);
     let base = suffix
         .as_ref()
         .map_or(query, |c| c.get(1).unwrap().as_str().trim());
-    for family in &state.models {
-        for (effort, id) in &family.variant_ids {
-            let matches_label = base.eq_ignore_ascii_case(&family.label)
-                && suffix
-                    .as_ref()
-                    .map_or(effort == "default", |c| effort.eq_ignore_ascii_case(&c[2]));
-            if !matches_label && !query.eq_ignore_ascii_case(id) {
-                continue;
-            }
-            state.current_model_id = id.clone();
-            state.current_family_id = family.id.clone();
-            state.available_efforts = family.efforts.clone();
-            state.current_model_label = family.label.clone();
-            if effort != "default" {
-                state.current_effort = effort.clone();
-                state.current_model_label = with_effort(&family.label, effort);
-            }
-            return;
+    models.iter().find_map(|family| {
+        let (effort, id) = family.variant_ids.iter().find(|(effort, id)| {
+            let has_effort = match &suffix {
+                Some(c) => effort.eq_ignore_ascii_case(&c[2]),
+                None => *effort == "default",
+            };
+            (base.eq_ignore_ascii_case(&family.label) && has_effort)
+                || query.eq_ignore_ascii_case(id)
+        })?;
+        Some((family, effort, id))
+    })
+}
+
+/// The id of the model with this name, only if it is in the list.
+pub(super) fn id_of(name: &str, models: &[ModelFamilyOption]) -> Option<String> {
+    find(name, models).map(|(_, _, id)| id.clone())
+}
+
+fn identify(query: &str, state: &mut ModelStateSnapshot) {
+    if let Some((family, effort, id)) = find(query, &state.models) {
+        state.current_model_id = id.clone();
+        state.current_family_id = family.id.clone();
+        state.available_efforts = family.efforts.clone();
+        state.current_model_label = family.label.clone();
+        if effort != "default" {
+            state.current_effort = effort.clone();
+            state.current_model_label = with_effort(&family.label, effort);
         }
+        return;
     }
+    let suffix = EFFORT.captures(query);
+    let base = suffix
+        .as_ref()
+        .map_or(query, |c| c.get(1).unwrap().as_str().trim());
     // What is chosen is known even if the list of the models is not.
     state.current_model_label = base.into();
     if let Some(caps) = suffix {
@@ -372,7 +396,7 @@ mod tests {
         fs::write(
             &exe,
             r#"#!/bin/sh
-echo probe >> "$HOME/count"
+echo "$*" >> "$HOME/count"
 [ -f "$HOME/online" ] || exit 1
 echo "sample  Sample"
 "#,
@@ -388,6 +412,9 @@ echo "sample  Sample"
         let catalog = Catalog::default();
         let start = Instant::now();
         let (first, second) = tokio::join!(catalog.get(&env), catalog.get(&env));
+        // An agy that starts at the same time has the same log, and would lose what it wrote.
+        let args = fs::read_to_string(dir.path().join("count")).unwrap();
+        assert_eq!(args, "--log-file /dev/null models\n");
         assert!(first.is_empty() && second.is_empty());
         assert_eq!(count(), 1);
         let retry = catalog.0.lock().await.as_ref().unwrap().next_probe;

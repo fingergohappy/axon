@@ -368,7 +368,7 @@ impl Running {
         let pid = std::process::id();
         fs::create_dir_all(tmp.path().join(format!("{pid}/fd"))).unwrap();
         let log = agy.join("log").join(log_name(pid, 1));
-        fs::write(&log, "Log file created at: 2026/12/30 11:53:11\n").unwrap();
+        fs::write(&log, Self::header(pid)).unwrap();
         symlink(&log, tmp.path().join(format!("{pid}/fd/7"))).unwrap();
         // What the user has chosen last, in whichever agy.
         fs::write(
@@ -386,6 +386,12 @@ impl Running {
             log,
             pid,
         }
+    }
+
+    fn header(pid: u32) -> String {
+        let time = chrono::Local::now() - chrono::TimeDelta::minutes(60);
+        let time = time.format("%m%d %H:%M:%S%.6f");
+        format!("I{time}      82 server.go:4870] Starting language server process with pid {pid}\n")
     }
 
     fn log(&self) -> PathBuf {
@@ -525,6 +531,63 @@ async fn a_model_that_is_only_mentioned_does_not_count() {
     assert_eq!(state.current_model_label, "");
     assert_eq!(state.current_effort, "");
     assert_eq!(state.current_model_id, "");
+}
+
+#[tokio::test]
+async fn it_comes_back_with_the_model_that_was_chosen() {
+    let agy = Running::new();
+    let chosen = async || {
+        let chosen = agy.p.chosen_model(agy.pid, &agy.env).await;
+        chosen.map(|chosen| (chosen.id, chosen.has_planner))
+    };
+    let is = |id: &str, has_planner| Some((id.to_owned(), has_planner));
+    assert_eq!(chosen().await, None);
+    agy.choose("Orchestrator (Neon)", 60);
+    agy.turn("gemini-4-neon-xhigh", "gemini-4-neon-medium", 50);
+    assert_eq!(chosen().await, is("gemini-pro-orchestrator-neon", true));
+    agy.choose("Orchestrator (Carbon)", 40);
+    assert_eq!(chosen().await, is("gemini-pro-orchestrator", true));
+    // Two threads have written at once. Nobody knows what was chosen then.
+    Running::append(
+        &agy.log(),
+        "I0101 08:00:00.1  9 model_config_manager.go:568] Propagating selected model override to backend: label=\"GemI0101 08:00:00.2  8 x.go:1] y\n",
+    );
+    assert_eq!(chosen().await, None);
+    agy.choose("Gemini Neon (Low)", 30);
+    assert_eq!(chosen().await, is("gemini-4-neon-low", false));
+    // What it has planned may be from before.
+    agy.choose("Orchestrator (Neon)", 20);
+    assert_eq!(chosen().await, is("gemini-pro-orchestrator-neon", false));
+    // It is not in the list, so nobody knows which option brings it back.
+    agy.choose("Gemini Xenon (Low)", 10);
+    assert_eq!(chosen().await, None);
+}
+
+/// Two that were started in the same second write into one log, over each other.
+#[tokio::test]
+async fn nothing_is_certain_in_a_log_that_is_shared() {
+    let chosen = async |agy: &Running| {
+        let chosen = agy.p.chosen_model(agy.pid, &agy.env).await;
+        chosen.map(|chosen| chosen.id)
+    };
+    let agy = Running::new();
+    for _ in 0..3 {
+        agy.choose("Orchestrator (Neon)", 60);
+    }
+    let id = chosen(&agy).await;
+    assert_eq!(id.as_deref(), Some("gemini-pro-orchestrator-neon"));
+    // That is the user, later.
+    agy.choose("Gemini Neon (Low)", 30);
+    assert_eq!(chosen(&agy).await.as_deref(), Some("gemini-4-neon-low"));
+    // One says it three times at its start.
+    agy.choose("Gemini Neon (Low)", 60);
+    assert_eq!(chosen(&agy).await, None);
+
+    // The later one has emptied the log.
+    let agy = Running::new();
+    fs::write(agy.log(), Running::header(agy.pid + 1)).unwrap();
+    agy.choose("Orchestrator (Neon)", 60);
+    assert_eq!(chosen(&agy).await, None);
 }
 
 #[tokio::test]
@@ -793,7 +856,7 @@ async fn model_commands_and_the_list_of_models() {
     fs::write(
         &exe,
         r#"#!/bin/sh
-[ "$1" = models ] || exit 1
+[ "$3" = models ] || exit 1
 printf 'sample-high  Sample (High)\nsample-low  Sample (Low)\nsample-low  Ignored\nfixed  Fixed\n'
 "#,
     )

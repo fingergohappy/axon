@@ -21,9 +21,9 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::{
-    AgentProvider, ChatEntry, EnvMap, Menus, ModelFamilyOption, ModelStateSnapshot, NativeSession,
-    NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo, Shortcut,
-    SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
+    AgentProvider, ChatEntry, ChosenModel, EnvMap, Menus, ModelFamilyOption, ModelStateSnapshot,
+    NativeSession, NormalizedHookEvent, NormalizedHookEventType as Event, ProviderId, SendNowInfo,
+    Shortcut, SlashCommand, StreamCursor, TranscriptPollResult, TranscriptRef,
     commands::CommandList,
     shortcuts::{primary, with_controls},
     user_home,
@@ -374,6 +374,26 @@ impl AgentProvider for AgyProvider {
             })
         })
         .await?)
+    }
+
+    async fn has_settled(&self, agent_pid: u32, env: &EnvMap) -> bool {
+        let (choices, env) = (self.choices.clone(), env.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            choices.with(agent_pid, |choice| choice.has_settled(agent_pid, &env))
+        });
+        read.await.unwrap_or(true)
+    }
+
+    async fn chosen_model(&self, agent_pid: u32, env: &EnvMap) -> Option<ChosenModel> {
+        let models = self.catalog.get(env).await;
+        let (choices, env) = (self.choices.clone(), env.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            choices.with(agent_pid, |choice| {
+                choice.read_log(agent_pid, &env).ok()?;
+                choice.certain(agent_pid, &models)
+            })
+        });
+        read.await.ok()?
     }
 
     fn build_switch_model_command(&self, family: &ModelFamilyOption, effort: &str) -> String {
