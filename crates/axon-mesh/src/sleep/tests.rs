@@ -1816,6 +1816,75 @@ async fn the_terminal_of_the_phone_wakes_it() -> Result<()> {
     Ok(())
 }
 
+/// The phone asks for a terminal until it is told how that has ended.
+async fn told_to_the_phone(mesh: &Mesh, id: &str) -> Result<bool> {
+    use crate::term::legacy::Subscriptions;
+    let (mut terminals, mut frames) = Subscriptions::new();
+    let ask = json!({"type":"terminal.subscribe","sessionId":id,"cols":80,"rows":24});
+    terminals.handle(mesh, &ask).await?;
+    loop {
+        let frame = tokio::time::timeout(LONG, frames.recv()).await?;
+        match frame.context("no connection")?.current() {
+            Some(event) if event.event_type == "terminal.closed" => return Ok(false),
+            Some(event) if event.payload["leaseGranted"] == true => return Ok(true),
+            _ => {}
+        }
+    }
+}
+
+/// It ends right after each start, for example because an update does not know its options.
+#[tokio::test]
+async fn the_phone_starts_it_only_once() -> Result<()> {
+    let nap = Nap::new().await?;
+    let mesh = &nap.f.mesh;
+    let id = record_id(&SessionService::new(mesh.store.clone()), &nap)?;
+    nap.sleep_now().await?;
+    let (dir, program) = (nap.f.dir(), nap.f.dir().join(nap.program));
+    let script = format!(
+        "#!/bin/sh\necho x >> '{}/starts'\nsleep 0.3\nexit 1\n",
+        dir.display()
+    );
+    std::fs::write(dir.join("new"), script)?;
+    std::fs::set_permissions(dir.join("new"), std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(dir.join("new"), program)?;
+    let starts = || std::fs::read_to_string(dir.join("starts")).map(|all| all.lines().count());
+    assert!(!told_to_the_phone(mesh, &id).await?);
+    nap.until(Some(SleepState::Failed)).await?;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(starts()?, 1);
+    // Nor does it start one that has failed before.
+    assert!(!told_to_the_phone(mesh, &id).await?);
+    assert_eq!(starts()?, 1);
+    nap.end().await;
+    Ok(())
+}
+
+/// A computer or a message wakes it, and its process is not there yet.
+#[tokio::test]
+async fn the_phone_waits_for_one_that_somebody_else_wakes() -> Result<()> {
+    let nap = Nap::new().await?;
+    let mesh = nap.f.mesh.clone();
+    let id = record_id(&SessionService::new(mesh.store.clone()), &nap)?;
+    nap.sleep_now().await?;
+    nap.install("0.3")?;
+    let (at, answer) = tokio::sync::oneshot::channel();
+    nap.at("before it is started", async move {
+        let phone = tokio::spawn(async move { told_to_the_phone(&mesh, &id).await });
+        sleep(Duration::from_millis(500)).await;
+        let _ = at.send(phone);
+    });
+    assert_eq!(nap.wake().await?, Some(SleepState::Waking));
+    assert!(answer.await?.await??, "the phone is told that it is closed");
+    assert_eq!(
+        std::fs::read_to_string(nap.f.dir().join("args"))?
+            .lines()
+            .count(),
+        1
+    );
+    nap.end().await;
+    Ok(())
+}
+
 /// Later than that there is no way back. The key is lost, and its stream says so. It never
 /// gets to the next launch.
 #[tokio::test]

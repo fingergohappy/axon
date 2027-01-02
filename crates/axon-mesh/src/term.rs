@@ -610,7 +610,7 @@ impl Stream {
             let is_open = match sub.is_owner {
                 // As long as the client covers it, nobody can type here.
                 true if row.state != SleepState::Failed => {
-                    mesh.is_open_again(&sub.pane_key).await?
+                    mesh.is_open_again(&sub.pane_key, false).await?
                 }
                 _ => row.state == SleepState::Waking,
             };

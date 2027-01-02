@@ -1614,17 +1614,30 @@ impl Mesh {
     }
 
     /// Wakes it if it sleeps, and waits until its terminal is for the user again: its input
-    /// box is there, or it may ask something. False if it sleeps on.
-    pub(crate) async fn is_open_again(&self, key: &PaneKey) -> Result<bool> {
+    /// box is there, or it may ask something. Or only until its process is there. False if it
+    /// did not wake up: whoever waits here starts it once, and never again.
+    pub(crate) async fn is_open_again(
+        &self,
+        key: &PaneKey,
+        process_is_enough: bool,
+    ) -> Result<bool> {
+        let row = self.sleeper(key).await?;
+        if row.is_some_and(|row| matches!(row.state, SleepState::Ending | SleepState::Asleep)) {
+            self.wake(key).await?;
+        }
+        let limit = Instant::now() + 2 * SHOWN_AFTER;
         loop {
-            match self.wake(key).await? {
-                None => return Ok(true),
-                Some(SleepState::Failed) => return Ok(false),
-                Some(_) if self.sleeper(key).await?.is_some_and(|row| row.is_shown) => {
-                    return Ok(true);
-                }
-                Some(_) => sleep(LOOK).await,
+            let is_open = match self.sleeper(key).await? {
+                None => true,
+                Some(row) if row.state == SleepState::Failed => return Ok(false),
+                Some(row) if row.state != SleepState::Waking => false,
+                Some(row) => row.is_shown || process_is_enough && self.live_pane(key).await.is_ok(),
+            };
+            if is_open {
+                return Ok(true);
             }
+            ensure!(Instant::now() < limit, "it is still waking up");
+            sleep(LOOK).await;
         }
     }
 
