@@ -1996,7 +1996,8 @@ mod tests {
         let start = read_start_time(pid).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut rows = inspect_program(pid, start, true).unwrap();
-        while rows[0].comm != "sleep" && Instant::now() < deadline {
+        // Its name is there a moment before its command.
+        while rows[0].args != "sleep 41" && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
             rows = inspect_program(pid, start, true).unwrap();
         }

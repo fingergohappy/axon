@@ -779,10 +779,15 @@ impl<'a> Sleeper<'a> {
         fs::rename(&pi, machine.path("real/pi")).unwrap();
         let next = "#!/bin/sh\nstty raw -echo; printf '\\033[?2004h'; exec \"$HOME/real/pi\"\n";
         write_program(&pi, next.as_bytes());
-        eventually("sleep", || {
+        let start = Instant::now();
+        loop {
             let out = machine.axon(&["sleep", &sleeper.0.key]);
-            out.status.success().then_some(())
-        });
+            if out.status.success() {
+                break;
+            }
+            assert!(start.elapsed() < WAIT, "it stays awake: {out:?}");
+            sleep(Duration::from_millis(30));
+        }
         assert_eq!(sleeper.runs(), 0);
         sleeper.sleeps();
         sleeper
