@@ -492,8 +492,17 @@ fn only_its_own_helpers_do_not_count_as_work() -> Result<()> {
     let below = with(vec![row(11, 10, "make"), row(12, 11, "x-mcp --stdio")]);
     assert_eq!(found(&below), Some(11));
     // Axon's own hook waits for messages after each turn, in both ways to start it.
+    let dir = tempfile::tempdir()?;
+    let script = dir.path().join("axon-hook.sh.wait");
+    let script = format!("/bin/sh {} --provider claude", script.display());
+    std::fs::write(dir.path().join("axon-hook.sh.wait"), "#!/bin/sh\nmake\n")?;
+    assert_eq!(found(&with(vec![row(11, 10, &script)])), Some(11));
+    std::fs::write(
+        dir.path().join("axon-hook.sh.wait"),
+        "#!/bin/sh\n# Managed by axon setup\naxon hook --wait \"$@\"\n",
+    )?;
     let mut waiting = with(vec![
-        row(11, 10, "/bin/sh /s/axon-hook.sh.wait --provider claude"),
+        row(11, 10, &script),
         row(12, 11, "axon hook --wait --provider claude"),
         row(13, 10, "axon hook --provider claude --wait --json"),
     ]);
@@ -504,6 +513,8 @@ fn only_its_own_helpers_do_not_count_as_work() -> Result<()> {
     // This one asks the user, and others only have a similar name.
     for other in [
         "axon hook --provider claude",
+        "axon hook build --wait",
+        "/bin/sh /s/axon-hook.sh.wait --provider claude",
         "axon dispatch --wait",
         "/bin/sh /s/axon-hook.sh --provider claude",
         "/bin/sh -c /s/axon-hook.sh.wait;make",
@@ -568,6 +579,59 @@ fn only_the_program_of_its_own_package_is_the_agent_itself() -> Result<()> {
             "{agent}"
         );
     }
+    Ok(())
+}
+
+/// Codex runs code in a program of its own that lies beside it, and always starts it in the
+/// same way. What only has that name, or that of Codex, is work.
+#[test]
+fn only_the_host_beside_it_is_a_part_of_codex() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().canonicalize()?;
+    for file in [
+        "own/codex",
+        "own/codex-code-mode-host",
+        "other/codex",
+        "other/codex-code-mode-host",
+    ] {
+        std::fs::create_dir_all(dir.join(file).parent().context("no folder")?)?;
+        std::fs::write(dir.join(file), "")?;
+    }
+    std::os::unix::fs::symlink(dir.join("own/codex"), dir.join("codex"))?;
+    let env: EnvMap = [("HOME".to_owned(), home.path().display().to_string())].into();
+    let (own, dir) = (dir.join("own").display().to_string(), dir.display());
+    let found = |provider, agent: &str, other: &str, more: &[&str]| {
+        let mut rows = vec![row(10, 1, agent), row(11, 10, other)];
+        rows.extend(more.iter().map(|line| row(12, 11, line)));
+        child(&rows, 10, &Helpers::of(provider, &[], "/w", &env)).map(|p| p.pid)
+    };
+    let host = format!("{own}/codex-code-mode-host --listen grpc+stdio://");
+    for agent in [format!("{own}/codex resume x"), format!("{dir}/codex")] {
+        assert_eq!(
+            found(ProviderId::Codex, &agent, &host, &[]),
+            None,
+            "{agent}"
+        );
+        assert_eq!(found(ProviderId::Codex, &agent, &host, &["make"]), Some(12));
+        assert_eq!(found(ProviderId::Claude, &agent, &host, &[]), Some(11));
+        for other in [
+            format!("{dir}/other/codex-code-mode-host --listen grpc+stdio://"),
+            "codex-code-mode-host --listen grpc+stdio://".into(),
+            format!("{own}/codex-code-mode-host --listen grpc://127.0.0.1:80"),
+            format!("{own}/codex-code-mode-host"),
+            format!("{own}/codex app-server --listen unix:// --managed-daemon"),
+            format!("{dir}/other/codex app-server"),
+            "codex app-server".into(),
+        ] {
+            assert_eq!(
+                found(ProviderId::Codex, &agent, &other, &[]),
+                Some(11),
+                "{other}"
+            );
+        }
+    }
+    // Nobody knows which one this is.
+    assert_eq!(found(ProviderId::Codex, "codex", &host, &[]), Some(11));
     Ok(())
 }
 

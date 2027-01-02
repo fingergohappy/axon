@@ -194,14 +194,22 @@ impl Helpers {
         }
     }
 
-    /// Whether this is a part of the agent, which can start its helpers, too.
-    pub fn is_part(&self, argv: &[String]) -> bool {
-        self.provider == ProviderId::Codex
-            && match argv {
-                [program, verb, ..] if base(program) == "codex" => verb == "app-server",
-                [program, ..] => base(program) == "codex-code-mode-host",
-                [] => false,
-            }
+    /// Whether `agent` has started this process as a part of itself. Only Codex has one: the
+    /// program beside it that runs code, and that it always starts in the same way. The
+    /// server that all its terminals share is none: others may use it.
+    pub fn is_part(&self, agent: &[String], argv: &[String]) -> bool {
+        let (ProviderId::Codex, [agent, ..], [program, listen, url]) = (self.provider, agent, argv)
+        else {
+            return false;
+        };
+        let real = |path: &str| {
+            let path = Path::new(path);
+            path.is_absolute().then(|| path.canonicalize().ok())?
+        };
+        (real(agent).filter(|agent| agent.ends_with("codex"))).is_some_and(|agent| {
+            real(program) == Some(agent.with_file_name("codex-code-mode-host"))
+        }) && listen == "--listen"
+            && url == "grpc+stdio://"
     }
 
     /// Whether a process that `agent` has started is the agent itself. Only the package of
@@ -228,10 +236,9 @@ impl Helpers {
             && program.ends_with("codex")
     }
 
-    /// Whether this process, which runs in `cwd`, is certainly one of them.
+    /// Whether this process, which runs in `cwd`, is certainly one of its servers.
     pub fn knows(&self, argv: &[String], cwd: &str) -> bool {
-        self.is_part(argv)
-            || (self.servers.iter()).any(|server| server.is_run_by(argv, Path::new(cwd)))
+        (self.servers.iter()).any(|server| server.is_run_by(argv, Path::new(cwd)))
     }
 }
 
@@ -411,11 +418,7 @@ mod tests {
             assert!(!claude.knows(&words(line), &cwd), "{line}");
         }
         let codex = of(ProviderId::Codex);
-        assert!(codex.knows(
-            &words("/v/codex-code-mode-host --listen grpc+stdio://"),
-            "/w"
-        ));
-        assert!(codex.knows(&words("codex app-server --listen"), &cwd));
+        assert!(!codex.knows(&words("codex app-server --listen"), &cwd));
         assert!(codex.knows(&words("uvx some-mcp"), &cwd));
         assert!(!codex.knows(&words("codex exec work"), &cwd));
         let agy = of(ProviderId::Agy);

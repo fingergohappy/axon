@@ -526,50 +526,55 @@ fn again(found: &Found<'_>) -> Result<wake::Again, Refused> {
 /// Axon's own hook that Claude starts after each turn, and that only waits for a message
 /// for it. If there is one, it is no longer idle.
 fn waits_for_messages(row: &ProcessInfo) -> bool {
+    let is_hook = |rest: &[String]| {
+        let mut rest = rest.iter().map(String::as_str);
+        while let Some(word) = rest.next() {
+            let is_known = match word {
+                "--provider" => rest.next().is_some(),
+                _ => matches!(word, "--wait" | "--json"),
+            };
+            if !is_known {
+                return false;
+            }
+        }
+        true
+    };
     match row.argv.as_slice() {
         [axon, hook, rest @ ..] if base(axon) == "axon" => {
-            hook == "hook" && rest.iter().any(|arg| arg == "--wait")
+            hook == "hook" && rest.iter().any(|arg| arg == "--wait") && is_hook(rest)
         }
-        [shell, script, ..] => is_shell(shell) && base(script) == "axon-hook.sh.wait",
+        [shell, script, rest @ ..] if base(script) == "axon-hook.sh.wait" => {
+            // `axon setup` has written it.
+            is_shell(shell)
+                && is_hook(rest)
+                && std::fs::read(script)
+                    .is_ok_and(|text| text.starts_with(b"#!/bin/sh\n# Managed by axon setup\n"))
+        }
         _ => false,
     }
 }
 
 /// The first process that is neither the agent nor certainly one of its own helpers. What
-/// a helper has started, such as a browser, may be in use. Only a part of the agent can
-/// have helpers itself.
+/// a helper has started, such as a browser, may be in use.
 fn child<'a>(rows: &'a [ProcessInfo], agent: u32, helpers: &Helpers) -> Option<&'a ProcessInfo> {
     let own = rows.iter().find(|row| row.pid == agent);
-    let own: Vec<u32> = (rows.iter())
+    let own: Vec<&ProcessInfo> = (rows.iter())
         .filter(|row| {
             let is_same =
                 |own: &ProcessInfo| row.ppid == agent && helpers.is_agent_of(&own.argv, &row.argv);
             row.pid == agent || own.is_some_and(is_same)
         })
-        .map(|row| row.pid)
         .collect();
     let cwd = |row: &ProcessInfo| crate::runtime::process_cwd(row.pid).unwrap_or_default();
-    let knows = |row: &ProcessInfo| helpers.knows(&row.argv, &cwd(row));
     rows.iter().find(|row| {
-        let is_known = own.contains(&row.pid) || row.pid == rows[0].pid;
+        let is_known = own.iter().any(|own| own.pid == row.pid) || row.pid == rows[0].pid;
         if is_known || row.stat.starts_with('Z') || waits_for_messages(row) {
             return false;
         }
-        // From here up to the agent, each of them has to be known.
-        let mut one = *row;
-        for _ in 0..rows.len() {
-            if own.contains(&one.ppid) {
-                return !knows(one);
-            }
-            let Some(parent) = rows.iter().find(|p| p.pid == one.ppid) else {
-                return true;
-            };
-            if !helpers.is_part(&parent.argv) || !knows(one) {
-                return true;
-            }
-            one = parent;
-        }
-        true
+        let parent = own.iter().find(|own| own.pid == row.ppid);
+        !parent.is_some_and(|own| {
+            helpers.is_part(&own.argv, &row.argv) || helpers.knows(&row.argv, &cwd(row))
+        })
     })
 }
 
